@@ -14,10 +14,12 @@ import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsModifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
+import app.linkpoint.core.model.ConferenceChatEntry
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.model.NearbyAvatar
 import app.linkpoint.core.net.UrlConnectionHttp
@@ -100,6 +102,99 @@ class AccessibleControlsTest {
     fun minimumControlTouchTargetMeets48DpGuardrail() {
         assertTrue(AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT >= 48.dp)
         assertEquals(48.dp, AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)
+    }
+
+    @Test
+    fun expandableStateSemanticsAndModifierExposeExpandedAndCollapsedLabels() {
+        val expandedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildExpandableStateSemantics(expanded = true),
+        )
+        assertEquals("Expanded", expandedCfg[SemanticsProperties.StateDescription])
+
+        val collapsedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildExpandableStateSemantics(expanded = false),
+        )
+        assertEquals("Collapsed", collapsedCfg[SemanticsProperties.StateDescription])
+
+        val localizedExpandedMod = Modifier.linkpointExpandableState(
+            expanded = true,
+            expandedStateLabel = "Déplié",
+            collapsedStateLabel = "Replié",
+            mergeDescendants = true,
+        ) as SemanticsModifier
+        assertEquals("Déplié", localizedExpandedMod.semanticsConfiguration[SemanticsProperties.StateDescription])
+        assertTrue(localizedExpandedMod.semanticsConfiguration.isMergingSemanticsOfDescendants)
+
+        val localizedCollapsedMod = Modifier.linkpointExpandableState(
+            expanded = false,
+            expandedStateLabel = "Déplié",
+            collapsedStateLabel = "Replié",
+        ) as SemanticsModifier
+        assertEquals("Replié", localizedCollapsedMod.semanticsConfiguration[SemanticsProperties.StateDescription])
+        assertFalse(localizedCollapsedMod.semanticsConfiguration.isMergingSemanticsOfDescendants)
+
+        // Production triggers must not fall back to English state labels: the composable
+        // dropdown selector defaults to the localized a11y resources, and the non-composable
+        // modifier requires callers to pass localized labels explicitly.
+        val controlsSrc = resolveAppFile(
+            "src/main/kotlin/app/linkpoint/viewer/ui/components/AccessibleControls.kt",
+        ).readText()
+        val selectorFn = controlsSrc
+            .substringAfter("fun ThemedDropdownSelector(")
+            .substringBefore("menuContent:")
+        assertTrue(selectorFn.contains("stringResource(R.string.a11y_state_expanded)"))
+        assertTrue(selectorFn.contains("stringResource(R.string.a11y_state_collapsed)"))
+        val expandableStateFn = controlsSrc
+            .substringAfter("fun Modifier.linkpointExpandableState(")
+            .substringBefore("): Modifier")
+        assertTrue(expandableStateFn.contains("expandedStateLabel: String,"))
+        assertFalse(expandableStateFn.contains("\"Expanded\""))
+        assertFalse(expandableStateFn.contains("\"Collapsed\""))
+        val recentsSrc = resolveAppFile(
+            "src/main/kotlin/app/linkpoint/viewer/ui/InventoryGridAndRecents.kt",
+        ).readText()
+        assertTrue(recentsSrc.contains("expandedStateLabel = stringResource(R.string.a11y_state_expanded)"))
+        assertTrue(recentsSrc.contains("collapsedStateLabel = stringResource(R.string.a11y_state_collapsed)"))
+    }
+
+    @Test
+    fun expandableSemanticsBuilderExposesRoleStateDescriptionAndOnClickLabel() {
+        val collapsedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildExpandableSemantics(
+                expanded = false,
+                expandedStateLabel = "Expanded",
+                collapsedStateLabel = "Collapsed",
+                role = Role.Button,
+                onClickLabel = "Expand Clubs",
+            ),
+        )
+        assertEquals("Collapsed", collapsedCfg[SemanticsProperties.StateDescription])
+        assertEquals(Role.Button, collapsedCfg[SemanticsProperties.Role])
+        assertEquals("Expand Clubs", collapsedCfg[SemanticsActions.OnClick].label)
+
+        val expandedCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildExpandableSemantics(
+                expanded = true,
+                expandedStateLabel = "Expanded",
+                collapsedStateLabel = "Collapsed",
+                role = Role.DropdownList,
+                onClickLabel = "Collapse options",
+            ),
+        )
+        assertEquals("Expanded", expandedCfg[SemanticsProperties.StateDescription])
+        assertEquals(Role.DropdownList, expandedCfg[SemanticsProperties.Role])
+        assertEquals("Collapse options", expandedCfg[SemanticsActions.OnClick].label)
+
+        val noRoleOrClickCfg = SemanticsConfiguration().apply(
+            AccessibleControlsDefaults.buildExpandableSemantics(
+                expanded = false,
+                role = null,
+                onClickLabel = null,
+            ),
+        )
+        assertEquals("Collapsed", noRoleOrClickCfg[SemanticsProperties.StateDescription])
+        assertNull(noRoleOrClickCfg.getOrNull(SemanticsProperties.Role))
+        assertNull(noRoleOrClickCfg.getOrNull(SemanticsActions.OnClick))
     }
 
     @Test
@@ -521,6 +616,138 @@ class AccessibleControlsTest {
     }
 
     @Test
+    fun chatAnnouncementCoalescerHandlesConferenceChatAndSuppressionWithoutReplay() {
+        val sessionId = UUID.randomUUID()
+        val mutedSender = UUID.randomUUID()
+        val alice = UUID.randomUUID()
+        val bob = UUID.randomUUID()
+        val titles = mapOf(sessionId to "Weekend Plans")
+
+        val initialScrollback =
+            listOf(
+                ConferenceChatEntry(
+                    id = 100L,
+                    sessionId = sessionId,
+                    fromName = "History",
+                    fromId = alice,
+                    text = "Earlier conference chat",
+                    outgoing = false,
+                    timestampMs = 1_000L,
+                ),
+            )
+        val coalescer = ChatAnnouncementCoalescer(throttleMs = 1_500L)
+
+        // Initial scrollback must be suppressed on mount
+        assertFalse(coalescer.ingestConferenceChat(initialScrollback, conferenceTitles = titles))
+        assertNull(coalescer.flush(nowMs = 1_000L))
+
+        // Outgoing and muted conference messages must be ignored
+        val withIgnored =
+            initialScrollback +
+                listOf(
+                    ConferenceChatEntry(
+                        id = 101L,
+                        sessionId = sessionId,
+                        fromName = "Me",
+                        fromId = UUID.randomUUID(),
+                        text = "My reply",
+                        outgoing = true,
+                        timestampMs = 1_100L,
+                    ),
+                    ConferenceChatEntry(
+                        id = 102L,
+                        sessionId = sessionId,
+                        fromName = "Spammer",
+                        fromId = mutedSender,
+                        text = "Blocked conference spam",
+                        outgoing = false,
+                        timestampMs = 1_150L,
+                    ),
+                )
+        assertFalse(coalescer.ingestConferenceChat(withIgnored, conferenceTitles = titles, mutedIds = setOf(mutedSender)))
+        assertNull(coalescer.flush(nowMs = 1_200L))
+
+        // First real incoming conference message emits immediately
+        val firstIncoming =
+            withIgnored +
+                ConferenceChatEntry(
+                    id = 103L,
+                    sessionId = sessionId,
+                    fromName = "Alice",
+                    fromId = alice,
+                    text = "Welcome to the conference!",
+                    outgoing = false,
+                    timestampMs = 2_000L,
+                )
+        assertTrue(coalescer.ingestConferenceChat(firstIncoming, conferenceTitles = titles, mutedIds = setOf(mutedSender)))
+        assertEquals(
+            "Incoming in Weekend Plans from Alice: Welcome to the conference!",
+            coalescer.flush(nowMs = 2_000L),
+        )
+
+        // Rapid burst within 1.5s throttle window coalesces until 3_500ms
+        val burst =
+            firstIncoming +
+                listOf(
+                    ConferenceChatEntry(
+                        id = 104L,
+                        sessionId = sessionId,
+                        fromName = "Bob",
+                        fromId = bob,
+                        text = "Line 1",
+                        outgoing = false,
+                        timestampMs = 2_300L,
+                    ),
+                    ConferenceChatEntry(
+                        id = 105L,
+                        sessionId = sessionId,
+                        fromName = "Bob",
+                        fromId = bob,
+                        text = "Line 2",
+                        outgoing = false,
+                        timestampMs = 2_500L,
+                    ),
+                )
+        assertTrue(coalescer.ingestConferenceChat(burst, conferenceTitles = titles, mutedIds = setOf(mutedSender)))
+        assertNull(coalescer.flush(nowMs = 2_600L))
+        assertEquals(
+            "2 new conference messages. Latest in Weekend Plans from Bob: Line 2",
+            coalescer.flush(nowMs = 3_500L),
+        )
+
+        // Suppressed incoming messages are dropped without later replay
+        val whileSuppressed =
+            burst +
+                ConferenceChatEntry(
+                    id = 106L,
+                    sessionId = sessionId,
+                    fromName = "Alice",
+                    fromId = alice,
+                    text = "Should not replay",
+                    outgoing = false,
+                    timestampMs = 4_000L,
+                )
+        assertFalse(
+            coalescer.ingestConferenceChat(
+                whileSuppressed,
+                conferenceTitles = titles,
+                mutedIds = setOf(mutedSender),
+                suppress = true,
+            ),
+        )
+        assertNull(coalescer.flush(nowMs = 6_000L))
+        assertFalse(
+            coalescer.ingestConferenceChat(
+                whileSuppressed,
+                conferenceTitles = titles,
+                mutedIds = setOf(mutedSender),
+                suppress = false,
+            ),
+        )
+        assertNull(coalescer.flush(nowMs = 7_000L))
+    }
+
+    @Test
     fun autoPilotAnnouncementTrackerEmitsOnlyOnDiscreteTransitionsAndIgnoresDistanceTicks() {
         val tracker = AutoPilotAnnouncementTracker()
         val targetId = UUID.randomUUID()
@@ -647,10 +874,14 @@ class AccessibleControlsTest {
 
         // Verify GroupsScreen clickable Surface rows in InfoScreens.kt carry Role.Button and 48.dp minimum height
         val infoSource = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/InfoScreens.kt").readText()
-        assertTrue(
-            infoSource.contains(".clickable(role = Role.Button) { host.session.requestGroupNoticeBody(n.noticeId) }"),
-        )
-        assertTrue(infoSource.contains(".clickable(role = Role.Button) { selectedGroup = g }"))
+        // Group notice rows expand/collapse in place and fetch the body on expand.
+        assertTrue(infoSource.contains("host.session.requestGroupNoticeBody(noticeId)"))
+        assertTrue(infoSource.contains("onExpandedNoticeIdChange(n.noticeId)"))
+        // Group rows were extracted into GroupListCard: the list passes
+        // onSelectGroup = { onSelectGroup(g) } and the card surface carries
+        // Role.Button + 48.dp minimum height.
+        assertTrue(infoSource.contains("onSelectGroup = { onSelectGroup(g) }"))
+        assertTrue(infoSource.contains(".audioClickable(role = Role.Button) { onSelectGroup() }"))
     }
 
     @Test
@@ -663,8 +894,30 @@ class AccessibleControlsTest {
             Offset(360f, -360f),
             TexturePreviewAccessibility.clampPan(Offset(999f, -999f), zoom = 2f),
         )
-        assertEquals("Zoom 1.00x", TexturePreviewAccessibility.formatZoomState(1f, Offset.Zero))
-        assertEquals("Zoom 2.00x, panned", TexturePreviewAccessibility.formatZoomState(2f, Offset(48f, 0f)))
+        assertEquals(
+            app.linkpoint.viewer.ui.UiText.StringResource(
+                app.linkpoint.viewer.R.string.commerce_inv_texture_zoom_state,
+                "1.00x",
+            ),
+            TexturePreviewAccessibility.formatZoomState(1f, Offset.Zero),
+        )
+        assertEquals(
+            app.linkpoint.viewer.ui.UiText.StringResource(
+                app.linkpoint.viewer.R.string.commerce_inv_texture_zoom_panned_state,
+                "2.00x",
+            ),
+            TexturePreviewAccessibility.formatZoomState(2f, Offset(48f, 0f)),
+        )
+
+        val testLabels = TexturePreviewAccessibility.PreviewSemanticsLabels(
+            zoomIn = "Zoom in",
+            zoomOut = "Zoom out",
+            panLeft = "Pan left",
+            panRight = "Pan right",
+            panUp = "Pan up",
+            panDown = "Pan down",
+            resetView = "Reset view",
+        )
 
         // At 1x zoom: Zoom in is available, pan/reset actions are omitted
         val actionsAt1x =
@@ -677,6 +930,9 @@ class AccessibleControlsTest {
                     onZoomOut = {},
                     onPan = { _, _ -> },
                     onReset = {},
+                    previewDescription = "Texture preview of Brick Wall",
+                    zoomStateDescription = "Zoom 1.00x",
+                    labels = testLabels,
                 ),
             )
         assertEquals(listOf("Texture preview of Brick Wall"), actionsAt1x[SemanticsProperties.ContentDescription])
@@ -699,6 +955,9 @@ class AccessibleControlsTest {
                     onZoomOut = { zoomedOut++ },
                     onPan = { dx, dy -> lastPan = Offset(dx, dy) },
                     onReset = { resets++ },
+                    previewDescription = "Texture preview of Brick Wall",
+                    zoomStateDescription = "Zoom 2.00x, panned",
+                    labels = testLabels,
                 ),
             )
         val custom2x = actionsAt2x[SemanticsActions.CustomActions]
@@ -831,6 +1090,110 @@ class AccessibleControlsTest {
     }
 
     @Test
+    fun statusBadgeAndTintedSurfaceColorsPassAll128ModesAcrossAllParentSurfaces() {
+        assertEquals(64, Palettes.ALL.size)
+        val auditedModes = listOf(
+            "std" to LayoutPacks.DEFAULT,
+            "void" to LayoutPacks.LCARS,
+        )
+        val blendFractions = listOf(0.14f, 0.16f, 0.22f)
+        val failures = mutableListOf<String>()
+
+        for (palette in Palettes.ALL) {
+            val ok = Color(palette.c.getValue("ok"))
+            val warn = Color(palette.c.getValue("warn"))
+            for ((modeName, layout) in auditedModes) {
+                val scheme = buildLinkpointColorScheme(palette, layout)
+                val parentSurfaces = listOf(
+                    "surface" to scheme.surface,
+                    "surfaceContainerLow" to scheme.surfaceContainerLow,
+                    "surfaceContainer" to scheme.surfaceContainer,
+                    "surfaceContainerHigh" to scheme.surfaceContainerHigh,
+                )
+
+                for ((surfaceName, parentSurface) in parentSurfaces) {
+                    // 1. resolveStatusBadgeColors across all tones & custom blend fractions
+                    for (tone in StatusBadgeTone.entries) {
+                        for (blend in blendFractions) {
+                            val colors = AccessibleControlsDefaults.resolveStatusBadgeColors(
+                                tone = tone,
+                                surface = parentSurface,
+                                surfaceVariant = scheme.surfaceVariant,
+                                onSurface = scheme.onSurface,
+                                onSurfaceVariant = scheme.onSurfaceVariant,
+                                primary = scheme.primary,
+                                error = scheme.error,
+                                ok = ok,
+                                warn = warn,
+                                outlineVariant = scheme.outlineVariant,
+                                blendFraction = blend,
+                            )
+                            val tag = "${palette.key}+$modeName/$surfaceName/badge($tone,$blend)"
+                            val textRatio = ColorContrast.contrastRatio(colors.textTint, colors.effectiveBackground)
+                            val iconRatio = ColorContrast.contrastRatio(colors.iconTint, colors.effectiveBackground)
+                            val borderParentRatio = ColorContrast.contrastRatio(colors.borderColor, parentSurface)
+                            val borderInnerRatio = ColorContrast.contrastRatio(colors.borderColor, colors.effectiveBackground)
+                            if (textRatio < ColorContrast.WCAG_AA_TEXT - 0.05) {
+                                failures += "$tag text=${"%.2f".format(textRatio)}:1"
+                            }
+                            if (iconRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag icon=${"%.2f".format(iconRatio)}:1"
+                            }
+                            if (borderParentRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag borderVsParent=${"%.2f".format(borderParentRatio)}:1"
+                            }
+                            if (borderInnerRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag borderVsInner=${"%.2f".format(borderInnerRatio)}:1"
+                            }
+                        }
+                    }
+
+                    // 2. resolveTintedSurfaceColors for multi-line / key-value telemetry tiles
+                    val semanticTints = listOf(
+                        "ok" to ok,
+                        "warn" to warn,
+                        "error" to scheme.error,
+                    )
+                    for ((tintName, tintColor) in semanticTints) {
+                        for (blend in blendFractions) {
+                            val colors = AccessibleControlsDefaults.resolveTintedSurfaceColors(
+                                parentSurface = parentSurface,
+                                tintSource = tintColor,
+                                blendFraction = blend,
+                            )
+                            val expectedBg = ColorContrast.blend(parentSurface, tintColor, blend)
+                            assertEquals(expectedBg, colors.effectiveBackground)
+                            val tag = "${palette.key}+$modeName/$surfaceName/tile($tintName,$blend)"
+                            val textRatio = ColorContrast.contrastRatio(colors.textTint, colors.effectiveBackground)
+                            val iconRatio = ColorContrast.contrastRatio(colors.iconTint, colors.effectiveBackground)
+                            val borderParentRatio = ColorContrast.contrastRatio(colors.borderColor, parentSurface)
+                            val borderInnerRatio = ColorContrast.contrastRatio(colors.borderColor, colors.effectiveBackground)
+                            if (textRatio < ColorContrast.WCAG_AA_TEXT - 0.05) {
+                                failures += "$tag text=${"%.2f".format(textRatio)}:1"
+                            }
+                            if (iconRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag icon=${"%.2f".format(iconRatio)}:1"
+                            }
+                            if (borderParentRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag borderVsParent=${"%.2f".format(borderParentRatio)}:1"
+                            }
+                            if (borderInnerRatio < ColorContrast.WCAG_AA_CHROME - 0.05) {
+                                failures += "$tag borderVsInner=${"%.2f".format(borderInnerRatio)}:1"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assertTrue(
+            "Expected 0 contrast failures across 128 palette modes × 4 parent surfaces, got ${failures.size}:\n" +
+                failures.take(20).joinToString("\n"),
+            failures.isEmpty(),
+        )
+    }
+
+    @Test
     fun themedHudChipSourceGuardrailBlocksDynamicActiveWithoutSemantics() {
         val uiDir = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui")
         assertTrue("Expected UI directory to exist: ${uiDir.path}", uiDir.isDirectory)
@@ -904,10 +1267,10 @@ class AccessibleControlsTest {
             resolveAppFile(
                 "src/main/kotlin/app/linkpoint/viewer/ui/components/ThemedToolChrome.kt",
             ).readText()
-        assertTrue("ThemedHudChip must bind checked to Modifier.toggleable", chromeSrc.contains("Modifier.toggleable("))
+        assertTrue("ThemedHudChip must bind checked to Modifier.audioToggleable", chromeSrc.contains("Modifier.audioToggleable("))
         assertTrue(
-            "ThemedHudChip must bind selected to Modifier.selectable",
-            chromeSrc.contains("Modifier.selectable("),
+            "ThemedHudChip must bind selected to Modifier.audioSelectable",
+            chromeSrc.contains("Modifier.audioSelectable("),
         )
         assertTrue(
             "ThemedHudChip must render 14.dp Icons.Filled.Check active cue",
@@ -929,13 +1292,13 @@ class AccessibleControlsTest {
         val controlsSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/ControlsSettingsScreen.kt").readText()
         assertTrue(
             "ControlsSettingsScreen rebind chips must start accessible names with visible text",
-            controlsSrc.contains("""contentDescription = "${'$'}primaryVisibleLabel,""") &&
-                controlsSrc.contains("""contentDescription = "${'$'}secondaryVisibleLabel,""") &&
-                controlsSrc.contains("""contentDescription = "${'$'}gamepadVisibleLabel,"""),
+            controlsSrc.contains("stringResource(R.string.settings_controls_primary_key_cd, primaryVisibleLabel,") &&
+                controlsSrc.contains("stringResource(R.string.settings_controls_alternate_key_cd, secondaryVisibleLabel,") &&
+                controlsSrc.contains("stringResource(R.string.settings_controls_gamepad_button_cd, gamepadVisibleLabel,"),
         )
         assertTrue(
             "ControlsSettingsScreen rebind chips must expose Bound/Unbound stateDescription",
-            controlsSrc.contains("""if (primaryKey != null) "Bound" else "Unbound""""),
+            controlsSrc.contains("""if (primaryKey != null) boundLabel else unboundLabel"""),
         )
 
         val diagramSrc =
@@ -1077,7 +1440,8 @@ class AccessibleControlsTest {
                 "src/main/kotlin/app/linkpoint/viewer/ui/BuildStudioSheet.kt" to 15,
                 "src/main/kotlin/app/linkpoint/viewer/ui/EepEditorDialog.kt" to 1,
                 "src/main/kotlin/app/linkpoint/viewer/ui/EstateToolsSection.kt" to 1,
-                "src/main/kotlin/app/linkpoint/viewer/ui/LslScriptEditorDialog.kt" to 1,
+                // Find, replace, go-to-line, and the source editor itself.
+                "src/main/kotlin/app/linkpoint/viewer/ui/LslScriptEditorDialog.kt" to 4,
                 "src/main/kotlin/app/linkpoint/viewer/ui/OutfitBomDialogs.kt" to 3,
             )
         val rawFocusMutation = Regex("""onFocusChanged\s*\{[^}]*textInputFocused""")
@@ -1193,43 +1557,57 @@ class AccessibleControlsTest {
                 friendIds = friends,
                 mutedIds = muted,
             )
-        assertTrue("Summary should mention friend count: $summary", summary.contains("1 friend"))
-        assertTrue("Summary should mention blocked count: $summary", summary.contains("1 blocked"))
-        assertTrue(
-            "Summary should mention nearest distance and direction: $summary",
-            summary.contains("nearest 12 meters North"),
+        val expectedCount = app.linkpoint.viewer.ui.UiText.PluralResource(
+            app.linkpoint.viewer.R.plurals.social_radar_avatars_nearby,
+            3,
+            3,
+        )
+        val expectedRoles = app.linkpoint.viewer.ui.UiText.StringResource(
+            app.linkpoint.viewer.R.string.social_radar_list_join,
+            app.linkpoint.viewer.ui.UiText.PluralResource(app.linkpoint.viewer.R.plurals.social_radar_friends_count, 1, 1),
+            app.linkpoint.viewer.ui.UiText.PluralResource(app.linkpoint.viewer.R.plurals.social_radar_blocked_count, 1, 1),
+        )
+        val expectedMeters = app.linkpoint.viewer.ui.UiText.PluralResource(
+            app.linkpoint.viewer.R.plurals.social_radar_meters,
+            12,
+            12,
+        )
+        assertEquals(
+            app.linkpoint.viewer.ui.UiText.StringResource(
+                app.linkpoint.viewer.R.string.social_radar_summary_nearest_bearing_roles,
+                expectedCount,
+                expectedMeters,
+                app.linkpoint.viewer.ui.UiText.StringResource(
+                    app.linkpoint.viewer.R.string.social_radar_compass_north,
+                ),
+                expectedRoles,
+            ),
+            summary,
         )
     }
 
     @Test
     fun savedOutfitCardsUseTwoTierLayoutAnd48DpActionTargets() {
         val outfitsFile = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt")
+        val actionBarFile = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/OutfitFolderActionBar.kt")
         assertTrue(outfitsFile.exists())
+        assertTrue(actionBarFile.exists())
         val source = outfitsFile.readText()
+        val actionBarSource = actionBarFile.readText()
 
         assertTrue(
-            "Saved outfit cards should use FlowRow for wrapping action buttons",
-            source.contains("FlowRow("),
+            "Saved outfit cards should delegate to shared OutfitFolderActionBar",
+            source.contains("OutfitFolderActionBar("),
         )
         assertTrue(
-            "Wear chip should enforce 48dp minHeight",
-            source.contains(""".defaultMinSize(minHeight = 48.dp).testTag("outfit_wear_${'$'}{folder.id}")"""),
+            "OutfitFolderActionBar should enforce 48dp minHeight on Wear and Add chips",
+            actionBarSource.contains(".defaultMinSize(minHeight = 48.dp)") &&
+                actionBarSource.contains(".testTag(wearTestTag)") &&
+                actionBarSource.contains(".testTag(addTestTag)"),
         )
         assertTrue(
-            "Add chip should enforce 48dp minHeight",
-            source.contains(""".defaultMinSize(minHeight = 48.dp).testTag("outfit_add_${'$'}{folder.id}")"""),
-        )
-        assertTrue(
-            "Rename outfit IconButton should enforce 48dp minWidth and minHeight",
-            Regex(
-                """\.defaultMinSize\(\s*minWidth\s*=\s*48\.dp,\s*minHeight\s*=\s*48\.dp,?\s*\)\s*\.testTag\("outfit_rename_\$\{folder\.id\}"\)""",
-            ).containsMatchIn(source),
-        )
-        assertTrue(
-            "Delete outfit IconButton should enforce 48dp minWidth and minHeight",
-            Regex(
-                """\.defaultMinSize\(\s*minWidth\s*=\s*48\.dp,\s*minHeight\s*=\s*48\.dp,?\s*\)\s*\.testTag\("outfit_delete_\$\{folder\.id\}"\)""",
-            ).containsMatchIn(source),
+            "OutfitFolderActionBar overflow button should enforce 48dp minWidth and minHeight",
+            actionBarSource.contains(".defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)"),
         )
         assertFalse(
             "OutfitsAppearanceScreen must not retain 40dp outfit action buttons",
@@ -2013,7 +2391,7 @@ class AccessibleControlsTest {
     fun interactivePointerInputControlsExposeFocusableAndKeyHandlers() {
         // Verify migrated hold controls use ThemedHoldActionButton (no raw pointerInput)
         val worldSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt").readText()
-        val fireButtonFn = worldSrc.substringAfter("private fun ContextualFireButton(").substringBefore("internal fun resolveSitTargetId(")
+        val fireButtonFn = worldSrc.substringAfter("internal fun ContextualFireButton(").substringBefore("internal fun resolveSitTargetId(")
         assertTrue("ContextualFireButton must delegate to ThemedHoldActionButton", fireButtonFn.contains("ThemedHoldActionButton("))
         assertFalse("ContextualFireButton must not use raw pointerInput", fireButtonFn.contains(".pointerInput("))
         assertTrue("ContextualFireButton must preserve world_fire_button testTag", fireButtonFn.contains("world_fire_button"))
@@ -2143,16 +2521,23 @@ class AccessibleControlsTest {
 
         val voiceSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/VoiceUi.kt").readText()
         val cockpitPillFn = voiceSrc.substringAfter("fun VoiceCockpitPill(").substringBefore("fun IncomingVoiceCallBanner(")
-        assertTrue(cockpitPillFn.contains("ThemedHoldActionButton("))
+        val requiredCockpitPillMarkers =
+            listOf(
+                "ThemedHoldActionButton(",
+                "onHoldStart = { voice.setUserPttState(true) }",
+                "onHoldEnd = { voice.setUserPttState(false) }",
+                "onAccessibleActivate = { voice.toggleUserPttState() }",
+                "R.string.social_voice_pill_ptt",
+                "R.string.social_voice_ptt_transmitting",
+                "Icons.Filled.Mic",
+                "voice_cockpit_pill",
+                "voice_mixer_open",
+            )
+        assertTrue(
+            "VoiceCockpitPill must contain all expected hold-to-talk markers: $requiredCockpitPillMarkers",
+            requiredCockpitPillMarkers.all { cockpitPillFn.contains(it) },
+        )
         assertFalse(cockpitPillFn.contains(".pointerInput("))
-        assertTrue(cockpitPillFn.contains("onHoldStart = { voice.setUserPttState(true) }"))
-        assertTrue(cockpitPillFn.contains("onHoldEnd = { voice.setUserPttState(false) }"))
-        assertTrue(cockpitPillFn.contains("onAccessibleActivate = { voice.toggleUserPttState() }"))
-        assertTrue(cockpitPillFn.contains("R.string.social_voice_pill_ptt"))
-        assertTrue(cockpitPillFn.contains("R.string.social_voice_ptt_transmitting"))
-        assertTrue(cockpitPillFn.contains("Icons.Filled.Mic"))
-        assertTrue(cockpitPillFn.contains("voice_cockpit_pill"))
-        assertTrue(cockpitPillFn.contains("voice_mixer_open"))
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -2504,6 +2889,41 @@ class AccessibleControlsTest {
             ),
         )
 
+        // Escape routing: locked dismissal routes to the handler for blocked feedback,
+        // while a no-Back-dismiss dialog that may dismiss keeps Escape unrouted.
+        assertTrue(
+            shouldRouteOverlayEscapeToDismissHandler(
+                key = Key.Escape,
+                type = KeyEventType.KeyDown,
+                dismissOnBackPress = true,
+                canDismiss = true,
+            ),
+        )
+        assertTrue(
+            shouldRouteOverlayEscapeToDismissHandler(
+                key = Key.Escape,
+                type = KeyEventType.KeyDown,
+                dismissOnBackPress = false,
+                canDismiss = false,
+            ),
+        )
+        assertFalse(
+            shouldRouteOverlayEscapeToDismissHandler(
+                key = Key.Escape,
+                type = KeyEventType.KeyDown,
+                dismissOnBackPress = false,
+                canDismiss = true,
+            ),
+        )
+        assertFalse(
+            shouldRouteOverlayEscapeToDismissHandler(
+                key = Key.Escape,
+                type = KeyEventType.KeyUp,
+                dismissOnBackPress = false,
+                canDismiss = false,
+            ),
+        )
+
         // Verify AccessibleModalOverlayHost wiring in AccessibleControls.kt
         val controlsSrc = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/components/AccessibleControls.kt").readText()
         val hostFn = controlsSrc
@@ -2604,6 +3024,54 @@ class AccessibleControlsTest {
             "Expected 0 IconButton controls with sub-48dp explicit size modifiers, found:\n${violations.joinToString("\n")}",
             emptyList<String>(),
             violations,
+        )
+    }
+
+    @Test
+    fun themedButtonStateSemanticsExposesToggleSelectionRoleAndStateDescription() {
+        assertNull(buildThemedButtonStateSemantics())
+
+        val checkedOnCfg = SemanticsConfiguration().apply(
+            requireNotNull(buildThemedButtonStateSemantics(checked = true)),
+        )
+        assertEquals(ToggleableState.On, checkedOnCfg[SemanticsProperties.ToggleableState])
+        assertFalse(SemanticsProperties.Selected in checkedOnCfg)
+
+        val checkedOffCfg = SemanticsConfiguration().apply(
+            requireNotNull(buildThemedButtonStateSemantics(checked = false)),
+        )
+        assertEquals(ToggleableState.Off, checkedOffCfg[SemanticsProperties.ToggleableState])
+
+        val selectedRadioCfg = SemanticsConfiguration().apply(
+            requireNotNull(
+                buildThemedButtonStateSemantics(
+                    selected = true,
+                    semanticsRole = Role.RadioButton,
+                ),
+            ),
+        )
+        assertEquals(true, selectedRadioCfg[SemanticsProperties.Selected])
+        assertEquals(Role.RadioButton, selectedRadioCfg[SemanticsProperties.Role])
+        assertFalse(SemanticsProperties.ToggleableState in selectedRadioCfg)
+
+        val disclosureCfg = SemanticsConfiguration().apply(
+            requireNotNull(
+                buildThemedButtonStateSemantics(
+                    stateDescription = "Expanded",
+                ),
+            ),
+        )
+        assertEquals("Expanded", disclosureCfg[SemanticsProperties.StateDescription])
+
+        var rejectedConflictingState = false
+        try {
+            val _ = buildThemedButtonStateSemantics(checked = true, selected = true)
+        } catch (_: IllegalArgumentException) {
+            rejectedConflictingState = true
+        }
+        assertTrue(
+            "Expected buildThemedButtonStateSemantics to reject both checked and selected",
+            rejectedConflictingState,
         )
     }
 

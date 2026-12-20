@@ -319,6 +319,54 @@ class UiSoundPolicyTest {
         )
     }
 
+    @Test
+    fun radarAlertBucketDoesNotSuppressHighPriorityWorldAlerts() {
+        var now = 10_000L
+        val policy = UiSoundPolicy(clockMs = { now })
+        val settings = AudioSettings()
+
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+
+        // Rapid consecutive radar alerts still debounce within the RADAR_ALERT bucket.
+        now += 100L
+        assertFalse(
+            policy.canPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+
+        // High-priority WORLD_EVENTS buckets remain unblocked immediately after a radar alert.
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.ALERT,
+            ),
+        )
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.DEBIT_ALERT,
+            ),
+        )
+        assertTrue(
+            policy.shouldPlay(
+                UiSoundEffect.ALERT,
+                settings,
+                cooldownBucket = UiSoundCooldownBucket.MCP_APPROVAL,
+            ),
+        )
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

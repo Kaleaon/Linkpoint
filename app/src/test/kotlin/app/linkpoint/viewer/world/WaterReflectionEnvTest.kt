@@ -148,7 +148,7 @@ class WaterReflectionEnvTest {
         // are the df2.x/df2.y pair (see WaterNormalMapTest).
         assertTrue(
             "reflection mixes refracted with skyReflection by reflectance",
-            src.contains("mix(refracted, skyReflection * radianceScale, reflectance)"),
+            src.contains("mix(refracted, skyReflection * radianceScale, reflectance * shoreFade)"),
         )
         assertTrue(
             "GGX punctual added after the mix (session 249, no placeholder glint)",
@@ -156,7 +156,7 @@ class WaterReflectionEnvTest {
         )
         assertTrue(
             "colour is the mix plus punctual",
-            src.contains("vec3 color = mix(refracted, skyReflection * radianceScale, reflectance) + punctual;"),
+            src.contains("vec3 color = (refractionActive ? mix(shoreSceneColor, waterSurface, shoreFade) : waterSurface) + punctual;"),
         )
         assertFalse(
             "old pow-220 * 3.0 glint placeholder is gone",

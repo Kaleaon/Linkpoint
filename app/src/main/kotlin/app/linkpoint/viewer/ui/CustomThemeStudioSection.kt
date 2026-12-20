@@ -4,9 +4,9 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,9 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -59,9 +57,11 @@ import app.linkpoint.viewer.theme.CustomTheme
 import app.linkpoint.viewer.theme.CustomThemeCodec
 import app.linkpoint.viewer.theme.EditableThemeToken
 import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.ThemeContrastWarning
 import app.linkpoint.viewer.theme.ThemeValidationError
 import app.linkpoint.viewer.ui.components.HapticEffect
+import app.linkpoint.viewer.ui.components.LocalAdaptiveSheetSpec
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedAlertDialog
@@ -70,11 +70,13 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
+import app.linkpoint.viewer.ui.components.ThemedSurface
+import app.linkpoint.viewer.ui.components.ThemedSurfaceRole
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.UiInteractionSound
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
-import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -155,128 +157,137 @@ internal fun CustomThemeStudioTabContent(
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val performHaptic = rememberHapticPerformer()
+    val adaptiveSpec = LocalAdaptiveSheetSpec.current
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        if (!errorMessage.isNullOrBlank()) {
-            ThemedInlineStatusBanner(
-                message = errorMessage,
-                tone = StatusBadgeTone.ERROR,
-                icon = Icons.Filled.Warning,
-                liveRegionMode = LiveRegionMode.Assertive,
-                modifier = Modifier.testTag("theme_studio_error_alert"),
-                trailingAction = {
-                    ThemedIconButton(
-                        onClick = onDismissError,
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("theme_studio_error_dismiss"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.theme_studio_dismiss_error),
-                            tint = cs.error,
-                        )
-                    }
-                },
-            )
-        }
+    val metadataColumn: @Composable (Modifier) -> Unit = { colModifier ->
+        Column(
+            modifier = colModifier,
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            if (!errorMessage.isNullOrBlank()) {
+                ThemedInlineStatusBanner(
+                    message = errorMessage,
+                    tone = StatusBadgeTone.ERROR,
+                    icon = Icons.Filled.Warning,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("theme_studio_error_alert"),
+                    trailingAction = {
+                        ThemedIconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("theme_studio_error_dismiss"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.theme_studio_dismiss_error),
+                                tint = cs.error,
+                            )
+                        }
+                    },
+                )
+            }
 
-        if (!statusMessage.isNullOrBlank()) {
-            ThemedInlineStatusBanner(
-                message = statusMessage,
-                tone = StatusBadgeTone.POSITIVE,
-                icon = Icons.Filled.Check,
-                textStyle = MaterialTheme.typography.labelMedium,
-                liveRegionMode = LiveRegionMode.Polite,
-                modifier = Modifier.testTag("theme_studio_status_banner"),
-            )
-        }
+            if (!statusMessage.isNullOrBlank()) {
+                ThemedInlineStatusBanner(
+                    message = statusMessage,
+                    tone = StatusBadgeTone.POSITIVE,
+                    icon = Icons.Filled.Check,
+                    textStyle = MaterialTheme.typography.labelMedium,
+                    liveRegionMode = LiveRegionMode.Polite,
+                    modifier = Modifier.testTag("theme_studio_status_banner"),
+                )
+            }
 
-        if (contrastWarnings.isNotEmpty()) {
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = lp.warn.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, lp.warn.copy(alpha = 0.40f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .linkpointPoliteStatus(mergeDescendants = true)
-                    .testTag("theme_studio_contrast_warning"),
-            ) {
-                Row(
+            if (contrastWarnings.isNotEmpty()) {
+                val warningLook = LocalLinkpointLook.current
+                ThemedSurface(
+                    role = ThemedSurfaceRole.TILE,
+                    containerColor = lp.warn.copy(alpha = 0.12f),
+                    border = BorderStroke(warningLook.controlBorderWidth.coerceAtLeast(1.dp), lp.warn.copy(alpha = 0.40f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .linkpointPoliteStatus(mergeDescendants = true)
+                        .testTag("theme_studio_contrast_warning"),
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Warning,
-                        contentDescription = null,
-                        tint = lp.warn,
+                    Row(
                         modifier = Modifier
-                            .padding(top = 2.dp)
-                            .size(18.dp),
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.theme_studio_low_contrast_title),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = lp.warn,
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = lp.warn,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp),
                         )
-                        val warningSummary = contrastWarnings.map { warning ->
-                            "${stringResource(warning.labelRes)}: ${LocaleFormatters.formatDecimal(warning.ratio, decimals = 1)}:1"
-                        }.joinToString(" · ")
-                        Text(
-                            text = warningSummary,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = cs.onSurfaceVariant,
-                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.theme_studio_low_contrast_title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = lp.warn,
+                            )
+                            val warningSummary = contrastWarnings.map { warning ->
+                                "${stringResource(warning.labelRes)}: ${LocaleFormatters.formatDecimal(warning.ratio, decimals = 1)}:1"
+                            }.joinToString(" · ")
+                            Text(
+                                text = warningSummary,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.theme_studio_name_label),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = cs.onSurfaceVariant,
-                )
-                Text(
-                    text = "${draftTheme.name.length}/${CustomThemeCodec.MAX_THEME_NAME_LENGTH}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = cs.onSurfaceVariant,
-                    modifier = Modifier.testTag("theme_studio_name_counter"),
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.theme_studio_name_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${draftTheme.name.length}/${CustomThemeCodec.MAX_THEME_NAME_LENGTH}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.testTag("theme_studio_name_counter"),
+                    )
+                }
+                ThemedTextField(
+                    value = draftTheme.name,
+                    onValueChange = { updated ->
+                        onRenameTheme(updated.take(CustomThemeCodec.MAX_THEME_NAME_LENGTH))
+                    },
+                    singleLine = true,
+                    placeholder = { Text(stringResource(R.string.theme_studio_name_placeholder)) },
+                    accessibilityLabel = stringResource(R.string.theme_studio_name_label),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("theme_studio_name_input"),
                 )
             }
-            ThemedTextField(
-                value = draftTheme.name,
-                onValueChange = { updated ->
-                    onRenameTheme(updated.take(CustomThemeCodec.MAX_THEME_NAME_LENGTH))
-                },
-                singleLine = true,
-                placeholder = { Text(stringResource(R.string.theme_studio_name_placeholder)) },
-                accessibilityLabel = stringResource(R.string.theme_studio_name_label),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("theme_studio_name_input"),
-            )
         }
+    }
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val swatchesColumn: @Composable (Modifier) -> Unit = { colModifier ->
+        Column(
+            modifier = colModifier,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             for (pair in CustomThemeCodec.EDITABLE_THEME_TOKENS.chunked(2)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -308,6 +319,30 @@ internal fun CustomThemeStudioTabContent(
             }
         }
     }
+
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val useTwoColumn = adaptiveSpec.twoColumn || maxWidth >= 600.dp
+        if (useTwoColumn) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("theme_studio_two_column_layout"),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                metadataColumn(Modifier.weight(0.42f))
+                swatchesColumn(Modifier.weight(0.58f))
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                metadataColumn(Modifier.fillMaxWidth())
+                swatchesColumn(Modifier.fillMaxWidth())
+            }
+        }
+    }
 }
 
 @Composable
@@ -320,7 +355,6 @@ private fun TokenSwatchTile(
 ) {
     val cs = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.small
-    val performUiAudio = rememberUiAudioPerformer()
 
     Surface(
         shape = shape,
@@ -329,10 +363,7 @@ private fun TokenSwatchTile(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
             .clip(shape)
-            .clickable(role = Role.Button) {
-                performUiAudio(UiInteractionSound.BUTTON_TAP)
-                onClick()
-            }
+            .audioClickable(role = Role.Button, onClick = onClick)
             .testTag("theme_token_${token.key}"),
     ) {
         Row(
@@ -486,7 +517,6 @@ private fun StudioSecondaryFooterButton(
 ) {
     val cs = MaterialTheme.colorScheme
     val shape = MaterialTheme.shapes.small
-    val performUiAudio = rememberUiAudioPerformer()
 
     Surface(
         shape = shape,
@@ -495,10 +525,7 @@ private fun StudioSecondaryFooterButton(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
             .clip(shape)
-            .clickable(role = Role.Button) {
-                performUiAudio(UiInteractionSound.BUTTON_TAP)
-                onClick()
-            }
+            .audioClickable(role = Role.Button, onClick = onClick)
             .testTag(tag),
     ) {
         Box(
@@ -530,7 +557,6 @@ internal fun TokenColorPickerDialog(
     onCancel: (() -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
-    val performUiAudio = rememberUiAudioPerformer()
     val originalHex = remember(token.key) { CustomThemeCodec.normalizeHexColor(initialHex) }
     val initialColor = remember(originalHex, cs.surface) {
         CustomThemeCodec.parseHexToColor(originalHex) ?: cs.surface
@@ -592,7 +618,6 @@ internal fun TokenColorPickerDialog(
         },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ThemedTextField(
@@ -676,8 +701,10 @@ internal fun TokenColorPickerDialog(
                                             contentDescription = swatchDescription
                                             selected = isSelected
                                         }
-                                        .clickable(role = Role.Button) {
-                                            performUiAudio(UiInteractionSound.SELECTION_TICK)
+                                        .audioClickable(
+                                            role = Role.Button,
+                                            sound = UiInteractionSound.SELECTION_TICK,
+                                        ) {
                                             val hsv = colorToHsv(presetColor)
                                             applyHsv(hsv[0], hsv[1], hsv[2])
                                         }

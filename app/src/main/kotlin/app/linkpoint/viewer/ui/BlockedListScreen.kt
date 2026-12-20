@@ -7,7 +7,6 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +26,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -71,11 +69,9 @@ import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -96,6 +92,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -159,7 +156,9 @@ import app.linkpoint.viewer.ui.components.LinkpointHaptics
 import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
 import app.linkpoint.viewer.ui.components.LocalSnackbarHostState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.PredictiveBackContentHost
+import app.linkpoint.viewer.ui.components.ResponsiveScreenContainer
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.SkeletonDetail
 import app.linkpoint.viewer.ui.components.SliderValueUnit
@@ -177,6 +176,7 @@ import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
@@ -339,8 +339,10 @@ internal fun BlockedListScreen(host: ViewerHost) {
     var search by rememberSaveable { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
 
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = java.util.Locale.getDefault()
     val filtered =
-        remember(entries, filter, search) {
+        remember(entries, filter, search, activeLocaleTags, defaultLocale) {
             val q = search.trim().lowercase()
             entries
                 .filter { e ->
@@ -361,97 +363,109 @@ internal fun BlockedListScreen(host: ViewerHost) {
                                         .contains(q)
                                 )
                     typeOk && queryOk
-                }.sortedWith(compareBy<MuteEntry> { it.type.code }.thenBy { it.name.lowercase() })
+                }.sortedWith(
+                    compareBy<MuteEntry> { it.type.code }
+                        .thenBy(LocaleFormatters.stringComparator(locale = defaultLocale)) { it.name }
+                        .thenBy { it.id },
+                )
         }
 
-    Column(Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ResponsiveScreenContainer(
+        modifier = Modifier.fillMaxSize(),
+        maxWidth = 760.dp,
+        contentModifier = Modifier.testTag("blocked_list_screen_content"),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ThemedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    label = { Text(stringResource(R.string.shell_more_filter_blocked_residents_objects)) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f).testTag("blocked_search_input"),
-                )
-                ThemedButton(
-                    onClick = { showAddDialog = true },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("blocked_add_button"),
-                    variant = ThemedButtonVariant.OUTLINED,
-                ) { Text(stringResource(R.string.shell_more_add_block)) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        label = { Text(stringResource(R.string.shell_more_filter_blocked_residents_objects)) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("blocked_search_input"),
+                    )
+                    ThemedButton(
+                        onClick = { showAddDialog = true },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("blocked_add_button"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) { Text(stringResource(R.string.shell_more_add_block)) }
+                }
             }
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (filtered.isEmpty()) {
-            LinkpointStateBlock(
-                message = if (entries.isEmpty()) {
-                    "Nobody and nothing is blocked."
-                } else {
-                    "No blocked entries match the current filter."
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                items(
-                    filtered,
-                    key = { e -> "${e.type.code}:${e.id}:${e.name}" },
-                ) { entry ->
-                    val displayName =
-                        entry.name.ifBlank {
-                            host.session.knownName(entry.id) ?: "—"
-                        }
-                    val detail =
-                        buildString {
-                            append(entry.type.label)
-                            if (entry.id != MuteListCodec.NULL_UUID) {
-                                append(" · ")
-                                append(entry.id)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (filtered.isEmpty()) {
+                LinkpointStateBlock(
+                    message = if (entries.isEmpty()) {
+                        stringResource(R.string.social_blocked_list_empty)
+                    } else {
+                        stringResource(R.string.social_blocked_list_filter_empty)
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                    items(
+                        filtered,
+                        key = { e -> "${e.type.code}:${e.id}:${e.name}" },
+                    ) { entry ->
+                        val displayName =
+                            entry.name.ifBlank {
+                                host.session.knownName(entry.id) ?: "—"
+                            }
+                        val typeLabel = stringResource(entry.type.labelRes())
+                        val detail =
+                            buildString {
+                                append(typeLabel)
+                                if (entry.id != MuteListCodec.NULL_UUID) {
+                                    append(" · ")
+                                    append(entry.id)
+                                }
+                            }
+                        Column(Modifier.fillMaxWidth()) {
+                            SafeListItem(
+                                headlineContent = {
+                                    Text(displayName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                supportingContent = {
+                                    Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                trailingContent = {
+                                    ThemedButton(
+                                        onClick = { host.session.unmuteEntry(entry) },
+                                        modifier = Modifier.testTag("blocked_unblock_${entry.id}_${entry.name}"),
+                                        variant = ThemedButtonVariant.OUTLINED,
+                                    ) { Text(stringResource(R.string.shell_more_unblock)) }
+                                },
+                            )
+                            if (entry.type != MuteType.BY_NAME && entry.id != MuteListCodec.NULL_UUID) {
+                                MuteFlagChipsRow(
+                                    flags = entry.flags,
+                                    tagPrefix = "blocked_flag_${entry.id}",
+                                    onToggleFlag = { flag ->
+                                        host.session.muteEntity(
+                                            id = entry.id,
+                                            name = entry.name,
+                                            isObject = entry.type == MuteType.OBJECT,
+                                            flags = toggleMutePropertyFlag(entry.flags, flag),
+                                            muteType = entry.type,
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                                )
                             }
                         }
-                    Column(Modifier.fillMaxWidth()) {
-                        SafeListItem(
-                            headlineContent = {
-                                Text(displayName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            },
-                            supportingContent = {
-                                Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            },
-                            trailingContent = {
-                                ThemedButton(
-                                    onClick = { host.session.unmuteEntry(entry) },
-                                    modifier = Modifier.testTag("blocked_unblock_${entry.id}_${entry.name}"),
-                                    variant = ThemedButtonVariant.OUTLINED,
-                                ) { Text(stringResource(R.string.shell_more_unblock)) }
-                            },
-                        )
-                        if (entry.type != MuteType.BY_NAME && entry.id != MuteListCodec.NULL_UUID) {
-                            MuteFlagChipsRow(
-                                flags = entry.flags,
-                                tagPrefix = "blocked_flag_${entry.id}",
-                                onToggleFlag = { flag ->
-                                    host.session.muteEntity(
-                                        id = entry.id,
-                                        name = entry.name,
-                                        isObject = entry.type == MuteType.OBJECT,
-                                        flags = toggleMutePropertyFlag(entry.flags, flag),
-                                        muteType = entry.type,
-                                    )
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-                            )
-                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
             }
         }
@@ -522,8 +536,9 @@ private fun AddBlockDialog(
         }
     }
 
+    val residentSourceLabels = residentSuggestionSourceLabels()
     val residentSuggestions =
-        remember(selectedType, query, gridSearch.people, nearbyAvatars, friends, knownNames, host.session.selfId) {
+        remember(selectedType, query, gridSearch.people, nearbyAvatars, friends, knownNames, host.session.selfId, residentSourceLabels) {
             if (selectedType != MuteType.AGENT) {
                 emptyList()
             } else {
@@ -534,6 +549,7 @@ private fun AddBlockDialog(
                     friends = friends,
                     knownNames = knownNames,
                     selfId = host.session.selfId,
+                    sourceLabels = residentSourceLabels,
                 ).take(8)
             }
         }
@@ -613,7 +629,7 @@ private fun AddBlockDialog(
                         nameError = null
                         uuidError = null
                     },
-                    label = { Text(t.label) },
+                    label = { Text(stringResource(t.labelRes())) },
                     modifier = Modifier.testTag("block_type_${t.name.lowercase()}"),
                 )
             }
@@ -707,7 +723,7 @@ private fun AddBlockDialog(
                                             Color.Transparent
                                         },
                                     )
-                                    .clickable(role = Role.Button) {
+                                    .audioClickable(role = Role.Button) {
                                         selectedResident = suggestion
                                         uuidInput = ""
                                         nameError = null
@@ -776,7 +792,7 @@ private fun AddBlockDialog(
                                             Color.Transparent
                                         },
                                     )
-                                    .clickable(role = Role.Button) {
+                                    .audioClickable(role = Role.Button) {
                                         selectedObject = obj
                                         uuidInput = ""
                                         nameError = null

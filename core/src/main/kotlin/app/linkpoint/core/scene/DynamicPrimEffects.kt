@@ -6,6 +6,7 @@ import kotlin.math.PI
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Decoded Second Life `TextureAnim` block (`llSetTextureAnim`, 16 bytes on wire).
@@ -222,15 +223,21 @@ data class FlexibleParams(
 ) {
     /**
      * Procedurally bend a prim's vertices along its local +Z spine (`z in [-0.5, +0.5]`,
-     * anchored at `-0.5` base, free at `+0.5` tip) using wind oscillation, gravity, and
-     * constant force scaled by [softness] and [tension].
+     * anchored at `-0.5` base, free at `+0.5` tip) using world-space wind oscillation, gravity,
+     * and constant force transformed into prim-local space by the inverse of [worldRot], scaled
+     * by [softness] and [tension].
      */
-    fun deformFace(face: MeshFace, timeSeconds: Float, windDir: Vec3 = DEFAULT_WIND_DIR): MeshFace {
+    fun deformFace(
+        face: MeshFace,
+        timeSeconds: Float,
+        windDir: Vec3 = DEFAULT_WIND_DIR,
+        worldRot: Quat = Quat.IDENTITY,
+    ): MeshFace {
         val n = face.vertexCount
         if (n == 0) return face
         val outPos = FloatArray(face.positions.size)
         val outNormals = FloatArray(face.positions.size)
-        val _ = deformFaceInto(face, timeSeconds, outPos, outNormals, windDir)
+        val _ = deformFaceInto(face, timeSeconds, outPos, outNormals, windDir, worldRot)
         return MeshFace(
             faceIndex = face.faceIndex,
             positions = outPos,
@@ -246,6 +253,10 @@ data class FlexibleParams(
      * Allocation-free variant of [deformFace] that writes deformed positions into [outPositions]
      * and recomputed smooth normals into [outNormals].
      *
+     * World-space forces ([windDir] * [wind], world `-Z` [gravity], and [force]) are rotated into
+     * prim-local coordinates using the normalized conjugate of [worldRot] via scalar float math
+     * so steady-state deformation allocates zero heap objects.
+     *
      * Both [outPositions] and [outNormals] must have length `>= face.vertexCount * 3`.
      * Returns the number of vertices written (`face.vertexCount`).
      */
@@ -255,6 +266,7 @@ data class FlexibleParams(
         outPositions: FloatArray,
         outNormals: FloatArray,
         windDir: Vec3 = DEFAULT_WIND_DIR,
+        worldRot: Quat = Quat.IDENTITY,
     ): Int {
         val n = face.vertexCount
         if (n == 0) return 0
@@ -270,9 +282,47 @@ data class FlexibleParams(
         val swayFreq = (1.6f + wind.coerceIn(0f, 5f) * 0.7f) / (1f + drag.coerceIn(0f, 10f) * 0.15f)
         val gust = sin(timeSeconds * swayFreq) * 0.65f + sin(timeSeconds * swayFreq * 2.13f + 1.1f) * 0.35f
 
-        val bendX = (windDir.x * wind * gust + force.x) * flexScale
-        val bendY = (windDir.y * wind * gust + force.y) * flexScale
-        val bendZ = (-gravity * 0.45f + force.z) * flexScale
+        val worldForceX = windDir.x * wind * gust + force.x
+        val worldForceY = windDir.y * wind * gust + force.y
+        val worldForceZ = windDir.z * wind * gust - gravity * 0.45f + force.z
+
+        // Transform world-space forces into prim-local space via normalized conjugate(worldRot)
+        // using primitive floats only to keep steady-state deformation allocation-free.
+        val localForceX: Float
+        val localForceY: Float
+        val localForceZ: Float
+        val qx = worldRot.x
+        val qy = worldRot.y
+        val qz = worldRot.z
+        val qw = worldRot.w
+        if (qx == 0f && qy == 0f && qz == 0f) {
+            localForceX = worldForceX
+            localForceY = worldForceY
+            localForceZ = worldForceZ
+        } else {
+            val lenSq = qx * qx + qy * qy + qz * qz + qw * qw
+            if (lenSq > 1e-12f && lenSq.isFinite()) {
+                val invLen = 1f / sqrt(lenSq)
+                val ix = -qx * invLen
+                val iy = -qy * invLen
+                val iz = -qz * invLen
+                val iw = qw * invLen
+                val tx = 2f * (iy * worldForceZ - iz * worldForceY)
+                val ty = 2f * (iz * worldForceX - ix * worldForceZ)
+                val tz = 2f * (ix * worldForceY - iy * worldForceX)
+                localForceX = worldForceX + iw * tx + (iy * tz - iz * ty)
+                localForceY = worldForceY + iw * ty + (iz * tx - ix * tz)
+                localForceZ = worldForceZ + iw * tz + (ix * ty - iy * tx)
+            } else {
+                localForceX = worldForceX
+                localForceY = worldForceY
+                localForceZ = worldForceZ
+            }
+        }
+
+        val bendX = localForceX * flexScale
+        val bendY = localForceY * flexScale
+        val bendZ = localForceZ * flexScale
 
         for (v in 0 until n) {
             val i = v * 3

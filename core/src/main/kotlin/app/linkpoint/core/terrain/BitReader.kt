@@ -37,7 +37,7 @@ class BitReader(private val data: ByteArray, private var bytePos: Int = 0) {
     }
 
     fun int(count: Int): Int = bits(count).toInt()
-    fun float(): Float = java.lang.Float.intBitsToFloat(bits(32).toInt())
+    fun float(): Float = Float.fromBits(bits(32).toInt())
 }
 
 /** Inverse of [BitReader]; used by tests to build LayerData fixtures with the same bit order. */
@@ -72,6 +72,6 @@ class BitWriter(capacity: Int = 4096) {
     }
 
     fun bits(value: Int, count: Int) = bits(value.toLong() and 0xFFFFFFFFL, count)
-    fun float(f: Float) = bits(java.lang.Float.floatToIntBits(f).toLong() and 0xFFFFFFFFL, 32)
+    fun float(f: Float) = bits(f.toBits().toLong() and 0xFFFFFFFFL, 32)
     fun toByteArray(): ByteArray = data.copyOf(bytePos + if (bitPos > 0) 1 else 0)
 }

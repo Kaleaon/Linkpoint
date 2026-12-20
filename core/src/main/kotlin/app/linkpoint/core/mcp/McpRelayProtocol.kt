@@ -14,6 +14,28 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
 
+/**
+ * Typed reason for a rejected MCP URL so Android consumers can localize it;
+ * the core has no Context. [McpUrlValidation.Invalid.reason] keeps the exact
+ * historical English as the test/log/exception seam.
+ */
+enum class McpUrlValidationReason {
+    RELAY_EMPTY,
+    RELAY_MALFORMED,
+    RELAY_SCHEME,
+    RELAY_CREDENTIALS,
+    RELAY_HOST_MISSING,
+    RELAY_PLAIN_WS,
+    PUBLIC_EMPTY,
+    PUBLIC_MALFORMED,
+    PUBLIC_SCHEME,
+    PUBLIC_CREDENTIALS,
+    PUBLIC_HOST_MISSING,
+    PUBLIC_PLAIN_HTTP,
+    BLOCKED_METADATA_HOST,
+    BLOCKED_NON_PUBLIC_HOST,
+}
+
 /** Validation outcome for remote public endpoints and outbound WSS relay URLs. */
 sealed interface McpUrlValidation {
     data class Valid(
@@ -23,7 +45,12 @@ sealed interface McpUrlValidation {
         val isTls: Boolean,
     ) : McpUrlValidation
 
-    data class Invalid(val reason: String) : McpUrlValidation
+    data class Invalid(
+        val reason: String,
+        val kind: McpUrlValidationReason? = null,
+        /** Extra diagnostic detail (e.g. the endpoint-policy message), if any. */
+        val detail: String? = null,
+    ) : McpUrlValidation
 }
 
 /** Result of processing one incoming WebSocket frame from an internet MCP relay. */
@@ -60,33 +87,40 @@ object McpRelayProtocol {
     ): McpUrlValidation {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) {
-            return McpUrlValidation.Invalid("Enter a wss:// WebSocket relay URL.")
+            return McpUrlValidation.Invalid("Enter a wss:// WebSocket relay URL.", McpUrlValidationReason.RELAY_EMPTY)
         }
         val uri = runCatching { URI(trimmed) }.getOrElse {
-            return McpUrlValidation.Invalid("Malformed relay URL.")
+            return McpUrlValidation.Invalid("Malformed relay URL.", McpUrlValidationReason.RELAY_MALFORMED)
         }
         val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
         if (scheme != "wss" && scheme != "ws") {
-            return McpUrlValidation.Invalid("Relay URL must start with wss:// (or ws:// on localhost for testing).")
+            return McpUrlValidation.Invalid("Relay URL must start with wss:// (or ws:// on localhost for testing).", McpUrlValidationReason.RELAY_SCHEME)
         }
         if (!uri.rawUserInfo.isNullOrEmpty()) {
-            return McpUrlValidation.Invalid("Relay URL must not embed credentials.")
+            return McpUrlValidation.Invalid("Relay URL must not embed credentials.", McpUrlValidationReason.RELAY_CREDENTIALS)
         }
         val host = uri.host?.lowercase(Locale.US)?.trim('[', ']').orEmpty()
         if (host.isEmpty()) {
-            return McpUrlValidation.Invalid("Relay URL is missing a valid hostname.")
+            return McpUrlValidation.Invalid("Relay URL is missing a valid hostname.", McpUrlValidationReason.RELAY_HOST_MISSING)
         }
         if (host in BLOCKED_METADATA_HOSTS || isLinkLocalIpv4(host)) {
-            return McpUrlValidation.Invalid("Blocked link-local or cloud metadata host.")
+            return McpUrlValidation.Invalid(
+                "Blocked link-local or cloud metadata host.",
+                McpUrlValidationReason.BLOCKED_METADATA_HOST,
+            )
         }
         try {
             endpointPolicy.validateHostLiteral(host)
         } catch (e: EndpointBlockedException) {
-            return McpUrlValidation.Invalid(e.message ?: "Blocked non-public relay host.")
+            return McpUrlValidation.Invalid(
+                e.message ?: "Blocked non-public relay host.",
+                McpUrlValidationReason.BLOCKED_NON_PUBLIC_HOST,
+                detail = e.message,
+            )
         }
         val isLoopback = EndpointPolicy.isLoopbackHost(host)
         if (scheme == "ws" && !(endpointPolicy.allowsLocal && isLoopback)) {
-            return McpUrlValidation.Invalid("Plain ws:// is allowed only on loopback; use encrypted wss:// for internet relays.")
+            return McpUrlValidation.Invalid("Plain ws:// is allowed only on loopback; use encrypted wss:// for internet relays.", McpUrlValidationReason.RELAY_PLAIN_WS)
         }
         val effectivePort = when {
             uri.port > 0 -> uri.port
@@ -104,28 +138,31 @@ object McpRelayProtocol {
     fun validatePublicEndpointUrl(rawUrl: String): McpUrlValidation {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) {
-            return McpUrlValidation.Invalid("Enter your public https:// tunnel or reverse-proxy URL (ending with /mcp or domain).")
+            return McpUrlValidation.Invalid("Enter your public https:// tunnel or reverse-proxy URL (ending with /mcp or domain).", McpUrlValidationReason.PUBLIC_EMPTY)
         }
         val uri = runCatching { URI(trimmed) }.getOrElse {
-            return McpUrlValidation.Invalid("Malformed public endpoint URL.")
+            return McpUrlValidation.Invalid("Malformed public endpoint URL.", McpUrlValidationReason.PUBLIC_MALFORMED)
         }
         val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
         if (scheme != "https" && scheme != "http") {
-            return McpUrlValidation.Invalid("Public URL must start with https:// (or http:// on local LAN).")
+            return McpUrlValidation.Invalid("Public URL must start with https:// (or http:// on local LAN).", McpUrlValidationReason.PUBLIC_SCHEME)
         }
         if (!uri.rawUserInfo.isNullOrEmpty()) {
-            return McpUrlValidation.Invalid("Public URL must not embed credentials.")
+            return McpUrlValidation.Invalid("Public URL must not embed credentials.", McpUrlValidationReason.PUBLIC_CREDENTIALS)
         }
         val host = uri.host?.lowercase(Locale.US)?.trim('[', ']').orEmpty()
         if (host.isEmpty()) {
-            return McpUrlValidation.Invalid("Public URL is missing a hostname.")
+            return McpUrlValidation.Invalid("Public URL is missing a hostname.", McpUrlValidationReason.PUBLIC_HOST_MISSING)
         }
         if (host in BLOCKED_METADATA_HOSTS || isLinkLocalIpv4(host)) {
-            return McpUrlValidation.Invalid("Blocked link-local or cloud metadata host.")
+            return McpUrlValidation.Invalid(
+                "Blocked link-local or cloud metadata host.",
+                McpUrlValidationReason.BLOCKED_METADATA_HOST,
+            )
         }
         val isLocal = host == "127.0.0.1" || host == "localhost" || host == "::1" || isPrivateLanIpv4(host)
         if (scheme == "http" && !isLocal) {
-            return McpUrlValidation.Invalid("Use https:// for public internet access to protect Bearer tokens in transit.")
+            return McpUrlValidation.Invalid("Use https:// for public internet access to protect Bearer tokens in transit.", McpUrlValidationReason.PUBLIC_PLAIN_HTTP)
         }
         val path = uri.rawPath.orEmpty()
         val normalized = when {

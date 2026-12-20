@@ -255,7 +255,11 @@ class DialogWindowSystemBarsRobolectricTest {
         val customLightTheme = CustomTheme(
             active = true,
             name = "Daylight Custom",
-            colors = mapOf("bg" to "#FAFAFA"),
+            colors = mapOf(
+                "bg" to "#FAFAFA",
+                "surf" to "#FFFFFF",
+                "ink" to "#111111",
+            ),
         )
 
         composeRule.setContent {

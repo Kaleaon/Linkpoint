@@ -1,7 +1,11 @@
 package app.linkpoint.viewer.ui
 
 import android.content.SharedPreferences
+import app.linkpoint.core.diagnostics.MouselookSelfVisibility
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.data.SettingsBackupCodec
+import app.linkpoint.viewer.data.SettingsBackupParseResult
+import app.linkpoint.viewer.data.SettingsCategory
 import app.linkpoint.viewer.diagnostics.AutoBugReporter
 import app.linkpoint.viewer.diagnostics.BugReportSaveResult
 import org.junit.Assert.assertEquals
@@ -125,6 +129,71 @@ class DeveloperSettingsTest {
         assertTrue(reloaded.showRenderStats)
         assertTrue(reloaded.bugAutoSaveDownloadsEnabled)
         assertFalse(reloaded.hideSelfInMouselook)
+        assertEquals(MouselookSelfVisibility.SHOW_ALL, reloaded.mouselookSelfVisibility)
+    }
+
+    @Test
+    fun `mouselook self visibility defaults, persists all modes, migrates legacy boolean, and round-trips backup`() {
+        // Default on fresh install is HIDE_ALL
+        val freshSp = InMemorySharedPreferences()
+        val freshPrefs = Prefs(freshSp)
+        assertEquals(MouselookSelfVisibility.HIDE_ALL, freshPrefs.mouselookSelfVisibility)
+        assertTrue(freshPrefs.hideSelfInMouselook)
+
+        // Legacy migration: hide_self_in_mouselook=false -> SHOW_ALL
+        val legacyFalseSp = InMemorySharedPreferences().apply {
+            edit().putBoolean("hide_self_in_mouselook", false).apply()
+        }
+        assertEquals(MouselookSelfVisibility.SHOW_ALL, Prefs(legacyFalseSp).mouselookSelfVisibility)
+
+        // Legacy migration: hide_self_in_mouselook=true -> HIDE_ALL
+        val legacyTrueSp = InMemorySharedPreferences().apply {
+            edit().putBoolean("hide_self_in_mouselook", true).apply()
+        }
+        assertEquals(MouselookSelfVisibility.HIDE_ALL, Prefs(legacyTrueSp).mouselookSelfVisibility)
+
+        // Persist HIDE_HEAD_ONLY and reload
+        freshPrefs.mouselookSelfVisibility = MouselookSelfVisibility.HIDE_HEAD_ONLY
+        val reloaded = Prefs(freshSp)
+        assertEquals(MouselookSelfVisibility.HIDE_HEAD_ONLY, reloaded.mouselookSelfVisibility)
+        assertTrue(reloaded.hideSelfInMouselook)
+
+        // Backup and restore round-trip preserves HIDE_HEAD_ONLY
+        val exportedDoc = reloaded.exportSettingsBackup(
+            categories = setOf(SettingsCategory.CONTROLS_AUDIO),
+            appVersion = "test",
+        )
+        val encodedJson = SettingsBackupCodec.encode(exportedDoc)
+        val parsed = SettingsBackupCodec.decode(encodedJson)
+        assertTrue("Expected backup JSON to decode cleanly", parsed is SettingsBackupParseResult.Success)
+        val restoredSp = InMemorySharedPreferences()
+        val restoredPrefs = Prefs(restoredSp)
+        val _ = restoredPrefs.importSettingsBackup(
+            document = (parsed as SettingsBackupParseResult.Success).document,
+            selectedCategories = setOf(SettingsCategory.CONTROLS_AUDIO),
+        )
+        assertEquals(MouselookSelfVisibility.HIDE_HEAD_ONLY, restoredPrefs.mouselookSelfVisibility)
+
+        // Legacy backup JSON containing only hide_self_in_mouselook=false migrates to SHOW_ALL on restore
+        val legacyBackupJson = """
+            {
+              "schemaVersion": 1,
+              "exportedAtUtc": "2026-01-01T00:00:00Z",
+              "appVersion": "legacy",
+              "categories": {
+                "controls_audio": {
+                  "hide_self_in_mouselook": { "type": "boolean", "value": false }
+                }
+              }
+            }
+        """.trimIndent()
+        val legacyParsed = SettingsBackupCodec.decode(legacyBackupJson)
+        assertTrue("Expected legacy backup JSON to decode cleanly", legacyParsed is SettingsBackupParseResult.Success)
+        val _ = restoredPrefs.importSettingsBackup(
+            document = (legacyParsed as SettingsBackupParseResult.Success).document,
+            selectedCategories = setOf(SettingsCategory.CONTROLS_AUDIO),
+        )
+        assertEquals(MouselookSelfVisibility.SHOW_ALL, restoredPrefs.mouselookSelfVisibility)
     }
 
     @Test

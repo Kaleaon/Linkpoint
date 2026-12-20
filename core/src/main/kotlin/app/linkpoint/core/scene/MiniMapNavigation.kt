@@ -5,6 +5,8 @@ import app.linkpoint.core.model.ParcelOverlayFlags
 import app.linkpoint.core.model.ParcelOverlayGrid
 import app.linkpoint.core.model.ParcelSelectionBounds
 import app.linkpoint.core.net.GridServerLimits
+import app.linkpoint.core.tools.ContactSetState
+import app.linkpoint.core.tools.ContactSets
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
@@ -28,6 +30,18 @@ enum class AltitudeRelation { ABOVE, LEVEL, BELOW }
 
 /** Social relationship classification for avatar pips on the floating Mini-Map. */
 enum class MiniMapRelationshipKind { FRIEND, BLOCKED, RESIDENT }
+
+/**
+ * Five-color session-scoped per-avatar Mark palette matching Firestorm's Mini-Map and Radar
+ * Mark actions, synced across both surfaces.
+ */
+enum class MiniMapMarkColor(val argb: Long) {
+    RED(0xFFE5484DL),
+    GREEN(0xFF30A46CL),
+    BLUE(0xFF2D6BFFL),
+    PURPLE(0xFFA855F7L),
+    YELLOW(0xFFF5C438L),
+}
 
 /** Resolved whisper, local chat (say), and shout distances in region meters. */
 data class MiniMapChatRanges(
@@ -84,6 +98,8 @@ data class MiniMapAvatarPip(
     val z: Float,
     val altitude: AltitudeRelation,
     val relationship: MiniMapRelationshipKind = MiniMapRelationshipKind.RESIDENT,
+    val customColorArgb: Long? = null,
+    val markColor: MiniMapMarkColor? = null,
 )
 
 /**
@@ -149,6 +165,7 @@ object MiniMapNavigation {
     const val DEFAULT_SAY_RANGE_METERS = 20f
     const val DEFAULT_SHOUT_RANGE_METERS = 100f
     const val DEFAULT_MAX_OBJECT_DOTS = 512
+    const val DEFAULT_STEP_PAN_FRACTION = 0.25f
 
     /**
      * Resolve whisper, chat (say), and shout distances from simulator [GridServerLimits],
@@ -217,6 +234,71 @@ object MiniMapNavigation {
         }
         val rx = (-dragDeltaPxX / canvasWidthPx) * zoom.spanMeters
         val ry = (dragDeltaPxY / canvasHeightPx) * zoom.spanMeters
+        return applyPanDeltaMeters(
+            selfPos = selfPos,
+            currentPanOffsetX = currentPanOffsetX,
+            currentPanOffsetY = currentPanOffsetY,
+            rx = rx,
+            ry = ry,
+            rotateWithCamera = rotateWithCamera,
+            cameraYawRad = cameraYawRad,
+        )
+    }
+
+    /**
+     * Step the Mini-Map viewport center along screen-right ([stepRight]) and screen-up ([stepUp])
+     * unit axes by [stepFraction] of [zoom.spanMeters] (default 25%), matching [applyDragPan]'s
+     * camera-yaw rotation and `[0f, REGION_SIZE_METERS]` region bounds clamping.
+     */
+    fun applyStepPan(
+        selfPos: Vec3,
+        currentPanOffsetX: Float,
+        currentPanOffsetY: Float,
+        stepRight: Float,
+        stepUp: Float,
+        zoom: MiniMapZoom,
+        rotateWithCamera: Boolean,
+        cameraYawRad: Float,
+        stepFraction: Float = DEFAULT_STEP_PAN_FRACTION,
+    ): Pair<Float, Float> {
+        val safePanX = if (currentPanOffsetX.isFinite()) currentPanOffsetX else 0f
+        val safePanY = if (currentPanOffsetY.isFinite()) currentPanOffsetY else 0f
+        if (
+            !stepRight.isFinite() || !stepUp.isFinite() ||
+            !stepFraction.isFinite() || stepFraction <= 0f
+        ) {
+            return safePanX to safePanY
+        }
+        val stepMeters = zoom.spanMeters * stepFraction
+        return applyPanDeltaMeters(
+            selfPos = selfPos,
+            currentPanOffsetX = safePanX,
+            currentPanOffsetY = safePanY,
+            rx = stepRight * stepMeters,
+            ry = stepUp * stepMeters,
+            rotateWithCamera = rotateWithCamera,
+            cameraYawRad = cameraYawRad,
+        )
+    }
+
+    private fun applyPanDeltaMeters(
+        selfPos: Vec3,
+        currentPanOffsetX: Float,
+        currentPanOffsetY: Float,
+        rx: Float,
+        ry: Float,
+        rotateWithCamera: Boolean,
+        cameraYawRad: Float,
+    ): Pair<Float, Float> {
+        val safePanX = if (currentPanOffsetX.isFinite()) currentPanOffsetX else 0f
+        val safePanY = if (currentPanOffsetY.isFinite()) currentPanOffsetY else 0f
+        if (
+            !selfPos.x.isFinite() || !selfPos.y.isFinite() ||
+            !rx.isFinite() || !ry.isFinite() ||
+            (rotateWithCamera && !cameraYawRad.isFinite())
+        ) {
+            return safePanX to safePanY
+        }
         val dx: Float
         val dy: Float
         if (rotateWithCamera) {
@@ -230,8 +312,8 @@ object MiniMapNavigation {
             dx = rx
             dy = ry
         }
-        val clampedCenterX = (selfPos.x + currentPanOffsetX + dx).coerceIn(0f, REGION_SIZE_METERS)
-        val clampedCenterY = (selfPos.y + currentPanOffsetY + dy).coerceIn(0f, REGION_SIZE_METERS)
+        val clampedCenterX = (selfPos.x + safePanX + dx).coerceIn(0f, REGION_SIZE_METERS)
+        val clampedCenterY = (selfPos.y + safePanY + dy).coerceIn(0f, REGION_SIZE_METERS)
         return (clampedCenterX - selfPos.x) to (clampedCenterY - selfPos.y)
     }
 
@@ -431,6 +513,13 @@ object MiniMapNavigation {
     /**
      * Convert [NearbyAvatar] list to height- and relationship-coded Mini-Map pips (`±2.5m`
      * altitude threshold; blocked takes precedence over friend, matching `RadarScreen`).
+     *
+     * Color precedence:
+     * 1. [MiniMapRelationshipKind.BLOCKED] always yields `null` custom color so blocked cues are
+     *    never masked.
+     * 2. Session-scoped per-avatar [avatarMarkColors] entry.
+     * 3. [ContactSets.resolve] primary set color for the resident.
+     * 4. `null` (caller paints the default role color).
      */
     fun buildAvatarPips(
         nearby: List<NearbyAvatar>,
@@ -438,6 +527,8 @@ object MiniMapNavigation {
         selfZ: Float,
         friendIds: Set<UUID> = emptySet(),
         mutedIds: Set<UUID> = emptySet(),
+        contactSetState: ContactSetState = ContactSetState.EMPTY,
+        avatarMarkColors: Map<UUID, MiniMapMarkColor> = emptyMap(),
     ): List<MiniMapAvatarPip> = nearby.mapNotNull { av ->
         if (selfId != null && av.id == selfId) return@mapNotNull null
         val dz = av.z.toFloat() - selfZ
@@ -451,6 +542,21 @@ object MiniMapNavigation {
             av.id in friendIds -> MiniMapRelationshipKind.FRIEND
             else -> MiniMapRelationshipKind.RESIDENT
         }
+        val markColor: MiniMapMarkColor?
+        val customColorArgb: Long?
+        if (relationship == MiniMapRelationshipKind.BLOCKED) {
+            markColor = null
+            customColorArgb = null
+        } else {
+            val mark = avatarMarkColors[av.id]
+            if (mark != null) {
+                markColor = mark
+                customColorArgb = mark.argb
+            } else {
+                markColor = null
+                customColorArgb = ContactSets.resolve(contactSetState, av.id, isBlocked = false).colorArgb
+            }
+        }
         MiniMapAvatarPip(
             id = av.id,
             name = av.name?.takeIf { it.isNotBlank() } ?: "Resident",
@@ -459,6 +565,8 @@ object MiniMapNavigation {
             z = av.z.toFloat(),
             altitude = alt,
             relationship = relationship,
+            customColorArgb = customColorArgb,
+            markColor = markColor,
         )
     }
 

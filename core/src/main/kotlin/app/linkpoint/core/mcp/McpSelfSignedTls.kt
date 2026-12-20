@@ -176,7 +176,7 @@ internal object McpSelfSignedTls {
     private fun derBitString(data: ByteArray, unusedBits: Int = 0): ByteArray {
         val content = ByteArray(data.size + 1)
         content[0] = (unusedBits and 0xFF).toByte()
-        System.arraycopy(data, 0, content, 1, data.size)
+        data.copyInto(content, destinationOffset = 1, startIndex = 0, endIndex = data.size)
         return derTag(0x03, content)
     }
 

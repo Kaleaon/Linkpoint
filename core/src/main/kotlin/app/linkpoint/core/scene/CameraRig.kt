@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -136,7 +137,7 @@ data class CameraSnapAngle(
             return CameraSnapAngle(
                 yawOffsetRad = CameraRig.wrapAngle(yawOffset),
                 pitchRad = pitch.coerceIn(-0.45f, 1.42f),
-                distanceMeters = dist.coerceIn(CameraRig.MIN_DISTANCE, CameraRig.MAX_DISTANCE),
+                distanceMeters = dist.coerceIn(CameraRig.MIN_DISTANCE, CameraRig.UNCONSTRAINED_MAX_DISTANCE),
                 decouplesAvatar = decouples,
             )
         }
@@ -230,7 +231,7 @@ object CameraBookmarkCodec {
                 name = name,
                 yaw = CameraRig.wrapAngle(yaw),
                 pitch = pitch.coerceIn(-1.42f, 1.42f),
-                distance = distance.coerceIn(CameraRig.MIN_DISTANCE, CameraRig.MAX_DISTANCE),
+                distance = distance.coerceIn(CameraRig.MIN_DISTANCE, CameraRig.UNCONSTRAINED_MAX_DISTANCE),
                 fovDegrees = (obj.floatOrNull("fovDegrees") ?: obj.floatOrNull("fov") ?: 60f)
                     .coerceIn(CameraRig.MIN_FOV_DEGREES, CameraRig.MAX_FOV_DEGREES),
                 mode = CameraMode.entries.firstOrNull { it.name == obj.stringOrNull("mode") }
@@ -267,6 +268,377 @@ object CameraBookmarkCodec {
         ?.takeIf { it.isFinite() }
 
     private const val MAX_COORD = 4096f
+}
+
+/** Easing curve applied to normalized [CameraRail] playback progress `t in [0, 1]`. */
+enum class CameraRailEasing(val label: String) {
+    LINEAR("Linear"),
+    EASE_IN_OUT("Ease In/Out"),
+    EASE_IN("Ease In"),
+    EASE_OUT("Ease Out"),
+    ;
+
+    fun apply(t: Float): Float {
+        val c = t.coerceIn(0f, 1f)
+        return when (this) {
+            LINEAR -> c
+            EASE_IN_OUT -> c * c * (3f - 2f * c)
+            EASE_IN -> c * c
+            EASE_OUT -> 1f - (1f - c) * (1f - c)
+        }
+    }
+}
+
+/**
+ * Multi-keyframe cinematic camera rail chaining 2 to 8 [CameraBookmark] poses with configurable
+ * duration, easing curve, and optional record-on-play flag.
+ */
+data class CameraRail(
+    val id: String,
+    val name: String,
+    val keyframes: List<CameraBookmark>,
+    val durationSeconds: Float = DEFAULT_DURATION_SECONDS,
+    val easing: CameraRailEasing = CameraRailEasing.EASE_IN_OUT,
+    val recordOnPlay: Boolean = false,
+) {
+    val isValid: Boolean
+        get() = name.isNotBlank() &&
+            keyframes.size in MIN_KEYFRAMES..MAX_KEYFRAMES &&
+            durationSeconds.isFinite() &&
+            durationSeconds >= MIN_DURATION_SECONDS
+
+    companion object {
+        const val MIN_KEYFRAMES = 2
+        const val MAX_KEYFRAMES = 8
+        const val MIN_DURATION_SECONDS = 1f
+        const val MAX_DURATION_SECONDS = 120f
+        const val DEFAULT_DURATION_SECONDS = 8f
+        const val MAX_SAVED_RAILS = 20
+        const val MAX_NAME_LENGTH = 64
+    }
+}
+
+/**
+ * JSON persistence codec for [CameraRail] lists. Malformed payloads decode to an empty list,
+ * rails with fewer than 2 keyframes or blank names are dropped, keyframe lists are capped to
+ * [CameraRail.MAX_KEYFRAMES], and numeric fields are clamped to safe rig limits.
+ */
+object CameraRailCodec {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    fun encode(rails: List<CameraRail>): String {
+        val arr = buildJsonArray {
+            for (rail in rails.take(CameraRail.MAX_SAVED_RAILS)) {
+                val name = rail.name.trim().take(CameraRail.MAX_NAME_LENGTH)
+                val kfs = rail.keyframes.take(CameraRail.MAX_KEYFRAMES)
+                if (name.isEmpty() || kfs.size < CameraRail.MIN_KEYFRAMES) continue
+                val duration = if (rail.durationSeconds.isFinite()) {
+                    rail.durationSeconds.coerceIn(CameraRail.MIN_DURATION_SECONDS, CameraRail.MAX_DURATION_SECONDS)
+                } else {
+                    CameraRail.DEFAULT_DURATION_SECONDS
+                }
+                add(
+                    buildJsonObject {
+                        put("id", rail.id.trim().take(64).ifEmpty { name })
+                        put("name", name)
+                        put("durationSeconds", duration.toDouble())
+                        put("easing", rail.easing.name)
+                        put("recordOnPlay", rail.recordOnPlay)
+                        put("keyframes", json.parseToJsonElement(CameraBookmarkCodec.encode(kfs)))
+                    },
+                )
+            }
+        }
+        return arr.toString()
+    }
+
+    fun decode(raw: String?): List<CameraRail> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(raw.trim()) }.getOrNull() ?: return emptyList()
+        val arr = when (root) {
+            is JsonArray -> root
+            is JsonObject -> root["items"] as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        val out = ArrayList<CameraRail>(minOf(arr.size, CameraRail.MAX_SAVED_RAILS))
+        for (elem in arr) {
+            if (out.size >= CameraRail.MAX_SAVED_RAILS) break
+            val obj = elem as? JsonObject ?: continue
+            val name = runCatching { obj["name"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                ?.trim()
+                ?.take(CameraRail.MAX_NAME_LENGTH)
+            if (name.isNullOrEmpty()) continue
+            val kfArray = obj["keyframes"] as? JsonArray ?: continue
+            val keyframes = CameraBookmarkCodec.decode(kfArray.toString()).take(CameraRail.MAX_KEYFRAMES)
+            if (keyframes.size < CameraRail.MIN_KEYFRAMES) continue
+            val id = runCatching { obj["id"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                ?.trim()
+                ?.take(64)
+                .orEmpty()
+                .ifEmpty { name }
+            val duration = runCatching { obj["durationSeconds"]?.jsonPrimitive?.doubleOrNull?.toFloat() }.getOrNull()
+                ?.takeIf { it.isFinite() }
+                ?.coerceIn(CameraRail.MIN_DURATION_SECONDS, CameraRail.MAX_DURATION_SECONDS)
+                ?: CameraRail.DEFAULT_DURATION_SECONDS
+            val easingName = runCatching { obj["easing"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+            val easing = CameraRailEasing.entries.firstOrNull { it.name == easingName }
+                ?: CameraRailEasing.EASE_IN_OUT
+            val recordOnPlay = runCatching { obj["recordOnPlay"]?.jsonPrimitive?.booleanOrNull }.getOrNull() ?: false
+            out += CameraRail(
+                id = id,
+                name = name,
+                keyframes = keyframes,
+                durationSeconds = duration,
+                easing = easing,
+                recordOnPlay = recordOnPlay,
+            )
+        }
+        return out
+    }
+}
+
+/** Immutable UI-observable playback state of [CameraRailPlayer]. */
+data class CameraRailPlaybackState(
+    val isPlaying: Boolean = false,
+    val railId: String? = null,
+    val railName: String? = null,
+    val progress: Float = 0f,
+    val elapsedSeconds: Float = 0f,
+    val durationSeconds: Float = 0f,
+    val recordingActive: Boolean = false,
+)
+
+/**
+ * Pure-JVM Catmull-Rom multi-keyframe camera rail player.
+ *
+ * Stepped per frame alongside [CameraRig.stepFollowCam] before [CameraRig.resolveMono].
+ * Interpolates position (`focusTarget` / `freeOffset`), `pitch`, `distance`, `fovDegrees`,
+ * `rollDegrees`, and shortest-arc unwrapped `yaw` smoothly through 2 to 8 keyframes while
+ * enforcing active RLVa distance, unlock, and mouselook limits on every frame.
+ */
+class CameraRailPlayer {
+    private val _stateFlow = MutableStateFlow(CameraRailPlaybackState())
+    val stateFlow: StateFlow<CameraRailPlaybackState> = _stateFlow.asStateFlow()
+
+    @Volatile
+    private var activeRail: CameraRail? = null
+
+    private var unwrappedYaws: FloatArray = FloatArray(0)
+    private var elapsedSeconds: Float = 0f
+    private var recordingActive: Boolean = false
+    private var onCompletedCallback: ((Boolean) -> Unit)? = null
+
+    val isPlaying: Boolean
+        get() = activeRail != null
+
+    /**
+     * Begin playing [rail]. Returns `false` if the rail has fewer than 2 keyframes or an
+     * invalid duration. Optional [onCompleted] receives `true` when the rail finishes naturally
+     * and `false` when cancelled early.
+     */
+    fun start(
+        rail: CameraRail,
+        recordingActive: Boolean = rail.recordOnPlay,
+        onCompleted: ((completedNaturally: Boolean) -> Unit)? = null,
+    ): Boolean {
+        val kfs = rail.keyframes.take(CameraRail.MAX_KEYFRAMES)
+        if (kfs.size < CameraRail.MIN_KEYFRAMES) return false
+        val safeDuration = if (rail.durationSeconds.isFinite()) {
+            rail.durationSeconds.coerceIn(CameraRail.MIN_DURATION_SECONDS, CameraRail.MAX_DURATION_SECONDS)
+        } else {
+            return false
+        }
+        val normalizedRail = rail.copy(keyframes = kfs, durationSeconds = safeDuration)
+        // Pre-unwrap yaw angles using shortest-arc deltas so Catmull-Rom never spins across ±PI.
+        val yaws = FloatArray(kfs.size)
+        yaws[0] = CameraRig.wrapAngle(kfs[0].yaw)
+        for (i in 1 until kfs.size) {
+            val prevWrapped = CameraRig.wrapAngle(yaws[i - 1])
+            val delta = CameraRig.wrapAngle(kfs[i].yaw - prevWrapped)
+            yaws[i] = yaws[i - 1] + delta
+        }
+        // Cancel any previously running rail before starting the new one.
+        cancel()
+        activeRail = normalizedRail
+        unwrappedYaws = yaws
+        elapsedSeconds = 0f
+        this.recordingActive = recordingActive
+        onCompletedCallback = onCompleted
+        _stateFlow.value = CameraRailPlaybackState(
+            isPlaying = true,
+            railId = normalizedRail.id,
+            railName = normalizedRail.name,
+            progress = 0f,
+            elapsedSeconds = 0f,
+            durationSeconds = safeDuration,
+            recordingActive = recordingActive,
+        )
+        return true
+    }
+
+    /** Immediately cancel active rail playback without trapping the camera. */
+    fun cancel() {
+        val hadActive = activeRail != null
+        val cb = onCompletedCallback
+        activeRail = null
+        unwrappedYaws = FloatArray(0)
+        elapsedSeconds = 0f
+        recordingActive = false
+        onCompletedCallback = null
+        if (hadActive || _stateFlow.value.isPlaying) {
+            _stateFlow.value = CameraRailPlaybackState()
+        }
+        if (hadActive) {
+            cb?.invoke(false)
+        }
+    }
+
+    /**
+     * Advance rail playback by [dtSeconds] and apply the interpolated pose to [rig].
+     * Returns `true` if a rail frame was applied, `false` if idle or cancelled due to RLVa lock.
+     */
+    fun step(
+        dtSeconds: Float,
+        rig: CameraRig,
+    ): Boolean {
+        val rail = activeRail ?: return false
+        if (rig.isMouselookForced()) {
+            cancel()
+            return false
+        }
+        val safeDt = if (dtSeconds.isFinite() && dtSeconds > 0f) dtSeconds else 0f
+        elapsedSeconds += safeDt
+        val rawT = (elapsedSeconds / rail.durationSeconds).coerceIn(0f, 1f)
+        val easedT = rail.easing.apply(rawT)
+        applyInterpolatedPose(rail, easedT, rig)
+
+        if (rawT >= 1f) {
+            val cb = onCompletedCallback
+            activeRail = null
+            unwrappedYaws = FloatArray(0)
+            elapsedSeconds = 0f
+            recordingActive = false
+            onCompletedCallback = null
+            _stateFlow.value = CameraRailPlaybackState()
+            cb?.invoke(true)
+        } else {
+            _stateFlow.value = CameraRailPlaybackState(
+                isPlaying = true,
+                railId = rail.id,
+                railName = rail.name,
+                progress = rawT,
+                elapsedSeconds = elapsedSeconds,
+                durationSeconds = rail.durationSeconds,
+                recordingActive = recordingActive,
+            )
+        }
+        return true
+    }
+
+    private fun applyInterpolatedPose(
+        rail: CameraRail,
+        easedT: Float,
+        rig: CameraRig,
+    ) {
+        val kfs = rail.keyframes
+        val segCount = kfs.size - 1
+        val scaled = easedT.coerceIn(0f, 1f) * segCount.toFloat()
+        val seg = scaled.toInt().coerceIn(0, segCount - 1)
+        val u = (scaled - seg.toFloat()).coerceIn(0f, 1f)
+
+        val i0 = (seg - 1).coerceAtLeast(0)
+        val i1 = seg
+        val i2 = (seg + 1).coerceAtMost(kfs.lastIndex)
+        val i3 = (seg + 2).coerceAtMost(kfs.lastIndex)
+
+        val k0 = kfs[i0]
+        val k1 = kfs[i1]
+        val k2 = kfs[i2]
+        val k3 = kfs[i3]
+
+        val interpYaw = CameraRig.wrapAngle(
+            catmullRom(unwrappedYaws[i0], unwrappedYaws[i1], unwrappedYaws[i2], unwrappedYaws[i3], u),
+        )
+        val interpPitch = catmullRom(k0.pitch, k1.pitch, k2.pitch, k3.pitch, u)
+        val interpDistance = catmullRom(k0.distance, k1.distance, k2.distance, k3.distance, u)
+        val interpFov = catmullRom(k0.fovDegrees, k1.fovDegrees, k2.fovDegrees, k3.fovDegrees, u)
+        val interpRoll = catmullRom(k0.rollDegrees, k1.rollDegrees, k2.rollDegrees, k3.rollDegrees, u)
+
+        val targetMode = if (u < 0.5f) k1.mode else k2.mode
+        val interpFreeOffset = catmullRomVec3(k0.freeOffset, k1.freeOffset, k2.freeOffset, k3.freeOffset, u)
+        val interpFocusTarget = if (k1.focusTarget != null || k2.focusTarget != null) {
+            val f1 = k1.focusTarget ?: k2.focusTarget ?: Vec3.ZERO
+            val f2 = k2.focusTarget ?: k1.focusTarget ?: Vec3.ZERO
+            val f0 = k0.focusTarget ?: f1
+            val f3 = k3.focusTarget ?: f2
+            catmullRomVec3(f0, f1, f2, f3, u)
+        } else {
+            null
+        }
+
+        rig.applyRailPose(
+            mode = targetMode,
+            yaw = interpYaw,
+            pitch = interpPitch,
+            distance = interpDistance,
+            fovDegrees = interpFov,
+            rollDegrees = interpRoll,
+            focusTarget = interpFocusTarget,
+            freeOffset = interpFreeOffset,
+        )
+    }
+
+    companion object {
+        /** Uniform Catmull-Rom spline interpolation between [p1] (`u = 0`) and [p2] (`u = 1`). */
+        fun catmullRom(
+            p0: Float,
+            p1: Float,
+            p2: Float,
+            p3: Float,
+            u: Float,
+        ): Float {
+            val t = u.coerceIn(0f, 1f)
+            val t2 = t * t
+            val t3 = t2 * t
+            return 0.5f * (
+                (2f * p1) +
+                    (-p0 + p2) * t +
+                    (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 +
+                    (-p0 + 3f * p1 - 3f * p2 + p3) * t3
+                )
+        }
+
+        fun catmullRomVec3(
+            p0: Vec3,
+            p1: Vec3,
+            p2: Vec3,
+            p3: Vec3,
+            u: Float,
+        ): Vec3 = Vec3(
+            x = catmullRom(p0.x, p1.x, p2.x, p3.x, u),
+            y = catmullRom(p0.y, p1.y, p2.y, p3.y, u),
+            z = catmullRom(p0.z, p1.z, p2.z, p3.z, u),
+        )
+    }
+}
+
+/** User-configured camera look sensitivity and axis inversion preferences applied to drag orbits. */
+data class CameraLookPreferences(
+    val sensitivity: Float = DEFAULT_SENSITIVITY,
+    val invertX: Boolean = false,
+    val invertY: Boolean = false,
+) {
+    /** Returns a finite, positive sensitivity value clamped to safe operational bounds. */
+    fun sanitizedSensitivity(): Float = if (sensitivity.isFinite()) sensitivity.coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY) else DEFAULT_SENSITIVITY
+
+    companion object {
+        const val DEFAULT_SENSITIVITY: Float = 1.0f
+        const val MIN_SENSITIVITY: Float = 0.05f
+        const val MAX_SENSITIVITY: Float = 5.0f
+    }
 }
 
 /** OpenXR-ready stereo camera configuration (dual-eye IPD + pose offsets). */
@@ -329,12 +701,15 @@ class CameraRig {
     private var _mode: CameraMode = CameraMode.ORBIT
     var mode: CameraMode
         get() = _mode
-        set(value) {
+        internal set(value) {
             val target = when {
                 isMouselookForced() -> CameraMode.MOUSELOOK
 
                 value == CameraMode.MOUSELOOK && !isMouselookAllowed() ->
-                    if (_mode == CameraMode.MOUSELOOK) CameraMode.ORBIT else _mode
+                    if (_mode == CameraMode.MOUSELOOK || (!cameraUnlockAllowed && _mode.isDecoupled)) CameraMode.ORBIT else _mode
+
+                value.isDecoupled && !cameraUnlockAllowed ->
+                    if (_mode.isDecoupled) CameraMode.ORBIT else _mode
 
                 else -> value
             }
@@ -345,6 +720,10 @@ class CameraRig {
                 _modeFlow.value = target
                 if (target != CameraMode.FOCUS) {
                     focusTarget = null
+                }
+                if (!cameraUnlockAllowed && prev.isDecoupled) {
+                    freeOffset = Vec3.ZERO
+                    lockedYawOffset = 0f
                 }
                 if (prev == CameraMode.MOUSELOOK) {
                     pitch = (-pitch).coerceIn(-0.45f, 1.42f)
@@ -387,11 +766,18 @@ class CameraRig {
     var lockedYawOffset: Float = 0f
     var stereo: StereoConfig = StereoConfig()
 
+    /** Look sensitivity and axis inversion preferences applied to drag-based camera orbits. */
+    @Volatile
+    var lookPreferences: CameraLookPreferences = CameraLookPreferences()
+
     /** Optional RLVa `@camdistmin` lower orbit-distance limit in meters, or null when unrestricted. */
     var minDistanceLimit: Float? = null
 
     /** Optional RLVa `@camdistmax` upper orbit-distance limit in meters, or null when unrestricted. */
     var maxDistanceLimit: Float? = null
+
+    /** Whether RLVa `@camunlock` permits decoupled camera modes ([CameraMode.FOCUS], [CameraMode.FREE_PAN]). */
+    var cameraUnlockAllowed: Boolean = true
     private var mouselookZoomOutAccum: Float = 0f
 
     /** Optional simulator-supplied sit camera eye offset (from `AvatarSitResponse`). */
@@ -408,8 +794,90 @@ class CameraRig {
     var sitFrameRotation: Quat? = null
         private set
 
+    /** Full UUID of the active seat target prim (from `AvatarSitResponse.targetId`), or null when unset. */
+    @Volatile
+    var sitTargetId: UUID? = null
+        private set
+
     /** Stateful scripted follow-camera controller (`SetFollowCamProperties` / `ClearFollowCamProperties`). */
     private val followCam = FollowCamController()
+
+    /** Multi-keyframe Catmull-Rom cinematic camera rail player. */
+    val railPlayer: CameraRailPlayer = CameraRailPlayer()
+
+    /** Reactive stream of active [CameraRailPlaybackState] for Phototools UI. */
+    val railPlaybackFlow: StateFlow<CameraRailPlaybackState>
+        get() = railPlayer.stateFlow
+
+    /** True when a [CameraRail] is currently playing back on this rig. */
+    val isRailPlaying: Boolean
+        get() = railPlayer.isPlaying
+
+    /** Start playing a multi-keyframe [CameraRail] on this rig. */
+    fun startCameraRail(
+        rail: CameraRail,
+        recordingActive: Boolean = rail.recordOnPlay,
+        onCompleted: ((completedNaturally: Boolean) -> Unit)? = null,
+    ): Boolean {
+        if (isMouselookForced()) return false
+        return railPlayer.start(
+            rail = rail,
+            recordingActive = recordingActive,
+            onCompleted = onCompleted,
+        )
+    }
+
+    /** Cancel any active [CameraRail] playback immediately. */
+    fun cancelCameraRail() {
+        railPlayer.cancel()
+    }
+
+    /**
+     * Step active [CameraRail] playback for one rendered frame.
+     * Called by renderers alongside [stepFollowCam] before [resolveMono].
+     */
+    fun stepCameraRail(dtSeconds: Float): Boolean = railPlayer.step(dtSeconds, this)
+
+    /**
+     * Apply one interpolated [CameraRail] frame while strictly enforcing active RLVa distance,
+     * camera-unlock, and mouselook limits. Does not cancel rail playback.
+     */
+    internal fun applyRailPose(
+        mode: CameraMode,
+        yaw: Float,
+        pitch: Float,
+        distance: Float,
+        fovDegrees: Float,
+        rollDegrees: Float,
+        focusTarget: Vec3?,
+        freeOffset: Vec3,
+    ) {
+        suspendScriptedCamera()
+        mouselookZoomOutAccum = 0f
+        val effectiveMode = when {
+            isMouselookForced() -> CameraMode.MOUSELOOK
+            mode == CameraMode.MOUSELOOK && !isMouselookAllowed() -> CameraMode.ORBIT
+            mode.isDecoupled && !cameraUnlockAllowed -> CameraMode.ORBIT
+            else -> mode
+        }
+        _mode = effectiveMode
+        _modeFlow.value = effectiveMode
+        this.focusTarget = if (effectiveMode == CameraMode.FOCUS) {
+            focusTarget?.let { CameraFocusTarget(fallbackPosition = it) }
+        } else {
+            null
+        }
+        this.freeOffset = if (effectiveMode == CameraMode.FREE_PAN) freeOffset else Vec3.ZERO
+        lockedYawOffset = 0f
+        this.yaw = wrapAngle(yaw)
+        val minPitch = if (effectiveMode == CameraMode.MOUSELOOK) -1.2f else -0.45f
+        val maxPitch = if (effectiveMode == CameraMode.MOUSELOOK) 1.2f else 1.42f
+        this.pitch = if (pitch.isFinite()) pitch.coerceIn(minPitch, maxPitch) else DEFAULT_PITCH
+        this.distance = if (distance.isFinite()) distance.coerceIn(MIN_DISTANCE, baseMaxDistance()) else DEFAULT_DISTANCE
+        clampDistance()
+        this.fovDegrees = clampFovDegrees(fovDegrees)
+        this.rollDegrees = rollDegrees
+    }
 
     /** True when a scripted follow-camera override is active on this rig. */
     val isFollowCamActive: Boolean
@@ -422,6 +890,14 @@ class CameraRig {
     /** Active normalized simulator camera collide plane `(nx, ny, nz, d)`, or null when unconstrained. */
     @Volatile
     var cameraConstraintPlane: Vec4? = null
+        private set
+
+    /**
+     * When true, expands maximum camera distance to [UNCONSTRAINED_MAX_DISTANCE] and bypasses
+     * simulator [cameraConstraintPlane] clamping while still enforcing active RLVa distance limits.
+     */
+    @Volatile
+    var disableCameraConstraints: Boolean = false
         private set
 
     /** True while active scripted cameras (FollowCam or sit offsets) are temporarily suspended by manual user input. */
@@ -441,11 +917,17 @@ class CameraRig {
     private var gyroAnchorPitch: Float = DEFAULT_PITCH
     private var gyroAnchorRollDeg: Float = 0f
 
+    /** Vertical framing offset (meters, Z-up) applied during Camera Passthrough tabletop framing. */
+    @Volatile
+    var passthroughVerticalOffset: Float = 0f
+        private set
+
     /**
      * Begin handheld gyro viewfinder steering, anchoring the current `(yaw, pitch, rollDegrees)`
      * as the zero-delta reference pose.
      */
     fun beginGyroViewfinder() {
+        cancelCameraRail()
         gyroAnchorYaw = yaw
         gyroAnchorPitch = pitch
         gyroAnchorRollDeg = rollDegrees
@@ -480,6 +962,7 @@ class CameraRig {
         if (!gyroViewfinderActive) return
         if (!deltaYawRad.isFinite() || !deltaPitchRad.isFinite() || !deltaRollDeg.isFinite()) return
         if (deltaYawRad != 0f || deltaPitchRad != 0f || (applyRoll && deltaRollDeg != 0f)) {
+            cancelCameraRail()
             suspendScriptedCamera()
         }
         yaw = wrapAngle(gyroAnchorYaw + deltaYawRad)
@@ -500,18 +983,111 @@ class CameraRig {
         gyroViewfinderActive = false
     }
 
+    /**
+     * Adjust Camera Passthrough tabletop framing from a single-finger drag gesture without
+     * fighting [applyGyroViewfinderDelta]: horizontal drag rotates both [gyroAnchorYaw] and [yaw]
+     * around +Z, and vertical drag shifts [passthroughVerticalOffset] within safe tabletop bounds.
+     */
+    fun adjustPassthroughFraming(
+        deltaYawRad: Float,
+        deltaVerticalMeters: Float,
+    ) {
+        if (!deltaYawRad.isFinite() || !deltaVerticalMeters.isFinite()) return
+        if (deltaYawRad == 0f && deltaVerticalMeters == 0f) return
+        cancelCameraRail()
+        suspendScriptedCamera()
+        if (mode == CameraMode.ORBIT || mode == CameraMode.MOUSELOOK) {
+            mode = CameraMode.FOCUS
+        }
+        if (deltaYawRad != 0f) {
+            gyroAnchorYaw = wrapAngle(gyroAnchorYaw + deltaYawRad)
+            yaw = wrapAngle(yaw + deltaYawRad)
+        }
+        if (deltaVerticalMeters != 0f) {
+            passthroughVerticalOffset = (passthroughVerticalOffset + deltaVerticalMeters)
+                .coerceIn(-MAX_PASSTHROUGH_VERTICAL_OFFSET_METERS, MAX_PASSTHROUGH_VERTICAL_OFFSET_METERS)
+        }
+    }
+
+    /**
+     * Scale the 3D subject in Camera Passthrough mode via a two-finger pinch ratio
+     * (`> 1f` enlarges the subject by moving closer; `< 1f` shrinks it by moving farther)
+     * while staying within safe tabletop distance bounds and never entering [CameraMode.MOUSELOOK].
+     */
+    fun scalePassthroughSubject(pinchRatio: Float) {
+        if (!pinchRatio.isFinite() || pinchRatio <= 0f) return
+        cancelCameraRail()
+        suspendScriptedCamera()
+        if (mode == CameraMode.MOUSELOOK) {
+            mode = CameraMode.FOCUS
+        }
+        val clampedRatio = pinchRatio.coerceIn(0.5f, 2.0f)
+        val lo = maxOf(effectiveMinDistance(), MIN_PASSTHROUGH_DISTANCE_METERS)
+        val hi = minOf(effectiveMaxDistance(), MAX_PASSTHROUGH_DISTANCE_METERS).coerceAtLeast(lo)
+        distance = (distance / clampedRatio).coerceIn(lo, hi)
+    }
+
+    /**
+     * Recenter Camera Passthrough framing: clears [passthroughVerticalOffset], resets pitch and
+     * roll to level tabletop defaults, and re-anchors the gyro viewfinder.
+     */
+    fun recenterPassthroughFraming() {
+        passthroughVerticalOffset = 0f
+        pitch = DEFAULT_PITCH
+        rollDegrees = 0f
+        recenterGyroViewfinderAnchor()
+    }
+
+    /** Clear transient Camera Passthrough framing offsets when exiting passthrough mode. */
+    fun resetPassthroughFraming() {
+        passthroughVerticalOffset = 0f
+    }
+
     /** Update the live world-space transform of the active seat/vehicle prim (or clear with nulls). */
     fun updateSitFrame(origin: Vec3?, rotation: Quat?) {
         sitFrameOrigin = origin
         sitFrameRotation = rotation
     }
 
+    /**
+     * Resolve and store the live world-space transform of the active seat prim from [scene]
+     * at [nowNanos], preferring [sitTargetId] (O(1) lookup via [SceneStore.findByFullId]) so
+     * child-prim sit targets frame correctly, and falling back to [fallbackParentLocalId]
+     * (the avatar's linkset root `parentId`) when [sitTargetId] is null, zero, missing, or
+     * has an incomplete parent chain.
+     *
+     * Returns the resolved `(origin, rotation)` pair, or null when neither prim can be resolved.
+     */
+    fun updateSitFrame(
+        scene: SceneStore,
+        fallbackParentLocalId: Long = 0L,
+        nowNanos: Long = System.nanoTime(),
+    ): Pair<Vec3, Quat>? {
+        val targetTransform = sitTargetId
+            ?.takeIf { it != ZERO_UUID }
+            ?.let { scene.findByFullId(it) }
+            ?.let { scene.interpolatedWorldTransform(it, nowNanos) }
+        val resolved = targetTransform
+            ?: fallbackParentLocalId
+                .takeIf { it != 0L }
+                ?.let { scene.get(it) }
+                ?.let { scene.interpolatedWorldTransform(it, nowNanos) }
+        updateSitFrame(resolved?.first, resolved?.second)
+        return resolved
+    }
+
     /** Apply simulator-supplied sit camera offsets and optional forced mouselook from `AvatarSitResponse`. */
-    fun applySitCamera(eyeOffset: Vec3, atOffset: Vec3, forceMouselook: Boolean) {
+    fun applySitCamera(
+        eyeOffset: Vec3,
+        atOffset: Vec3,
+        forceMouselook: Boolean,
+        targetId: UUID? = null,
+    ) {
         val hasSitOffsets = eyeOffset != Vec3.ZERO || atOffset != Vec3.ZERO
         if (hasSitOffsets) {
             sitEyeOffset = eyeOffset
             sitAtOffset = atOffset
+            sitTargetId = targetId
         } else {
             clearSitCamera()
         }
@@ -560,6 +1136,7 @@ class CameraRig {
         sitAtOffset = null
         sitFrameOrigin = null
         sitFrameRotation = null
+        sitTargetId = null
     }
 
     /** Apply an active scripted follow-camera parameter snapshot (or clear when null/inactive). */
@@ -624,15 +1201,26 @@ class CameraRig {
         )
     }
 
+    /** Enable or disable camera constraints override, immediately re-clamping [distance]. */
+    fun setDisableCameraConstraints(enabled: Boolean) {
+        disableCameraConstraints = enabled
+        clampDistance()
+    }
+
+    private fun baseMaxDistance(): Float = if (disableCameraConstraints) UNCONSTRAINED_MAX_DISTANCE else MAX_DISTANCE
+
     /** Effective minimum orbit distance respecting optional [minDistanceLimit] and [maxDistanceLimit]. */
     fun effectiveMinDistance(): Float {
         val hi = effectiveMaxDistance()
-        val lo = minDistanceLimit?.coerceIn(0f, MAX_DISTANCE) ?: MIN_DISTANCE
+        val lo = minDistanceLimit?.coerceIn(0f, baseMaxDistance()) ?: MIN_DISTANCE
         return minOf(lo, hi)
     }
 
     /** Effective maximum orbit distance respecting optional [maxDistanceLimit]. */
-    fun effectiveMaxDistance(): Float = maxDistanceLimit?.coerceIn(0f, MAX_DISTANCE) ?: MAX_DISTANCE
+    fun effectiveMaxDistance(): Float {
+        val maxBound = baseMaxDistance()
+        return maxDistanceLimit?.coerceIn(0f, maxBound) ?: maxBound
+    }
 
     /** True when active RLVa `@camdistmax` forces first-person [CameraMode.MOUSELOOK]. */
     fun isMouselookForced(): Boolean = effectiveMaxDistance() <= MOUSELOOK_LOCK_MAX_DISTANCE
@@ -644,11 +1232,19 @@ class CameraRig {
         return minLimit == null || minLimit <= MIN_DISTANCE
     }
 
-    /** Update active RLVa camera distance bounds, reconcile [mode], and immediately clamp [distance]. */
-    fun applyDistanceLimits(minMeters: Float?, maxMeters: Float?) {
+    /** Update active RLVa camera distance bounds and unlock state, reconcile [mode], and immediately clamp [distance]. */
+    fun applyDistanceLimits(
+        minMeters: Float?,
+        maxMeters: Float?,
+        allowCameraUnlock: Boolean = true,
+    ) {
         minDistanceLimit = minMeters
         maxDistanceLimit = maxMeters
+        cameraUnlockAllowed = allowCameraUnlock
         reconcileModeWithDistanceLimits()
+        if (isMouselookForced()) {
+            cancelCameraRail()
+        }
         clampDistance()
     }
 
@@ -661,6 +1257,11 @@ class CameraRig {
                 freeOffset = Vec3.ZERO
             }
         } else if (!isMouselookAllowed() && mode == CameraMode.MOUSELOOK) {
+            mode = CameraMode.ORBIT
+            lockedYawOffset = 0f
+            focusTarget = null
+            freeOffset = Vec3.ZERO
+        } else if (!cameraUnlockAllowed && mode.isDecoupled) {
             mode = CameraMode.ORBIT
             lockedYawOffset = 0f
             focusTarget = null
@@ -690,21 +1291,26 @@ class CameraRig {
         stereo = other.stereo
         minDistanceLimit = other.minDistanceLimit
         maxDistanceLimit = other.maxDistanceLimit
+        cameraUnlockAllowed = other.cameraUnlockAllowed
         mouselookZoomOutAccum = 0f
         sitEyeOffset = other.sitEyeOffset
         sitAtOffset = other.sitAtOffset
         sitFrameOrigin = other.sitFrameOrigin
         sitFrameRotation = other.sitFrameRotation
+        sitTargetId = other.sitTargetId
         followCam.copyFrom(other.followCam)
         cameraConstraintPlane = other.cameraConstraintPlane
+        disableCameraConstraints = other.disableCameraConstraints
         scriptedCameraSuspended = other.scriptedCameraSuspended
         gyroViewfinderActive = other.gyroViewfinderActive
         gyroAnchorYaw = other.gyroAnchorYaw
         gyroAnchorPitch = other.gyroAnchorPitch
         gyroAnchorRollDeg = other.gyroAnchorRollDeg
+        cancelCameraRail()
     }
 
     fun orbit(deltaYaw: Float, deltaPitch: Float) {
+        cancelCameraRail()
         suspendScriptedCamera()
         yaw = wrapAngle(yaw + deltaYaw)
         val signedPitchDelta = if (mode == CameraMode.MOUSELOOK) deltaPitch else -deltaPitch
@@ -714,6 +1320,20 @@ class CameraRig {
         if (gyroViewfinderActive) {
             gyroAnchorYaw = wrapAngle(gyroAnchorYaw + deltaYaw)
             gyroAnchorPitch = (gyroAnchorPitch + signedPitchDelta).coerceIn(minPitch, maxPitch)
+        }
+    }
+
+    /**
+     * Apply an avatar locomotion yaw delta in coupled camera modes ([CameraMode.ORBIT],
+     * [CameraMode.MOUSELOOK]) without suspending active scripted cameras (FollowCam or prim sit
+     * offsets). Keeps [gyroAnchorYaw] synchronized when [gyroViewfinderActive] is true.
+     */
+    fun applyLocomotionTurn(deltaYaw: Float) {
+        if (!mode.couplesAvatarHeading) return
+        if (!deltaYaw.isFinite() || deltaYaw == 0f) return
+        yaw = wrapAngle(yaw + deltaYaw)
+        if (gyroViewfinderActive) {
+            gyroAnchorYaw = wrapAngle(gyroAnchorYaw + deltaYaw)
         }
     }
 
@@ -735,6 +1355,7 @@ class CameraRig {
         }
         if (!deltaYaw.isFinite() || !deltaPitch.isFinite()) return
         if (deltaYaw == 0f && deltaPitch == 0f) return
+        cancelCameraRail()
         yaw = wrapAngle(yaw + deltaYaw)
         if (mode.couplesAvatarHeading) {
             lockedYawOffset = wrapAngle(lockedYawOffset + deltaYaw)
@@ -775,12 +1396,20 @@ class CameraRig {
      * - [CameraMode.ORBIT] / [CameraMode.MOUSELOOK]: turns camera yaw & pitch (which turns the avatar).
      */
     fun handleTouchDrag(deltaXPx: Float, deltaYPx: Float) {
+        if (!deltaXPx.isFinite() || !deltaYPx.isFinite()) return
         if (deltaXPx == 0f && deltaYPx == 0f) return
         if (mode == CameraMode.FREE_PAN) {
             val panScale = (distance * 0.0022f).coerceIn(0.006f, 0.09f)
             pan(deltaRight = -deltaXPx * panScale, deltaUp = deltaYPx * panScale)
         } else {
-            orbit(deltaYaw = -deltaXPx * 0.006f, deltaPitch = -deltaYPx * 0.004f)
+            val prefs = lookPreferences
+            val sensitivity = prefs.sanitizedSensitivity()
+            val xSign = if (prefs.invertX) -1f else 1f
+            val ySign = if (prefs.invertY) -1f else 1f
+            orbit(
+                deltaYaw = -deltaXPx * xSign * sensitivity * 0.006f,
+                deltaPitch = -deltaYPx * ySign * sensitivity * 0.004f,
+            )
         }
     }
 
@@ -799,6 +1428,7 @@ class CameraRig {
 
     fun zoom(deltaMeters: Float) {
         if (!deltaMeters.isFinite()) return
+        cancelCameraRail()
         suspendScriptedCamera()
         val lo = effectiveMinDistance()
         val hi = effectiveMaxDistance()
@@ -830,7 +1460,8 @@ class CameraRig {
 
     fun pan(deltaRight: Float, deltaUp: Float) {
         if (!deltaRight.isFinite() || !deltaUp.isFinite()) return
-        if (isMouselookForced()) {
+        cancelCameraRail()
+        if (isMouselookForced() || !cameraUnlockAllowed) {
             reconcileModeWithDistanceLimits()
             return
         }
@@ -860,7 +1491,8 @@ class CameraRig {
     }
 
     fun focusOn(target: CameraFocusTarget, focusDistance: Float = 4.5f) {
-        if (isMouselookForced()) {
+        cancelCameraRail()
+        if (isMouselookForced() || !cameraUnlockAllowed) {
             reconcileModeWithDistanceLimits()
             clampDistance()
             return
@@ -900,6 +1532,80 @@ class CameraRig {
         return resolvedPos
     }
 
+    /**
+     * Unified camera mode transition entry point for UI controls.
+     *
+     * Enforces active RLVa restrictions (`@camdistmax`, `@camdistmin`, `@camunlock`), suspends
+     * scripted FollowCam/sit cameras, clears focus targets and stale offsets, aligns [yaw] to
+     * [avatarYaw] when entering coupled modes, restores a safe orbit distance when leaving
+     * [CameraMode.MOUSELOOK], and preserves gyro viewfinder anchors when active.
+     *
+     * Re-selecting the currently active mode is idempotent (e.g. re-selecting
+     * [CameraMode.MOUSELOOK] stays in Mouselook instead of toggling out).
+     */
+    fun selectMode(target: CameraMode, avatarYaw: Float? = null) {
+        val prev = mode
+        when {
+            isMouselookForced() -> {
+                reconcileModeWithDistanceLimits()
+                if (prev != CameraMode.MOUSELOOK && avatarYaw != null) {
+                    yaw = wrapAngle(avatarYaw)
+                    if (gyroViewfinderActive) {
+                        recenterGyroViewfinderAnchor()
+                    }
+                }
+                return
+            }
+
+            target == CameraMode.MOUSELOOK && !isMouselookAllowed() -> {
+                reconcileModeWithDistanceLimits()
+                return
+            }
+
+            target.isDecoupled && !cameraUnlockAllowed -> {
+                reconcileModeWithDistanceLimits()
+                return
+            }
+        }
+
+        if (prev == target) {
+            when (target) {
+                CameraMode.MOUSELOOK -> {
+                    mouselookZoomOutAccum = 0f
+                    suspendScriptedCamera()
+                    focusTarget = null
+                    freeOffset = Vec3.ZERO
+                    lockedYawOffset = 0f
+                    return
+                }
+
+                CameraMode.FREE_PAN -> {
+                    suspendScriptedCamera()
+                    return
+                }
+
+                CameraMode.ORBIT, CameraMode.FOCUS -> Unit
+            }
+        }
+
+        suspendScriptedCamera()
+        mouselookZoomOutAccum = 0f
+        mode = target
+        focusTarget = null
+        freeOffset = Vec3.ZERO
+        lockedYawOffset = 0f
+        if (target.couplesAvatarHeading && avatarYaw != null) {
+            yaw = wrapAngle(avatarYaw)
+        }
+        if (prev == CameraMode.MOUSELOOK && target != CameraMode.MOUSELOOK) {
+            distance = distance.coerceAtLeast(4.5f)
+            clampDistance()
+        }
+        if (gyroViewfinderActive) {
+            recenterGyroViewfinderAnchor()
+        }
+    }
+
     /** Switch to movement follow mode locked directly behind the avatar's head. */
     fun enterMovementFollow(avatarYaw: Float) {
         if (isMouselookForced()) {
@@ -916,7 +1622,7 @@ class CameraRig {
 
     /** Switch to camera-only free orbit around the avatar without moving or turning the avatar. */
     fun enterCameraOnlyOrbit() {
-        if (isMouselookForced()) {
+        if (isMouselookForced() || !cameraUnlockAllowed) {
             reconcileModeWithDistanceLimits()
             return
         }
@@ -928,7 +1634,7 @@ class CameraRig {
 
     /** Switch to camera-only pan mode starting from the current view without moving the avatar. */
     fun enterCameraOnlyPan() {
-        if (isMouselookForced()) {
+        if (isMouselookForced() || !cameraUnlockAllowed) {
             reconcileModeWithDistanceLimits()
             return
         }
@@ -969,9 +1675,20 @@ class CameraRig {
         }
         suspendScriptedCamera()
         mode = when (mode) {
-            CameraMode.ORBIT -> CameraMode.FOCUS
-            CameraMode.FOCUS -> CameraMode.FREE_PAN
+            CameraMode.ORBIT -> when {
+                cameraUnlockAllowed -> CameraMode.FOCUS
+                isMouselookAllowed() -> CameraMode.MOUSELOOK
+                else -> CameraMode.ORBIT
+            }
+
+            CameraMode.FOCUS -> when {
+                cameraUnlockAllowed -> CameraMode.FREE_PAN
+                isMouselookAllowed() -> CameraMode.MOUSELOOK
+                else -> CameraMode.ORBIT
+            }
+
             CameraMode.FREE_PAN -> if (isMouselookAllowed()) CameraMode.MOUSELOOK else CameraMode.ORBIT
+
             CameraMode.MOUSELOOK -> CameraMode.ORBIT
         }
         when (mode) {
@@ -1013,7 +1730,7 @@ class CameraRig {
         mouselookZoomOutAccum = 0f
         focusTarget = null
         freeOffset = Vec3.ZERO
-        if (preset.decouplesAvatar) {
+        if (preset.decouplesAvatar && cameraUnlockAllowed) {
             mode = CameraMode.FOCUS
             lockedYawOffset = 0f
         } else {
@@ -1022,7 +1739,7 @@ class CameraRig {
         }
         yaw = wrapAngle(avatarYaw + preset.yawOffsetRad)
         pitch = preset.pitchRad.coerceIn(-0.45f, 1.42f)
-        distance = preset.distanceMeters.coerceIn(MIN_DISTANCE, MAX_DISTANCE)
+        distance = preset.distanceMeters.coerceIn(MIN_DISTANCE, baseMaxDistance())
         clampDistance()
     }
 
@@ -1037,7 +1754,7 @@ class CameraRig {
         mouselookZoomOutAccum = 0f
         focusTarget = null
         freeOffset = Vec3.ZERO
-        if (angle.decouplesAvatar) {
+        if (angle.decouplesAvatar && cameraUnlockAllowed) {
             mode = CameraMode.FOCUS
             lockedYawOffset = 0f
         } else {
@@ -1046,7 +1763,7 @@ class CameraRig {
         }
         yaw = wrapAngle(avatarYaw + angle.yawOffsetRad)
         pitch = angle.pitchRad.coerceIn(-0.45f, 1.42f)
-        distance = angle.distanceMeters.coerceIn(MIN_DISTANCE, MAX_DISTANCE)
+        distance = angle.distanceMeters.coerceIn(MIN_DISTANCE, baseMaxDistance())
         clampDistance()
     }
 
@@ -1056,7 +1773,7 @@ class CameraRig {
         return CameraSnapAngle(
             yawOffsetRad = wrapAngle(yaw - avatarYaw),
             pitchRad = orbitPitch.coerceIn(-0.45f, 1.42f),
-            distanceMeters = distance.coerceIn(MIN_DISTANCE, MAX_DISTANCE),
+            distanceMeters = distance.coerceIn(MIN_DISTANCE, baseMaxDistance()),
             decouplesAvatar = !mode.couplesAvatarHeading,
         )
     }
@@ -1082,6 +1799,7 @@ class CameraRig {
     }
 
     fun resetToDefault(avatarYaw: Float? = null) {
+        cancelCameraRail()
         mouselookZoomOutAccum = 0f
         scriptedCameraSuspended = false
         followCam.resetIntegrator()
@@ -1101,11 +1819,13 @@ class CameraRig {
     }
 
     fun applyBookmark(b: CameraBookmark) {
+        cancelCameraRail()
         suspendScriptedCamera()
         mouselookZoomOutAccum = 0f
         val effectiveMode = when {
             isMouselookForced() -> CameraMode.MOUSELOOK
             b.mode == CameraMode.MOUSELOOK && !isMouselookAllowed() -> CameraMode.ORBIT
+            b.mode.isDecoupled && !cameraUnlockAllowed -> CameraMode.ORBIT
             else -> b.mode
         }
         _mode = effectiveMode
@@ -1121,9 +1841,10 @@ class CameraRig {
         pitch = when {
             effectiveMode == b.mode -> b.pitch
             effectiveMode == CameraMode.MOUSELOOK -> (-b.pitch).coerceIn(-1.2f, 1.2f)
-            else -> (-b.pitch).coerceIn(-0.45f, 1.42f)
+            b.mode == CameraMode.MOUSELOOK -> (-b.pitch).coerceIn(-0.45f, 1.42f)
+            else -> b.pitch.coerceIn(-0.45f, 1.42f)
         }
-        distance = b.distance.coerceIn(MIN_DISTANCE, MAX_DISTANCE)
+        distance = b.distance.coerceIn(MIN_DISTANCE, baseMaxDistance())
         clampDistance()
         fovDegrees = b.fovDegrees.coerceIn(MIN_FOV_DEGREES, MAX_FOV_DEGREES)
         rollDegrees = b.rollDegrees
@@ -1145,12 +1866,25 @@ class CameraRig {
             }
 
             CameraMode.FOCUS -> {
-                val anchor = _focusTarget?.fallbackPosition ?: head
+                val baseAnchor = _focusTarget?.fallbackPosition ?: head
+                val anchor = if (passthroughVerticalOffset != 0f) {
+                    Vec3(baseAnchor.x, baseAnchor.y, baseAnchor.z + passthroughVerticalOffset)
+                } else {
+                    baseAnchor
+                }
                 orbitPoseAround(anchor)
             }
 
             CameraMode.FREE_PAN -> {
-                val anchor = head + freeOffset
+                val anchor = if (passthroughVerticalOffset != 0f) {
+                    Vec3(
+                        head.x + freeOffset.x,
+                        head.y + freeOffset.y,
+                        head.z + freeOffset.z + passthroughVerticalOffset,
+                    )
+                } else {
+                    head + freeOffset
+                }
                 orbitPoseAround(anchor)
             }
 
@@ -1193,7 +1927,12 @@ class CameraRig {
         } else {
             clampPoseToHeadDistanceLimits(pose, head)
         }
-        return clampPoseToConstraint(distanceClamped).withRoll(rollDegrees)
+        val constrained = if (disableCameraConstraints) {
+            distanceClamped
+        } else {
+            clampPoseToConstraint(distanceClamped)
+        }
+        return constrained.withRoll(rollDegrees)
     }
 
     /**
@@ -1203,8 +1942,9 @@ class CameraRig {
      */
     private fun clampPoseToHeadDistanceLimits(pose: CameraPose, head: Vec3): CameraPose {
         if (minDistanceLimit == null && maxDistanceLimit == null) return pose
-        val hi = maxDistanceLimit?.takeUnless { it.isNaN() }?.coerceIn(0f, MAX_DISTANCE) ?: MAX_DISTANCE
-        val lo = minOf(minDistanceLimit?.takeUnless { it.isNaN() }?.coerceIn(0f, MAX_DISTANCE) ?: 0f, hi)
+        val maxBound = baseMaxDistance()
+        val hi = maxDistanceLimit?.takeUnless { it.isNaN() }?.coerceIn(0f, maxBound) ?: maxBound
+        val lo = minOf(minDistanceLimit?.takeUnless { it.isNaN() }?.coerceIn(0f, maxBound) ?: 0f, hi)
         val safeYaw = if (yaw.isFinite()) yaw else 0f
         val offset = pose.eye - head
         val dist = offset.length()
@@ -1334,8 +2074,13 @@ class CameraRig {
         val convergence = if (mode == CameraMode.MOUSELOOK) 10f else distance.coerceAtLeast(2f)
         val leftCenter = leftEye + rotatedFwd * convergence
         val rightCenter = rightEye + rotatedFwd * convergence
-        return clampPoseToConstraint(CameraPose(leftEye, leftCenter, rotatedUp, mono.fovYDegrees)) to
-            clampPoseToConstraint(CameraPose(rightEye, rightCenter, rotatedUp, mono.fovYDegrees))
+        val leftPose = CameraPose(leftEye, leftCenter, rotatedUp, mono.fovYDegrees)
+        val rightPose = CameraPose(rightEye, rightCenter, rotatedUp, mono.fovYDegrees)
+        return if (disableCameraConstraints) {
+            leftPose to rightPose
+        } else {
+            clampPoseToConstraint(leftPose) to clampPoseToConstraint(rightPose)
+        }
     }
 
     /**
@@ -1408,6 +2153,7 @@ class CameraRig {
     companion object {
         const val MIN_DISTANCE = 1.2f
         const val MAX_DISTANCE = 64f
+        const val UNCONSTRAINED_MAX_DISTANCE = 496f
         const val MOUSELOOK_LOCK_MAX_DISTANCE = 0.05f
         const val MIN_FOV_DEGREES = 10f
         const val MAX_FOV_DEGREES = 150f
@@ -1415,6 +2161,9 @@ class CameraRig {
         const val MAX_ROLL_DEGREES = 180f
         const val DEFAULT_DISTANCE = 7.5f
         const val DEFAULT_PITCH = 0.32f
+        const val MIN_PASSTHROUGH_DISTANCE_METERS = 0.8f
+        const val MAX_PASSTHROUGH_DISTANCE_METERS = 12.0f
+        const val MAX_PASSTHROUGH_VERTICAL_OFFSET_METERS = 2.0f
 
         /** Wrap an angle in radians into `(-PI, PI]`. */
         fun clampFovDegrees(degrees: Float): Float = if (degrees.isFinite()) degrees.coerceIn(MIN_FOV_DEGREES, MAX_FOV_DEGREES) else 60f
@@ -1497,5 +2246,7 @@ class CameraRig {
                 headingChangedFromCamera = headingChangedFromCamera,
             )
         }
+
+        private val ZERO_UUID: UUID = UUID(0L, 0L)
     }
 }

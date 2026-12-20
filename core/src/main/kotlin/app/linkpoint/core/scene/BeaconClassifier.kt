@@ -108,8 +108,13 @@ object BeaconClassifier {
         BeaconCategory.SCRIPTED,
     )
 
+    /** Bitmask of categories backed by dedicated O(emitters) SceneStore indices. */
+    private val INDEXED_ONLY_CATEGORY_MASK: Int =
+        BeaconCategory.SOUND.bit or BeaconCategory.PARTICLE.bit
+
     private val DISTANCE_COMPARATOR = Comparator<CategoryBeacon> { a, b ->
-        a.distanceSq.compareTo(b.distanceSq)
+        val cmp = a.distanceSq.compareTo(b.distanceSq)
+        if (cmp != 0) cmp else a.localId.compareTo(b.localId)
     }
 
     /** Returns all [BeaconCategory] values matched by [obj]. */
@@ -243,6 +248,11 @@ object BeaconClassifier {
      * Populates [out] with up to [maxBeacons] nearest matching world beacons using primitive camera
      * coordinates, a category bitmask, and a caller-owned [posScratch] array (`size >= 3`) to avoid
      * per-object `Pair<Vec3, Quat>` and collection copy allocations.
+     *
+     * Uses indexed `SceneStore` buckets (`withSound`, `particleObjects`, and `queryVisibleWorldObjects`
+     * + `bodyAttachmentsOf`) whenever possible, and maintains an in-place bounded binary max-heap
+     * of size [maxBeacons] ($O(M \log K)$) to avoid allocating [CategoryBeacon] instances for
+     * candidates farther than the current $K$-th nearest beacon.
      */
     fun collectCategoryBeaconsInto(
         scene: SceneStore,
@@ -257,54 +267,231 @@ object BeaconClassifier {
         frustumCuller: FrustumCuller? = null,
         columnHeightMeters: Float = DEFAULT_COLUMN_HEIGHT_METERS,
         columnHalfWidthMeters: Float = DEFAULT_COLUMN_HALF_WIDTH_METERS,
+        candidatesScratch: MutableList<SimObject>? = null,
     ) {
         out.clear()
         if (enabledCategoryMask == 0 || maxBeacons <= 0) return
-        val useRange = maxRangeMeters.isFinite() && maxRangeMeters > 0f
         if (maxRangeMeters <= 0f) return
+        val useRange = maxRangeMeters.isFinite()
         val maxDistSq = if (useRange) maxRangeMeters * maxRangeMeters else Float.POSITIVE_INFINITY
         val halfW = columnHalfWidthMeters.coerceAtLeast(0.01f)
         val colH = columnHeightMeters.coerceAtLeast(0f)
 
-        scene.forEachObject { obj ->
-            if (obj.isAvatar) return@forEachObject
-            if (isHudAttachment(scene, obj)) return@forEachObject
-            val category = primaryCategory(obj, enabledCategoryMask) ?: return@forEachObject
-            if (!scene.worldPosition(obj, posScratch, 0)) return@forEachObject
-            val wx = posScratch[0]
-            val wy = posScratch[1]
-            val wz = posScratch[2]
-            val dx = wx - cameraPosX
-            val dy = wy - cameraPosY
-            val dz = wz - cameraPosZ
-            val distSq = dx * dx + dy * dy + dz * dz
-            if (distSq > maxDistSq) return@forEachObject
-            if (frustumCuller != null &&
-                !frustumCuller.intersectsAabb(
-                    minX = wx - halfW,
-                    minY = wy - halfW,
-                    minZ = wz,
-                    maxX = wx + halfW,
-                    maxY = wy + halfW,
-                    maxZ = wz + colH,
-                )
-            ) {
-                return@forEachObject
+        if ((enabledCategoryMask and INDEXED_ONLY_CATEGORY_MASK.inv()) == 0) {
+            val wantSound = (enabledCategoryMask and BeaconCategory.SOUND.bit) != 0
+            val wantParticle = (enabledCategoryMask and BeaconCategory.PARTICLE.bit) != 0
+            if (wantSound) {
+                val soundObjects = scene.withSound()
+                for (i in soundObjects.indices) {
+                    considerCandidate(
+                        scene = scene,
+                        obj = soundObjects[i],
+                        cameraPosX = cameraPosX,
+                        cameraPosY = cameraPosY,
+                        cameraPosZ = cameraPosZ,
+                        enabledCategoryMask = enabledCategoryMask,
+                        maxDistSq = maxDistSq,
+                        maxBeacons = maxBeacons,
+                        out = out,
+                        posScratch = posScratch,
+                        frustumCuller = frustumCuller,
+                        halfW = halfW,
+                        colH = colH,
+                    )
+                }
             }
-            out.add(
-                CategoryBeacon(
-                    localId = obj.localId,
-                    category = category,
-                    position = Vec3(wx, wy, wz),
-                    distanceSq = distSq,
-                ),
-            )
+            if (wantParticle) {
+                val particleObjects = scene.particleObjects()
+                for (i in particleObjects.indices) {
+                    val obj = particleObjects[i]
+                    if (wantSound && obj.sound != null) continue
+                    considerCandidate(
+                        scene = scene,
+                        obj = obj,
+                        cameraPosX = cameraPosX,
+                        cameraPosY = cameraPosY,
+                        cameraPosZ = cameraPosZ,
+                        enabledCategoryMask = enabledCategoryMask,
+                        maxDistSq = maxDistSq,
+                        maxBeacons = maxBeacons,
+                        out = out,
+                        posScratch = posScratch,
+                        frustumCuller = frustumCuller,
+                        halfW = halfW,
+                        colH = colH,
+                    )
+                }
+            }
+        } else if (useRange) {
+            val worldCandidates = candidatesScratch ?: ArrayList(256)
+            worldCandidates.clear()
+            try {
+                scene.queryVisibleWorldObjects(
+                    camX = cameraPosX,
+                    camY = cameraPosY,
+                    camZ = cameraPosZ,
+                    maxDistanceMeters = maxRangeMeters,
+                    culler = null,
+                    outObjects = worldCandidates,
+                )
+                for (i in worldCandidates.indices) {
+                    considerCandidate(
+                        scene = scene,
+                        obj = worldCandidates[i],
+                        cameraPosX = cameraPosX,
+                        cameraPosY = cameraPosY,
+                        cameraPosZ = cameraPosZ,
+                        enabledCategoryMask = enabledCategoryMask,
+                        maxDistSq = maxDistSq,
+                        maxBeacons = maxBeacons,
+                        out = out,
+                        posScratch = posScratch,
+                        frustumCuller = frustumCuller,
+                        halfW = halfW,
+                        colH = colH,
+                    )
+                }
+            } finally {
+                worldCandidates.clear()
+            }
+            val avatars = scene.avatars()
+            for (i in avatars.indices) {
+                val attachments = scene.bodyAttachmentsOf(avatars[i].localId)
+                for (j in attachments.indices) {
+                    considerCandidate(
+                        scene = scene,
+                        obj = attachments[j],
+                        cameraPosX = cameraPosX,
+                        cameraPosY = cameraPosY,
+                        cameraPosZ = cameraPosZ,
+                        enabledCategoryMask = enabledCategoryMask,
+                        maxDistSq = maxDistSq,
+                        maxBeacons = maxBeacons,
+                        out = out,
+                        posScratch = posScratch,
+                        frustumCuller = frustumCuller,
+                        halfW = halfW,
+                        colH = colH,
+                    )
+                }
+            }
+        } else {
+            scene.forEachObject { obj ->
+                considerCandidate(
+                    scene = scene,
+                    obj = obj,
+                    cameraPosX = cameraPosX,
+                    cameraPosY = cameraPosY,
+                    cameraPosZ = cameraPosZ,
+                    enabledCategoryMask = enabledCategoryMask,
+                    maxDistSq = maxDistSq,
+                    maxBeacons = maxBeacons,
+                    out = out,
+                    posScratch = posScratch,
+                    frustumCuller = frustumCuller,
+                    halfW = halfW,
+                    colH = colH,
+                )
+            }
         }
 
-        if (out.size <= 1) return
-        out.sortWith(DISTANCE_COMPARATOR)
-        if (out.size > maxBeacons) {
-            out.subList(maxBeacons, out.size).clear()
+        if (out.size > 1) {
+            out.sortWith(DISTANCE_COMPARATOR)
         }
+    }
+
+    private fun considerCandidate(
+        scene: SceneStore,
+        obj: SimObject,
+        cameraPosX: Float,
+        cameraPosY: Float,
+        cameraPosZ: Float,
+        enabledCategoryMask: Int,
+        maxDistSq: Float,
+        maxBeacons: Int,
+        out: MutableList<CategoryBeacon>,
+        posScratch: FloatArray,
+        frustumCuller: FrustumCuller?,
+        halfW: Float,
+        colH: Float,
+    ) {
+        if (obj.isAvatar) return
+        if (isHudAttachment(scene, obj)) return
+        val category = primaryCategory(obj, enabledCategoryMask) ?: return
+        if (!scene.worldPosition(obj, posScratch, 0)) return
+        val wx = posScratch[0]
+        val wy = posScratch[1]
+        val wz = posScratch[2]
+        val dx = wx - cameraPosX
+        val dy = wy - cameraPosY
+        val dz = wz - cameraPosZ
+        val distSq = dx * dx + dy * dy + dz * dz
+        if (!(distSq <= maxDistSq)) return
+        if (out.size == maxBeacons) {
+            val worst = out[0]
+            if (!isFarther(worst.distanceSq, worst.localId, distSq, obj.localId)) return
+        }
+        if (frustumCuller != null &&
+            !frustumCuller.intersectsAabb(
+                minX = wx - halfW,
+                minY = wy - halfW,
+                minZ = wz,
+                maxX = wx + halfW,
+                maxY = wy + halfW,
+                maxZ = wz + colH,
+            )
+        ) {
+            return
+        }
+        val beacon = CategoryBeacon(
+            localId = obj.localId,
+            category = category,
+            position = Vec3(wx, wy, wz),
+            distanceSq = distSq,
+        )
+        if (out.size < maxBeacons) {
+            out.add(beacon)
+            siftUpMaxHeap(out, out.size - 1)
+        } else {
+            out[0] = beacon
+            siftDownMaxHeap(out, 0, maxBeacons)
+        }
+    }
+
+    private fun isFarther(aDistSq: Float, aLocalId: Long, bDistSq: Float, bLocalId: Long): Boolean = aDistSq > bDistSq || (aDistSq == bDistSq && aLocalId > bLocalId)
+
+    private fun siftUpMaxHeap(heap: MutableList<CategoryBeacon>, startIdx: Int) {
+        var idx = startIdx
+        val item = heap[idx]
+        while (idx > 0) {
+            val parentIdx = (idx - 1) ushr 1
+            val parent = heap[parentIdx]
+            if (!isFarther(item.distanceSq, item.localId, parent.distanceSq, parent.localId)) break
+            heap[idx] = parent
+            idx = parentIdx
+        }
+        heap[idx] = item
+    }
+
+    private fun siftDownMaxHeap(heap: MutableList<CategoryBeacon>, startIdx: Int, size: Int) {
+        var idx = startIdx
+        val item = heap[idx]
+        val half = size ushr 1
+        while (idx < half) {
+            var childIdx = (idx shl 1) + 1
+            var child = heap[childIdx]
+            val rightIdx = childIdx + 1
+            if (rightIdx < size) {
+                val right = heap[rightIdx]
+                if (isFarther(right.distanceSq, right.localId, child.distanceSq, child.localId)) {
+                    childIdx = rightIdx
+                    child = right
+                }
+            }
+            if (!isFarther(child.distanceSq, child.localId, item.distanceSq, item.localId)) break
+            heap[idx] = child
+            idx = childIdx
+        }
+        heap[idx] = item
     }
 }

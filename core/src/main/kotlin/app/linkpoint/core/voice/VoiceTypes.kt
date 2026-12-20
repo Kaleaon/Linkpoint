@@ -251,6 +251,7 @@ class VoiceException(
     val kind: VoiceFailureKind = VoiceFailureKind.PERMANENT,
     val httpStatus: Int? = null,
     cause: Throwable? = null,
+    val failure: VoiceFailure? = null,
 ) : Exception(message, cause) {
     /** True when the failure is transient and eligible for bounded recovery retries. */
     val isRetryable: Boolean get() = kind == VoiceFailureKind.TRANSIENT

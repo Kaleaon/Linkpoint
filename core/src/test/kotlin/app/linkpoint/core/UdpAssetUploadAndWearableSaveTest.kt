@@ -1298,7 +1298,10 @@ class UdpAssetUploadAndWearableSaveTest {
                 val syncFailed = session.appearanceSyncState.value as? app.linkpoint.core.model.AppearanceSyncState.Failed
                 assertNotNull(syncFailed)
                 assertTrue(syncFailed!!.requiresSaveAsNew)
-                assertTrue(syncFailed.message.contains("Save as New"))
+                assertEquals(
+                    app.linkpoint.core.model.AppearanceSyncFailureReason.WornShapeMetadataUnavailable,
+                    syncFailed.failureReason,
+                )
 
                 val shapeRes = session.saveWornShape(VisualParams.defaultParams())
                 assertTrue("Expected Error when metadata cannot be fetched, got $shapeRes", shapeRes is app.linkpoint.core.model.ShapeSaveResult.Error)

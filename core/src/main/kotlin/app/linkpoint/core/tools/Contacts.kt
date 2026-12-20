@@ -20,9 +20,18 @@ data class Contact(
     val updatedAt: Long,
 )
 
+enum class LinkValidationError {
+    EMPTY_VALUE,
+    INVALID_TELEGRAM_USERNAME,
+    INVALID_DISCORD_IDENTIFIER,
+    INVALID_WEB_ADDRESS,
+    UNSUPPORTED_WEB_SCHEME,
+    URL_CREDENTIALS_NOT_ALLOWED,
+}
+
 sealed class LinkResult {
     data class Ok(val link: ContactLink) : LinkResult()
-    data class Error(val message: String) : LinkResult()
+    data class Error(val error: LinkValidationError) : LinkResult()
 }
 
 object Contacts {
@@ -40,11 +49,11 @@ object Contacts {
      */
     fun normalizeLink(service: LinkService, input: String): LinkResult {
         val text = input.trim()
-        if (text.isEmpty()) return LinkResult.Error("Enter a value for this link.")
+        if (text.isEmpty()) return LinkResult.Error(LinkValidationError.EMPTY_VALUE)
         when (service) {
             LinkService.TELEGRAM -> {
                 val user = (TELEGRAM_URL.find(text)?.groupValues?.get(1) ?: text).removePrefix("@")
-                if (!TELEGRAM_USER.matches(user)) return LinkResult.Error("Telegram usernames are 5-32 letters, digits or underscores, starting with a letter.")
+                if (!TELEGRAM_USER.matches(user)) return LinkResult.Error(LinkValidationError.INVALID_TELEGRAM_USERNAME)
                 return LinkResult.Ok(ContactLink(service, "@$user", "https://t.me/$user"))
             }
 
@@ -53,19 +62,19 @@ object Contacts {
                 if (DISCORD_ID.matches(value)) return LinkResult.Ok(ContactLink(service, value, "https://discord.com/users/$value"))
                 // Discord cannot link to a username, only to a numeric id, so a username is kept as a label.
                 if (DISCORD_NAME.matches(value.lowercase()) && !value.all { it.isDigit() }) return LinkResult.Ok(ContactLink(service, value, null))
-                return LinkResult.Error("Enter a Discord user id (17-20 digits), a profile link, or a username.")
+                return LinkResult.Error(LinkValidationError.INVALID_DISCORD_IDENTIFIER)
             }
 
             LinkService.WEB -> {
                 val uri = try {
                     URI(if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(text)) text else "https://$text")
                 } catch (_: Exception) {
-                    return LinkResult.Error("That is not a valid web address.")
+                    return LinkResult.Error(LinkValidationError.INVALID_WEB_ADDRESS)
                 }
-                if (uri.scheme != "https" && uri.scheme != "http") return LinkResult.Error("Only http and https links are allowed.")
-                if (uri.userInfo != null) return LinkResult.Error("Links with a username or password are not allowed.")
-                val host = uri.host ?: return LinkResult.Error("That is not a valid web address.")
-                if (!host.contains('.')) return LinkResult.Error("That is not a valid web address.")
+                if (uri.scheme != "https" && uri.scheme != "http") return LinkResult.Error(LinkValidationError.UNSUPPORTED_WEB_SCHEME)
+                if (uri.userInfo != null) return LinkResult.Error(LinkValidationError.URL_CREDENTIALS_NOT_ALLOWED)
+                val host = uri.host ?: return LinkResult.Error(LinkValidationError.INVALID_WEB_ADDRESS)
+                if (!host.contains('.')) return LinkResult.Error(LinkValidationError.INVALID_WEB_ADDRESS)
                 val path = (uri.rawPath ?: "").let { if (it == "/") "" else it }
                 return LinkResult.Ok(ContactLink(service, "$host$path".take(80), uri.toString()))
             }

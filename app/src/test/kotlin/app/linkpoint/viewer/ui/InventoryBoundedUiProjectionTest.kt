@@ -271,7 +271,7 @@ class InventoryBoundedUiProjectionTest {
 
         val expectedTop100 = items.values
             .flatten()
-            .sortedWith(Comparator { a, b -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name) })
+            .sortedWith(InventoryActionLogic.itemNameComparator())
             .take(100)
 
         val actualTop100 = InventoryActionLogic.selectTopAttachableItems(items, limit = 100)
@@ -295,8 +295,8 @@ class InventoryBoundedUiProjectionTest {
                         "InventoryActionLogic.pruneSelection(selectionState, inv)",
                     "InfoScreens must pin active navigation path on ViewerSession" to
                         "host.session.setActiveInventoryPath(",
-                    "PostGroupNoticeDialog must select top attachable items off the main thread" to
-                        "InventoryActionLogic.selectTopAttachableItemsOffMainThread(",
+                    "PostGroupNoticeDialog must open GroupNoticeAttachmentPickerSheet" to
+                        "GroupNoticeAttachmentPickerSheet(",
                     "PostGroupNoticeDialog must short-circuit attachment availability check" to
                         "inv.items.values.any { it.isNotEmpty() }",
                 ),
@@ -305,6 +305,17 @@ class InventoryBoundedUiProjectionTest {
                         "val validIds = buildSet",
                     "PostGroupNoticeDialog must not flatten and sort all inventory items on the main thread" to
                         "inv.items.values.flatten().sortedBy { it.name.lowercase() }.take(100)",
+                ),
+            ),
+            SourceGuardrail(
+                fileName = "InventorySharePickerSheet.kt",
+                required = listOf(
+                    "InventorySharePickerSheet must run global search off the main thread" to
+                        "InventorySharePickerLogic.filterEntriesOffMainThread(",
+                    "InventorySharePickerSheet must coalesce search queries during inventory crawls" to
+                        "InventoryActionLogic.queryCoalescingDelayMs(",
+                    "InventorySharePickerSheet must dispatch global search on Dispatchers.Default" to
+                        "Dispatchers.Default",
                 ),
             ),
             SourceGuardrail(

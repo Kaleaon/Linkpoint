@@ -445,6 +445,120 @@ class TeleportSessionLifecycleTest {
     }
 
     @Test
+    fun nonSsaAgentSetAppearanceKeepsGridHoverIsolatedFromShapeHoverPreview() = runBlocking {
+        val sim = FakeSim()
+        val http = object : Http {
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = when (url) {
+                "http://sim.test/seed" -> HttpResponse(200, Llsd.toXml(emptyMap<String, Any>()).toByteArray())
+                else -> HttpResponse(200, ByteArray(0))
+            }
+
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(200, ByteArray(0))
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            val login = LoginResult(
+                agentId = sim.agent.toString(),
+                sessionId = UUID.randomUUID().toString(),
+                secureSessionId = "",
+                circuitCode = 44,
+                simIp = "127.0.0.1",
+                simPort = sim.socket.localPort,
+                seedCapability = "http://sim.test/seed",
+                firstName = "HoverIso",
+                lastName = "Tester",
+                regionX = 256000,
+                regionY = 256256,
+                message = "",
+                buddies = emptyList(),
+                inventoryRootId = null,
+                inventorySkeleton = emptyList(),
+                mfaHash = null,
+                raw = emptyMap(),
+            )
+            session.connect(login)
+            delay(80)
+
+            val hoverSpec = VisualParams.EDITABLE_SLIDERS.first { it.id == VisualParams.PARAM_ID_HOVER }
+            val baseParams = VisualParams.defaultParams()
+            val _ = session.scene.applyAvatarAppearance(
+                avatarId = sim.agent,
+                textureEntryBytes = ByteArray(0),
+                visualParams = baseParams,
+                appearanceVersion = 1,
+                cofVersion = 1,
+                hoverHeight = Vec3(0f, 0f, 0.25f),
+                authoritative = true,
+            )
+
+            // Simulate a live Shape Hover slider preview (+1.0m in IDX_HOVER) while Grid Hover is +0.25m.
+            val raisedParams = VisualParams.writeSlider(baseParams, hoverSpec, 0.75f)
+            val prevHover = session.scene.avatarAppearance(sim.agent)!!.hoverHeight
+            val previewHover = VisualParams.resolvePreviewHoverHeight(
+                editedSpec = hoverSpec,
+                visualParams = raisedParams,
+                previousHoverHeight = prevHover,
+                activeGridHoverZ = 0.25f,
+            )
+            val _ = session.scene.applyAvatarAppearance(
+                avatarId = sim.agent,
+                textureEntryBytes = ByteArray(0),
+                visualParams = raisedParams,
+                appearanceVersion = 1,
+                cofVersion = 1,
+                hoverHeight = previewHover,
+                authoritative = false,
+            )
+
+            val beforeCount = sim.packets.count { it.first == Msg.AgentSetAppearance }
+            session.syncAvatarAppearance(raisedParams)
+            sim.awaitCondition(timeoutMs = 5_000L, what = "AgentSetAppearance after Shape Hover preview") { s ->
+                s.packets.count { it.first == Msg.AgentSetAppearance } > beforeCount
+            }
+            val pkt = sim.packets.last { it.first == Msg.AgentSetAppearance }
+            val r = WireReader(pkt.second)
+            r.uuid() // AgentID
+            r.uuid() // SessionID
+            r.u32() // SerialNum
+            r.vec3() // Size
+            val wearableCount = r.u8()
+            repeat(wearableCount) {
+                r.uuid()
+                r.u8()
+            }
+            r.bin2() // TextureEntry
+            val vpCount = r.u8()
+            val sentVp = ByteArray(vpCount) { r.u8().toByte() }
+            val sentHover = r.vec3()
+
+            assertEquals(
+                "Non-SSA AgentSetAppearance must transmit pure Grid Hover (+0.25m), not Shape Hover",
+                0.25f,
+                sentHover[2],
+                1e-4f,
+            )
+            assertEquals(
+                "Non-SSA AgentSetAppearance must carry Shape Hover in visualParams[IDX_HOVER]",
+                raisedParams[VisualParams.IDX_HOVER],
+                sentVp[VisualParams.IDX_HOVER],
+            )
+        } finally {
+            session.logout()
+            sim.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun incomingAvatarAppearanceAppliesImmediatelyAndClearsPendingHoverOverrideOnConfirmGraceAndRegionChange() = runBlocking {
         val sim = FakeSim()
         val sim2 = FakeSim()
@@ -736,6 +850,150 @@ class TeleportSessionLifecycleTest {
                         session.logout()
                         scope.cancel()
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun duplicateTeleportFinishAcrossEventQueueAndUdpEntersOnceAndKeepsProtocolStageConsistent() = runBlocking {
+        val loopback = byteArrayOf(127, 0, 0, 1)
+        val queues = ScriptedEventQueues()
+        val seedPostCounts = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+        val singleUseHttp = FakeHttp { url, _ ->
+            val simName = url.removePrefix("http://caps.test/").substringBefore('/')
+            when {
+                url.endsWith("/seed") -> {
+                    val count = seedPostCounts
+                        .computeIfAbsent(url) { java.util.concurrent.atomic.AtomicInteger(0) }
+                        .incrementAndGet()
+                    if (count == 1) {
+                        HttpResponse(200, Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/$simName/eq")).toByteArray())
+                    } else {
+                        HttpResponse(404, ByteArray(0))
+                    }
+                }
+
+                url.endsWith("/eq") -> queues.queue(simName).pollResponse()
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        fun udpTeleportFinish(agentId: UUID, sim: FakeSim, seedUrl: String): Outgoing {
+            val handle = (sim.gridX.toLong() * 256L shl 32) or (sim.gridY.toLong() * 256L)
+            val body = WireWriter()
+                .uuid(agentId)
+                .u32(0)
+                .bytes(loopback)
+                .u8((sim.socket.localPort ushr 8) and 0xFF)
+                .u8(sim.socket.localPort and 0xFF)
+                .u64(handle)
+                .str2(seedUrl)
+                .u8(13)
+                .u32(0)
+                .toByteArray()
+            return Outgoing(Msg.TeleportFinish, body, reliable = true)
+        }
+
+        fun eqTeleportFinish(sim: FakeSim, seedUrl: String) = mapOf(
+            "message" to "TeleportFinish",
+            "body" to mapOf(
+                "Info" to listOf(
+                    mapOf("SimIP" to loopback, "SimPort" to sim.socket.localPort, "SeedCapability" to seedUrl),
+                ),
+            ),
+        )
+
+        FakeSim("Origin", 1000, 1001).use { origin ->
+            FakeSim("Destination", 2000, 2001).use { dest ->
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val recovery = ErrorRecoveryManager(BasicNetworkMonitor(initialOnline = true), scope)
+                val session = ViewerSession(
+                    http = singleUseHttp,
+                    scope = scope,
+                    errorRecoveryManager = recovery,
+                    eventQueueBaseBackoffMs = 20L,
+                    endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+                    eventQueueMinHeldPollMs = 0L,
+                    arrivalGraceMs = 0L,
+                )
+                try {
+                    session.connect(
+                        LoginResult(
+                            agentId = origin.agent.toString(),
+                            sessionId = UUID.randomUUID().toString(),
+                            secureSessionId = "",
+                            circuitCode = 88,
+                            simIp = "127.0.0.1",
+                            simPort = origin.socket.localPort,
+                            seedCapability = "http://caps.test/origin/seed",
+                            firstName = "Teleport",
+                            lastName = "Dedup",
+                            regionX = origin.gridX * 256,
+                            regionY = origin.gridY * 256,
+                            message = "",
+                            buddies = emptyList(),
+                            inventoryRootId = null,
+                            mfaHash = null,
+                            raw = emptyMap(),
+                        ),
+                    )
+                    val _ = session.region.awaitStateValue(what = "Origin region") { it?.takeIf { r -> r.name == "Origin" } }
+                    val _ = session.capabilities.awaitStateValue(what = "origin EventQueueGet") {
+                        it["EventQueueGet"]?.takeIf { eq -> eq == "http://caps.test/origin/eq" }
+                    }
+
+                    val destSeed = "http://caps.test/dest/seed"
+                    // Deliver TeleportFinish on BOTH EventQueue and UDP for the same destination.
+                    queues.queue("origin").add(eqTeleportFinish(dest, destSeed))
+                    origin.inject(udpTeleportFinish(origin.agent, dest, destSeed))
+
+                    val _ = session.region.awaitStateValue(timeoutMs = 5_000, what = "Destination region") {
+                        it?.takeIf { r -> r.name == "Destination" }
+                    }
+                    val _ = session.capabilities.awaitStateValue(timeoutMs = 5_000, what = "dest EventQueueGet") {
+                        it["EventQueueGet"]?.takeIf { eq -> eq == "http://caps.test/dest/eq" }
+                    }
+                    assertEquals(ViewerSession.TeleportProtocolStage.IDLE, session.currentTeleportProtocolStage)
+                    val destCircuit = session.currentCircuit
+
+                    // Populate scene and heightmap in Destination, then deliver late duplicates on both transports.
+                    val markerId = UUID.randomUUID()
+                    session.scene.putForTest(
+                        SimObject(
+                            localId = 888L,
+                            fullId = markerId,
+                            pcode = PCode.PRIM,
+                            position = Vec3(64f, 64f, 25f),
+                        ),
+                    )
+                    session.heightmap.put(app.linkpoint.core.terrain.TerrainPatch(0, 0, FloatArray(256) { 22f }))
+
+                    queues.queue("dest").add(eqTeleportFinish(dest, destSeed))
+                    dest.inject(udpTeleportFinish(origin.agent, dest, destSeed))
+                    delay(200)
+
+                    assertEquals("enterSimulator must run once for Destination", 1, dest.distinctClients)
+                    assertEquals(1, dest.circuitCodeCount)
+                    assertEquals(1, dest.received.count { it == Msg.CompleteAgentMovement })
+                    assertEquals("single-use seedCapability must be POSTed once", 1, seedPostCounts[destSeed]?.get())
+                    assertEquals(destCircuit, session.currentCircuit)
+                    assertEquals(
+                        "late duplicate TeleportFinish must keep teleportProtocolStage at IDLE",
+                        ViewerSession.TeleportProtocolStage.IDLE,
+                        session.currentTeleportProtocolStage,
+                    )
+                    assertNotNull("scene must not be cleared by duplicate TeleportFinish", session.scene.findByFullId(markerId))
+                    assertEquals("heightmap must not be cleared by duplicate TeleportFinish", 1, session.heightmap.patchCount)
+                    assertEquals("http://caps.test/dest/eq", session.capabilities.value["EventQueueGet"])
+                    assertTrue(
+                        "duplicate TeleportFinish suppression must be logged to errorRecoveryManager",
+                        recovery.telemetryLogs.value.any { it.code == "REGION_HANDOFF_DUPLICATE_SUPPRESSED" },
+                    )
+                } finally {
+                    session.logout()
+                    scope.cancel()
                 }
             }
         }

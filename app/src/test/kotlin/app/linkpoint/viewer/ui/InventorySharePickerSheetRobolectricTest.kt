@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -14,7 +15,9 @@ import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
@@ -23,6 +26,7 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.viewer.TestLinkpointApp
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -33,11 +37,19 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class InventorySharePickerSheetRobolectricTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    private fun awaitNodeWithTag(tag: String) {
+        // Search results are computed off the main thread (Dispatchers.Default) after a
+        // coalescing delay, so waitForIdle() can return before they are applied.
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
 
     private fun makeItem(
         name: String,
@@ -56,7 +68,7 @@ class InventorySharePickerSheetRobolectricTest {
     )
 
     @Test
-    fun shareableItemDispatchesImmediatelyAndPreserves48dpTouchTargets() {
+    fun shareableItemRequiresExplicitShareButtonAndConfirmationAndPreserves48dpTouchTargets() {
         val selfId = UUID.randomUUID()
         val peerId = UUID.randomUUID()
         val rootId = UUID.randomUUID()
@@ -99,9 +111,25 @@ class InventorySharePickerSheetRobolectricTest {
 
         // Search directly for the landmark across loaded folders.
         composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Harbor")
+        awaitNodeWithTag("inventory_share_picker_item_${landmark.id}")
         val itemRow = composeRule.onNodeWithTag("inventory_share_picker_item_${landmark.id}")
         val _ = itemRow.assertHeightIsAtLeast(48.dp)
+        // Tapping the row itself does not accidentally send.
         val _ = itemRow.performClick()
+        assertTrue(sharedItems.isEmpty())
+        assertEquals(0, dismissed)
+
+        // Tapping the explicit 48dp trailing Share button opens confirmation before sending.
+        val shareBtn = composeRule.onNodeWithTag("inventory_share_picker_share_item_${landmark.id}")
+        val _ = shareBtn.assertHeightIsAtLeast(48.dp).performClick()
+        assertTrue(sharedItems.isEmpty())
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_confirm_body").assertIsDisplayed()
+
+        // Confirming dispatches the share and dismisses the sheet.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_confirm")
+            .assertHeightIsAtLeast(48.dp)
+            .assertIsEnabled()
+            .performClick()
 
         assertEquals(listOf(landmark.id to peerId), sharedItems)
         assertEquals(1, dismissed)
@@ -163,10 +191,10 @@ class InventorySharePickerSheetRobolectricTest {
             .assertIsDisplayed()
             .assert(hasAnyDescendant(hasText("link", substring = true, ignoreCase = true)))
 
-        // Tapping a no-copy item opens confirmation dialog without sending yet.
+        // Tapping a no-copy item's share button opens confirmation dialog without sending yet.
         val _ = composeRule.onNodeWithTag("inventory_share_picker_list")
-            .performScrollToNode(hasTestTag("inventory_share_picker_item_${noCopyItem.id}"))
-        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${noCopyItem.id}").performClick()
+            .performScrollToNode(hasTestTag("inventory_share_picker_share_item_${noCopyItem.id}"))
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_share_item_${noCopyItem.id}").performClick()
         assertTrue(sharedItems.isEmpty())
         val _ = composeRule.onNodeWithTag("inventory_share_picker_nocopy_body").assertIsDisplayed()
         val confirmBtn = composeRule.onNodeWithTag("inventory_share_picker_nocopy_confirm")
@@ -268,6 +296,7 @@ class InventorySharePickerSheetRobolectricTest {
         }
 
         val _ = composeRule.onNodeWithTag("inventory_share_picker_guard_banner").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_share_item_${item.id}").assertIsNotEnabled()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${item.id}").performClick()
         assertTrue(shared.isEmpty())
     }
@@ -322,6 +351,171 @@ class InventorySharePickerSheetRobolectricTest {
         assertEquals(1, feedback.size)
         assertTrue(feedback.first().first.contains("Gift Box"))
         assertEquals(false, feedback.first().second)
+    }
+
+    @Test
+    fun folderFetchErrorShowsRetryBannerAndRecoversOnRetry() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val recoveredItem = makeItem("Recovered Landmark", rootId)
+
+        var state by mutableStateOf(
+            InventoryState(
+                rootId = rootId,
+                folders = mapOf(rootId to root),
+                items = emptyMap(),
+                loaded = emptySet(),
+            ),
+        )
+        var attempts = 0
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = true,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Casey Resident",
+                    onFetchFolder = { fid ->
+                        attempts++
+                        if (attempts == 1) {
+                            throw IllegalStateException("Grid inventory timeout")
+                        }
+                        state = state.copy(
+                            items = mapOf(fid to listOf(recoveredItem)),
+                            loaded = setOf(fid),
+                        )
+                    },
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(1, attempts)
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_error_banner")
+            .assertIsDisplayed()
+            .assert(hasAnyDescendant(hasText("Grid inventory timeout", substring = true)))
+        composeRule.onNodeWithText("No inventory items or folders here.").assertDoesNotExist()
+
+        val _ = composeRule.onNodeWithText("Retry")
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(2, attempts)
+        composeRule.onNodeWithTag("inventory_share_picker_folder_error_banner").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${recoveredItem.id}").assertIsDisplayed()
+    }
+
+    @Test
+    fun folderShareShowsRunningProgressBannerUntilComplete() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val packId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val pack = InventoryFolder(id = packId, parentId = rootId, name = "Party Pack", typeDefault = -1, version = 1)
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(rootId to root, packId to pack),
+            items = emptyMap(),
+            loaded = setOf(rootId, packId),
+        )
+        val shareGate = CompletableDeferred<Unit>()
+        var dismissed = 0
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = true,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Riley Resident",
+                    onFetchFolder = {},
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> shareGate.await() },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_share_folder_$packId").performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.autoAdvance = false
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_confirm").performClick()
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.mainClock.advanceTimeByFrame()
+
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_feedback_banner")
+            .assertIsDisplayed()
+            .assertContentDescriptionContains("Party Pack", substring = true)
+        assertEquals(0, dismissed)
+
+        val _ = shareGate.complete(Unit)
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun searchClearButtonAppearsWhenNonEmptyAndClearsQuery() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val gifts = InventoryFolder(id = giftsId, parentId = rootId, name = "Gifts", typeDefault = -1, version = 1)
+        val landmark = makeItem("Harbor Landmark", giftsId)
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(rootId to root, giftsId to gifts),
+            items = mapOf(giftsId to listOf(landmark)),
+            loaded = setOf(rootId, giftsId),
+        )
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = true,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Alex Resident",
+                    onFetchFolder = {},
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("inventory_share_picker_search_clear").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Harbor")
+        awaitNodeWithTag("inventory_share_picker_item_${landmark.id}")
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${landmark.id}").assertIsDisplayed()
+
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_search_clear")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_share_picker_search_clear").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
     }
 
     @Test
@@ -385,6 +579,7 @@ class InventorySharePickerSheetRobolectricTest {
 
         // Searching for "Textures" hides the Library folder and its item while showing personal matches.
         composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Textures")
+        awaitNodeWithTag("inventory_share_picker_folder_$giftsId")
         composeRule.onNodeWithTag("inventory_share_picker_folder_$libTexturesId").assertDoesNotExist()
         composeRule.onNodeWithTag("inventory_share_picker_item_${libItem.id}").assertDoesNotExist()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
@@ -393,17 +588,20 @@ class InventorySharePickerSheetRobolectricTest {
         val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId")
             .assertIsDisplayed()
         val _ = composeRule.onNode(hasText("Personal Textures")).performClick()
+        composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${giftItem.id}").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_up")
             .assertIsDisplayed()
             .assertHeightIsAtLeast(48.dp)
             .performClick()
+        composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("inventory_share_picker_up").assertDoesNotExist()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
 
         // Entering a detached folder (parentId == null) still shows Up and returns to My Inventory.
         composeRule.onNodeWithTag("inventory_share_picker_search").performTextInput("Detached")
+        awaitNodeWithTag("inventory_share_picker_folder_$detachedId")
         val _ = composeRule.onNode(hasText("Detached Textures")).performClick()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${detachedItem.id}").assertIsDisplayed()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_up")
@@ -412,5 +610,153 @@ class InventorySharePickerSheetRobolectricTest {
 
         composeRule.onNodeWithTag("inventory_share_picker_up").assertDoesNotExist()
         val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+    }
+
+    @Test
+    fun manualRefreshFetchesCurrentFolderOnceWithoutRefetchingLoadedFoldersOnNavigationOrReconnect() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val gifts = InventoryFolder(id = giftsId, parentId = rootId, name = "Gifts", typeDefault = -1, version = 1)
+        val giftItem = makeItem("Harbor Landmark", giftsId)
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(rootId to root, giftsId to gifts),
+            items = mapOf(giftsId to listOf(giftItem)),
+            loaded = setOf(rootId, giftsId),
+        )
+        var connected by mutableStateOf(true)
+        val fetchedFolders = mutableListOf<UUID>()
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = connected,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Alex Resident",
+                    onFetchFolder = { fid -> fetchedFolders += fid },
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(emptyList<UUID>(), fetchedFolders)
+
+        // Manual refresh forces one fetch on the current loaded folder.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_refresh").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(rootId), fetchedFolders)
+
+        // Navigating into another loaded folder triggers no fetch.
+        val _ = composeRule.onNode(hasText("Gifts")).performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${giftItem.id}").assertIsDisplayed()
+        assertEquals(listOf(rootId), fetchedFolders)
+
+        // Navigating back up to the loaded root folder triggers no fetch.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_up").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_$giftsId").assertIsDisplayed()
+        assertEquals(listOf(rootId), fetchedFolders)
+
+        // Reconnecting after a prior manual refresh does not refetch the loaded folder.
+        connected = false
+        composeRule.waitForIdle()
+        connected = true
+        composeRule.waitForIdle()
+        assertEquals(listOf(rootId), fetchedFolders)
+
+        // Tapping Refresh again forces one more fetch on the current folder.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_refresh").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(rootId, rootId), fetchedFolders)
+    }
+
+    @Test
+    fun errorBannerRetryRefetchesOnceWithoutRefetchingOtherLoadedFolders() {
+        val selfId = UUID.randomUUID()
+        val peerId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val texturesId = UUID.randomUUID()
+        val root = InventoryFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8, version = 1)
+        val gifts = InventoryFolder(id = giftsId, parentId = rootId, name = "Gifts", typeDefault = -1, version = 1)
+        val textures = InventoryFolder(id = texturesId, parentId = rootId, name = "Textures", typeDefault = -1, version = 1)
+        val recoveredGift = makeItem("Recovered Gift", giftsId)
+        val loadedTexture = makeItem("Sky Texture", texturesId)
+
+        var state by mutableStateOf(
+            InventoryState(
+                rootId = rootId,
+                folders = mapOf(rootId to root, giftsId to gifts, texturesId to textures),
+                items = mapOf(texturesId to listOf(loadedTexture)),
+                loaded = setOf(rootId, texturesId),
+            ),
+        )
+        val fetchedFolders = mutableListOf<UUID>()
+        var giftAttempts = 0
+
+        composeRule.setContent {
+            MaterialTheme {
+                InventorySharePickerSheetContent(
+                    inv = state,
+                    isConnected = true,
+                    selfId = selfId,
+                    recipientId = peerId,
+                    recipientName = "Casey Resident",
+                    onFetchFolder = { fid ->
+                        fetchedFolders += fid
+                        if (fid == giftsId) {
+                            giftAttempts++
+                            if (giftAttempts == 1) {
+                                throw IllegalStateException("Grid inventory timeout")
+                            }
+                            state = state.copy(
+                                items = state.items + (giftsId to listOf(recoveredGift)),
+                                loaded = state.loaded + giftsId,
+                            )
+                        }
+                    },
+                    onFetchSubtree = {},
+                    onShareItem = { _, _, _ -> },
+                    onShareFolder = { _, _, _ -> },
+                    onReportFeedback = { _, _ -> },
+                    onDismiss = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(emptyList<UUID>(), fetchedFolders)
+
+        // Navigating to an unloaded folder fetches once and surfaces the error banner on failure.
+        val _ = composeRule.onNode(hasText("Gifts")).performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(giftsId), fetchedFolders)
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_folder_error_banner").assertIsDisplayed()
+
+        // Tapping Retry refetches once and recovers the folder contents.
+        val _ = composeRule.onNodeWithText("Retry").performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(giftsId, giftsId), fetchedFolders)
+        composeRule.onNodeWithTag("inventory_share_picker_folder_error_banner").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${recoveredGift.id}").assertIsDisplayed()
+
+        // Navigating back to already-loaded folders triggers no additional fetches.
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_up").performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNode(hasText("Textures")).performClick()
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("inventory_share_picker_item_${loadedTexture.id}").assertIsDisplayed()
+        assertEquals(listOf(giftsId, giftsId), fetchedFolders)
     }
 }

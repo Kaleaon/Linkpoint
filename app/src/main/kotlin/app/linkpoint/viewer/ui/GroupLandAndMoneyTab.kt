@@ -466,13 +466,11 @@ private fun GroupAccountingCard(
             return@ThemedToolPanel
         }
 
-        val accountingSubViews = remember {
-            listOf(
-                SubViewEntry("planning", "Planning"),
-                SubViewEntry("details", "Details"),
-                SubViewEntry("sales", "Sales"),
-            )
-        }
+        val accountingSubViews = listOf(
+            SubViewEntry("planning", stringResource(R.string.commerce_group_accounting_tab_planning)),
+            SubViewEntry("details", stringResource(R.string.commerce_group_accounting_tab_details)),
+            SubViewEntry("sales", stringResource(R.string.commerce_group_accounting_tab_sales)),
+        )
         ThemedSegmentedSubViewBar(
             entries = accountingSubViews,
             selectedId = activeSubView.name.lowercase(),

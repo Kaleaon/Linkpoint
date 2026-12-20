@@ -1,7 +1,5 @@
 package app.linkpoint.viewer.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,7 +12,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -31,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,8 +38,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,6 +50,8 @@ import app.linkpoint.core.env.EnvironmentSettingsKind
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.SafeListItem
@@ -57,10 +59,21 @@ import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.themedEnabledState
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class MyEnvironmentsFilter {
     ALL,
@@ -81,8 +94,10 @@ fun MyEnvironmentsPickerSheet(
     onDismiss: () -> Unit,
     onSelectItem: (suspend (InventoryItem) -> Unit)? = null,
     showUseSharedButton: Boolean = true,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val inv by host.session.inventory.collectAsState()
+    val crawlProgress by host.session.inventoryCrawlProgress.collectAsState()
     val skyState by host.phototoolsSkyState.collectAsState()
     val fixedSkyAssetId by host.session.fixedSkyAssetId.collectAsState()
     val rlvaEnabled by host.rlvaEnabled.collectAsState()
@@ -100,8 +115,44 @@ fun MyEnvironmentsPickerSheet(
     var loadingItemId by remember { mutableStateOf<java.util.UUID?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    val allSettingsItems = remember(inv, query) {
-        InventoryActionLogic.collectSettingsItems(inv, query = query)
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    var allSettingsItems by remember { mutableStateOf<List<InventoryItem>>(emptyList()) }
+    var hasLoadedSettings by remember { mutableStateOf(false) }
+    var lastAsyncQuery by remember { mutableStateOf(query) }
+    val filterGeneration = remember { AtomicInteger(0) }
+    LaunchedEffect(inv, query, activeLocaleTags, defaultLocale, filterDispatcher) {
+        // Claim the generation up front so an older in-flight filter can
+        // never publish after this effect has started.
+        val generation = filterGeneration.incrementAndGet()
+        val queryChanged = query != lastAsyncQuery
+        lastAsyncQuery = query
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = queryChanged,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = hasLoadedSettings,
+        )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        // Run the filter to completion even if this effect is restarted by
+        // a fresh inventory emission while it is in flight: cancelling and
+        // re-queueing on every emission can starve the first result
+        // indefinitely under a busy inventory crawl (the same starvation
+        // WardrobeLayerPickerSheet already guards against). The generation
+        // guard keeps a superseded result from overwriting a newer one.
+        val filtered = withContext(NonCancellable) {
+            InventoryActionLogic.collectSettingsItemsOffMainThread(
+                state = inv,
+                query = query,
+                dispatcher = filterDispatcher,
+                locale = defaultLocale,
+            )
+        }
+        if (filterGeneration.get() == generation) {
+            allSettingsItems = filtered
+            hasLoadedSettings = true
+        }
     }
     val visibleItems = remember(allSettingsItems, activeFilter, inv, cacheRevision) {
         allSettingsItems.filter { item ->
@@ -164,12 +215,9 @@ fun MyEnvironmentsPickerSheet(
                     .testTag("my_environments_search"),
             )
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalSpacing = 6.dp,
             ) {
                 val filterChips = listOf(
                     MyEnvironmentsFilter.ALL to R.string.my_environments_filter_all,
@@ -206,10 +254,11 @@ fun MyEnvironmentsPickerSheet(
             }
 
             errorText?.let { err ->
-                Text(
+                ThemedInlineStatusText(
                     text = err,
                     color = cs.error,
                     style = MaterialTheme.typography.bodySmall,
+                    liveRegionMode = LiveRegionMode.Assertive,
                     modifier = Modifier.testTag("my_environments_error"),
                 )
             }
@@ -250,6 +299,7 @@ fun MyEnvironmentsPickerSheet(
                         }
                         val breadcrumb = inv.folderBreadcrumb(item.parentId)
                         val missingAssetIdMsg = stringResource(R.string.my_environments_missing_asset_id)
+                        val loadFailedMsg = stringResource(R.string.my_environments_error_load_failed)
 
                         SafeListItem(
                             headlineContent = {
@@ -280,7 +330,7 @@ fun MyEnvironmentsPickerSheet(
                                 {
                                     Surface(
                                         shape = MaterialTheme.shapes.small,
-                                        color = cs.primaryContainer.copy(alpha = 0.25f),
+                                        color = cs.subtleContainerTint(ContainerTone.PRIMARY),
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -311,14 +361,15 @@ fun MyEnvironmentsPickerSheet(
                             },
                             modifier = Modifier
                                 .defaultMinSize(minHeight = 48.dp)
-                                .clickable(
+                                .themedEnabledState(!envLockedByRlva && loadingItemId == null)
+                                .audioClickable(
                                     enabled = !envLockedByRlva && loadingItemId == null,
                                     role = Role.Button,
                                 ) {
-                                    if (envLockedByRlva) return@clickable
+                                    if (envLockedByRlva) return@audioClickable
                                     if (resolved.assetId == null) {
                                         errorText = missingAssetIdMsg
-                                        return@clickable
+                                        return@audioClickable
                                     }
                                     errorText = null
                                     loadingItemId = item.id
@@ -332,7 +383,7 @@ fun MyEnvironmentsPickerSheet(
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (e: Exception) {
-                                            errorText = e.message ?: "Failed to load Settings asset"
+                                            errorText = e.message ?: loadFailedMsg
                                         } finally {
                                             loadingItemId = null
                                         }

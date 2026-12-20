@@ -90,9 +90,10 @@ class SlurlManifestAndFlowTest {
     fun loginMapAndRootWireSlurlParsingAndConfirmation() {
         val mapScreen = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/MapScreen.kt").readText()
         assertTrue(mapScreen.contains("SlurlParser.parse(destination)"))
-        assertTrue(mapScreen.contains("dest.x.toFloat()"))
-        assertTrue(mapScreen.contains("dest.y.toFloat()"))
-        assertTrue(mapScreen.contains("dest.z.toFloat()"))
+        // Coordinates now ride inside the parsed destination handed to the
+        // shared teleport handler instead of being unpacked inline.
+        assertTrue(mapScreen.contains("handleMapTeleportRequest("))
+        assertTrue(mapScreen.contains("dest = dest,"))
 
         val loginScreen = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreen.kt").readText() +
             "\n" + resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/LoginScreenLogic.kt").readText()

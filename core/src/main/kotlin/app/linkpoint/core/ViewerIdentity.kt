@@ -6,7 +6,8 @@ package app.linkpoint.core
  *
  * Canonical version source (mirror cycle 452 audit): the publish workflow
  * (.github/workflows/publish.yml) stamps every release from its run number —
- * versionName `2.0.<run-102>`, versionCode `1000 + <run>`, release tag
+ * versionName `2.((run-102)/1000).((run-102)%1000)` (2.0.999 -> 2.1.0),
+ * versionCode `1000 + <run>`, release tag
  * `v2.0.0.<run>` (e.g. run 143 = Linkpoint 2.0.41, versionCode 1143, tag
  * v2.0.0.143). The README latest-release line is rewritten by that workflow
  * and is the only static file that names the current release; no other

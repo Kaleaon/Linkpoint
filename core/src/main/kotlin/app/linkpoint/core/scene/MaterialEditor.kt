@@ -238,8 +238,19 @@ fun applyEdit(state: MaterialEditorState, edit: MaterialEdit): MaterialEditorSta
 
         is MaterialEdit.RoughnessFactor -> m.copy(roughnessFactor = edit.value.coerceIn(0f, 1f))
 
-        is MaterialEdit.MetallicRoughnessTexture ->
-            m.copy(textures = setTexture(m.textures, TextureSlot.METALLIC_ROUGHNESS, edit.id))
+        is MaterialEdit.MetallicRoughnessTexture -> {
+            val prevMr = m.textures[TextureSlot.METALLIC_ROUGHNESS]
+            val prevOcc = m.textures[TextureSlot.OCCLUSION]
+            val wasPackedOrm = prevMr != null && prevOcc != null && prevMr == prevOcc
+            var nextTextures = setTexture(m.textures, TextureSlot.METALLIC_ROUGHNESS, edit.id)
+            val nextOccStrength = if (wasPackedOrm) {
+                nextTextures = setTexture(nextTextures, TextureSlot.OCCLUSION, edit.id)
+                if (edit.id != null) m.occlusionStrength else 0f
+            } else {
+                m.occlusionStrength
+            }
+            m.copy(textures = nextTextures, occlusionStrength = nextOccStrength)
+        }
 
         is MaterialEdit.EmissiveColor -> {
             val rgb = FloatArray(3) { edit.rgb.getOrElse(it) { 0f }.coerceIn(0f, 1f) }

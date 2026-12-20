@@ -25,7 +25,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class BeaconsAndHighlightsUiTest {
 
     @get:Rule
@@ -38,8 +38,9 @@ class BeaconsAndHighlightsUiTest {
         val pin = WorldBeacon(label = "Area Search Target", position = Vec3(128f, 128f, 25f), localId = 42L)
         host.setActiveBeacon(pin)
 
+        val palette = Palettes.byKey(host.palette.value)
         composeRule.setContent {
-            LinkpointTheme(palette = Palettes.byKey(host.palette.value)) {
+            LinkpointTheme(palette = palette) {
                 QuickPrefsDrawer(host = host, onClose = {})
             }
         }
@@ -78,8 +79,9 @@ class BeaconsAndHighlightsUiTest {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val host = app.host
 
+        val palette = Palettes.byKey(host.palette.value)
         composeRule.setContent {
-            LinkpointTheme(palette = Palettes.byKey(host.palette.value)) {
+            LinkpointTheme(palette = palette) {
                 DeveloperSettingsScreen(host = host)
             }
         }

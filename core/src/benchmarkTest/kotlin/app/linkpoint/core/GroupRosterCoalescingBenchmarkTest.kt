@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.group.GroupAdminController
 import app.linkpoint.core.model.GroupMember
 import app.linkpoint.core.model.GroupRoleMemberPair
@@ -42,6 +43,7 @@ class GroupRosterCoalescingBenchmarkTest {
     private fun newAdminController(
         scope: CoroutineScope,
         flushWindowMs: Long = 5_000L,
+        maxMembersPerGroup: Int = DeviceTierDefaults.DEFAULT_GROUP_ROSTER_MAX_MEMBERS_PER_GROUP,
         sentPackets: MutableList<Outgoing> = mutableListOf(),
     ): GroupAdminController = GroupAdminController(
         http = noopHttp,
@@ -60,6 +62,7 @@ class GroupRosterCoalescingBenchmarkTest {
         onErrorNotice = {},
         scope = scope,
         roleMembersFlushWindowMs = flushWindowMs,
+        maxMembersPerGroup = maxMembersPerGroup,
     )
 
     @Test
@@ -110,10 +113,13 @@ class GroupRosterCoalescingBenchmarkTest {
                     scope = scope,
                     groupRosterFlushWindowMs = OBJECT_METADATA_FLUSH_WINDOW_MS,
                     endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
-                )
+                ).apply {
+                    tierDefaults = tierDefaults.copy(groupRosterMaxMembersPerGroup = totalMembers)
+                }
                 val controller = newAdminController(
                     scope = scope,
                     flushWindowMs = OBJECT_METADATA_FLUSH_WINDOW_MS,
+                    maxMembersPerGroup = totalMembers,
                 )
 
                 val memberCollector = scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
@@ -179,19 +185,20 @@ class GroupRosterCoalescingBenchmarkTest {
         val maxRoleMemberEmissions = samples.maxOf { it.roleMemberEmissions }
         val maxCombinedEmissions = samples.maxOf { it.memberEmissions + it.roleMemberEmissions }
 
-        println(
-            (
-                "GroupRoster 10,000-member (667+667 packets) benchmark: " +
-                    "median=%.3f ms, medianAlloc=%.2f MiB, " +
-                    "maxEmissions=(members=%d, roleMembers=%d, combined=%d)"
-                ).format(
-                medianMs,
-                medianAllocMiB,
-                maxMemberEmissions,
-                maxRoleMemberEmissions,
-                maxCombinedEmissions,
-            ),
+        BenchmarkReporter.recordSamples(
+            suite = "GroupRosterCoalescingBenchmarkTest",
+            metric = "coalesce_10k_members_latency",
+            unit = "ms",
+            samples = samples.map { it.elapsedMs },
         )
+        if (threadBean != null && threadBean.isThreadAllocatedMemorySupported) {
+            BenchmarkReporter.recordSamples(
+                suite = "GroupRosterCoalescingBenchmarkTest",
+                metric = "coalesce_10k_members_alloc",
+                unit = "MiB",
+                samples = samples.map { it.allocatedBytes / (1024.0 * 1024.0) },
+            )
+        }
 
         assertTrue(
             "Expected combined StateFlow emissions < 30 for 667+667 packets, was $maxCombinedEmissions " +

@@ -76,6 +76,18 @@ internal class CacheOperationCoordinator(
         }
     }
 
+    /** Releases an acquired [tryBegin] lock if the caller fails synchronously before launching its job. */
+    internal fun abortBegin() {
+        synchronized(transitionLock) {
+            if (!mutex.isLocked) return
+            activeToken += 1L
+            if (_state.value is CacheOperationState.Running) {
+                _state.value = CacheOperationState.Idle
+            }
+            mutex.unlock()
+        }
+    }
+
     /** Releases the mutex if [job] completes before [runAcquired] ran, resetting stale Running state to Idle on cancellation. */
     fun bindCompletion(job: kotlinx.coroutines.Job) {
         val token = synchronized(transitionLock) { activeToken }

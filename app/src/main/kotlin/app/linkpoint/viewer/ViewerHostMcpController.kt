@@ -1,12 +1,15 @@
 package app.linkpoint.viewer
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Intent
+import android.os.Build
 import app.linkpoint.core.env.WeatherSettings
 import app.linkpoint.core.mcp.AutomationRule
 import app.linkpoint.core.mcp.AutomationStorageCodec
 import app.linkpoint.core.mcp.BuiltInRoutines
 import app.linkpoint.core.mcp.McpAccessScope
 import app.linkpoint.core.mcp.McpApprovalChoice
+import app.linkpoint.core.mcp.McpAuditDecision
 import app.linkpoint.core.mcp.McpExecutionResult
 import app.linkpoint.core.mcp.McpPermissionProfile
 import app.linkpoint.core.mcp.McpToolPermission
@@ -15,12 +18,82 @@ import app.linkpoint.core.mcp.QuickRoutineRunner
 import app.linkpoint.core.scene.CinematicLookSettings
 import app.linkpoint.core.tools.PresenceStatus
 import app.linkpoint.viewer.world.GraphicsQualitySnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.io.encoding.Base64
+
+internal const val MCP_BACKGROUND_START_MESSAGE =
+    "MCP server cannot start while Linkpoint is in the background. Return to the app to resume."
+
+/**
+ * Returns true when starting or updating [McpBridgeService] via `startForegroundService` is safe:
+ * below Android 12 (API 31) background foreground-service starts are allowed, and on Android 12+
+ * either the app is in the foreground or [McpBridgeService] is already running (safe to update in
+ * place while the app is in the background).
+ */
+internal fun shouldStartMcpForegroundService(
+    appInForeground: Boolean,
+    serviceRunning: Boolean,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+): Boolean = sdkInt < Build.VERSION_CODES.S || appInForeground || serviceRunning
+
+/**
+ * Guards [McpBridgeService] foreground startup against Android 12+ background start restrictions,
+ * resetting `prefs.mcpEnabled` to `false` and publishing [MCP_BACKGROUND_START_MESSAGE] when
+ * denied from the background or when `startForegroundService` throws
+ * [ForegroundServiceStartNotAllowedException].
+ */
+internal fun startMcpForegroundService(
+    appInForeground: Boolean,
+    serviceRunning: Boolean,
+    setMcpEnabled: (Boolean) -> Unit,
+    updateStatus: (McpRuntimeStatus) -> Unit,
+    startForegroundService: () -> Unit,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    backgroundStartMessage: String = MCP_BACKGROUND_START_MESSAGE,
+    foregroundServiceFailureMessage: String = "Could not start MCP foreground service",
+) {
+    if (!shouldStartMcpForegroundService(
+            appInForeground = appInForeground,
+            serviceRunning = serviceRunning,
+            sdkInt = sdkInt,
+        )
+    ) {
+        setMcpEnabled(false)
+        updateStatus(McpRuntimeStatus.Failed(backgroundStartMessage))
+        return
+    }
+    try {
+        startForegroundService()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        setMcpEnabled(false)
+        if (sdkInt >= Build.VERSION_CODES.S &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            e is ForegroundServiceStartNotAllowedException
+        ) {
+            updateStatus(McpRuntimeStatus.Failed(backgroundStartMessage))
+        } else {
+            updateStatus(
+                McpRuntimeStatus.Failed(e.message ?: foregroundServiceFailureMessage),
+            )
+        }
+    }
+}
 
 /** Non-blocking banner state surfaced when an automatic rule runs or completes with Undo. */
 data class AutomationBannerState(
@@ -53,12 +126,26 @@ internal data class AutomationUndoSnapshot(
  */
 internal class ViewerHostMcpController(
     private val host: ViewerHost,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val isAppInForeground: () -> Boolean = { host.appInForeground.value },
+    private val isServiceRunning: () -> Boolean = { McpBridgeService.activeInstance != null },
+    private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val startForegroundServiceAction: (Intent) -> Unit = { host.app.startForegroundService(it) },
+    private val stopServiceAction: (Intent) -> Unit = { host.app.stopService(it) },
+    private val scope: CoroutineScope = host.scope,
 ) {
     @Volatile
     private var lastUndoSnapshot: AutomationUndoSnapshot? = null
 
+    private val startJobLock = Any()
+
+    @Volatile
+    private var startJob: Job? = null
+
+    private val startGeneration = AtomicLong(0L)
+
     fun setMcpServerEnabled(enabled: Boolean) {
-        host.prefs.mcpEnabled = enabled
         val scopeMode = host.mcpAccessScope.value
         val intent = Intent(host.app, McpBridgeService::class.java)
             .putExtra(McpBridgeService.EXTRA_ENABLED, enabled)
@@ -71,20 +158,126 @@ internal class ViewerHostMcpController(
             .putExtra(McpBridgeService.EXTRA_RELAY_URL, host.mcpRelayUrl.value)
             .putExtra(McpBridgeService.EXTRA_PORT, host.mcpPort.value)
         if (enabled) {
-            host.ensureMcpTokensLoadedAsync()
-            try {
-                host.app.startForegroundService(intent)
-            } catch (e: Exception) {
-                host.prefs.mcpEnabled = false
-                McpRuntime.updateStatus(
-                    McpRuntimeStatus.Failed(e.message ?: "Could not start MCP foreground service"),
-                )
+            if (synchronized(startJobLock) { startJob?.isActive == true }) {
+                return
+            }
+            // Fresh agent token per enable (Joe, Dec 18, 2026): a block
+            // pasted from a previous session stops working, and toggling
+            // MCP off revokes reachability until the next enable mints a
+            // new token. Only on a stopped -> enabled transition, so
+            // scope/URL/port restarts while running keep the live block
+            // valid. Relay scope also mints a fresh room + app token
+            // (below), so the relay's TOFU pin never locks the phone
+            // out: a new room has no pin yet.
+            val freshEnable = host.mcpStatus.value !is McpRuntimeStatus.Running &&
+                host.mcpStatus.value !is McpRuntimeStatus.Starting
+            if (freshEnable) {
+                if (!shouldStartMcpForegroundService(
+                        appInForeground = isAppInForeground(),
+                        serviceRunning = isServiceRunning(),
+                        sdkInt = sdkIntProvider(),
+                    )
+                ) {
+                    host.prefs.mcpEnabled = false
+                    McpRuntime.updateStatus(McpRuntimeStatus.Failed(MCP_BACKGROUND_START_MESSAGE))
+                    return
+                }
+                val launched = synchronized(startJobLock) {
+                    if (startJob?.isActive == true) {
+                        return
+                    }
+                    host.prefs.mcpEnabled = true
+                    McpRuntime.updateStatus(McpRuntimeStatus.Starting)
+                    val generation = startGeneration.incrementAndGet()
+                    val job = scope.launch(ioDispatcher) {
+                        try {
+                            host.mcpTokensMutex.withLock {
+                                ensureActive()
+                                if (startGeneration.get() != generation || !host.prefs.mcpEnabled) {
+                                    return@withLock
+                                }
+                                host.mcpBearerToken.value = host.prefs.rotateMcpBearerToken()
+                                if (scopeMode == McpAccessScope.INTERNET_RELAY) {
+                                    // Shared relay spec: fresh room + app token
+                                    // per enable too, so the old pasted block's
+                                    // address dies with the old tokens. The
+                                    // phone dials out to the relay; no PC, no
+                                    // inbound port, reachable from anywhere.
+                                    host.mcpRelayToken.value = host.prefs.rotateMcpRelayToken()
+                                    val room = ByteArray(18).also {
+                                        java.security.SecureRandom().nextBytes(it)
+                                    }
+                                    val roomId = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(room)
+                                    val relayUrl =
+                                        "wss://linkpoint-mcp-relay.kalaeon.workers.dev" +
+                                            "/relay/$roomId?role=app"
+                                    host.prefs.mcpRelayUrl = relayUrl
+                                    host.mcpRelayUrl.value = relayUrl
+                                    intent.putExtra(McpBridgeService.EXTRA_RELAY_URL, relayUrl)
+                                }
+                            }
+                            withContext(mainDispatcher) {
+                                if (!isActive || startGeneration.get() != generation || !host.prefs.mcpEnabled) {
+                                    return@withContext
+                                }
+                                startMcpService(intent)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (startGeneration.get() == generation) {
+                                host.prefs.mcpEnabled = false
+                                McpRuntime.updateStatus(
+                                    McpRuntimeStatus.Failed(
+                                        e.message ?: "Could not start MCP foreground service",
+                                    ),
+                                )
+                            }
+                        } finally {
+                            val selfJob = coroutineContext[Job]
+                            synchronized(startJobLock) {
+                                if (startJob === selfJob) {
+                                    startJob = null
+                                }
+                            }
+                        }
+                    }
+                    if (!job.isCompleted) {
+                        startJob = job
+                    }
+                    job
+                }
+                val _ = launched
+                host.ensureMcpTokensLoadedAsync()
+            } else {
+                host.prefs.mcpEnabled = true
+                host.ensureMcpTokensLoadedAsync()
+                startMcpService(intent)
             }
         } else {
-            host.app.stopService(Intent(host.app, McpBridgeService::class.java))
+            host.prefs.mcpEnabled = false
+            startGeneration.incrementAndGet()
+            val activeJob = synchronized(startJobLock) {
+                val current = startJob
+                startJob = null
+                current
+            }
+            activeJob?.cancel()
+            stopServiceAction(Intent(host.app, McpBridgeService::class.java))
             McpRuntime.updateStatus(McpRuntimeStatus.Stopped)
             McpRuntime.updateRelayState(McpRelayConnectionState())
         }
+    }
+
+    private fun startMcpService(intent: Intent) {
+        startMcpForegroundService(
+            appInForeground = isAppInForeground(),
+            serviceRunning = isServiceRunning(),
+            setMcpEnabled = { host.prefs.mcpEnabled = it },
+            updateStatus = { McpRuntime.updateStatus(it) },
+            startForegroundService = { startForegroundServiceAction(intent) },
+            sdkInt = sdkIntProvider(),
+        )
     }
 
     fun setMcpAccessScope(scopeMode: McpAccessScope) {
@@ -158,14 +351,63 @@ internal class ViewerHostMcpController(
         }
     }
 
+    fun startAppFunctionsSync() {
+        syncAppFunctions(forcePushAll = true)
+        val _ = host.scope.launch {
+            combine(
+                host.mcpAppFunctionsEnabled,
+                host.mcpPolicy.permissions,
+                host.mcpPolicy.killSwitchEngaged,
+            ) { masterEnabled, permissions, killEngaged ->
+                Triple(masterEnabled, permissions, killEngaged)
+            }.collect {
+                syncAppFunctions()
+            }
+        }
+    }
+
+    fun setAppFunctionsEnabled(enabled: Boolean) {
+        host.prefs.mcpAppFunctionsEnabled = enabled
+        host.mcpAppFunctionsEnabled.value = enabled
+        syncAppFunctions(forcePushAll = true)
+    }
+
+    fun setExternalRoutineIntentEnabled(enabled: Boolean) {
+        host.prefs.externalRoutineIntentEnabled = enabled
+        host.externalRoutineIntentEnabled.value = enabled
+        if (enabled) {
+            host.ensureMcpTokensLoadedAsync()
+        }
+    }
+
+    fun rotateExternalRoutineTriggerToken() {
+        val _ = host.scope.launch(Dispatchers.IO) {
+            host.mcpTokensMutex.withLock {
+                val next = host.prefs.rotateExternalRoutineTriggerToken()
+                host.externalRoutineTriggerToken.value = next
+            }
+        }
+    }
+
+    fun syncAppFunctions(forcePushAll: Boolean = false) {
+        val _ = host.appFunctionsSync.sync(
+            masterEnabled = host.mcpAppFunctionsEnabled.value,
+            permissions = host.mcpPolicy.permissions.value,
+            killSwitchEngaged = host.mcpPolicy.killSwitchEngaged.value,
+            forcePushAll = forcePushAll,
+        )
+    }
+
     fun setMcpToolPermission(toolName: String, perm: McpToolPermission) {
         host.mcpPolicy.setPermission(toolName, perm)
         host.prefs.saveMcpToolPermissions(host.mcpPolicy.exportPermissions())
+        syncAppFunctions()
     }
 
     fun applyMcpPermissionProfile(profile: McpPermissionProfile) {
         host.mcpPolicy.applyPermissionProfile(profile)
         host.prefs.saveMcpToolPermissions(host.mcpPolicy.exportPermissions())
+        syncAppFunctions()
     }
 
     fun resolveMcpApproval(requestId: String, choice: McpApprovalChoice) {
@@ -185,6 +427,7 @@ internal class ViewerHostMcpController(
         host.automationRuleEngine.onKillSwitchTriggered()
         host.quickRoutineRunner.onKillSwitchTriggered()
         host.mcpPolicy.triggerKillSwitch(source) { host.mcpBridge.onKillSwitchTriggered() }
+        syncAppFunctions()
     }
 
     suspend fun executeLocalMcpTool(
@@ -209,6 +452,73 @@ internal class ViewerHostMcpController(
         }
     }
 
+    /**
+     * Executes a saved routine triggered via NFC tag, `linkpoint://routine/<id>` URI, or a
+     * pinned launcher shortcut. Enforces [McpPolicyController.killSwitchEngaged] and
+     * [QuickRoutineRunner.isToolAllowedInRoutine] without auto-logging in or starting MCP server.
+     */
+    fun runRoutineFromTrigger(
+        routineId: String,
+        triggerSource: String,
+        userInitiated: Boolean = false,
+    ): Boolean {
+        val cleanId = routineId.trim()
+        if (cleanId.isEmpty()) return false
+        if (host.mcpPolicy.killSwitchEngaged.value) {
+            host.mcpPolicy.recordAuditEvent(
+                clientName = triggerSource,
+                action = "ROUTINE_TRIGGER",
+                summary = "Blocked routine '$cleanId' while Emergency Kill Switch is engaged",
+                decision = McpAuditDecision.KILLED,
+                note = QuickRoutineRunner.KILL_SWITCH_REASON,
+            )
+            host.bugReporter.recordBreadcrumb(
+                "routine",
+                "Blocked routine '$cleanId' from $triggerSource: kill switch engaged",
+            )
+            return false
+        }
+        val matched = host.allRoutinesState.value.firstOrNull { it.id.equals(cleanId, ignoreCase = true) }
+        if (matched == null) {
+            host.mcpPolicy.recordAuditEvent(
+                clientName = triggerSource,
+                action = "ROUTINE_TRIGGER",
+                summary = "Ignored unknown routine '$cleanId'",
+                decision = McpAuditDecision.DENIED_BY_POLICY,
+                note = "Routine not found",
+            )
+            host.bugReporter.recordBreadcrumb(
+                "routine",
+                "Ignored unknown routine '$cleanId' from $triggerSource",
+            )
+            return false
+        }
+        val disallowedStep = matched.steps.firstOrNull { !QuickRoutineRunner.isToolAllowedInRoutine(it.toolName) }
+        if (disallowedStep != null) {
+            host.mcpPolicy.recordAuditEvent(
+                clientName = triggerSource,
+                action = "ROUTINE_TRIGGER",
+                summary = "Blocked disallowed tool '${disallowedStep.toolName}' in routine '${matched.name}'",
+                decision = McpAuditDecision.DENIED_BY_POLICY,
+                note = "Tool is not allowed in Quick Routines",
+            )
+            return false
+        }
+        val started = host.quickRoutineRunner.start(
+            routine = matched,
+            scope = host.scope,
+            triggerSource = triggerSource,
+            userInitiated = userInitiated,
+        )
+        if (!started) {
+            host.bugReporter.recordBreadcrumb(
+                "routine",
+                "Ignored routine '${matched.id}' from $triggerSource because another routine is active",
+            )
+        }
+        return started
+    }
+
     fun stopQuickRoutine() {
         host.quickRoutineRunner.stop()
     }
@@ -219,6 +529,7 @@ internal class ViewerHostMcpController(
 
     fun resetMcpKillSwitch() {
         host.mcpPolicy.resetKillSwitch()
+        syncAppFunctions()
     }
 
     fun clearMcpAuditLog() {
@@ -270,7 +581,9 @@ internal class ViewerHostMcpController(
     }
 
     fun saveAutomationRule(rule: AutomationRule) {
-        val sanitized = rule.sanitized()
+        val activeScope = host.prefs.activeGridCacheKey
+        val scopedRule = if (rule.gridScope.isBlank()) rule.copy(gridScope = activeScope) else rule
+        val sanitized = scopedRule.sanitized()
         if (sanitized.routineId.isEmpty()) return
         val current = host.automationRulesState.value
         val existingIdx = current.indexOfFirst { it.id == sanitized.id }
@@ -280,7 +593,7 @@ internal class ViewerHostMcpController(
             current + sanitized
         }
         host.automationRulesState.value = updated
-        host.prefs.saveAutomationRules(updated)
+        host.prefs.saveAutomationRules(updated, activeScope)
         if (!sanitized.enabled) {
             host.automationRuleEngine.cancelRule(sanitized.id)
         }

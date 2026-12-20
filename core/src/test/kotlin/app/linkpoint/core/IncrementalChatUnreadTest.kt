@@ -281,7 +281,11 @@ class IncrementalChatUnreadTest {
                 injectLocalChat(sim, peer, "Peer", "unread-$i")
                 val _ = session.chat.awaitState(what = "unread-$i") { it.any { c -> c.text == "unread-$i" } }
             }
-            assertEquals(3, session.unreadLocalChat.value)
+            // addChat publishes the chat list before the unread count within the
+            // same call, so awaiting the chat text does not guarantee the count
+            // has landed yet (Publish #635 read 2 here). Await the count flow
+            // itself instead of asserting cross-flow atomicity.
+            val _ = session.unreadLocalChat.awaitState(what = "3 unread local messages") { it == 3 }
 
             // Append 25 system messages without ever calling refreshChatUnreadState().
             for (i in 1..25) {

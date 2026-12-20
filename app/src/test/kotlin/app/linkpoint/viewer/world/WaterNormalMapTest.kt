@@ -104,7 +104,7 @@ class WaterNormalMapTest {
         )
         assertTrue(
             "sky reflection is scaled by the radiance scale",
-            src.contains("mix(refracted, skyReflection * radianceScale, reflectance)"),
+            src.contains("mix(refracted, skyReflection * radianceScale, reflectance * shoreFade)"),
         )
     }
 

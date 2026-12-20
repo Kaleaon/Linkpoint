@@ -1,5 +1,6 @@
 package app.linkpoint.core.scene
 
+import app.linkpoint.core.terrain.Heightmap
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -50,6 +51,9 @@ object WorldPicker {
     private const val MAX_PICK_DIST = 256f
     private const val MAX_TRIANGLE_CANDIDATES = 64
     private const val PRIM_CACHE_MAX = 256
+    private const val DEFAULT_RIGGED_HALF_EXTENT_XY = 1.5f
+    private const val DEFAULT_RIGGED_HALF_EXTENT_Z = 1.8f
+    private const val RIGGED_SCALE_EXTENT_PAD = 0.6f
 
     private val primFaceCacheLock = Any()
     private val primFaceCache = object : LinkedHashMap<PrimParams, List<MeshFace>>(64, 0.75f, true) {
@@ -61,12 +65,41 @@ object WorldPicker {
         primFaceCache.getOrPut(params) { PrimVolume.build(params).faces }
     }
 
+    private data class FoliagePickKey(
+        val pcode: Int,
+        val species: Int,
+        val detailTier: Int,
+        val terrainKey: Long = 0L,
+    )
+
+    private val foliageFaceCacheLock = Any()
+    private val foliageFaceCache = object : LinkedHashMap<FoliagePickKey, List<MeshFace>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<FoliagePickKey, List<MeshFace>>?): Boolean = size > 64
+    }
+
+    /** Thread-safe cached CPU [MeshFace]s for a procedural system tree or grass patch. */
+    fun foliageFaces(obj: SimObject, detailTier: Int = 2, heightmap: Heightmap? = null): List<MeshFace> {
+        val tier = detailTier.coerceIn(0, 3)
+        val terrainKey = FoliageMeshGenerator.terrainConformanceKey(obj, heightmap)
+        val key = FoliagePickKey(
+            pcode = obj.pcode,
+            species = FoliageMeshGenerator.normalizedSpeciesId(obj.pcode, obj.treeSpecies),
+            detailTier = tier,
+            terrainKey = terrainKey,
+        )
+        return synchronized(foliageFaceCacheLock) {
+            foliageFaceCache.getOrPut(key) {
+                FoliageMeshGenerator.build(obj, detailTier = tier, heightmap = heightmap)
+            }
+        }
+    }
+
     /** Default CPU geometry lookup used when no renderer-specific mesh/sculpt cache is supplied. */
     val defaultGeometryProvider: (SimObject, Float) -> List<MeshFace>? = { obj, _ ->
-        if (!obj.isAvatar && obj.pcode == PCode.PRIM && obj.sculpt == null) {
-            primFaces(obj.params)
-        } else {
-            null
+        when {
+            !obj.isAvatar && obj.pcode == PCode.PRIM && obj.sculpt == null -> primFaces(obj.params)
+            !obj.isAvatar && PCode.isFoliage(obj.pcode) -> foliageFaces(obj)
+            else -> null
         }
     }
 
@@ -149,6 +182,18 @@ object WorldPicker {
         val entryT: Float,
     )
 
+    private fun defaultRiggedHalfExtents(obj: SimObject, scene: SceneStore): Vec3 {
+        val rootScale = scene.animeshRoot(obj)?.scale
+        val sx = maxOf(abs(obj.scale.x), rootScale?.let { abs(it.x) } ?: 0f)
+        val sy = maxOf(abs(obj.scale.y), rootScale?.let { abs(it.y) } ?: 0f)
+        val sz = maxOf(abs(obj.scale.z), rootScale?.let { abs(it.z) } ?: 0f)
+        return Vec3(
+            maxOf(DEFAULT_RIGGED_HALF_EXTENT_XY, sx * RIGGED_SCALE_EXTENT_PAD),
+            maxOf(DEFAULT_RIGGED_HALF_EXTENT_XY, sy * RIGGED_SCALE_EXTENT_PAD),
+            maxOf(DEFAULT_RIGGED_HALF_EXTENT_Z, sz * RIGGED_SCALE_EXTENT_PAD),
+        )
+    }
+
     /**
      * Intersect [ray] against all non-HUD world objects and avatars in [scene].
      * Optionally ignores [ignoreLocalId] (e.g. our own avatar in mouselook), skips any object or
@@ -163,6 +208,7 @@ object WorldPicker {
         geometryProvider: ((SimObject, Float) -> List<MeshFace>?)? = defaultGeometryProvider,
         transformProvider: ((SimObject) -> Pair<Vec3, Quat>?)? = null,
         isRiggedProvider: ((SimObject) -> Boolean)? = null,
+        riggedHalfExtentsProvider: ((SimObject) -> Vec3?)? = null,
         derenderedIds: Set<UUID> = emptySet(),
         selfAvatarId: UUID? = null,
         ignoreAvatars: Boolean = false,
@@ -196,7 +242,26 @@ object WorldPicker {
                     Vec3(0.32f, 0.38f, h * 0.5f)
                 }
 
-                isRigged -> Vec3(1.5f, 1.5f, 1.8f)
+                isRigged -> {
+                    val fallback = defaultRiggedHalfExtents(obj, scene)
+                    val posed = riggedHalfExtentsProvider?.invoke(obj)
+                    if (posed != null &&
+                        posed.x.isFinite() &&
+                        posed.y.isFinite() &&
+                        posed.z.isFinite() &&
+                        posed.x > 0f &&
+                        posed.y > 0f &&
+                        posed.z > 0f
+                    ) {
+                        Vec3(
+                            maxOf(fallback.x, posed.x),
+                            maxOf(fallback.y, posed.y),
+                            maxOf(fallback.z, posed.z),
+                        )
+                    } else {
+                        fallback
+                    }
+                }
 
                 else -> {
                     val pad = if (abs(obj.params.shearX) > 1e-4f || abs(obj.params.shearY) > 1e-4f || abs(obj.params.radiusOffset) > 1e-4f) 0.65f else 0.5f

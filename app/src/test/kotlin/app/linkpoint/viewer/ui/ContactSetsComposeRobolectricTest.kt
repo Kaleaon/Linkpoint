@@ -1,9 +1,19 @@
 package app.linkpoint.viewer.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ContextWrapper
+import android.content.Intent
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -11,14 +21,23 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.Friend
+import app.linkpoint.core.tools.Contact
+import app.linkpoint.core.tools.ContactLink
 import app.linkpoint.core.tools.ContactSet
 import app.linkpoint.core.tools.ContactSetState
 import app.linkpoint.core.tools.ContactSets
+import app.linkpoint.core.tools.LinkService
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.theme.ColorContrast
+import app.linkpoint.viewer.theme.LinkpointTheme
+import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -29,7 +48,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ContactSetsComposeRobolectricTest {
 
     @get:Rule
@@ -177,5 +196,88 @@ class ContactSetsComposeRobolectricTest {
 
         val _ = composeRule.onNodeWithTag("friend_alias_clear_button").performClick()
         assertNull(savedAlias)
+    }
+
+    @Test
+    fun swatchCheckTintMeetsWcagAaContrastForAllPaletteColorsInLightAndDarkSchemes() {
+        val schemes = listOf(
+            "light" to lightColorScheme(),
+            "dark" to darkColorScheme(),
+        )
+        for ((schemeName, scheme) in schemes) {
+            for (argb in ContactSets.PALETTE_COLORS) {
+                val swatchColor = Color(argb)
+                val tint = contactSetSwatchCheckTint(
+                    swatchColor = swatchColor,
+                    preferred = scheme.onPrimary,
+                    alternate = scheme.onSurface,
+                )
+                val ratio = ColorContrast.contrastRatio(tint, swatchColor)
+                assertTrue(
+                    "Expected >= ${ColorContrast.WCAG_AA_TEXT}:1 contrast for swatch 0x${argb.toString(16)} " +
+                        "in $schemeName scheme, got $ratio",
+                    ratio >= ColorContrast.WCAG_AA_TEXT,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun contactsScreenLinkChipHandlesActivityNotFoundExceptionWithSnackbar() {
+        assertContactLinkChipLaunchFailureShowsSnackbar(
+            throwable = ActivityNotFoundException("No browser installed"),
+        )
+    }
+
+    @Test
+    fun contactsScreenLinkChipHandlesSecurityExceptionWithSnackbar() {
+        assertContactLinkChipLaunchFailureShowsSnackbar(
+            throwable = SecurityException("Browser launch denied"),
+        )
+    }
+
+    private fun assertContactLinkChipLaunchFailureShowsSnackbar(throwable: RuntimeException) {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val contactId = aliceId.toString()
+        val contact = Contact(
+            id = contactId,
+            name = "Alice Resident",
+            links = listOf(ContactLink(LinkService.WEB, "Portfolio", "https://example.com")),
+            savedAt = 1_000L,
+            updatedAt = 1_000L,
+        )
+        var attemptedIntent: Intent? = null
+        val failingContext = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent?) {
+                attemptedIntent = intent
+                throw throwable
+            }
+        }
+
+        app.host.saveContact(contact)
+        try {
+            composeRule.setContent {
+                LinkpointTheme(palette = Palettes.ALL.first()) {
+                    CompositionLocalProvider(LocalContext provides failingContext) {
+                        ContactsScreen(host = app.host)
+                    }
+                }
+            }
+
+            composeRule.waitForIdle()
+            val _ = composeRule
+                .onNode(hasText("Portfolio") and hasClickAction() and !hasText("Alice Resident"))
+                .assertIsDisplayed()
+                .performClick()
+            composeRule.waitForIdle()
+
+            assertNotNull(attemptedIntent)
+            assertEquals(Intent.ACTION_VIEW, attemptedIntent!!.action)
+            assertTrue((attemptedIntent!!.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+            val _ = composeRule.onNodeWithText(app.getString(R.string.contacts_open_link_failed))
+                .assertIsDisplayed()
+        } finally {
+            app.host.deleteContact(contactId)
+        }
     }
 }

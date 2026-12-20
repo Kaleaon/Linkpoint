@@ -1,6 +1,8 @@
 package app.linkpoint.viewer.world
 
+import android.view.Display
 import android.view.SurfaceHolder
+import android.view.SurfaceView
 import app.linkpoint.viewer.MemoryTrimTier
 
 /**
@@ -60,6 +62,12 @@ data class PlanetMeshResolution(
 interface PlanetRenderSurface :
     SurfaceHolder.Callback,
     RenderMemoryTrimmable {
+    /** Attach the hosted [SurfaceView], register holder callbacks, and track its display. */
+    fun attachSurface(surfaceView: SurfaceView)
+
+    /** Update the hosted [Display] for refresh-rate, VSync, and wide-color telemetry. */
+    fun updateDisplay(display: Display?)
+
     /** Apply live graphics, power, and V-Sync preference updates without recreating the session. */
     fun updateSettings(settings: PlanetRenderSettings)
 

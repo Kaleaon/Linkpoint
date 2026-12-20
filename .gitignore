@@ -42,3 +42,5 @@ lint/generated/
 lint/outputs/
 lint/tmp/
 .DS_Store
+.attach_pid*
+app/src/main/assets/materials/*.filamat

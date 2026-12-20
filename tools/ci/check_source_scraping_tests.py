@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""CI ratchet guardrail preventing new .kt source-scraping unit tests.
+"""CI ratchet guardrail preventing new .kt source-scraping tests.
 
-Scans app/src/test/kotlin/**/*.kt for files that call readText() or readLines()
-on production .kt source paths, enforces per-file scraping-check ceilings from
-tools/ci/source_scraping_test_allowlist.txt, rejects unlisted .kt scrapers, and
-rejects stale allowlist entries so the allowlist ratchets downward over time.
+Scans every module test source set (app, core, wear, mockgrid; test,
+androidTest, benchmarkTest, liveTest, settingsTest) for files that read
+production .kt source paths via readText(), readLines(), useLines, forEachLine, or Java NIO
+Files.readAllLines()/Files.readString()/Files.lines()/Files.readAllBytes(),
+enforces per-file scraping-check ceilings from
+tools/ci/source_scraping_test_allowlist.txt, rejects unlisted .kt scrapers,
+and rejects stale allowlist entries so the allowlist ratchets downward over
+time.
 """
 
 from __future__ import annotations
@@ -15,25 +19,50 @@ import sys
 from pathlib import Path
 
 ALLOWLIST_REL_PATH = Path("tools/ci/source_scraping_test_allowlist.txt")
-TEST_ROOT_REL_PATH = Path("app/src/test/kotlin")
+# Every Kotlin test source set in the repo. core/src/testFixtures is
+# deliberately excluded: it holds shared harness/scanner fixtures
+# (e.g. WallClockPollingScanner), not tests. Roots that do not exist
+# in a given tree (sparse/import checkouts, guardrail test fixtures)
+# are skipped; a missing root cannot hide an allowlisted scraper,
+# because its allowlist entries then fail as stale.
+TEST_ROOT_REL_PATHS = (
+    Path("app/src/test/kotlin"),
+    Path("app/src/androidTest/kotlin"),
+    Path("app/src/benchmarkTest/kotlin"),
+    Path("core/src/test/kotlin"),
+    Path("core/src/settingsTest/kotlin"),
+    Path("core/src/benchmarkTest/kotlin"),
+    Path("core/src/liveTest/kotlin"),
+    Path("mockgrid/src/test/kotlin"),
+    Path("wear/src/test/kotlin"),
+)
 ROBOLECTRIC_EXAMPLE_PATH = (
     "app/src/test/kotlin/app/linkpoint/viewer/ui/CoreScreensComposeRobolectricTest.kt"
 )
 
-READ_CALL_RE = re.compile(r"\b(?:readText|readLines)\s*\(")
+_READ_CALL_PATTERN = (
+    r"\b(?:"
+    r"(?:readText|readLines|Files\.(?:readAllLines|readString|lines|readAllBytes))\s*\("
+    r"|(?:useLines|forEachLine)\s*[({]"
+    r")"
+)
+READ_CALL_RE = re.compile(_READ_CALL_PATTERN)
 KT_SOURCE_REF_RE = re.compile(
     r'(?:"[^"\n]*\.kt"|\'[^\'\n]*\.kt\'|\bextension\s*==\s*"kt"|\bendsWith\s*\(\s*"\.kt"\s*\)|src/main/kotlin)'
 )
 SCRAPING_CHECK_RE = re.compile(
-    r"\b(?:readText|readLines)\s*\("
-    r"|\.(?:contains|substringAfter|substringBefore|substring|indexOf|lastIndexOf|findAll|containsMatchIn)\s*\("
+    _READ_CALL_PATTERN
+    + r"|\.(?:contains|substringAfter|substringBefore|substring|indexOf|lastIndexOf|findAll|containsMatchIn)\s*\("
 )
 
-ALLOWLIST_HEADER = """# Allowlist of legacy Android unit tests that read production .kt source files
-# via readText()/readLines(). Do NOT add new files or increase ceilings here;
-# write pure-Kotlin or Robolectric Compose behavioral tests instead
-# (see app/src/test/kotlin/app/linkpoint/viewer/ui/CoreScreensComposeRobolectricTest.kt)
-# and remove entries once migrated.
+ALLOWLIST_HEADER = """# Allowlist of legacy tests (any module/source set) that read production .kt
+# source files
+# via readText()/readLines(), useLines/forEachLine, or Java NIO Files.* reads.
+# Do NOT add new files or increase ceilings here; write pure-Kotlin or
+# Robolectric Compose behavioral tests instead
+# (see app/src/test/kotlin/app/linkpoint/viewer/ui/CoreScreensComposeRobolectricTest.kt),
+# or move repository-wide static source checks to tools/ci/, and remove entries
+# once migrated.
 #
 # Format: <repo-relative-path> <max_scraping_checks>
 """
@@ -71,16 +100,22 @@ def analyze_test_file(path: Path) -> tuple[bool, int]:
 
 
 def scan_test_tree(repo_root: Path) -> dict[str, int]:
-    """Scan app/src/test/kotlin/**/*.kt and return {rel_path: scraping_check_count}."""
-    test_root = repo_root / TEST_ROOT_REL_PATH
-    if not test_root.is_dir():
-        raise FileNotFoundError(f"Expected test directory at '{test_root}'")
+    """Scan all test source sets; return {rel_path: scraping_check_count}."""
     scrapers: dict[str, int] = {}
-    for kt_file in sorted(test_root.rglob("*.kt")):
-        is_scraper, count = analyze_test_file(kt_file)
-        if is_scraper:
-            rel_path = kt_file.relative_to(repo_root).as_posix()
-            scrapers[rel_path] = count
+    present_roots = [
+        repo_root / rel for rel in TEST_ROOT_REL_PATHS if (repo_root / rel).is_dir()
+    ]
+    if not present_roots:
+        raise FileNotFoundError(
+            f"Expected at least one test directory under '{repo_root}' "
+            f"(looked for {[rel.as_posix() for rel in TEST_ROOT_REL_PATHS]})"
+        )
+    for test_root in present_roots:
+        for kt_file in sorted(test_root.rglob("*.kt")):
+            is_scraper, count = analyze_test_file(kt_file)
+            if is_scraper:
+                rel_path = kt_file.relative_to(repo_root).as_posix()
+                scrapers[rel_path] = count
     return scrapers
 
 
@@ -150,15 +185,16 @@ def verify_repo(repo_root: Path) -> tuple[list[str], int]:
     if format_errors and not allowlist:
         return errors, 0
 
-    # 1. Reject any unlisted file reading .kt source via readText()/readLines().
+    # 1. Reject any unlisted file reading .kt source via Kotlin or Java NIO file reads.
     for rel_path in sorted(actual_scrapers):
         if rel_path not in allowlist:
             errors.append(
                 f"unlisted .kt source-scraping test '{rel_path}' "
                 f"({actual_scrapers[rel_path]} scraping checks). "
-                f"New tests must not read production .kt files via readText()/readLines(); "
+                f"New tests must not read production .kt files via readText()/readLines(), "
+                f"useLines/forEachLine, or Java NIO Files.read*/Files.lines; "
                 f"write pure-Kotlin or Robolectric Compose behavioral assertions instead "
-                f"(see {ROBOLECTRIC_EXAMPLE_PATH})."
+                f"(see {ROBOLECTRIC_EXAMPLE_PATH}) or add a static guardrail under tools/ci/."
             )
 
     # 2. Enforce per-file ceilings and reject stale entries.

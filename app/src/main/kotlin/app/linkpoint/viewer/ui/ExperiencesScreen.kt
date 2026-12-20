@@ -1,6 +1,5 @@
 package app.linkpoint.viewer.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -15,8 +14,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
@@ -39,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -52,7 +55,10 @@ import app.linkpoint.core.model.ExperienceSummary
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
+import app.linkpoint.viewer.ui.components.LocalPanelHeaderFocusRequester
+import app.linkpoint.viewer.ui.components.ResponsiveScreenContainer
 import app.linkpoint.viewer.ui.components.StateBlockKind
+import app.linkpoint.viewer.ui.components.StatePrimitivesDefaults
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
@@ -60,7 +66,9 @@ import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
+import app.linkpoint.viewer.ui.components.linkpointFocusableHeader
 import app.linkpoint.viewer.ui.components.linkpointHeading
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -193,197 +201,246 @@ internal fun ExperiencesScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("experiences_screen"),
+    ResponsiveScreenContainer(
+        modifier = modifier.fillMaxSize(),
+        contentModifier = Modifier.testTag("experiences_screen"),
+        contentPadding = PaddingValues(0.dp),
     ) {
-        if (!isConnected) {
-            SimulatorReconnectingBanner(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                testTag = "experiences_reconnecting_banner",
-            )
-        }
-
-        if (isConnected && !expState.capabilitiesAvailable) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp)
-                    .testTag("experiences_unsupported_state"),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                LinkpointStateBlock(
-                    kind = StateBlockKind.EMPTY,
-                    title = stringResource(R.string.experiences_unsupported_title),
-                    message = stringResource(R.string.experiences_unsupported_body),
-                    icon = Icons.Filled.Security,
-                    modifier = Modifier.fillMaxWidth(),
+        Column(
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (!isConnected) {
+                SimulatorReconnectingBanner(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    testTag = "experiences_reconnecting_banner",
                 )
             }
-            return
-        }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val allowedCd = stringResource(R.string.experiences_filter_allowed_cd, allowedItems.size)
-                val blockedCd = stringResource(R.string.experiences_filter_blocked_cd, blockedItems.size)
-                val refreshCd = stringResource(R.string.experiences_refresh_cd)
-                Row(
+            if (isConnected && !expState.capabilitiesAvailable) {
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .fillMaxSize()
+                        .padding(16.dp)
+                        .testTag("experiences_unsupported_state"),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    ThemedChip(
-                        selected = activeFilter == ExperienceListFilter.ALLOWED,
-                        onClick = { activeFilter = ExperienceListFilter.ALLOWED },
-                        label = { Text(stringResource(R.string.experiences_filter_allowed, allowedItems.size)) },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics { contentDescription = allowedCd }
-                            .testTag("experiences_filter_allowed"),
-                    )
-                    ThemedChip(
-                        selected = activeFilter == ExperienceListFilter.BLOCKED,
-                        onClick = { activeFilter = ExperienceListFilter.BLOCKED },
-                        label = { Text(stringResource(R.string.experiences_filter_blocked, blockedItems.size)) },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics { contentDescription = blockedCd }
-                            .testTag("experiences_filter_blocked"),
+                    LinkpointStateBlock(
+                        kind = StateBlockKind.EMPTY,
+                        title = stringResource(R.string.experiences_unsupported_title),
+                        message = stringResource(R.string.experiences_unsupported_body),
+                        icon = Icons.Filled.Security,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                ThemedIconButton(
-                    onClick = { triggerRefresh() },
-                    enabled = isConnected && expState.capabilitiesAvailable && !expState.loading,
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .semantics { contentDescription = refreshCd }
-                        .testTag("experiences_refresh_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                    )
-                }
+                return@ResponsiveScreenContainer
             }
 
-            ThemedTextField(
-                value = search,
-                onValueChange = { search = it },
-                label = { Text(stringResource(R.string.experiences_search_label)) },
-                singleLine = true,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("experiences_search_input"),
-            )
-
-            val inlineError = actionError ?: expState.error
-            if (!inlineError.isNullOrBlank()) {
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("experiences_error_banner"),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = inlineError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.error,
+                    val allowedCd = pluralStringResource(R.plurals.experiences_filter_allowed_cd, allowedItems.size, allowedItems.size)
+                    val blockedCd = pluralStringResource(R.plurals.experiences_filter_blocked_cd, blockedItems.size, blockedItems.size)
+                    val refreshCd = stringResource(R.string.experiences_refresh_cd)
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .linkpointAssertiveAlert(announcement = inlineError),
-                    )
-                    if (isConnected && expState.capabilitiesAvailable) {
-                        val retryLabel = stringResource(R.string.experiences_retry)
-                        ThemedButton(
-                            onClick = { triggerRefresh() },
-                            variant = ThemedButtonVariant.TEXT,
+                            .selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ThemedChip(
+                            selected = activeFilter == ExperienceListFilter.ALLOWED,
+                            onClick = { activeFilter = ExperienceListFilter.ALLOWED },
+                            label = { Text(stringResource(R.string.experiences_filter_allowed, allowedItems.size)) },
                             modifier = Modifier
                                 .defaultMinSize(minHeight = 48.dp)
-                                .semantics { contentDescription = retryLabel }
-                                .testTag("experiences_retry_button"),
-                        ) {
-                            Text(retryLabel)
+                                .semantics { contentDescription = allowedCd }
+                                .testTag("experiences_filter_allowed"),
+                        )
+                        ThemedChip(
+                            selected = activeFilter == ExperienceListFilter.BLOCKED,
+                            onClick = { activeFilter = ExperienceListFilter.BLOCKED },
+                            label = { Text(stringResource(R.string.experiences_filter_blocked, blockedItems.size)) },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .semantics { contentDescription = blockedCd }
+                                .testTag("experiences_filter_blocked"),
+                        )
+                    }
+                    ThemedIconButton(
+                        onClick = { triggerRefresh() },
+                        enabled = isConnected && expState.capabilitiesAvailable && !expState.loading,
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics { contentDescription = refreshCd }
+                            .testTag("experiences_refresh_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                        )
+                    }
+                }
+
+                ThemedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text(stringResource(R.string.experiences_search_label)) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            ThemedIconButton(
+                                onClick = { search = "" },
+                                modifier = Modifier
+                                    .defaultMinSize(
+                                        minWidth = StatePrimitivesDefaults.MIN_CTA_TOUCH_TARGET,
+                                        minHeight = StatePrimitivesDefaults.MIN_CTA_TOUCH_TARGET,
+                                    )
+                                    .testTag("experiences_search_clear_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Clear,
+                                    contentDescription = stringResource(R.string.experiences_clear_search_cd),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("experiences_search_input"),
+                )
+
+                val inlineError = actionError ?: expState.error
+                if (!inlineError.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("experiences_error_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = inlineError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.error,
+                            modifier = Modifier
+                                .weight(1f)
+                                .linkpointAssertiveAlert(announcement = inlineError),
+                        )
+                        if (isConnected && expState.capabilitiesAvailable) {
+                            val retryLabel = stringResource(R.string.experiences_retry)
+                            ThemedButton(
+                                onClick = { triggerRefresh() },
+                                variant = ThemedButtonVariant.TEXT,
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .semantics { contentDescription = retryLabel }
+                                    .testTag("experiences_retry_button"),
+                            ) {
+                                Text(retryLabel)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        HorizontalDivider(color = cs.outlineVariant)
+            HorizontalDivider(color = cs.outlineVariant)
 
-        when {
-            expState.loading && !expState.loaded -> {
-                LinkpointStateBlock(
-                    kind = StateBlockKind.LOADING,
-                    message = stringResource(R.string.experiences_loading),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("experiences_loading_state"),
-                )
-            }
-
-            !isConnected && allowedItems.isEmpty() && blockedItems.isEmpty() -> {
-                LinkpointStateBlock(
-                    kind = StateBlockKind.EMPTY,
-                    message = stringResource(R.string.experiences_offline_empty),
-                    icon = Icons.Filled.Security,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("experiences_empty_state"),
-                )
-            }
-
-            filteredItems.isEmpty() -> {
-                val emptyMessage = when {
-                    search.isNotBlank() -> stringResource(R.string.experiences_empty_filtered)
-                    activeFilter == ExperienceListFilter.ALLOWED -> stringResource(R.string.experiences_empty_allowed)
-                    else -> stringResource(R.string.experiences_empty_blocked)
+            when {
+                expState.loading && !expState.loaded -> {
+                    LinkpointStateBlock(
+                        kind = StateBlockKind.LOADING,
+                        message = stringResource(R.string.experiences_loading),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("experiences_loading_state"),
+                    )
                 }
-                LinkpointStateBlock(
-                    kind = StateBlockKind.EMPTY,
-                    message = emptyMessage,
-                    icon = Icons.Filled.Security,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("experiences_empty_state"),
-                )
-            }
 
-            else -> {
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .testTag("experiences_list"),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(
-                        items = filteredItems,
-                        key = { it.experienceId.toString() },
-                    ) { item ->
-                        ExperienceRowCard(
-                            item = item,
-                            actionsEnabled = isConnected && expState.canManage && pendingExperienceId == null,
-                            onInspect = { selectedExperienceId = item.experienceId },
-                            onForget = { submitAction(item.experienceId, AgentExperienceAction.FORGET) },
-                            onBlock = { submitAction(item.experienceId, AgentExperienceAction.BLOCK) },
-                            onAllow = { submitAction(item.experienceId, AgentExperienceAction.ALLOW) },
-                        )
+                !isConnected && allowedItems.isEmpty() && blockedItems.isEmpty() -> {
+                    LinkpointStateBlock(
+                        kind = StateBlockKind.OFFLINE,
+                        message = stringResource(R.string.experiences_offline_empty),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("experiences_empty_state"),
+                    )
+                }
+
+                filteredItems.isEmpty() -> {
+                    val emptyMessage = when {
+                        search.isNotBlank() -> stringResource(R.string.experiences_empty_filtered)
+                        activeFilter == ExperienceListFilter.ALLOWED -> stringResource(R.string.experiences_empty_allowed)
+                        else -> stringResource(R.string.experiences_empty_blocked)
+                    }
+                    val actionLabel = when {
+                        search.isNotBlank() -> stringResource(R.string.experiences_clear_search)
+
+                        activeFilter == ExperienceListFilter.ALLOWED && blockedItems.isNotEmpty() ->
+                            stringResource(R.string.experiences_view_blocked)
+
+                        activeFilter == ExperienceListFilter.BLOCKED && allowedItems.isNotEmpty() ->
+                            stringResource(R.string.experiences_view_allowed)
+
+                        else -> null
+                    }
+                    val onAction: (() -> Unit)? = when {
+                        search.isNotBlank() -> {
+                            { search = "" }
+                        }
+
+                        activeFilter == ExperienceListFilter.ALLOWED && blockedItems.isNotEmpty() -> {
+                            { activeFilter = ExperienceListFilter.BLOCKED }
+                        }
+
+                        activeFilter == ExperienceListFilter.BLOCKED && allowedItems.isNotEmpty() -> {
+                            { activeFilter = ExperienceListFilter.ALLOWED }
+                        }
+
+                        else -> null
+                    }
+                    LinkpointStateBlock(
+                        kind = StateBlockKind.EMPTY,
+                        message = emptyMessage,
+                        icon = Icons.Filled.Security,
+                        actionLabel = actionLabel,
+                        onAction = onAction,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("experiences_empty_state"),
+                    )
+                }
+
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("experiences_list"),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(
+                            items = filteredItems,
+                            key = { it.experienceId.toString() },
+                        ) { item ->
+                            ExperienceRowCard(
+                                item = item,
+                                actionsEnabled = isConnected && expState.canManage && pendingExperienceId == null,
+                                onInspect = { selectedExperienceId = item.experienceId },
+                                onForget = { submitAction(item.experienceId, AgentExperienceAction.FORGET) },
+                                onBlock = { submitAction(item.experienceId, AgentExperienceAction.BLOCK) },
+                                onAllow = { submitAction(item.experienceId, AgentExperienceAction.ALLOW) },
+                            )
+                        }
                     }
                 }
             }
@@ -402,7 +459,9 @@ internal fun ExperiencesScreen(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ThemedBottomSheet(
             onDismissRequest = { selectedExperienceId = null },
+            paneTitleText = stringResource(R.string.experiences_detail_title),
             sheetState = sheetState,
+            delegateHeaderFocus = true,
         ) {
             ExperienceDetailSheetContent(
                 item = detailItem,
@@ -437,6 +496,7 @@ private fun ExperienceRowCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("experience_row_$idStr"),
+        contentPadding = PaddingValues(0.dp),
     ) {
         Column(
             modifier = Modifier
@@ -449,7 +509,7 @@ private fun ExperienceRowCard(
                     .fillMaxWidth()
                     .defaultMinSize(minHeight = 48.dp)
                     .clip(MaterialTheme.shapes.medium)
-                    .clickable(role = Role.Button, onClick = onInspect)
+                    .audioClickable(role = Role.Button, onClick = onInspect)
                     .semantics { contentDescription = inspectCd }
                     .padding(vertical = 2.dp)
                     .testTag("experience_inspect_$idStr"),
@@ -531,7 +591,7 @@ private fun ExperienceRowCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ExperienceDetailSheetContent(
+internal fun ExperienceDetailSheetContent(
     item: ExperienceDisplayItem,
     actionsEnabled: Boolean,
     onClose: () -> Unit,
@@ -554,6 +614,7 @@ private fun ExperienceDetailSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 12.dp)
             .testTag("experience_detail_sheet"),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -569,13 +630,20 @@ private fun ExperienceDetailSheetContent(
                 tint = cs.primary,
                 modifier = Modifier.size(22.dp),
             )
+            val headerFocusRequester = LocalPanelHeaderFocusRequester.current
             Text(
                 text = stringResource(R.string.experiences_detail_title),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .weight(1f)
-                    .linkpointHeading(),
+                    .then(
+                        if (headerFocusRequester != null) {
+                            Modifier.linkpointFocusableHeader(headerFocusRequester)
+                        } else {
+                            Modifier.linkpointHeading()
+                        },
+                    ),
             )
             ThemedIconButton(
                 onClick = onClose,

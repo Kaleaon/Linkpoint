@@ -9,8 +9,11 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
 /**
- * Guardrail enforcing the Android 10 (`minSdk = 29`) baseline across build configuration,
- * production Kotlin sources, and release APK signature verification.
+ * Guardrail enforcing the Android 10 (`minSdk = 29`) baseline across build configuration
+ * and release APK signature verification.
+ *
+ * The production Kotlin `Build.VERSION_CODES` check is enforced in CI preflight by
+ * `tools/ci/check_kotlin_source_invariants.py`.
  */
 class Android10BaselineGuardrailTest {
     private fun repoRoot(): File {
@@ -53,39 +56,6 @@ class Android10BaselineGuardrailTest {
             ".github/workflows/publish.yml apksigner --min-sdk-version must match app/build.gradle.kts minSdk",
             minSdk,
             publishMinSdk,
-        )
-    }
-
-    @Test
-    fun productionSourcesDoNotReferencePreAndroid10OrApi29VersionCodes() {
-        val root = repoRoot()
-        val minSdk = parseAppMinSdk(root)
-        assertTrue("Guardrail assumes minSdk >= 29, got $minSdk", minSdk >= 29)
-
-        val mainKotlinDir = File(root, "app/src/main/kotlin")
-        assertTrue("Missing production Kotlin source directory: $mainKotlinDir", mainKotlinDir.isDirectory)
-
-        val forbiddenPattern = Regex("""\bBuild\.VERSION_CODES\.(?:O(?:_MR1)?|P|Q)\b""")
-        val violations = mutableListOf<String>()
-
-        mainKotlinDir.walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
-            .forEach { file ->
-                val relPath = file.relativeTo(root).invariantSeparatorsPath
-                val content = readUtf8(file)
-                content.lineSequence().forEachIndexed { idx, line ->
-                    val match = forbiddenPattern.find(line)
-                    if (match != null) {
-                        violations += "$relPath:${idx + 1}: ${match.value}"
-                    }
-                }
-            }
-
-        assertEquals(
-            "Production Kotlin code must not reference Build.VERSION_CODES.O, P, or Q under minSdk = $minSdk",
-            emptyList<String>(),
-            violations,
         )
     }
 }

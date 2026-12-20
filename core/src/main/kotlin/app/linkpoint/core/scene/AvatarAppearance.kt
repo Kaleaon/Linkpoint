@@ -235,7 +235,21 @@ object AvatarTextureSlots {
 
     /** True for built-in fully transparent textures (`IMG_INVISIBLE` and `IMG_TRANSPARENT`). */
     fun isInvisibleTexture(id: UUID?): Boolean = id == IMG_INVISIBLE || id == IMG_TRANSPARENT
+
+    /** True for any of the 11 official Bakes on Mesh (`IMG_USE_BAKED_*`) sentinel UUIDs. */
+    fun isBomSentinel(id: UUID?): Boolean = id != null && id in BOM_UUID_TO_SLOT
 }
+
+/**
+ * Per-animation source pairing decoded from an `AvatarAnimation` (High 20) packet, preserving
+ * the positional relationship between each playing animation UUID, its sequence ID, and its
+ * optional source object UUID without deduplicating sources across animations.
+ */
+data class AvatarAnimationSourceEntry(
+    val animationId: UUID,
+    val sequenceId: Int,
+    val sourceObjectId: UUID? = null,
+)
 
 /**
  * Latest appearance and animation state for one avatar in the current region,
@@ -256,7 +270,10 @@ data class AvatarAppearanceState(
     val revision: Long = 0,
     val serverVisualParamsReceived: Boolean = false,
     val authoritativeTexturesReceived: Boolean = false,
+    val authoritativeAppearanceReceived: Boolean = false,
     val animationSequences: List<Pair<UUID, Int>> = animations.mapIndexed { index, id -> id to index },
+    val animationEntries: List<AvatarAnimationSourceEntry> = emptyList(),
+    val persistedVisualParams: ByteArray = visualParams,
 ) {
     override fun equals(other: Any?): Boolean = other is AvatarAppearanceState &&
         avatarId == other.avatarId &&
@@ -268,10 +285,13 @@ data class AvatarAppearanceState(
         animationSources == other.animationSources &&
         attachments == other.attachments &&
         animationSequences == other.animationSequences &&
+        animationEntries == other.animationEntries &&
         serverVisualParamsReceived == other.serverVisualParamsReceived &&
         authoritativeTexturesReceived == other.authoritativeTexturesReceived &&
+        authoritativeAppearanceReceived == other.authoritativeAppearanceReceived &&
         textureEntryBytes.contentEquals(other.textureEntryBytes) &&
-        visualParams.contentEquals(other.visualParams)
+        visualParams.contentEquals(other.visualParams) &&
+        persistedVisualParams.contentEquals(other.persistedVisualParams)
 
     override fun hashCode(): Int {
         var h = avatarId.hashCode()
@@ -283,10 +303,13 @@ data class AvatarAppearanceState(
         h = 31 * h + animationSources.hashCode()
         h = 31 * h + attachments.hashCode()
         h = 31 * h + animationSequences.hashCode()
+        h = 31 * h + animationEntries.hashCode()
         h = 31 * h + serverVisualParamsReceived.hashCode()
         h = 31 * h + authoritativeTexturesReceived.hashCode()
+        h = 31 * h + authoritativeAppearanceReceived.hashCode()
         h = 31 * h + textureEntryBytes.contentHashCode()
         h = 31 * h + visualParams.contentHashCode()
+        h = 31 * h + persistedVisualParams.contentHashCode()
         return h
     }
 }
@@ -356,6 +379,60 @@ object AvatarAppearanceResolver {
         val usable = baked?.takeUnless { it == FaceAppearance.BLANK_ID || AvatarTextureSlots.isUnsetTexture(it) }
         return ResolvedAvatarTexture(usable, isBom = true, isInvisible = false, bomSlot = slot)
     }
+
+    /**
+     * Unified face base-color texture resolution for both avatar-owned attachments
+     * ([hasOwnerAvatar] = `true`) and unowned world objects or HUDs ([hasOwnerAvatar] = `false`).
+     *
+     * - When [hasOwnerAvatar] is `true`, delegates to [resolveTexture] so `IMG_USE_BAKED_*`
+     *   sentinels map to the owning avatar's baked texture with `isBom = true`.
+     * - When [hasOwnerAvatar] is `false`, `IMG_INVISIBLE` and `IMG_TRANSPARENT` resolve to
+     *   `textureId = null, isBom = false, isInvisible = true`, and any `IMG_USE_BAKED_*`
+     *   sentinel resolves to `textureId = null, isBom = false, isInvisible = false` so raw
+     *   BoM sentinels never leak into `TextureFetcher` or renderer queues while preserving
+     *   standard non-BoM alpha hiding and material selection.
+     * - Regular texture UUIDs and synthetic media UUIDs pass through unchanged.
+     */
+    fun resolveFaceTexture(
+        id: UUID?,
+        hasOwnerAvatar: Boolean = false,
+        state: AvatarAppearanceState? = null,
+        avatarObjectTextures: TextureEntry? = null,
+    ): ResolvedAvatarTexture {
+        if (hasOwnerAvatar) {
+            return resolveTexture(id, state, avatarObjectTextures)
+        }
+        if (id == null || id == FaceAppearance.NULL_ID || id == FaceAppearance.BLANK_ID) {
+            return ResolvedAvatarTexture(null, isBom = false, isInvisible = false)
+        }
+        if (AvatarTextureSlots.isInvisibleTexture(id)) {
+            return ResolvedAvatarTexture(null, isBom = false, isInvisible = true)
+        }
+        if (AvatarTextureSlots.isBomSentinel(id)) {
+            return ResolvedAvatarTexture(null, isBom = false, isInvisible = false)
+        }
+        return ResolvedAvatarTexture(id, isBom = false, isInvisible = false)
+    }
+
+    /**
+     * Unified secondary material texture slot resolution (normal, metallic-roughness, specular,
+     * occlusion, emissive) for both avatar-owned attachments and unowned world objects.
+     *
+     * Resolves `IMG_USE_BAKED_*` sentinels to the owning avatar's baked texture when
+     * [hasOwnerAvatar] is `true`, and filters unowned BoM sentinels, invisible textures, and
+     * unset/blank UUIDs to `null` when [hasOwnerAvatar] is `false`.
+     */
+    fun resolveSecondaryTexture(
+        id: UUID?,
+        hasOwnerAvatar: Boolean = false,
+        state: AvatarAppearanceState? = null,
+        avatarObjectTextures: TextureEntry? = null,
+    ): UUID? = resolveFaceTexture(
+        id = id,
+        hasOwnerAvatar = hasOwnerAvatar,
+        state = state,
+        avatarObjectTextures = avatarObjectTextures,
+    ).textureId
 
     /**
      * Official Bakes on Mesh auto-hide rule: if any worn non-HUD attachment on an avatar
@@ -480,8 +557,41 @@ object AvatarAnimations {
     /** Standard Second Life built-in typing animation UUID (`ANIM_AGENT_TYPE`). */
     val TYPE_ANIM_ID: UUID = UUID.fromString("c541c47f-e0c0-058b-ad1a-d6ae3a4584d9")
 
+    /** Standard Second Life built-in standing animation UUID (`ANIM_AGENT_STAND`). */
+    val STAND_ID: UUID = UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f")
+
+    /** Standard Second Life built-in walking animation UUID (`ANIM_AGENT_WALK`). */
+    val WALK_ID: UUID = UUID.fromString("6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0")
+
+    /** Standard Second Life built-in running animation UUID (`ANIM_AGENT_RUN`). */
+    val RUN_ID: UUID = UUID.fromString("05ddbff8-aaa9-92a1-2b74-8fe77a29b445")
+
+    /** Standard Second Life built-in crouching animation UUID (`ANIM_AGENT_CROUCH`). */
+    val CROUCH_ID: UUID = UUID.fromString("201f3fdf-cb1f-dbec-201f-7333e328ae7c")
+
+    /** Standard Second Life built-in crouch-walking animation UUID (`ANIM_AGENT_CROUCHWALK`). */
+    val CROUCH_WALK_ID: UUID = UUID.fromString("47f5f6fb-22e5-ae44-f871-73aaaf4a6022")
+
+    /** Standard Second Life built-in jumping animation UUID (`ANIM_AGENT_JUMP`). */
+    val JUMP_ID: UUID = UUID.fromString("2305bd75-1ca9-b03b-1faa-b176b8a8c49e")
+
+    /** Standard Second Life built-in falling animation UUID (`ANIM_AGENT_FALLDOWN`). */
+    val FALL_ID: UUID = UUID.fromString("666307d9-a860-572d-6fd4-c3ab8865c094")
+
+    /** Standard Second Life built-in flying animation UUID (`ANIM_AGENT_FLY`). */
+    val FLY_ID: UUID = UUID.fromString("aec4610c-757f-bc4e-c092-c6e9caf18daf")
+
+    /** Standard Second Life built-in hovering animation UUID (`ANIM_AGENT_HOVER`). */
+    val HOVER_ID: UUID = UUID.fromString("4ae8016b-31b9-03bb-c401-b1ea941db41d")
+
+    /** Standard Second Life built-in ascending hover animation UUID (`ANIM_AGENT_HOVER_UP`). */
+    val HOVER_UP_ID: UUID = UUID.fromString("62c5de58-cb33-5743-3d07-9e4cd4352864")
+
+    /** Standard Second Life built-in descending hover animation UUID (`ANIM_AGENT_HOVER_DOWN`). */
+    val HOVER_DOWN_ID: UUID = UUID.fromString("20f063ea-8306-2562-0b07-5c853b37b31e")
+
     private val STAND_IDS = setOf(
-        UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f"), // ANIM_AGENT_STAND
+        STAND_ID, // ANIM_AGENT_STAND
         UUID.fromString("15468e00-3400-bb66-cecc-646d7c14458e"), // ANIM_AGENT_STAND_1
         UUID.fromString("370f3a20-6ca6-9971-848c-9a01bc42ed3c"), // ANIM_AGENT_STAND_2
         UUID.fromString("42b46214-4b44-79ae-deb8-0df61424ff4b"), // ANIM_AGENT_STAND_3
@@ -495,12 +605,12 @@ object AvatarAnimations {
         UUID.fromString("f4f00d6e-b9fe-9292-f4cb-0ae06ea58d57"), // ANIM_AGENT_MEDIUM_LAND
     )
     private val WALK_IDS = setOf(
-        UUID.fromString("6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0"), // ANIM_AGENT_WALK
+        WALK_ID, // ANIM_AGENT_WALK
         UUID.fromString("f5fc7433-043d-e819-8298-f519a119b688"), // ANIM_AGENT_FEMALE_WALK
         UUID.fromString("3147d815-6338-b932-f011-16b56d9ac18b"), // ANIM_AGENT_WALK_ADJUST
     )
     private val RUN_IDS = setOf(
-        UUID.fromString("05ddbff8-aaa9-92a1-2b74-8fe77a29b445"), // ANIM_AGENT_RUN
+        RUN_ID, // ANIM_AGENT_RUN
         UUID.fromString("33339176-7ddc-9397-94a4-bf3403cbc8f5"), // ANIM_AGENT_FEMALE_RUN_NEW
     )
 
@@ -520,30 +630,30 @@ object AvatarAnimations {
     /** True when [activeAnimations] includes any simulator ground-sit animation. */
     fun isGroundSitting(activeAnimations: Collection<UUID>): Boolean = activeAnimations.any { it in SIT_GROUND_IDS }
     private val FLY_IDS = setOf(
-        UUID.fromString("aec4610c-757f-bc4e-c092-c6e9caf18daf"), // ANIM_AGENT_FLY
+        FLY_ID, // ANIM_AGENT_FLY
     )
     private val FLY_SLOW_IDS = setOf(
         UUID.fromString("2b5a38b2-5e00-3a97-a495-4c826bc443e6"), // ANIM_AGENT_FLYSLOW
     )
     private val HOVER_IDS = setOf(
-        UUID.fromString("4ae8016b-31b9-03bb-c401-b1ea941db41d"), // ANIM_AGENT_HOVER
-        UUID.fromString("62c5de58-cb33-5743-3d07-9e4cd4352864"), // ANIM_AGENT_HOVER_UP
-        UUID.fromString("20f063ea-8306-2562-0b07-5c853b37b31e"), // ANIM_AGENT_HOVER_DOWN
+        HOVER_ID, // ANIM_AGENT_HOVER
+        HOVER_UP_ID, // ANIM_AGENT_HOVER_UP
+        HOVER_DOWN_ID, // ANIM_AGENT_HOVER_DOWN
     )
     private val CROUCH_IDS = setOf(
-        UUID.fromString("201f3fdf-cb1f-dbec-201f-7333e328ae7c"), // ANIM_AGENT_CROUCH
+        CROUCH_ID, // ANIM_AGENT_CROUCH
     )
     private val CROUCH_WALK_IDS = setOf(
-        UUID.fromString("47f5f6fb-22e5-ae44-f871-73aaaf4a6022"), // ANIM_AGENT_CROUCHWALK
+        CROUCH_WALK_ID, // ANIM_AGENT_CROUCHWALK
     )
     private val FALL_IDS = setOf(
-        UUID.fromString("666307d9-a860-572d-6fd4-c3ab8865c094"), // ANIM_AGENT_FALLDOWN
+        FALL_ID, // ANIM_AGENT_FALLDOWN
     )
     private val PRE_JUMP_IDS = setOf(
         UUID.fromString("7a4e87fe-de39-6fcb-6223-024b00893244"), // ANIM_AGENT_PRE_JUMP
     )
     private val JUMP_IDS = setOf(
-        UUID.fromString("2305bd75-1ca9-b03b-1faa-b176b8a8c49e"), // ANIM_AGENT_JUMP
+        JUMP_ID, // ANIM_AGENT_JUMP
     )
     private val TYPE_IDS = setOf(TYPE_ANIM_ID)
 

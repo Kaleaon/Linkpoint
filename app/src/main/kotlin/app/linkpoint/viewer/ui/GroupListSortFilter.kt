@@ -1,13 +1,10 @@
 package app.linkpoint.viewer.ui
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
@@ -27,9 +24,11 @@ import app.linkpoint.core.model.GroupInfo
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.input.WorldInputController
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
@@ -102,6 +101,7 @@ object GroupListSortFilter {
         groupNotices: List<GroupNotice> = emptyList(),
         unreadChatCounts: Map<UUID, Int> = emptyMap(),
         unreadNoticeCounts: Map<UUID, Int> = emptyMap(),
+        locale: Locale = Locale.getDefault(),
     ): List<GroupInfo> {
         val normalizedQuery = query.trim()
         val filtered = if (normalizedQuery.isEmpty()) {
@@ -122,6 +122,8 @@ object GroupListSortFilter {
             val noticeUnread = (unreadNoticeCounts[groupId] ?: 0).coerceAtLeast(0)
             return chatUnread + noticeUnread
         }
+
+        val nameComparator = LocaleFormatters.stringComparator(locale = locale)
 
         val comparator = Comparator<GroupInfo> { a, b ->
             if (pinActiveGroup && activeGroupId != null) {
@@ -187,7 +189,7 @@ object GroupListSortFilter {
                 }
             }
 
-            val nameCmp = a.name.lowercase(Locale.ROOT).compareTo(b.name.lowercase(Locale.ROOT))
+            val nameCmp = nameComparator.compare(a.name, b.name)
             if (nameCmp != 0) nameCmp else a.id.toString().compareTo(b.id.toString())
         }
 
@@ -237,14 +239,11 @@ internal fun GroupSearchAndSortControls(
                 .worldTextInputFocus(worldInput)
                 .testTag("${testTagPrefix}_search_input"),
         )
-        Row(
+        ThemedFlowActionRow(
             modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .selectableGroup()
                 .testTag("${testTagPrefix}_sort_chips"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            horizontalSpacing = 8.dp,
         ) {
             GroupListSortMode.entries.forEach { mode ->
                 val labelRes = when (mode) {

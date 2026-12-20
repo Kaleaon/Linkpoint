@@ -208,7 +208,7 @@ class VoiceController(
 
     private val _audioFocusSuspended = MutableStateFlow(false)
 
-    /** Whether platform audio focus has currently suspended local microphone capture. */
+    /** Whether platform audio focus has currently suspended local microphone capture and remote voice audio. */
     val audioFocusSuspended: StateFlow<Boolean> = _audioFocusSuspended
 
     private val _hasMicrophoneCapture = MutableStateFlow(false)
@@ -340,7 +340,7 @@ class VoiceController(
         }
         val pendingMulti = pendingMultiagentForRejoin
         if (pendingMulti != null) {
-            if (!isOnline()) {
+            if (!isOnline() &&
                 parkPendingOfflineRecovery(
                     spec = pendingMulti,
                     primary = true,
@@ -348,11 +348,13 @@ class VoiceController(
                     expectedSessionGeneration = sessionGeneration.get(),
                     requiredSession = null,
                 )
+            ) {
                 if (pendingMultiagentForRejoin === pendingMulti) {
                     pendingMultiagentForRejoin = null
                 }
                 return
             }
+            if (regionGeneration.get() != gen) return
             var attemptSessionGen = sessionGeneration.get()
             try {
                 joinInternal(
@@ -380,7 +382,7 @@ class VoiceController(
                 val retryable = (e as? VoiceException)?.isRetryable == true
                 if (!retryable) {
                     terminateRecoveryContinuity(pendingMulti, gen, attemptSessionGen)
-                } else if (!isOnline()) {
+                } else if (!isOnline() &&
                     parkPendingOfflineRecovery(
                         spec = pendingMulti,
                         primary = true,
@@ -388,7 +390,9 @@ class VoiceController(
                         expectedSessionGeneration = attemptSessionGen,
                         requiredSession = null,
                     )
-                } else {
+                ) {
+                    // Recovery parked until connectivity returns via onNetworkHandover().
+                } else if (isRecoveryGenerationCurrent(pendingMulti, gen, attemptSessionGen)) {
                     launchRecovery(
                         spec = pendingMulti,
                         primary = true,
@@ -544,19 +548,21 @@ class VoiceController(
         expectedRegionGeneration: Long,
         expectedSessionGeneration: Long,
         requiredSession: VoiceChannelSession? = null,
-    ) {
-        synchronized(offlineRecoveryLock) {
-            if (isRecoveryGenerationCurrent(spec, expectedRegionGeneration, expectedSessionGeneration) &&
-                (requiredSession == null || session === requiredSession)
-            ) {
-                pendingOfflineRecovery = PendingOfflineRecovery(
-                    spec = spec,
-                    primary = primary,
-                    regionGeneration = expectedRegionGeneration,
-                    sessionGeneration = expectedSessionGeneration,
-                )
-                _voiceContinuityActive.value = true
-            }
+    ): Boolean = synchronized(offlineRecoveryLock) {
+        if (!isRecoveryGenerationCurrent(spec, expectedRegionGeneration, expectedSessionGeneration) ||
+            (requiredSession != null && session !== requiredSession) ||
+            isOnline()
+        ) {
+            false
+        } else {
+            pendingOfflineRecovery = PendingOfflineRecovery(
+                spec = spec,
+                primary = primary,
+                regionGeneration = expectedRegionGeneration,
+                sessionGeneration = expectedSessionGeneration,
+            )
+            _voiceContinuityActive.value = true
+            true
         }
     }
 
@@ -615,14 +621,21 @@ class VoiceController(
                             return@launch
                         }
                         if (!isOnline()) {
-                            parkPendingOfflineRecovery(
-                                spec = spec,
-                                primary = primary,
-                                expectedRegionGeneration = expectedRegionGeneration,
-                                expectedSessionGeneration = currentSessionGen,
-                                requiredSession = currentRequiredSession,
-                            )
-                            return@launch
+                            if (parkPendingOfflineRecovery(
+                                    spec = spec,
+                                    primary = primary,
+                                    expectedRegionGeneration = expectedRegionGeneration,
+                                    expectedSessionGeneration = currentSessionGen,
+                                    requiredSession = currentRequiredSession,
+                                )
+                            ) {
+                                return@launch
+                            }
+                            if (!isRecoveryGenerationCurrent(spec, expectedRegionGeneration, currentSessionGen) ||
+                                (currentRequiredSession != null && session !== currentRequiredSession)
+                            ) {
+                                return@launch
+                            }
                         }
                         val joinAttemptBudget = if (attempt == initialAttempt && resetBudgetOnFirstAttemptSuccess) {
                             0
@@ -654,14 +667,21 @@ class VoiceController(
                                 return@launch
                             }
                             if (!isOnline()) {
-                                parkPendingOfflineRecovery(
-                                    spec = spec,
-                                    primary = primary,
-                                    expectedRegionGeneration = expectedRegionGeneration,
-                                    expectedSessionGeneration = currentSessionGen,
-                                    requiredSession = currentRequiredSession,
-                                )
-                                return@launch
+                                if (parkPendingOfflineRecovery(
+                                        spec = spec,
+                                        primary = primary,
+                                        expectedRegionGeneration = expectedRegionGeneration,
+                                        expectedSessionGeneration = currentSessionGen,
+                                        requiredSession = currentRequiredSession,
+                                    )
+                                ) {
+                                    return@launch
+                                }
+                                if (!isRecoveryGenerationCurrent(spec, expectedRegionGeneration, currentSessionGen) ||
+                                    (currentRequiredSession != null && session !== currentRequiredSession)
+                                ) {
+                                    return@launch
+                                }
                             }
                             if (attempt >= MAX_ICE_REPROVISION_ATTEMPTS) {
                                 terminateRecoveryContinuity(spec, expectedRegionGeneration, currentSessionGen)
@@ -883,6 +903,17 @@ class VoiceController(
         }
     }
 
+    /** Record a pre-session or UI-visible voice failure so controls can surface it. */
+    fun reportFailure(message: String) {
+        val clean = message.trim().ifEmpty { return }
+        synchronized(sessionStateLock) {
+            _failure.value = clean
+            if (session == null) {
+                _state.value = VoiceSessionState.FAILED
+            }
+        }
+    }
+
     private suspend fun joinInternal(
         spec: VoiceChannelSpec,
         primary: Boolean,
@@ -891,8 +922,17 @@ class VoiceController(
         expectedRecoveryRegionGeneration: Long? = null,
         onSessionGenerationAssigned: ((Long, VoiceChannelSession) -> Unit)? = null,
     ) {
-        val eng = engine ?: throw VoiceException("No voice engine installed")
+        val eng = engine ?: run {
+            val msg = "No voice engine installed"
+            reportFailure(msg)
+            throw VoiceException(
+                message = msg,
+                kind = VoiceFailureKind.PERMANENT,
+                failure = VoiceFailure.MissingVoiceEngine(msg),
+            )
+        }
         leaveInternal(clearSpatialIntent = false)
+        _failure.value = null
         currentCoroutineContext().ensureActive()
         if (isRecovery &&
             expectedRecoveryRegionGeneration != null &&
@@ -909,7 +949,8 @@ class VoiceController(
         var continuityTerminated = false
         activeSpec = spec
         _isSpatialChannel.value = spec is VoiceChannelSpec.Local
-        val s = VoiceChannelSession(
+        lateinit var s: VoiceChannelSession
+        s = VoiceChannelSession(
             signaling = signaling,
             caps = capabilities,
             engine = eng,
@@ -926,6 +967,54 @@ class VoiceController(
                 currentIceRetryAttempt = 0
             },
             powerProfile = powerProfile,
+            onIceFailed = {
+                if (session === s) {
+                    _events.tryEmit(VoiceEvent.IceConnectionFailed)
+                }
+                if (session === s &&
+                    isRecoveryGenerationCurrent(spec, joinRegionGen, joinSessionGen)
+                ) {
+                    val parkedOffline = !isOnline() && parkPendingOfflineRecovery(
+                        spec = spec,
+                        primary = primary,
+                        expectedRegionGeneration = joinRegionGen,
+                        expectedSessionGeneration = joinSessionGen,
+                        requiredSession = s,
+                    )
+                    if (!parkedOffline &&
+                        session === s &&
+                        isRecoveryGenerationCurrent(spec, joinRegionGen, joinSessionGen)
+                    ) {
+                        if (currentIceRetryAttempt < MAX_ICE_REPROVISION_ATTEMPTS &&
+                            retryTriggered.compareAndSet(false, true)
+                        ) {
+                            val immediateTurnRetry = currentIceRetryAttempt == 0 &&
+                                !startedWithCachedIceServers &&
+                                cachedIceServers.isNotEmpty()
+                            launchRecovery(
+                                spec = spec,
+                                primary = primary,
+                                expectedRegionGeneration = joinRegionGen,
+                                expectedSessionGeneration = joinSessionGen,
+                                requiredSession = s,
+                                initialAttempt = currentIceRetryAttempt + 1,
+                                immediateFirstAttempt = immediateTurnRetry,
+                                resetBudgetOnFirstAttemptSuccess = false,
+                            )
+                        } else if (currentIceRetryAttempt >= MAX_ICE_REPROVISION_ATTEMPTS) {
+                            synchronized(offlineRecoveryLock) {
+                                pendingOfflineRecovery = null
+                            }
+                            synchronized(sessionStateLock) {
+                                if (session === s) {
+                                    continuityTerminated = true
+                                    _voiceContinuityActive.value = false
+                                }
+                            }
+                        }
+                    }
+                }
+            },
         )
         session = s
         onSessionGenerationAssigned?.invoke(joinSessionGen, s)
@@ -993,7 +1082,7 @@ class VoiceController(
         }
         mirrorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var first = true
-            s.audioFocusSuspended.collect { suspended ->
+            s.audioFocusSuspendedVersioned.collect { (_, suspended) ->
                 if (session !== s) return@collect
                 _audioFocusSuspended.value = suspended
                 if (!first || suspended) {
@@ -1013,7 +1102,7 @@ class VoiceController(
         }
         mirrorJobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
             s.events.collect { event ->
-                if (session !== s) return@collect
+                if (session !== s || event is VoiceEvent.IceConnectionFailed) return@collect
                 if (event is VoiceEvent.SelfModeratorMuted) {
                     _moderatorMuted.value = event.muted
                     if (event.muted) {
@@ -1024,46 +1113,6 @@ class VoiceController(
                     }
                 }
                 _events.tryEmit(event)
-                if (event is VoiceEvent.IceConnectionFailed &&
-                    session === s &&
-                    isRecoveryGenerationCurrent(spec, joinRegionGen, joinSessionGen)
-                ) {
-                    if (!isOnline()) {
-                        parkPendingOfflineRecovery(
-                            spec = spec,
-                            primary = primary,
-                            expectedRegionGeneration = joinRegionGen,
-                            expectedSessionGeneration = joinSessionGen,
-                            requiredSession = s,
-                        )
-                    } else if (currentIceRetryAttempt < MAX_ICE_REPROVISION_ATTEMPTS &&
-                        retryTriggered.compareAndSet(false, true)
-                    ) {
-                        val immediateTurnRetry = currentIceRetryAttempt == 0 &&
-                            !startedWithCachedIceServers &&
-                            cachedIceServers.isNotEmpty()
-                        launchRecovery(
-                            spec = spec,
-                            primary = primary,
-                            expectedRegionGeneration = joinRegionGen,
-                            expectedSessionGeneration = joinSessionGen,
-                            requiredSession = s,
-                            initialAttempt = currentIceRetryAttempt + 1,
-                            immediateFirstAttempt = immediateTurnRetry,
-                            resetBudgetOnFirstAttemptSuccess = false,
-                        )
-                    } else if (currentIceRetryAttempt >= MAX_ICE_REPROVISION_ATTEMPTS) {
-                        synchronized(offlineRecoveryLock) {
-                            pendingOfflineRecovery = null
-                        }
-                        synchronized(sessionStateLock) {
-                            if (session === s) {
-                                continuityTerminated = true
-                                _voiceContinuityActive.value = false
-                            }
-                        }
-                    }
-                }
             }
         }
         s.setMicrophoneEnabled(!_microphoneMuted.value)
@@ -1114,6 +1163,8 @@ class VoiceController(
             synchronized(sessionStateLock) {
                 if (session === s) {
                     _failure.value = s.failure.value
+                        ?: e.message?.takeIf { it.isNotBlank() }
+                        ?: "Voice connection failed"
                     _state.value = s.state.value
                     if (!isRecovery) {
                         val hasPendingOffline = synchronized(offlineRecoveryLock) { pendingOfflineRecovery != null }
@@ -1189,6 +1240,7 @@ class VoiceController(
             _isSpatialChannel.value = false
             if (clearSpatialIntent) {
                 _activeCallLabel.value = null
+                _failure.value = null
             }
             _hasMicrophoneCapture.value = false
             _pttActive.value = false
@@ -1237,6 +1289,9 @@ class VoiceController(
 
     private fun reconcileMicrophoneMutedForFocus(suspended: Boolean) {
         if (suspended) {
+            if (_pttEnabled.value && _pttActive.value) {
+                session?.setMicrophoneEnabled(false)
+            }
             _pttActive.value = false
             _microphoneMuted.value = true
             return
@@ -1256,6 +1311,26 @@ class VoiceController(
             else -> openMicMuted
         }
         _microphoneMuted.value = effectiveMuted
+        if (effectiveMuted) {
+            currentSession?.setMicrophoneEnabled(false)
+        }
+    }
+
+    /**
+     * Re-acquire platform audio focus and unmute remote voice audio for the active
+     * connected session without changing microphone mute, PTT, listen-only, or
+     * moderator-mute state.
+     *
+     * @return `true` if audio focus is active (or was successfully reacquired), `false` if
+     *   no connected voice session exists or the platform denied the focus request.
+     */
+    fun resumeAudioFocus(): Boolean {
+        val currentSession = session ?: return false
+        if (currentSession.state.value != VoiceSessionState.CONNECTED) return false
+        val resumed = currentSession.resumeAudioFocus()
+        _audioFocusSuspended.value = !resumed
+        reconcileMicrophoneMutedForFocus(suspended = !resumed)
+        return resumed
     }
 
     fun setMicrophoneMuted(muted: Boolean) {
@@ -1365,10 +1440,16 @@ class VoiceController(
 
     /**
      * Rejoin the currently active voice channel with microphone capture enabled
-     * (used when `RECORD_AUDIO` is granted mid-call while in listen-only mode).
+     * (used when `RECORD_AUDIO` is granted mid-call while in listen-only mode),
+     * returning a typed [VoiceActionResult] and populating [failure] on any failure or
+     * listen-only fallback.
      */
-    suspend fun rejoinActiveWithMicrophone(): Boolean {
-        val spec = activeSpec ?: return false
+    suspend fun rejoinActiveWithMicrophoneResult(): VoiceActionResult {
+        val spec = activeSpec ?: run {
+            val failure = VoiceFailure.NoActiveSession("No active voice channel to rejoin")
+            reportFailure(failure.toStatusMessage())
+            return VoiceActionResult.Failure(failure)
+        }
         val primary = session?.isPrimary ?: true
         _listenOnly.value = false
         _hasMicrophoneCapture.value = false
@@ -1376,9 +1457,32 @@ class VoiceController(
             openMicMuted = false
         }
         _microphoneMuted.value = if (_pttEnabled.value) !_pttActive.value else false
-        joinInternal(spec, primary, iceRetryAttempt = 0)
-        return _hasMicrophoneCapture.value && !_listenOnly.value
+        try {
+            joinInternal(spec, primary, iceRetryAttempt = 0)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val failure = e.toVoiceFailure()
+            if (_failure.value.isNullOrBlank()) {
+                reportFailure(failure.toStatusMessage())
+            }
+            return VoiceActionResult.Failure(failure)
+        }
+        if (!_hasMicrophoneCapture.value || _listenOnly.value) {
+            val failure = VoiceFailure.ListenOnlyFallback(
+                "Microphone capture unavailable; staying in listen-only mode",
+            )
+            reportFailure(failure.toStatusMessage())
+            return VoiceActionResult.Failure(failure)
+        }
+        return VoiceActionResult.Success
     }
+
+    /**
+     * Rejoin the currently active voice channel with microphone capture enabled
+     * (used when `RECORD_AUDIO` is granted mid-call while in listen-only mode).
+     */
+    suspend fun rejoinActiveWithMicrophone(): Boolean = rejoinActiveWithMicrophoneResult().isSuccess
 
     fun setPeerMuted(agentId: UUID, muted: Boolean) {
         session?.setPeerMuted(agentId, muted)
@@ -1388,20 +1492,32 @@ class VoiceController(
     // Moderation (U-62) — the outbound cap half. The app checks
     // eligibility first (ViewerSession.moderationContext +
     // VoiceModeration.isNearbyChatModerator); these only POST, and return
-    // false with no session or no cap.
+    // typed failures with no session or no cap.
     // ------------------------------------------------------------------
 
+    /** Mute one participant's voice (moderator action) with typed failure details. */
+    suspend fun moderateMuteResult(agentId: UUID): VoiceActionResult = session?.moderateMuteResult(agentId) ?: VoiceActionResult.Failure(VoiceFailure.NoActiveSession("No active voice session"))
+
+    /** Unmute one participant's voice (moderator action) with typed failure details. */
+    suspend fun moderateUnmuteResult(agentId: UUID): VoiceActionResult = session?.moderateUnmuteResult(agentId) ?: VoiceActionResult.Failure(VoiceFailure.NoActiveSession("No active voice session"))
+
+    /** Mute everyone's voice (sticky on the server) with typed failure details. */
+    suspend fun moderateMuteAllResult(): VoiceActionResult = session?.moderateMuteAllResult() ?: VoiceActionResult.Failure(VoiceFailure.NoActiveSession("No active voice session"))
+
+    /** Unmute everyone's voice with typed failure details. */
+    suspend fun moderateUnmuteAllResult(): VoiceActionResult = session?.moderateUnmuteAllResult() ?: VoiceActionResult.Failure(VoiceFailure.NoActiveSession("No active voice session"))
+
     /** Mute one participant's voice (moderator action). */
-    suspend fun moderateMute(agentId: UUID): Boolean = session?.moderateMute(agentId) ?: false
+    suspend fun moderateMute(agentId: UUID): Boolean = moderateMuteResult(agentId).isSuccess
 
     /** Unmute one participant's voice (moderator action). */
-    suspend fun moderateUnmute(agentId: UUID): Boolean = session?.moderateUnmute(agentId) ?: false
+    suspend fun moderateUnmute(agentId: UUID): Boolean = moderateUnmuteResult(agentId).isSuccess
 
     /** Mute everyone's voice (sticky on the server). */
-    suspend fun moderateMuteAll(): Boolean = session?.moderateMuteAll() ?: false
+    suspend fun moderateMuteAll(): Boolean = moderateMuteAllResult().isSuccess
 
     /** Unmute everyone's voice. */
-    suspend fun moderateUnmuteAll(): Boolean = session?.moderateUnmuteAll() ?: false
+    suspend fun moderateUnmuteAll(): Boolean = moderateUnmuteAllResult().isSuccess
 
     /** Hand new voice-processing settings to the engine mid-session (U-62); no-op with no session. */
     fun applyVoiceProcessing(settings: VoiceProcessingSettings) {

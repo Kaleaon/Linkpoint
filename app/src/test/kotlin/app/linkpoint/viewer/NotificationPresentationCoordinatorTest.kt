@@ -403,4 +403,71 @@ class NotificationPresentationCoordinatorTest {
         coordinator.reset()
         scope.cancel()
     }
+
+    @Test
+    fun identicalWordingFromDifferentGroupsDoesNotCoalesceOrShareMarkRead() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var now = 40_000L
+        val markedRead = mutableListOf<String>()
+        val coordinator = NotificationPresentationCoordinator(
+            scope = scope,
+            isDoNotDisturb = { false },
+            onPlayAlertSound = {},
+            onMarkNotificationRead = { markedRead.add(it) },
+            clockMs = { now },
+            toastAutoDismissMs = 5_000L,
+        )
+
+        fun groupNotice(id: String, groupId: String) = NotificationRecord(
+            id = id,
+            category = NotificationCategory.ACTIONABLE,
+            kind = NotificationKind.GROUP_NOTICE,
+            title = "Gallery Opening",
+            subtitle = "From Aria Vance",
+            body = "Join us tonight!",
+            timestampMs = now,
+            status = NotificationStatus.UNREAD,
+            groupId = groupId,
+        )
+
+        coordinator.onLiveNotification(groupNotice("gn_a", "group-a"))
+        now += 500L
+        coordinator.onLiveNotification(groupNotice("gn_b", "group-b"))
+        assertEquals(
+            listOf("gn_a", "gn_b"),
+            coordinator.activeAlertToasts.value.map { it.id },
+        )
+
+        coordinator.dismissAlertToast("gn_a")
+        assertEquals(listOf("gn_a"), markedRead)
+        assertEquals(listOf("gn_b"), coordinator.activeAlertToasts.value.map { it.id })
+        scope.cancel()
+    }
+
+    @Test
+    fun duplicateAfterDismissWithinCoalesceWindowIsPresentedAgain() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var now = 50_000L
+        val soundedRecords = mutableListOf<NotificationRecord>()
+        val coordinator = NotificationPresentationCoordinator(
+            scope = scope,
+            isDoNotDisturb = { false },
+            onPlayAlertSound = { soundedRecords.add(it) },
+            onMarkNotificationRead = {},
+            clockMs = { now },
+            toastAutoDismissMs = 5_000L,
+        )
+
+        coordinator.onLiveNotification(alertRecord(id = "a1", body = "Restart in 5 minutes"))
+        coordinator.dismissAlertToast("a1")
+        assertTrue(coordinator.activeAlertToasts.value.isEmpty())
+
+        // Same wording again inside the 3s window, but nothing matching is on screen:
+        // the live record must be presented, not swallowed by the coalesce window.
+        now += 1_000L
+        coordinator.onLiveNotification(alertRecord(id = "a2", body = "Restart in 5 minutes"))
+        assertEquals(listOf("a2"), coordinator.activeAlertToasts.value.map { it.id })
+        assertEquals(2, soundedRecords.size)
+        scope.cancel()
+    }
 }

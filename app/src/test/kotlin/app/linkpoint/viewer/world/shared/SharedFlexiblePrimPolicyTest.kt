@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.DeviceTier
+import app.linkpoint.core.env.WeatherFrame
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.FlexibleParams
 import app.linkpoint.core.scene.FrustumCuller
@@ -632,13 +633,20 @@ class SharedFlexiblePrimPolicyTest {
 
         // Also measure steady-state allocations of the deformation + packing inner loop directly.
         val sampleFlex = prims.first().flexible!!
+        val sampleRot = Quat(0.3f, -0.4f, 0.5f, 0.70710677f).normalized()
         val innerAllocBefore = bean?.getThreadAllocatedBytes(tid) ?: 0L
         for (f in 0 until frames) {
             val t = f * 0.016f
             for (i in 0 until 100) {
                 for (fi in baseFaces.indices) {
                     val face = baseFaces[fi]
-                    val written = sampleFlex.deformFaceInto(face, t, scratch.positions, scratch.normals)
+                    val written = sampleFlex.deformFaceInto(
+                        face,
+                        t,
+                        scratch.positions,
+                        scratch.normals,
+                        worldRot = sampleRot,
+                    )
                     Geometry.packDynamicVerticesInto(
                         written,
                         scratch.positions,
@@ -706,5 +714,153 @@ class SharedFlexiblePrimPolicyTest {
                 optFullBytesPerFrame * 20L < legacyBytesPerFrame,
             )
         }
+    }
+
+    @Test
+    fun `expandedBoundingRadius covers gravity rotated onto local X or Y axes`() {
+        val half = Vec3(0.5f, 0.5f, 0.5f)
+        val scale = Vec3(1f, 1f, 1f)
+        val flex = FlexibleParams(softness = 3, gravity = 3.0f, drag = 1.0f, wind = 0f, tension = 0.5f)
+        val rot90Y = Quat(0f, kotlin.math.sin((Math.PI / 4.0).toFloat()), 0f, kotlin.math.cos((Math.PI / 4.0).toFloat()))
+
+        val spineFace = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(0f, 0f, -0.5f, 0f, 0f, 0.5f, 0.1f, 0f, 0.5f),
+            normals = floatArrayOf(0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f),
+            uvs = floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f),
+            indices = intArrayOf(0, 1, 2),
+        )
+        val deformed = flex.deformFace(spineFace, timeSeconds = 0f, worldRot = rot90Y)
+        val tipLocalDist = Vec3(deformed.positions[3], deformed.positions[4], deformed.positions[5]).length()
+        val expanded = SharedFlexiblePrimPolicy.expandedBoundingRadius(half, scale, flex)
+        assertTrue(
+            "Rotation-invariant expandedBoundingRadius ($expanded) must enclose rotated tip distance ($tipLocalDist)",
+            expanded >= tipLocalDist,
+        )
+    }
+
+    @Test
+    fun `resolveWorldWindDir uses DEFAULT_WIND_DIR when clear and normalizes active weather drift`() {
+        assertEquals(FlexibleParams.DEFAULT_WIND_DIR, SharedFlexiblePrimPolicy.resolveWorldWindDir(null))
+        assertEquals(FlexibleParams.DEFAULT_WIND_DIR, SharedFlexiblePrimPolicy.resolveWorldWindDir(WeatherFrame.CLEAR))
+
+        val windyFrame = WeatherFrame.CLEAR.copy(windDriftX = 3f, windDriftY = 4f)
+        val resolved = SharedFlexiblePrimPolicy.resolveWorldWindDir(windyFrame)
+        assertEquals(0.6f, resolved.x, 1e-5f)
+        assertEquals(0.8f, resolved.y, 1e-5f)
+        assertEquals(0f, resolved.z, 1e-5f)
+    }
+
+    @Test
+    fun `FilamentFlexiStepper and GlesDynamicGeometryStepper forward worldCenterRot to deformation`() {
+        val spineFace = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(0f, 0f, -0.5f, 0f, 0f, 0.5f, 0.1f, 0f, 0.5f),
+            normals = floatArrayOf(0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f, 0f),
+            uvs = floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f),
+            indices = intArrayOf(0, 1, 2),
+        )
+        val faces = listOf(spineFace)
+        val flex = FlexibleParams(softness = 2, gravity = 2.0f, drag = 1.0f, wind = 0f, tension = 1.0f)
+        val rot90Y = Quat(0f, kotlin.math.sin((Math.PI / 4.0).toFloat()), 0f, kotlin.math.cos((Math.PI / 4.0).toFloat()))
+        val obj = makeFlexPrim(localId = 77L, pos = Vec3(5f, 0f, 0f), flex = flex).copy(rotation = rot90Y)
+        val scene = SceneStore().apply { putForTest(obj) }
+        val camPos = floatArrayOf(0f, 0f, 0f)
+
+        // 1. FilamentFlexiStepper
+        var filamentTipX = 0f
+        var filamentTipZ = 0f
+        val filScratch = FlexiScratchBuffers()
+        val updated = FilamentFlexiStepper.step(
+            flexDrawnIds = setOf(77L),
+            drawn = mapOf(77L to obj),
+            scene = scene,
+            elapsedSeconds = 0f,
+            camPos = camPos,
+            frustumCuller = null,
+            frameIndex = 0L,
+            stepDivisor = 1,
+            scratch = filScratch,
+            baseFlexMeshOf = { faces },
+            facesOf = { listOf(0) },
+            worldCenterPosOf = { it.position },
+            worldCenterRotOf = { it.rotation },
+            worldHalfExtentsOf = { Vec3(0.5f, 0.5f, 0.5f) },
+            scaleOf = { it.scale },
+            updateFaceVertices = { _, _, pos, _, _, _, bounds ->
+                filamentTipX = pos[3]
+                filamentTipZ = pos[5]
+                bounds[0] = -0.5f
+                bounds[1] = -0.5f
+                bounds[2] = -0.5f
+                bounds[3] = 0.5f
+                bounds[4] = 0.5f
+                bounds[5] = 0.5f
+                true
+            },
+            onObjectBoundsUpdated = { _, _, _, _, _, _, _ -> },
+        )
+        assertEquals(1, updated)
+        assertTrue("Filament rotated prim must bend laterally in local +X, got $filamentTipX", filamentTipX > 0.1f)
+        assertEquals("Filament horizontal prim must not compress local Z", 0.5f, filamentTipZ, 1e-5f)
+
+        // 2. GlesDynamicGeometryStepper fast path (deformFaceInto)
+        val glesDrawn = makeGlesFlexDrawn(obj, faces).apply { worldCenterRot = rot90Y }
+        var glesFastTipX = 0f
+        var glesFastTipZ = 0f
+        val glesScratch = FlexiScratchBuffers()
+        val tracker = SharedAvatarPoseCoordinator(animFetcher = null)
+        val _ = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = mapOf(77L to glesDrawn),
+            animatedDrawnIds = emptySet(),
+            flexDrawnIds = setOf(77L),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            elapsedSeconds = 0f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { _, _, _, _ -> false },
+            updateStaticVertices = { _, _ -> },
+            camPos = camPos,
+            frustumCuller = null,
+            frameIndex = 0L,
+            flexiStepDivisor = 1,
+            flexiScratch = glesScratch,
+            updateStaticVerticesRaw = { _, _, pos, _, _, _ ->
+                glesFastTipX = pos[3]
+                glesFastTipZ = pos[5]
+            },
+        )
+        assertTrue("GLES fast path rotated prim must bend laterally in local +X, got $glesFastTipX", glesFastTipX > 0.1f)
+        assertEquals("GLES fast path horizontal prim must not compress local Z", 0.5f, glesFastTipZ, 1e-5f)
+
+        // 3. GlesDynamicGeometryStepper fallback path (deformFace)
+        var glesFallbackTipX = 0f
+        var glesFallbackTipZ = 0f
+        val _ = GlesWorldRenderer.GlesDynamicGeometryStepper.step(
+            drawn = mapOf(77L to glesDrawn),
+            animatedDrawnIds = emptySet(),
+            flexDrawnIds = setOf(77L),
+            scene = scene,
+            avatarTracker = tracker,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            elapsedSeconds = 0f,
+            updateObjectTransform = { _, _, _, _, _, _ -> },
+            updateRiggedPose = { _, _, _, _ -> false },
+            updateStaticVertices = { _, deformed ->
+                glesFallbackTipX = deformed.positions[3]
+                glesFallbackTipZ = deformed.positions[5]
+            },
+            camPos = camPos,
+            frustumCuller = null,
+            frameIndex = 0L,
+            flexiStepDivisor = 1,
+            flexiScratch = null,
+            updateStaticVerticesRaw = null,
+        )
+        assertTrue("GLES fallback rotated prim must bend laterally in local +X, got $glesFallbackTipX", glesFallbackTipX > 0.1f)
+        assertEquals("GLES fallback horizontal prim must not compress local Z", 0.5f, glesFallbackTipZ, 1e-5f)
     }
 }

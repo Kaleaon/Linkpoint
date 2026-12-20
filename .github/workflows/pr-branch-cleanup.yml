@@ -1,0 +1,146 @@
+name: PR Branch Cleanup & Post-Merge Guard
+
+# Event-driven remote branch hygiene using tools/ci/prune_merged_branches.py:
+# 1. On `pull_request` (`closed`): deletes the closed/merged same-repository head
+#    branch when it is not protected, backs no other open pull request, and still
+#    points to the closed pull request head SHA. Logs a 40-character recovery SHA.
+# 2. On `push` to non-protected branches (or manual `workflow_dispatch` preview):
+#    checks (with bounded API calls) whether the branch has no open pull request
+#    and matches an already-merged pull request. Evaluates tree equivalence against
+#    `origin/main`: skips noisy warnings on no-ops, opens/links an idempotent draft
+#    follow-up PR for clean non-empty diffs, and warns on conflicting diffs.
+
+on:
+  pull_request:
+    types: [closed]
+  push:
+    branches-ignore:
+      - main
+      - master
+      - import-build
+      - tests-only
+      - stitch/pr-assets
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch name to evaluate for post-merge push recovery (without refs/heads/)'
+        type: string
+        required: true
+      sha:
+        description: 'Optional commit SHA to evaluate (defaults to current remote branch head)'
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: 'Preview post-merge recovery actions without pushing branches, opening draft PRs, or commenting'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-close-cleanup:
+    name: Clean Up Closed PR Head Branch
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-close-cleanup-${{ github.event.pull_request.head.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Check out default branch helper script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Delete safe closed PR head branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci/prune_merged_branches.py \
+            --handle-pr-close \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base "${PR_BASE_REF:-main}" \
+            --pr-number "${PR_NUMBER}" \
+            --head-ref "${PR_HEAD_REF}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --head-repo "${PR_HEAD_REPO:-}" \
+            --pr-merged "${PR_MERGED:-false}" \
+            --protect import-build \
+            --protect tests-only \
+            --summary-file "${GITHUB_STEP_SUMMARY}"
+
+  post-merge-push-guard:
+    name: Guard Against Pushes to Merged PR Branches
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/heads/')) ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: post-merge-push-guard-${{ github.ref_name }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out default branch helper script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Warn on push to already-merged PR branch and recover clean diffs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSHED_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.ref_name }}
+          PUSHED_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.sha }}
+          PUSH_DELETED: ${{ github.event_name == 'workflow_dispatch' && 'false' || github.event.deleted }}
+          PUSH_ACTOR: ${{ github.actor }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          DRY_RUN="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${INPUT_DRY_RUN:-true}" = "true" ]; then
+              DRY_RUN="true"
+            fi
+          fi
+
+          RESOLVED_SHA="${PUSHED_SHA}"
+          if [ -z "${RESOLVED_SHA}" ] && [ -n "${PUSHED_BRANCH}" ]; then
+            RESOLVED_SHA="$(git ls-remote origin "refs/heads/${PUSHED_BRANCH}" | awk '{print $1}')"
+          fi
+
+          GUARD_ARGS=(
+            --handle-post-merge-push
+            --fetch
+            --repo "${GITHUB_REPOSITORY}"
+            --branch "${PUSHED_BRANCH}"
+            --sha "${RESOLVED_SHA}"
+            --deleted "${PUSH_DELETED:-false}"
+            --actor "${PUSH_ACTOR:-}"
+            --protect import-build
+            --protect tests-only
+            --summary-file "${GITHUB_STEP_SUMMARY}"
+          )
+          if [ "${DRY_RUN}" = "true" ]; then
+            GUARD_ARGS+=(--dry-run)
+          fi
+
+          python3 tools/ci/prune_merged_branches.py "${GUARD_ARGS[@]}"

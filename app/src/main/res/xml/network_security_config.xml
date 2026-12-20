@@ -1,4 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
+<!--
+  Parcel media/music streams in Second Life are served from arbitrary
+  third-party hosts and are commonly plain HTTP (SHOUTcast/Icecast);
+  reference viewers play them. Android network-security config cannot
+  wildcard arbitrary stream hosts, so cleartext is permitted at the
+  platform level and scoped in code instead:
+   - Linden Lab grid hosts stay cleartext-denied below (domain-config
+     wins over base-config), and login/caps/splash/updater/MCP enforce
+     HTTPS in code via EndpointPolicy.requireHttpsOrLoopback / wss.
+   - Parcel media clients additionally enforce public-only hosts/IPs,
+     redirect validation, no HTTPS-to-HTTP downgrade, and no cleartext
+     to grid hosts (ParcelMediaHttpGuard + EndpointPolicy).
+-->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">lindenlab.com</domain>
+        <domain includeSubdomains="true">secondlife.com</domain>
+    </domain-config>
 </network-security-config>

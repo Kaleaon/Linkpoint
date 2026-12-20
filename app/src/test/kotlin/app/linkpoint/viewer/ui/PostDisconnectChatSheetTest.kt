@@ -190,6 +190,32 @@ class PostDisconnectChatSheetTest {
         assertEquals(1, groupThreads.size)
         assertEquals("Sandbox Builders", groupThreads.single().title)
         assertEquals(listOf(6L), groupThreads.single().messages.map { it.id })
+        assertEquals("im_$mayaId", imThreads[1].aiThreadKey)
+        assertEquals("group_$groupId", groupThreads.single().aiThreadKey)
+
+        // Outgoing-only IM thread recovers peerId via XOR sessionId so opt-out still matches.
+        val outgoingPeerId = UUID.fromString("66666666-6666-6666-6666-666666666666")
+        val outgoingSessionId = app.linkpoint.core.net.Messages.imSessionId(selfId, outgoingPeerId)
+        val outgoingOnlyThreads = PostDisconnectChatLogic.buildImThreads(
+            chat = listOf(
+                ChatEntry(
+                    id = 99L,
+                    kind = ChatKind.IM,
+                    fromId = selfId,
+                    fromName = "You",
+                    text = "See you soon",
+                    sessionId = outgoingSessionId,
+                    outgoing = true,
+                    timestampMs = 9_000L,
+                    peerName = "Outgoing Peer",
+                ),
+            ),
+            conferenceChat = emptyMap(),
+            conferenceSessions = emptyMap(),
+            selfId = selfId,
+        )
+        assertEquals(1, outgoingOnlyThreads.size)
+        assertEquals("im_$outgoingPeerId", outgoingOnlyThreads.single().aiThreadKey)
     }
 
     @Test

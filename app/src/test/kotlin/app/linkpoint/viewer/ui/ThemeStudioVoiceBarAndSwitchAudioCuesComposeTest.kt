@@ -48,7 +48,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ThemeStudioVoiceBarAndSwitchAudioCuesComposeTest {
 
     @get:Rule
@@ -209,6 +209,9 @@ class ThemeStudioVoiceBarAndSwitchAudioCuesComposeTest {
         host.setVoicePttEnabled(false)
         host.session.voice.setMicrophoneMuted(true)
         assertEquals(VoiceSessionState.IDLE, host.session.voice.state.value)
+        // The bar's mode/mute controls act on an active voice channel;
+        // drive them connected, then restore IDLE below.
+        setVoiceStateForTest(host.session.voice, VoiceSessionState.CONNECTED)
 
         val captured = mutableListOf<UiInteractionSound>()
         var controlsOpened = 0
@@ -260,6 +263,17 @@ class ThemeStudioVoiceBarAndSwitchAudioCuesComposeTest {
         )
         assertFalse(coordinator.canPlayInteraction(volume = 1f, userInitiated = true))
         assertFalse(coordinator.canPlayInteraction(volume = 1f, userInitiated = false))
+        setVoiceStateForTest(host.session.voice, VoiceSessionState.IDLE)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setVoiceStateForTest(
+        voice: app.linkpoint.core.voice.VoiceController,
+        state: VoiceSessionState,
+    ) {
+        val field = app.linkpoint.core.voice.VoiceController::class.java.getDeclaredField("_state")
+        field.isAccessible = true
+        (field.get(voice) as kotlinx.coroutines.flow.MutableStateFlow<VoiceSessionState>).value = state
     }
 
     @Test

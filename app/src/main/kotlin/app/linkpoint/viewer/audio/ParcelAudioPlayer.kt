@@ -9,7 +9,12 @@ import app.linkpoint.core.model.ParcelMedia
 import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.data.StreamBookmark
+import app.linkpoint.viewer.data.StreamLibraryCodec
+import app.linkpoint.viewer.data.StreamLibrarySnapshot
+import app.linkpoint.viewer.data.StreamLibraryStore
 import app.linkpoint.viewer.data.StreamingCacheController
+import app.linkpoint.viewer.data.TrackJournalEntry
 import app.linkpoint.viewer.media.ActiveExoPlayerRegistry
 import app.linkpoint.viewer.media.MediaPlayerFactory
 import kotlinx.coroutines.CoroutineDispatcher
@@ -18,7 +23,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.net.URI
+import java.util.UUID
 
 /**
  * Resident-controlled override for parcel audio-only media playback so the user can always
@@ -106,6 +114,11 @@ data class ParcelAudioState(
     val meteredPaused: Boolean = false,
     /** True when the resident explicitly chose to play parcel audio on a metered network for this session. */
     val meteredOverrideActive: Boolean = false,
+    /**
+     * True while a parcel/custom audio session remains configured and unmuted so [app.linkpoint.viewer.ViewerService]
+     * retains `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK` across transient background pauses and reconnects.
+     */
+    val mediaContinuityActive: Boolean = false,
 ) {
     /** True while parcel audio media is playing, buffering, or actively commanded to play. */
     val isMediaPlaying: Boolean
@@ -121,6 +134,36 @@ data class ParcelAudioState(
             ?: mediaMeta.nowPlaying
             ?: mediaMeta.station
 }
+
+/** Preferred audio source selected from Android Auto or media controls without overwriting saved preferences. */
+enum class ParcelAudioSourcePreference {
+    /** Default precedence: custom stream override if set, otherwise current parcel music. */
+    DEFAULT,
+
+    /** Explicitly play the current parcel's music stream when available. */
+    PARCEL_MUSIC,
+
+    /** Explicitly play the saved custom radio stream URL when non-blank. */
+    CUSTOM_STREAM,
+}
+
+/** Snapshot of current parcel/custom audio availability for Android Auto browse tree generation. */
+data class ParcelAudioBrowseSnapshot(
+    val connected: Boolean,
+    val parcelName: String?,
+    val regionName: String?,
+    val parcelMusicUrl: String?,
+    val musicMeta: StreamMeta,
+    val parcelMediaUrl: String?,
+    val mediaMeta: StreamMeta,
+    val customMusicUrl: String,
+    val hideLocation: Boolean,
+    val masterMuted: Boolean,
+    val meteredBlocked: Boolean,
+    val isMusicPlaying: Boolean,
+    val isMediaPlaying: Boolean,
+    val bookmarks: List<StreamBookmark> = emptyList(),
+)
 
 /**
  * Manages the parcel's two internet audio streams using Jetpack Media3 ([StreamPlayer]):
@@ -141,6 +184,12 @@ class ParcelAudioPlayer(
     mediaPlayerFactory: MediaPlayerFactory? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val hideLocation: StateFlow<Boolean> = MutableStateFlow(false),
+    private val streamLibraryStore: StreamLibraryStore = StreamLibraryStore(
+        StreamLibraryStore.defaultFile(context.applicationContext),
+    ),
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val autoReconnectActive: StateFlow<Boolean> = MutableStateFlow(false),
 ) {
     private val appContext = context.applicationContext
     private val resolvedMediaPlayerFactory: MediaPlayerFactory = mediaPlayerFactory ?: MediaPlayerFactory(
@@ -155,11 +204,18 @@ class ParcelAudioPlayer(
     )
     private val _state = MutableStateFlow(ParcelAudioState(customMusicUrl = prefs.customMusicUrl))
     val state: StateFlow<ParcelAudioState> = _state
+    private val libraryLock = Any()
+    private val initialLibrary = streamLibraryStore.load()
+    private val _trackJournal = MutableStateFlow(initialLibrary.trackJournal)
+    val trackJournal: StateFlow<List<TrackJournalEntry>> = _trackJournal
+    private val _bookmarks = MutableStateFlow(initialLibrary.bookmarks)
+    val bookmarks: StateFlow<List<StreamBookmark>> = _bookmarks
     private val mediaOverride = MutableStateFlow(MediaUserOverride.FOLLOW_SIMULATOR)
     private val customUrl = MutableStateFlow(prefs.customMusicUrl)
     private val userPaused = MutableStateFlow(false)
     private val stoppedMusicUrl = MutableStateFlow<String?>(null)
     private val meteredAudioOverride = MutableStateFlow(false)
+    private val sourcePreference = MutableStateFlow(ParcelAudioSourcePreference.DEFAULT)
 
     private val mediaSessionController = ParcelAudioMediaSessionController(
         context = appContext,
@@ -188,6 +244,7 @@ class ParcelAudioPlayer(
         mainDispatcher = mainDispatcher,
     ) { s, m, meta ->
         _state.value = _state.value.copy(music = s, musicMessage = m, musicMeta = meta)
+        recordTrackFromStream(meta = meta, fallbackStreamUrl = _state.value.activeMusicUrl)
         syncMediaSession()
     }
     internal val media = StreamPlayer(
@@ -202,13 +259,18 @@ class ParcelAudioPlayer(
         mainDispatcher = mainDispatcher,
     ) { s, m, meta ->
         _state.value = _state.value.copy(mediaStatus = s, mediaMessage = m, mediaMeta = meta)
+        recordTrackFromStream(meta = meta, fallbackStreamUrl = _state.value.media?.url)
         syncMediaSession()
     }
     private var lastSeek = Float.NaN
     private var lastMediaUrl: String? = null
     private var lastEffectiveMusicUrl: String? = null
-    private var lastMusicConfigured = false
-    private var lastMediaConfigured = false
+
+    @Volatile private var lastMusicConfigured = false
+
+    @Volatile private var lastMediaConfigured = false
+
+    @Volatile private var awaitingPostReconnectParcel = false
     private var suspendedForCacheReset = false
 
     init {
@@ -223,7 +285,9 @@ class ParcelAudioPlayer(
                 settings,
             ) { st, parcel, pm, pb, cfg ->
                 Inputs(
-                    connected = st == ConnectionState.CONNECTED,
+                    connectionState = st,
+                    connected = ParcelAudioPlaybackControlLogic.allowsParcelStreams(st),
+                    hasParcelData = parcel != null,
                     musicUrl = parcel?.musicUrl?.takeIf { it.isNotBlank() },
                     parcelName = parcel?.name?.takeIf { it.isNotBlank() },
                     media = pm,
@@ -240,13 +304,28 @@ class ParcelAudioPlayer(
             ) { ov, c, f, paused, stoppedUrl ->
                 ControlInputs(ov, c, f, paused, stoppedUrl)
             }
+            val reconnectContinuityFlow = combine(
+                session.reconnectSnapshotActive,
+                autoReconnectActive,
+            ) { snapshotActive, reconnectActive ->
+                snapshotActive || reconnectActive
+            }
             val meteredInputs = combine(
                 dataSaverActive,
                 meteredAudioOverride,
-            ) { saverActive, meteredOverride ->
-                saverActive to meteredOverride
+                hideLocation,
+                sourcePreference,
+                reconnectContinuityFlow,
+            ) { saverActive, meteredOverride, locationHidden, preferredSource, reconnectContinuity ->
+                PolicyInputs(
+                    dataSaverActive = saverActive,
+                    meteredOverrideActive = meteredOverride,
+                    hideLocation = locationHidden,
+                    sourcePreference = preferredSource,
+                    reconnectContinuityActive = reconnectContinuity,
+                )
             }
-            combine(baseInputs, controlInputs, session.region, meteredInputs) { inp, ctrl, region, metered ->
+            combine(baseInputs, controlInputs, session.region, meteredInputs) { inp, ctrl, region, policy ->
                 ApplySnapshot(
                     inputs = inp,
                     override = ctrl.override,
@@ -255,8 +334,11 @@ class ParcelAudioPlayer(
                     paused = ctrl.paused,
                     stoppedMusicUrl = ctrl.stoppedMusicUrl,
                     regionName = region?.name?.takeIf { it.isNotBlank() },
-                    dataSaverActive = metered.first,
-                    meteredOverrideActive = metered.second,
+                    dataSaverActive = policy.dataSaverActive,
+                    meteredOverrideActive = policy.meteredOverrideActive,
+                    hideLocation = policy.hideLocation,
+                    sourcePreference = policy.sourcePreference,
+                    reconnectContinuityActive = policy.reconnectContinuityActive,
                 )
             }.collect { snap ->
                 apply(
@@ -269,10 +351,21 @@ class ParcelAudioPlayer(
                     regionName = snap.regionName,
                     saverActive = snap.dataSaverActive,
                     meteredOverride = snap.meteredOverrideActive,
+                    locationHidden = snap.hideLocation,
+                    preferredSource = snap.sourcePreference,
+                    reconnectContinuityActive = snap.reconnectContinuityActive,
                 )
             }
         }
     }
+
+    private class PolicyInputs(
+        val dataSaverActive: Boolean,
+        val meteredOverrideActive: Boolean,
+        val hideLocation: Boolean,
+        val sourcePreference: ParcelAudioSourcePreference,
+        val reconnectContinuityActive: Boolean,
+    )
 
     private class ControlInputs(
         val override: MediaUserOverride,
@@ -292,10 +385,15 @@ class ParcelAudioPlayer(
         val regionName: String?,
         val dataSaverActive: Boolean,
         val meteredOverrideActive: Boolean,
+        val hideLocation: Boolean,
+        val sourcePreference: ParcelAudioSourcePreference,
+        val reconnectContinuityActive: Boolean,
     )
 
     private class Inputs(
+        val connectionState: ConnectionState,
         val connected: Boolean,
+        val hasParcelData: Boolean,
         val musicUrl: String?,
         val parcelName: String?,
         val media: ParcelMedia?,
@@ -338,13 +436,275 @@ class ParcelAudioPlayer(
         }
     }
 
-    /** Resume parcel audio from MediaSession / lock-screen controls while respecting mute state. */
+    /** Resume parcel audio from MediaSession / lock-screen controls while respecting mute and metered gates. */
     fun playFromMediaControls() {
-        if (!ParcelAudioPlaybackControlLogic.canResumeFromMediaControls(settings.value.masterMuted)) {
+        if (!canStartFromCarOrMediaControls()) {
             return
         }
         userPaused.value = false
         val _ = audioFocusCoordinator?.requestMediaFocusRecovery()
+    }
+
+    /** Start or resume the current parcel's music stream from Android Auto / Media3 browse selection. */
+    fun playParcelMusicFromMediaControls(): Boolean {
+        if (!canStartFromCarOrMediaControls()) return false
+        val parcelUrl = session.parcel.value?.musicUrl?.takeIf { it.isNotBlank() } ?: return false
+        if (session.state.value != ConnectionState.CONNECTED) return false
+        sourcePreference.value = ParcelAudioSourcePreference.PARCEL_MUSIC
+        stoppedMusicUrl.value = null
+        userPaused.value = false
+        val _ = audioFocusCoordinator?.requestMediaFocusRecovery()
+        val _ = parcelUrl
+        return true
+    }
+
+    /** Start or resume the current parcel's audio-only media stream from Android Auto / Media3 browse selection. */
+    fun playParcelMediaFromMediaControls(): Boolean {
+        if (!canStartFromCarOrMediaControls()) return false
+        val audioMedia = session.parcelMedia.value?.takeIf { it.isAudioOnly && it.url.isNotBlank() } ?: return false
+        if (session.state.value != ConnectionState.CONNECTED) return false
+        mediaOverride.value = MediaUserOverride.FORCE_PLAY
+        userPaused.value = false
+        val _ = audioFocusCoordinator?.requestMediaFocusRecovery()
+        val _ = audioMedia
+        return true
+    }
+
+    /** Start or resume the saved custom radio stream URL from Android Auto / Media3 browse selection (works offline). */
+    fun playCustomStreamFromMediaControls(): Boolean {
+        if (!canStartFromCarOrMediaControls()) return false
+        val savedCustom = customUrl.value.trim().ifBlank { prefs.customMusicUrl.trim() }
+        if (savedCustom.isEmpty()) return false
+        if (customUrl.value != savedCustom) {
+            customUrl.value = savedCustom
+        }
+        sourcePreference.value = ParcelAudioSourcePreference.CUSTOM_STREAM
+        stoppedMusicUrl.value = null
+        userPaused.value = false
+        val _ = audioFocusCoordinator?.requestMediaFocusRecovery()
+        return true
+    }
+
+    private fun canStartFromCarOrMediaControls(): Boolean {
+        if (!ParcelAudioPlaybackControlLogic.canResumeFromMediaControls(settings.value.masterMuted)) {
+            return false
+        }
+        if (ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
+                dataSaverActive = dataSaverActive.value,
+                meteredOverrideActive = meteredAudioOverride.value,
+            )
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /** Releases any standalone session before [ParcelAudioMediaLibraryService] creates the authoritative session. */
+    internal fun prepareForLibrarySession() {
+        mediaSessionController.releaseStandaloneSession()
+    }
+
+    /** Attaches the authoritative `MediaLibrarySession` owned by [ParcelAudioMediaLibraryService]. */
+    internal fun attachLibrarySession(
+        librarySession: MediaSession,
+        onStateSync: (active: Boolean, isPlaying: Boolean, metadata: androidx.media3.common.MediaMetadata?) -> Unit,
+    ) {
+        mediaSessionController.attachExternalSession(librarySession, onStateSync)
+        syncMediaSession()
+    }
+
+    /** Detaches the `MediaLibrarySession` when [ParcelAudioMediaLibraryService] is destroyed and restores standalone sync if active. */
+    internal fun detachLibrarySession(librarySession: MediaSession) {
+        mediaSessionController.detachExternalSession(librarySession)
+        syncMediaSession()
+    }
+
+    /** Returns an immutable snapshot of parcel/custom audio state for the Android Auto Media3 browse tree. */
+    fun browseStateSnapshot(): ParcelAudioBrowseSnapshot {
+        val st = _state.value
+        val connected = session.state.value == ConnectionState.CONNECTED
+        val parcel = session.parcel.value
+        val audioMedia = session.parcelMedia.value?.takeIf { it.isAudioOnly && it.url.isNotBlank() }
+        val locationHidden = hideLocation.value
+        return ParcelAudioBrowseSnapshot(
+            connected = connected,
+            parcelName = if (locationHidden) null else parcel?.name?.takeIf { it.isNotBlank() },
+            regionName = if (locationHidden) null else session.region.value?.name?.takeIf { it.isNotBlank() },
+            parcelMusicUrl = if (connected) parcel?.musicUrl?.takeIf { it.isNotBlank() } else null,
+            musicMeta = st.musicMeta,
+            parcelMediaUrl = if (connected) audioMedia?.url else null,
+            mediaMeta = st.mediaMeta,
+            customMusicUrl = customUrl.value.trim().ifBlank { prefs.customMusicUrl.trim() },
+            hideLocation = locationHidden,
+            masterMuted = settings.value.masterMuted,
+            meteredBlocked = ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
+                dataSaverActive = dataSaverActive.value,
+                meteredOverrideActive = meteredAudioOverride.value,
+            ),
+            isMusicPlaying = st.music == StreamStatus.PLAYING || st.music == StreamStatus.PREPARING,
+            isMediaPlaying = st.isMediaPlaying,
+            bookmarks = _bookmarks.value,
+        )
+    }
+
+    /**
+     * Records a non-empty [StreamMeta.nowPlaying] title into the bounded persistent track journal,
+     * deduplicating consecutive identical titles on the same stream URL and omitting parcel/region
+     * names whenever Privacy Shield (`hideLocation`) is active.
+     */
+    internal fun recordTrackFromStream(
+        meta: StreamMeta,
+        fallbackStreamUrl: String?,
+    ) {
+        val rawTitle = meta.nowPlaying?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val streamUrl = meta.resolvedUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: fallbackStreamUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ""
+        val locationHidden = hideLocation.value
+        val parcelName = if (locationHidden) null else session.parcel.value?.name?.takeIf { it.isNotBlank() }
+        val regionName = if (locationHidden) null else session.region.value?.name?.takeIf { it.isNotBlank() }
+        val now = clockMs()
+        val snapshotToSave = synchronized(libraryLock) {
+            val current = _trackJournal.value
+            val next = StreamLibraryCodec.appendTrack(
+                journal = current,
+                title = rawTitle,
+                station = meta.station,
+                streamUrl = streamUrl,
+                recordedAtMs = now,
+                parcelName = parcelName,
+                regionName = regionName,
+            )
+            if (next === current || next == current) return@synchronized null
+            _trackJournal.value = next
+            StreamLibrarySnapshot(trackJournal = next, bookmarks = _bookmarks.value)
+        }
+        if (snapshotToSave != null) {
+            persistLibrarySnapshot(snapshotToSave)
+        }
+    }
+
+    /** Clears all entries from the local track journal. */
+    fun clearTrackJournal() {
+        val snapshotToSave = synchronized(libraryLock) {
+            if (_trackJournal.value.isEmpty()) return@synchronized null
+            _trackJournal.value = emptyList()
+            StreamLibrarySnapshot(trackJournal = emptyList(), bookmarks = _bookmarks.value)
+        }
+        if (snapshotToSave != null) {
+            persistLibrarySnapshot(snapshotToSave)
+        }
+    }
+
+    /** Removes a single entry from the local track journal by [entryId]. */
+    fun removeTrackJournalEntry(entryId: String): Boolean {
+        val snapshotToSave = synchronized(libraryLock) {
+            val current = _trackJournal.value
+            val next = current.filterNot { it.id == entryId }
+            if (next.size == current.size) return@synchronized null
+            _trackJournal.value = next
+            StreamLibrarySnapshot(trackJournal = next, bookmarks = _bookmarks.value)
+        } ?: return false
+        persistLibrarySnapshot(snapshotToSave)
+        return true
+    }
+
+    /**
+     * Validates [url] against [app.linkpoint.core.audio.StreamUrlResolver.isPlayableHttpUrl] and
+     * [app.linkpoint.viewer.net.ParcelMediaHttpGuard] and adds (or updates by URL) a persistent
+     * stream bookmark. Returns `null` if [url] is invalid or non-public.
+     */
+    fun addBookmark(label: String, url: String): StreamBookmark? {
+        val cleanUrl = url.trim()
+        if (!StreamLibraryCodec.isAllowedBookmarkUrl(cleanUrl)) return null
+        val fallbackLabel = runCatching { URI(cleanUrl).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: cleanUrl
+        val cleanLabel = label.trim().ifEmpty { fallbackLabel }
+        val now = clockMs()
+        val (savedBookmark, snapshotToSave) = synchronized(libraryLock) {
+            val current = _bookmarks.value
+            val existing = current.firstOrNull { it.url.equals(cleanUrl, ignoreCase = false) }
+            if (existing != null) {
+                val updatedBookmark = existing.copy(label = cleanLabel)
+                val next = current.map { if (it.id == existing.id) updatedBookmark else it }
+                _bookmarks.value = next
+                updatedBookmark to StreamLibrarySnapshot(trackJournal = _trackJournal.value, bookmarks = next)
+            } else {
+                val created = StreamBookmark(
+                    id = UUID.randomUUID().toString(),
+                    label = cleanLabel,
+                    url = cleanUrl,
+                    createdAtMs = now,
+                )
+                val next = (listOf(created) + current).take(StreamLibraryCodec.MAX_BOOKMARKS)
+                _bookmarks.value = next
+                created to StreamLibrarySnapshot(trackJournal = _trackJournal.value, bookmarks = next)
+            }
+        }
+        persistLibrarySnapshot(snapshotToSave)
+        return savedBookmark
+    }
+
+    /** Renames an existing stream bookmark; returns `false` if [newLabel] is blank or [bookmarkId] is unknown. */
+    fun renameBookmark(bookmarkId: String, newLabel: String): Boolean {
+        val cleanLabel = newLabel.trim()
+        if (cleanLabel.isEmpty()) return false
+        val snapshotToSave = synchronized(libraryLock) {
+            val current = _bookmarks.value
+            if (current.none { it.id == bookmarkId }) return@synchronized null
+            val next = current.map { if (it.id == bookmarkId) it.copy(label = cleanLabel) else it }
+            _bookmarks.value = next
+            StreamLibrarySnapshot(trackJournal = _trackJournal.value, bookmarks = next)
+        } ?: return false
+        persistLibrarySnapshot(snapshotToSave)
+        return true
+    }
+
+    /** Deletes a saved stream bookmark by [bookmarkId]. */
+    fun removeBookmark(bookmarkId: String): Boolean {
+        val snapshotToSave = synchronized(libraryLock) {
+            val current = _bookmarks.value
+            val next = current.filterNot { it.id == bookmarkId }
+            if (next.size == current.size) return@synchronized null
+            _bookmarks.value = next
+            StreamLibrarySnapshot(trackJournal = _trackJournal.value, bookmarks = next)
+        } ?: return false
+        persistLibrarySnapshot(snapshotToSave)
+        return true
+    }
+
+    /**
+     * Plays a saved stream bookmark while enforcing [ParcelAudioPlaybackControlLogic] master mute
+     * and metered Data Saver gates, URL security validation, and keeping [Prefs.customMusicUrl]
+     * synchronized as the active override for backward compatibility. Works offline.
+     */
+    fun playBookmark(bookmarkId: String): Boolean {
+        if (!canStartFromCarOrMediaControls()) return false
+        val bookmark = _bookmarks.value.firstOrNull { it.id == bookmarkId } ?: return false
+        if (!StreamLibraryCodec.isAllowedBookmarkUrl(bookmark.url)) return false
+        val now = clockMs()
+        val snapshotToSave = synchronized(libraryLock) {
+            val next = _bookmarks.value.map {
+                if (it.id == bookmarkId) it.copy(lastPlayedAtMs = now) else it
+            }
+            _bookmarks.value = next
+            StreamLibrarySnapshot(trackJournal = _trackJournal.value, bookmarks = next)
+        }
+        persistLibrarySnapshot(snapshotToSave)
+        prefs.customMusicUrl = bookmark.url
+        if (customUrl.value != bookmark.url) {
+            customUrl.value = bookmark.url
+        }
+        sourcePreference.value = ParcelAudioSourcePreference.CUSTOM_STREAM
+        stoppedMusicUrl.value = null
+        userPaused.value = false
+        val _ = audioFocusCoordinator?.requestMediaFocusRecovery()
+        return true
+    }
+
+    private fun persistLibrarySnapshot(snapshot: StreamLibrarySnapshot) {
+        scope.launch(ioDispatcher) {
+            val _ = streamLibraryStore.save(snapshot)
+        }
     }
 
     /** Pause parcel audio from MediaSession / lock-screen controls while keeping session resumable. */
@@ -366,7 +726,9 @@ class ParcelAudioPlayer(
         }
         lastMusicConfigured = false
         lastMediaConfigured = false
+        awaitingPostReconnectParcel = false
         suspendedForCacheReset = false
+        _state.value = _state.value.copy(mediaContinuityActive = false)
         mediaSessionController.release()
         music.release()
         media.release()
@@ -382,6 +744,7 @@ class ParcelAudioPlayer(
     fun setCustomMusicUrl(url: String) {
         val clean = url.trim()
         prefs.customMusicUrl = clean
+        sourcePreference.value = ParcelAudioSourcePreference.DEFAULT
         userPaused.value = false
         stoppedMusicUrl.value = null
         customUrl.value = clean
@@ -403,6 +766,28 @@ class ParcelAudioPlayer(
         meteredAudioOverride.value = false
     }
 
+    /**
+     * Drops any latched full auto-reconnect continuity state and immediately recomputes
+     * [ParcelAudioState.mediaContinuityActive] for terminal disconnect, abort, exhaustion, or logout.
+     */
+    fun clearReconnectMediaContinuity() {
+        awaitingPostReconnectParcel = false
+        val keepSession = ParcelAudioPlaybackControlLogic.shouldKeepSessionActive(
+            musicConfigured = lastMusicConfigured,
+            mediaConfigured = lastMediaConfigured,
+            masterMuted = settings.value.masterMuted,
+        )
+        if (!keepSession) {
+            _state.update { current ->
+                if (current.mediaContinuityActive) {
+                    current.copy(mediaContinuityActive = false)
+                } else {
+                    current
+                }
+            }
+        }
+    }
+
     /** Force reconnect the currently active music stream. */
     fun reconnectMusic() {
         userPaused.value = false
@@ -411,16 +796,24 @@ class ParcelAudioPlayer(
         music.reconnect()
     }
 
+    @Volatile
+    internal var onCacheResetReleaseForTesting: (() -> Unit)? = null
+
+    @Volatile
+    internal var onCacheResetReconnectForTesting: (() -> Unit)? = null
+
     fun releaseActivePlayersForCacheReset() {
         suspendedForCacheReset = true
         mediaSessionController.release()
         music.releaseForCacheReset()
         media.releaseForCacheReset()
         val _ = audioFocusCoordinator?.setMediaPlaybackWanted(false)
+        onCacheResetReleaseForTesting?.invoke()
     }
 
     fun reconnectActiveStreams() {
         suspendedForCacheReset = false
+        onCacheResetReconnectForTesting?.invoke()
         if (!music.canReconnect && !media.canReconnect) return
         val focusState = audioFocusCoordinator?.setMediaPlaybackWanted(true) ?: MediaFocusState.GAINED
         if (focusState == MediaFocusState.PAUSED) return
@@ -455,13 +848,22 @@ class ParcelAudioPlayer(
         regionName: String?,
         saverActive: Boolean,
         meteredOverride: Boolean,
+        locationHidden: Boolean,
+        preferredSource: ParcelAudioSourcePreference,
+        reconnectContinuityActive: Boolean,
     ) {
         if (suspendedForCacheReset) return
         val meteredBlocked = ParcelAudioPlaybackControlLogic.isMeteredGateBlocking(
             dataSaverActive = saverActive,
             meteredOverrideActive = meteredOverride,
         )
-        val effectiveMusicUrl = custom.takeIf { it.isNotBlank() } ?: i.musicUrl
+        val effectiveMusicUrl = when (preferredSource) {
+            ParcelAudioSourcePreference.PARCEL_MUSIC -> i.musicUrl ?: custom.takeIf { it.isNotBlank() }
+            ParcelAudioSourcePreference.CUSTOM_STREAM -> custom.takeIf { it.isNotBlank() } ?: i.musicUrl
+            ParcelAudioSourcePreference.DEFAULT -> custom.takeIf { it.isNotBlank() } ?: i.musicUrl
+        }
+        val usingCustomUrl = effectiveMusicUrl != null && effectiveMusicUrl == custom.takeIf { it.isNotBlank() } &&
+            (preferredSource != ParcelAudioSourcePreference.PARCEL_MUSIC || i.musicUrl == null)
         if (effectiveMusicUrl != lastEffectiveMusicUrl) {
             lastEffectiveMusicUrl = effectiveMusicUrl
             if (paused) userPaused.value = false
@@ -471,7 +873,7 @@ class ParcelAudioPlayer(
         }
         val activeStoppedUrl = if (stoppedUrl == effectiveMusicUrl) stoppedUrl else null
         // Allow custom radio stream even when not on a music-enabled parcel; parcel streams require connection.
-        val allowMusicHere = if (custom.isNotBlank()) true else i.connected
+        val allowMusicHere = if (usingCustomUrl) true else i.connected
         val musicWouldPlayUnmetered = ParcelAudioPlaybackControlLogic.shouldPlayMusic(
             allowMusicHere = allowMusicHere,
             effectiveMusicOn = i.cfg.effectiveMusicOn,
@@ -556,6 +958,22 @@ class ParcelAudioPlayer(
             if (i.playback.timeSeconds > 0f) media.seekTo((i.playback.timeSeconds * 1000).toInt())
             lastSeek = i.playback.timeSeconds
         }
+        val mediaContinuityActive = ParcelAudioPlaybackControlLogic.shouldRetainMediaContinuity(
+            musicConfigured = musicConfigured,
+            mediaConfigured = mediaConfigured,
+            masterMuted = i.cfg.masterMuted,
+            wasContinuityActive = _state.value.mediaContinuityActive,
+            reconnectContinuityActive = reconnectContinuityActive,
+            awaitingPostReconnectParcel = awaitingPostReconnectParcel,
+            connectionState = i.connectionState,
+            hasParcelData = i.hasParcelData,
+        )
+        awaitingPostReconnectParcel = when {
+            !mediaContinuityActive -> false
+            reconnectContinuityActive -> true
+            i.connectionState == ConnectionState.CONNECTED && !i.hasParcelData -> awaitingPostReconnectParcel
+            else -> false
+        }
         _state.value = _state.value.copy(
             musicUrl = i.musicUrl,
             customMusicUrl = custom,
@@ -565,16 +983,20 @@ class ParcelAudioPlayer(
             mediaWanted = mediaWanted,
             meteredPaused = meteredPaused,
             meteredOverrideActive = meteredOverride,
+            mediaContinuityActive = mediaContinuityActive,
         )
         syncMediaSession(
             parcelNameOverride = i.parcelName,
             regionNameOverride = regionName,
+            hideLocationOverride = locationHidden,
         )
     }
 
     private fun syncMediaSession(
         parcelNameOverride: String? = null,
         regionNameOverride: String? = null,
+        hideLocationOverride: Boolean? = null,
+        localeContext: Context = appContext,
     ) {
         val cfg = settings.value
         val keepSession = ParcelAudioPlaybackControlLogic.shouldKeepSessionActive(
@@ -597,10 +1019,8 @@ class ParcelAudioPlayer(
         }
         val parcelName = parcelNameOverride ?: session.parcel.value?.name?.takeIf { it.isNotBlank() }
         val regionName = regionNameOverride ?: session.region.value?.name?.takeIf { it.isNotBlank() }
-        val fallbackTitle = runCatching {
-            app.linkpoint.viewer.LocalizedContextProvider.wrap(appContext)
-                .getString(R.string.media_default_title)
-        }.getOrDefault("Parcel audio")
+        val locationHidden = hideLocationOverride ?: hideLocation.value
+        val fallbackTitle = resolveFallbackTitle(localeContext)
 
         mediaSessionController.sync(
             player = activePlayer,
@@ -610,21 +1030,31 @@ class ParcelAudioPlayer(
             regionName = regionName,
             fallbackTitle = fallbackTitle,
             isPlaying = isPlaying,
+            hideLocation = locationHidden,
         )
     }
+
+    internal fun resolveFallbackTitle(localeContext: Context = appContext): String = runCatching {
+        app.linkpoint.viewer.LocalizedContextProvider.wrap(localeContext)
+            .getString(R.string.media_default_title)
+    }.getOrDefault("Parcel audio")
 
     /**
      * Re-syncs [MediaSession] metadata on the main thread after an in-app or system locale change
      * so fallback strings like [R.string.media_default_title] reflect the active locale.
      */
-    fun refreshLocale() {
+    fun refreshLocale(refreshContext: Context = appContext) {
         scope.launch(mainDispatcher) {
-            syncMediaSession()
+            syncMediaSession(localeContext = refreshContext)
         }
     }
 
     fun release() {
+        lastMusicConfigured = false
+        lastMediaConfigured = false
+        awaitingPostReconnectParcel = false
         suspendedForCacheReset = false
+        _state.value = _state.value.copy(mediaContinuityActive = false)
         mediaSessionController.release()
         music.release()
         media.release()

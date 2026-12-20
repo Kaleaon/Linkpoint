@@ -3,6 +3,7 @@ package app.linkpoint.viewer
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
+import android.os.Build
 import app.linkpoint.core.DeviceHardwareProfile
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.DeviceTierDefaults
@@ -10,69 +11,13 @@ import app.linkpoint.core.classifyDeviceTier
 import app.linkpoint.core.diagnostics.BugReportSeverity
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.diagnostics.AutoBugReporter
+import app.linkpoint.viewer.locale.AppLanguages
 import app.linkpoint.viewer.locale.AppLocaleController
 import app.linkpoint.viewer.world.DeviceCapabilityProbe
-import app.linkpoint.viewer.world.FilamentRuntimeState
 import app.linkpoint.viewer.world.NativeGraphicsLoader
 import app.linkpoint.viewer.world.NativeJ2kDecoder
 import java.io.File
-
-internal data class StartupGraphicsResult(
-    val filamentInitialized: Boolean,
-    val filamentInitError: Throwable?,
-    val filamatAttempted: Boolean,
-    val filamatInitialized: Boolean,
-    val filamatInitError: Throwable?,
-)
-
-/**
- * Pure-Kotlin/JVM-testable startup coordinator for native Filament and `filamat-android`
- * initialization. Catches [Throwable] (including [UnsatisfiedLinkError] and [LinkageError])
- * so early JNI/DCL failures cannot kill the process before the UI and crash uploader run.
- * When Filament fails to initialize, `filamat-android` initialization is skipped to avoid
- * a secondary native library load failure.
- */
-internal fun initializeStartupGraphics(
-    initFilament: () -> Unit,
-    initMobileMaterialCompiler: () -> Unit,
-    onFilamentFailure: (Throwable) -> Unit,
-    onFilamatSkipped: () -> Unit = {},
-    onFilamatFailure: (Throwable) -> Unit,
-): StartupGraphicsResult {
-    val filamentError: Throwable? = try {
-        initFilament()
-        FilamentRuntimeState.markInitialized()
-        null
-    } catch (t: Throwable) {
-        FilamentRuntimeState.markFailed(t)
-        onFilamentFailure(t)
-        t
-    }
-    if (filamentError != null) {
-        onFilamatSkipped()
-        return StartupGraphicsResult(
-            filamentInitialized = false,
-            filamentInitError = filamentError,
-            filamatAttempted = false,
-            filamatInitialized = false,
-            filamatInitError = null,
-        )
-    }
-    val filamatError: Throwable? = try {
-        initMobileMaterialCompiler()
-        null
-    } catch (t: Throwable) {
-        onFilamatFailure(t)
-        t
-    }
-    return StartupGraphicsResult(
-        filamentInitialized = true,
-        filamentInitError = null,
-        filamatAttempted = true,
-        filamatInitialized = filamatError == null,
-        filamatInitError = filamatError,
-    )
-}
+import java.util.Locale
 
 /**
  * Three-tier Android memory pressure model mapped from `ComponentCallbacks2.onTrimMemory`
@@ -108,11 +53,31 @@ internal fun mapTrimMemoryLevel(
 open class LinkpointApp : Application() {
     lateinit var bugReporter: AutoBugReporter
         private set
-    lateinit var host: ViewerHost
-        private set
+
+    private val hostLock = Any()
 
     @Volatile
-    private var lastObservedLocaleTag: String? = null
+    private var _host: ViewerHost? = null
+
+    private lateinit var appPrefs: Prefs
+
+    /**
+     * Non-initializing accessor for opportunistic background callers (widgets, Quick Settings tiles,
+     * broadcast receivers, locale refresh) so they never force heavy 3D viewer initialization.
+     */
+    val hostOrNull: ViewerHost?
+        get() = _host
+
+    /**
+     * Thread-safe lazily initialized [ViewerHost]. First access loads [NativeJ2kDecoder],
+     * constructs [ViewerHost], and installs the Coil image loader exactly once.
+     */
+    val host: ViewerHost
+        get() = _host ?: ensureHostInitialized()
+
+    @Volatile
+    internal var lastObservedLocaleTag: String? = null
+        private set
 
     @Volatile
     var deviceHardwareProfile: DeviceHardwareProfile = DeviceHardwareProfile()
@@ -143,6 +108,11 @@ open class LinkpointApp : Application() {
         deviceTier = resolvedTier
         deviceTierDefaults = tierDefaults
         val prefs = Prefs(this, tierDefaults)
+        appPrefs = prefs
+        val initialLocaleTag = AppLocaleController.readInitialTag(this, prefs)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && initialLocaleTag.isNotEmpty()) {
+            Locale.setDefault(AppLanguages.toLocale(initialLocaleTag))
+        }
         // Install automatic crash/ANR/error capture before native graphics initialization.
         bugReporter = AutoBugReporter(this, prefs)
         // Only run the bounded blocking flush if a previous launch recorded a pre-UI
@@ -152,8 +122,14 @@ open class LinkpointApp : Application() {
             bugReporter.flushPendingReportsBlocking()
         }
         NativeGraphicsLoader.registerAppInitializer { initNativeGraphics() }
-        val _ = NativeJ2kDecoder.installIfAvailable()
-        host = try {
+        lastObservedLocaleTag = LocalizedContextProvider.activeLocaleTag(this)
+    }
+
+    private fun ensureHostInitialized(): ViewerHost = synchronized(hostLock) {
+        _host?.let { return it }
+        val prefs = if (::appPrefs.isInitialized) appPrefs else Prefs(this, deviceTierDefaults)
+        val _ = installNativeJ2kDecoder()
+        val created = try {
             ViewerHost(this, prefs, bugReporter)
         } catch (t: Throwable) {
             // The app cannot run without the host, but persist the failure
@@ -169,15 +145,29 @@ open class LinkpointApp : Application() {
             throw t
         }
         try {
-            host.streamingCache.installCoilImageLoader()
+            created.streamingCache.installCoilImageLoader()
         } catch (t: Throwable) {
             val _ = bugReporter.captureException(
                 throwable = t,
                 title = "Coil image loader init failed",
             )
         }
-        lastObservedLocaleTag = LocalizedContextProvider.activeLocaleTag(this)
+        onHostCreated(created)
+        _host = created
+        created
     }
+
+    /**
+     * Hook invoked immediately after [ViewerHost] is created in [ensureHostInitialized].
+     * Overridable in tests to configure test-specific dispatchers without changing production defaults.
+     */
+    protected open fun onHostCreated(host: ViewerHost) {}
+
+    /**
+     * Installs native JPEG 2000 decoding (`liblinkpoint_j2k.so`) on first [ViewerHost] creation.
+     * Overridable in tests to verify lazy initialization without loading native libraries.
+     */
+    protected open fun installNativeJ2kDecoder(): Boolean = NativeJ2kDecoder.installIfAvailable()
 
     /**
      * Probes hardware RAM, heap class, and performance class once during startup.
@@ -220,9 +210,7 @@ open class LinkpointApp : Application() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val syncedTag = AppLocaleController.syncFromPlatform(this, Prefs(this))
-        if (::host.isInitialized) {
-            host.syncAppLanguageTagFromPlatform(syncedTag)
-        }
+        hostOrNull?.syncAppLanguageTagFromPlatform(syncedTag)
         val refreshContext = if (!newConfig.locales.isEmpty && newConfig.locales != resources.configuration.locales) {
             createConfigurationContext(newConfig)
         } else {
@@ -238,14 +226,14 @@ open class LinkpointApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (!::host.isInitialized) return
+        val initializedHost = hostOrNull ?: return
         val tier = mapTrimMemoryLevel(level, deviceTier) ?: return
-        host.trimMemory(tier)
+        initializedHost.trimMemory(tier)
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        if (!::host.isInitialized) return
-        host.trimMemory(MemoryTrimTier.AGGRESSIVE)
+        val initializedHost = hostOrNull ?: return
+        initializedHost.trimMemory(MemoryTrimTier.AGGRESSIVE)
     }
 }

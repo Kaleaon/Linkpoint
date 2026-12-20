@@ -4,7 +4,7 @@
   "metadata": {
     "id": "linkpoint-skin-contracts",
     "name": "Linkpoint Canonical Skin-Control & AGSL Shader Contracts",
-    "description": "Canonical parameter ranges for Android 13+ AGSL RuntimeShaders, all 21 NavChrome values, and all 33 chrome enum values across SliderTrackStyle, LoginHeaderStyle, and PreviewCardChrome, paired with docs/layout-schema.v3.json and docs/shared/look.js.",
+    "description": "Canonical parameter ranges for Android 13+ AGSL RuntimeShaders, all 21 NavChrome values, and all 41 chrome enum values across SliderTrackStyle, LoginHeaderStyle, and PreviewCardChrome, paired with docs/layout-schema.v3.json and docs/shared/look.js.",
     "version": "1.0.0",
     "references": {
       "layoutSchema": "docs/layout-schema.v3.json",
@@ -149,8 +149,8 @@
   "navChrome": [
     {
       "name": "BOTTOM_DOCK",
-      "surfaceTreatment": "STANDARD",
-      "webCardLook": "box",
+      "surfaceTreatment": "FROSTED",
+      "webCardLook": "soft",
       "requiresExplicitControlBranch": true,
       "description": "Standard floating or docked bottom navigation bar."
     },
@@ -227,7 +227,7 @@
     {
       "name": "MAC_AQUA",
       "surfaceTreatment": "GLOSS",
-      "webCardLook": "gloss",
+      "webCardLook": "soft",
       "requiresExplicitControlBranch": true,
       "description": "Classic Mac Aqua glossy titlebar and pill control chrome."
     },
@@ -241,7 +241,7 @@
     {
       "name": "PIP_BOY",
       "surfaceTreatment": "STANDARD",
-      "webCardLook": "box",
+      "webCardLook": "crt",
       "requiresExplicitControlBranch": true,
       "description": "Phosphor-monochrome Pip-Boy wrist console navigation chrome."
     },
@@ -398,6 +398,22 @@
       {
         "name": "CYBERPUNK_HUD",
         "description": "Chamfered cyberpunk telemetry HUD header."
+      },
+      {
+        "name": "DOCK_PILL",
+        "description": "Polished rounded glass dock capsule header."
+      },
+      {
+        "name": "COMPACT_STRIP",
+        "description": "Ultra-slim compact dock header strip."
+      },
+      {
+        "name": "ART_DECO_RULE",
+        "description": "Architectural Art Deco ruled geometric header."
+      },
+      {
+        "name": "METRO_PIVOT",
+        "description": "Windows Phone Metro lowercase pivot header."
       }
     ],
     "PreviewCardChrome": [
@@ -432,6 +448,22 @@
       {
         "name": "CYBERPUNK_CHAMFER",
         "description": "Cut-corner chamfered cyberpunk preview card."
+      },
+      {
+        "name": "LCARS_CAP",
+        "description": "LCARS Sweep capped bar and pill-end preview card."
+      },
+      {
+        "name": "MAC_AQUA_PINSTRIPE",
+        "description": "Classic Mac Aqua brushed pinstripe preview card."
+      },
+      {
+        "name": "CRT_TERMINAL",
+        "description": "Recessed phosphor CRT terminal preview card."
+      },
+      {
+        "name": "METRO_FLAT",
+        "description": "Flat sharp-cornered Metro accent-bar preview card."
       }
     ]
   },
@@ -440,6 +472,7 @@
       "name": "STANDARD",
       "webCardLooks": [
         "box",
+        "crt",
         "flat",
         "rule",
         "quiet",

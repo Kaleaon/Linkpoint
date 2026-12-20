@@ -14,6 +14,7 @@ import app.linkpoint.core.model.RadarPresenceEvent
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.core.model.ScriptTeleportRequestEvent
+import app.linkpoint.viewer.audio.SpokenAlertEvent
 import app.linkpoint.viewer.audio.UiSoundCooldownBucket
 import app.linkpoint.viewer.audio.UiSoundEffect
 import kotlinx.coroutines.CoroutineScope
@@ -56,8 +57,11 @@ class ForegroundAlertRouter(
     private val isGroupMuted: (UUID) -> Boolean = { false },
     private val mcpPendingApprovals: StateFlow<List<McpPendingApproval>> = MutableStateFlow(emptyList()),
     private val isMcpApprovalsEnabled: () -> Boolean = { true },
+    private val isInPictureInPictureMode: () -> Boolean = { false },
     private val isPrivacyShieldActive: () -> Boolean = { false },
     private val experiencePermissions: StateFlow<List<ExperiencePermissionPrompt>> = MutableStateFlow(emptyList()),
+    private val onSpokenAlert: (SpokenAlertEvent) -> Unit = {},
+    private val shouldSpeakRadarPresence: (RadarPresenceEvent) -> Boolean = shouldPlayRadarPresenceSound,
 ) {
     private val started = AtomicBoolean(false)
 
@@ -124,7 +128,11 @@ class ForegroundAlertRouter(
                     if (entry.isHistorical) continue
                     if (entry.id <= lastSoundedChatId) continue
                     lastSoundedChatId = entry.id
-                    dispatch(AlertEventClassifier.classifyChat(entry, keywordMatcher = keywordMatcherProvider()))
+                    val classification = AlertEventClassifier.classifyChat(entry, keywordMatcher = keywordMatcherProvider())
+                    dispatch(classification)
+                    if (classification != null) {
+                        onSpokenAlert(SpokenAlertEvent.Chat(entry = entry, classification = classification))
+                    }
                 }
             }
         }
@@ -156,7 +164,11 @@ class ForegroundAlertRouter(
                         if (entry.id <= lastId) continue
                         lastId = entry.id
                         if (isGroupMuted(gid)) continue
-                        dispatch(AlertEventClassifier.classifyGroupChat(entry, keywordMatcher = keywordMatcherProvider()))
+                        val classification = AlertEventClassifier.classifyGroupChat(entry, keywordMatcher = keywordMatcherProvider())
+                        dispatch(classification)
+                        if (classification != null) {
+                            onSpokenAlert(SpokenAlertEvent.GroupChat(entry = entry, classification = classification))
+                        }
                     }
                     if (lastId != Long.MIN_VALUE) {
                         lastSoundedGroupIds[gid] = lastId
@@ -194,7 +206,11 @@ class ForegroundAlertRouter(
                     for (entry in list) {
                         if (entry.id <= lastId) continue
                         lastId = entry.id
-                        dispatch(AlertEventClassifier.classifyConferenceChat(entry, keywordMatcher = keywordMatcherProvider()))
+                        val classification = AlertEventClassifier.classifyConferenceChat(entry, keywordMatcher = keywordMatcherProvider())
+                        dispatch(classification)
+                        if (classification != null) {
+                            onSpokenAlert(SpokenAlertEvent.ConferenceChat(entry = entry, classification = classification))
+                        }
                     }
                     if (lastId != Long.MIN_VALUE) {
                         lastSoundedConferenceIds[sid] = lastId
@@ -246,7 +262,9 @@ class ForegroundAlertRouter(
                 }
                 for (dialog in currentDialogs) {
                     if (dialogKey(dialog) !in activeDialogKeys) {
-                        dispatch(AlertEventClassifier.classifyDialog(dialog))
+                        val classification = AlertEventClassifier.classifyDialog(dialog)
+                        dispatch(classification)
+                        onSpokenAlert(SpokenAlertEvent.ScriptDialogAlert(dialog = dialog, classification = classification))
                     }
                 }
                 activeDialogKeys = currentKeys
@@ -366,6 +384,7 @@ class ForegroundAlertRouter(
                 }
                 for (notice in notices) {
                     if (seenNoticeIds.add(notice.id)) {
+                        if (isGroupMuted(notice.groupId)) continue
                         dispatch(AlertEventClassifier.classifyGroupNotice(notice))
                     }
                 }
@@ -376,8 +395,16 @@ class ForegroundAlertRouter(
     private fun observeRadarPresence() {
         val _ = scope.launch {
             radarPresenceEvents.collect { event ->
-                if (shouldPlayRadarPresenceSound(event)) {
-                    dispatch(AlertEventClassifier.classifyRadarPresence(event))
+                val playChime = shouldPlayRadarPresenceSound(event)
+                val speak = shouldSpeakRadarPresence(event)
+                if (playChime || speak) {
+                    val classification = AlertEventClassifier.classifyRadarPresence(event)
+                    if (playChime) {
+                        dispatch(classification)
+                    }
+                    if (speak) {
+                        onSpokenAlert(SpokenAlertEvent.RadarPresence(event = event, classification = classification))
+                    }
                 }
             }
         }
@@ -399,7 +426,7 @@ class ForegroundAlertRouter(
                     return@collect
                 }
                 for (approval in approvals) {
-                    if (approval.id !in activeApprovalIds && isMcpApprovalsEnabled()) {
+                    if (approval.id !in activeApprovalIds && isMcpApprovalsEnabled() && !isInPictureInPictureMode()) {
                         dispatch(AlertEventClassifier.classifyMcpApproval(approval))
                     }
                 }

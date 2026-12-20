@@ -125,13 +125,16 @@ class NotificationPresentationCoordinator(
 
             val lastShown = lastToastAtByKey[key]
             if (lastShown != null && now - lastShown < COALESCE_WINDOW_MS) {
-                // Attach duplicate ID to the currently visible matching toast (if still on screen)
-                // so manual dismissal clears the unread badge for coalesced duplicates too.
+                // Attach duplicate ID to the currently visible matching toast so manual
+                // dismissal clears the unread badge for coalesced duplicates too. When no
+                // matching toast is still on screen (dismissed, evicted by the cap, or
+                // auto-expired), fall through and present this record: the coalesce window
+                // must not silently swallow a live alert nobody can see.
                 val visibleMatch = _activeAlertToasts.value.lastOrNull { toastKeyById[it.id] == key }
                 if (visibleMatch != null) {
                     coalescedToastIds.getOrPut(visibleMatch.id) { mutableListOf() }.add(record.id)
+                    return
                 }
-                return
             }
 
             lastToastAtByKey[key] = now
@@ -309,7 +312,14 @@ class NotificationPresentationCoordinator(
         val friendKey = record.senderId?.trim()?.takeIf { it.isNotEmpty() } ?: record.title.trim()
         "friend_presence\u0000$friendKey"
     } else {
-        "${record.title.trim()}\u0000${record.subtitle.trim()}\u0000${record.body.trim()}"
+        // Kind and source are part of the identity: identical wording from a different
+        // group, sender, or alert kind is a distinct live alert, not a duplicate of the
+        // toast already on screen (and must not be marked read by dismissing that toast).
+        val sourceKey = record.groupId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: record.senderId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: ""
+        "${record.kind.name}\u0000$sourceKey\u0000${record.title.trim()}" +
+            "\u0000${record.subtitle.trim()}\u0000${record.body.trim()}"
     }
 
     companion object {

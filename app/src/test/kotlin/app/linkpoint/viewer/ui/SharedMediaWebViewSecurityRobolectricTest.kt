@@ -6,6 +6,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.core.net.toUri
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.net.ParcelMediaHttpGuard
 import okhttp3.Dns
@@ -79,7 +80,7 @@ class SharedMediaWebViewSecurityRobolectricTest {
 
     @Test
     fun shouldOverrideUrlLoadingBlocksDataFileAndNonPublicNavigations() {
-        val errors = mutableListOf<String>()
+        val errors = mutableListOf<SharedMediaStatus>()
         val forwarded = mutableListOf<String>()
         val client = SharedMediaWebViewClient(
             dns = buildTestPublicOnlyDns(),
@@ -87,7 +88,7 @@ class SharedMediaWebViewSecurityRobolectricTest {
                 forwarded += url
                 false
             },
-            onError = { msg -> errors += msg },
+            onError = { status -> errors += status },
         )
 
         val blockedNavigations = listOf(
@@ -110,10 +111,64 @@ class SharedMediaWebViewSecurityRobolectricTest {
         }
         assertTrue("Blocked navigations must not forward to session", forwarded.isEmpty())
         assertEquals(blockedNavigations.size, errors.size)
+        for (status in errors) {
+            assertEquals(SharedMediaStatusKind.POLICY_NOTICE, status.kind)
+            assertFalse("Policy blocks must not be retryable", status.isRetryable)
+            assertTrue(
+                "Expected localized scheme or non-public address error resource",
+                status.message.resId == R.string.world_shared_media_error_unsupported_scheme ||
+                    status.message.resId == R.string.world_shared_media_error_non_public_address,
+            )
+        }
 
         assertFalse(client.shouldOverrideUrlLoading(null, fakeRequest("https://public4.example/kiosk", isMainFrame = true)))
         assertFalse(client.shouldOverrideUrlLoading(null, fakeRequest("about:blank", isMainFrame = true)))
         assertEquals(listOf("https://public4.example/kiosk", "about:blank"), forwarded)
+    }
+
+    @Test
+    fun onRenderProcessGoneInvokesCallbackAndEmitsFatalRecoveryStatus() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val webView = WebView(app)
+        var crashedView: WebView? = null
+        val statuses = mutableListOf<SharedMediaStatus>()
+        val client = SharedMediaWebViewClient(
+            dns = buildTestPublicOnlyDns(),
+            onError = { statuses += it },
+            onRenderProcessGoneCallback = { crashedView = it },
+        )
+
+        assertTrue(client.onRenderProcessGone(webView, null))
+        assertTrue("Expected onRenderProcessGoneCallback to receive crashed WebView", crashedView === webView)
+        assertEquals(1, statuses.size)
+        val status = statuses.single()
+        assertEquals(SharedMediaStatusKind.FATAL_CANVAS_RECOVERY, status.kind)
+        assertEquals(SharedMediaRecoveryTarget.WEBVIEW_REMOUNT, status.recoveryTarget)
+        assertTrue(status.isFatalCanvas)
+        assertTrue(status.isRetryable)
+        assertEquals(R.string.world_shared_media_recovery_webview_title, status.title?.resId)
+        assertEquals(R.string.world_shared_media_recovery_webview_body, status.message.resId)
+    }
+
+    @Test
+    fun onReceivedErrorEmitsRetryableBannerErrorOnlyForMainFrame() {
+        val statuses = mutableListOf<SharedMediaStatus>()
+        val client = SharedMediaWebViewClient(
+            dns = buildTestPublicOnlyDns(),
+            onError = { statuses += it },
+        )
+
+        client.onReceivedError(null, fakeRequest("https://public4.example/sub.js", isMainFrame = false), null)
+        assertTrue("Subresource errors should not trigger main-frame banner", statuses.isEmpty())
+
+        client.onReceivedError(null, fakeRequest("https://public4.example/page", isMainFrame = true), null)
+        assertEquals(1, statuses.size)
+        val status = statuses.single()
+        assertEquals(SharedMediaStatusKind.RETRYABLE_BANNER_ERROR, status.kind)
+        assertEquals(SharedMediaRecoveryTarget.RELOAD_CURRENT, status.recoveryTarget)
+        assertTrue(status.isRetryable)
+        assertFalse(status.isFatalCanvas)
+        assertEquals(R.string.world_shared_media_error_page_load_failed, status.message.resId)
     }
 
     @Test

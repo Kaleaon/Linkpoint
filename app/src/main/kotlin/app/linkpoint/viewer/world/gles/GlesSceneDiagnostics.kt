@@ -12,6 +12,7 @@ import app.linkpoint.viewer.world.shared.DiagnosticFaceSnapshot
 import app.linkpoint.viewer.world.shared.DiagnosticTextureInfo
 import app.linkpoint.viewer.world.shared.SharedAvatarPoseCoordinator
 import app.linkpoint.viewer.world.shared.SharedPendingRayTarget
+import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import app.linkpoint.viewer.world.shared.SharedSceneDiagnostics
 import java.util.UUID
 
@@ -27,6 +28,7 @@ internal class GlesDrawnObject(
     val animeshRootLocalId: Long? = null,
     val ownerAvatarLocalId: Long? = null,
     val riggedSkin: LlMesh.MeshSkin? = null,
+    val jointBounds: MeshSkinner.JointBounds? = null,
     val cpuSkinningFaces: List<MeshFace?>? = null,
     val baseFlexMesh: List<MeshFace>? = null,
     val isGpuSkinned: Boolean = false,
@@ -40,7 +42,7 @@ internal class GlesDrawnObject(
     val meshAssetId: String? = null,
     val meshLod: String? = null,
     val geometryKind: String = "Prim",
-    val localHalfExtents: Vec3 = Vec3(0.5f, 0.5f, 0.5f),
+    var localHalfExtents: Vec3 = Vec3(0.5f, 0.5f, 0.5f),
 ) {
     val tx = FloatArray(16)
     var worldCenterPos: Vec3 = Vec3.ZERO
@@ -48,6 +50,7 @@ internal class GlesDrawnObject(
     var appliedScale: Vec3 = Vec3(1f, 1f, 1f)
     var worldHalfExtents: Vec3 = localHalfExtents
     var appliedPoseRevision: Long = -1L
+    var appliedAttachmentTransformSignature: Long = SharedAvatarPoseCoordinator.INVALID_ATTACHMENT_TRANSFORM_SIGNATURE
     var appliedJellyDoll: Boolean = false
     var boneScratch: FloatArray? = null
     var faceBoneScratch: Array<FloatArray?>? = null
@@ -175,6 +178,10 @@ internal object GlesSceneDiagnostics {
         includeMeshIntegrityCheck: Boolean,
         includeAllRegionObjects: Boolean,
         pipelineTelemetry: app.linkpoint.core.diagnostics.RenderPipelineTelemetry? = null,
+        frameTelemetry: app.linkpoint.core.diagnostics.FramePerformanceTelemetry? = null,
+        materialFetcher: MaterialFetcher? = null,
+        sharedPool: SharedRenderResourcePool? = null,
+        thermalGovernor: app.linkpoint.core.diagnostics.ThermalGovernorTelemetry? = null,
     ): SceneDiagnosticsSnapshot = SharedSceneDiagnostics.buildSnapshot(
         session = session,
         drawn = toDiagnosticRecords(drawn),
@@ -205,6 +212,10 @@ internal object GlesSceneDiagnostics {
         includeMeshIntegrityCheck = includeMeshIntegrityCheck,
         includeAllRegionObjects = includeAllRegionObjects,
         pipelineTelemetry = pipelineTelemetry,
+        frameTelemetry = frameTelemetry,
+        materialFetcher = materialFetcher,
+        sharedPool = sharedPool,
+        thermalGovernor = thermalGovernor,
     )
 
     fun projectVirtualWorldNodes(
@@ -220,6 +231,8 @@ internal object GlesSceneDiagnostics {
         nearPlane: Float = 0.1f,
         farPlane: Float = 1000f,
         maxDistanceMeters: Float = SharedSceneDiagnostics.DEFAULT_MAX_A11Y_SCENE_DISTANCE,
+        strings: app.linkpoint.viewer.world.shared.VirtualAccessibilityStrings =
+            app.linkpoint.viewer.world.shared.VirtualAccessibilityStrings.DEFAULT,
     ): List<VirtualWorldNode> = SharedSceneDiagnostics.buildVirtualAccessibilityNodes(
         session = session,
         pose = pose,
@@ -233,5 +246,6 @@ internal object GlesSceneDiagnostics {
         viewportOffsetX = viewportOffsetX,
         viewportWidth = viewportWidth,
         maxDistanceMeters = maxDistanceMeters,
+        strings = strings,
     )
 }

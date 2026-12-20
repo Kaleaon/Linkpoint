@@ -4,7 +4,7 @@ material {
     shadingModel : unlit,
     blending : transparent,
     culling : none,
-    variantFilter : [ shadowReceiver, skinning, vsm, ssr, stereo ],
+    variantFilter : [ shadowReceiver, skinning, vsm, stereo, motionVectors ],
     parameters : [
         { type : float4, name : uColor }
     ]

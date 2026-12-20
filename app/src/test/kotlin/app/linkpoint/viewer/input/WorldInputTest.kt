@@ -5,6 +5,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -1937,5 +1938,282 @@ class WorldInputTest {
         nowMs += 2_000L
         assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_BUTTON_A, down = true, isGamepad = true, gamepadDeviceId = 7))
         assertEquals(7, controller.activeGamepadIdForHaptics())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun textInputFocusedStateMirrorsSetterAndEmitsTransitions() = runTest {
+        val controller = WorldInputController(InputConfig.DEFAULT)
+        controller.worldActive = true
+        assertFalse(controller.textInputFocused)
+        assertFalse(controller.textInputFocusedState.value)
+
+        val observed = ArrayList<Boolean>()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            controller.textInputFocusedState.collect { observed += it }
+        }
+
+        // Hold a movement key so we also confirm focus gain still clears held axes.
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_W, down = true))
+        assertTrue(controller.axes.value.moveForward > 0.5f)
+
+        controller.textInputFocused = true
+        assertTrue(controller.textInputFocused)
+        assertTrue(controller.textInputFocusedState.value)
+        assertEquals(0f, controller.axes.value.moveForward, 1e-4f)
+
+        controller.textInputFocused = false
+        assertFalse(controller.textInputFocused)
+        assertFalse(controller.textInputFocusedState.value)
+
+        assertEquals(listOf(false, true, false), observed)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun digitalOrbitBindingsApplyInvertLookXAndInvertLookY() {
+        val baseConfig = InputConfig.DEFAULT.withGamepadPreset(GamepadPreset.SL_CAMERA_ORBIT).copy(
+            lookSensitivity = 1.5f,
+            invertLookX = false,
+            invertLookY = false,
+        )
+        val controller = WorldInputController(baseConfig)
+        controller.worldActive = true
+        controller.viewportFocused = true
+
+        // Baseline (uninverted) directions for D-pad digital orbit bindings.
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_LEFT, down = true, isGamepad = true))
+        assertEquals(-1.5f, controller.axes.value.lookYaw, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_LEFT, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_RIGHT, down = true, isGamepad = true))
+        assertEquals(1.5f, controller.axes.value.lookYaw, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_RIGHT, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_UP, down = true, isGamepad = true))
+        assertEquals(1.5f, controller.axes.value.lookPitch, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_UP, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_DOWN, down = true, isGamepad = true))
+        assertEquals(-1.5f, controller.axes.value.lookPitch, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_DOWN, down = false, isGamepad = true))
+
+        // Enabling invertLookX and invertLookY flips both digital yaw and pitch axes.
+        controller.updateConfig(baseConfig.copy(invertLookX = true, invertLookY = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_LEFT, down = true, isGamepad = true))
+        assertEquals(1.5f, controller.axes.value.lookYaw, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_LEFT, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_RIGHT, down = true, isGamepad = true))
+        assertEquals(-1.5f, controller.axes.value.lookYaw, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_RIGHT, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_UP, down = true, isGamepad = true))
+        assertEquals(-1.5f, controller.axes.value.lookPitch, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_UP, down = false, isGamepad = true))
+
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_DOWN, down = true, isGamepad = true))
+        assertEquals(1.5f, controller.axes.value.lookPitch, 1e-4f)
+        assertTrue(controller.dispatchKeyDirect(KeyEvent.KEYCODE_DPAD_DOWN, down = false, isGamepad = true))
+    }
+
+    @Test
+    fun gestureHotkeyDispatchesOnceOnNonRepeatDownAndConsumesActionUp() {
+        val controller = WorldInputController(InputConfig.DEFAULT)
+        controller.worldActive = true
+        controller.viewportFocused = true
+
+        val gesture = app.linkpoint.core.tools.ActiveGesture(
+            itemId = java.util.UUID.randomUUID(),
+            assetId = java.util.UUID.randomUUID(),
+            name = "Wave",
+            loaded = true,
+            key = app.linkpoint.core.tools.GestureEngine.KEY_F2,
+            mask = app.linkpoint.core.tools.GestureEngine.MASK_CONTROL,
+        )
+        val triggered = ArrayList<app.linkpoint.core.tools.ActiveGesture>()
+
+        // Non-repeat ACTION_DOWN fires once and consumes
+        assertTrue(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F2,
+                action = KeyEvent.ACTION_DOWN,
+                repeatCount = 0,
+                ctrl = true,
+                activeGestures = listOf(gesture),
+                onTriggered = { triggered += it },
+            ),
+        )
+        assertEquals(listOf(gesture), triggered)
+
+        // Key repeat is consumed without re-triggering
+        assertTrue(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F2,
+                action = KeyEvent.ACTION_DOWN,
+                repeatCount = 2,
+                ctrl = true,
+                activeGestures = listOf(gesture),
+                onTriggered = { triggered += it },
+            ),
+        )
+        assertEquals(1, triggered.size)
+
+        // Matching ACTION_UP is consumed cleanly even if Ctrl was lifted first
+        assertTrue(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F2,
+                action = KeyEvent.ACTION_UP,
+                repeatCount = 0,
+                ctrl = false,
+                activeGestures = listOf(gesture),
+                onTriggered = { triggered += it },
+            ),
+        )
+        assertEquals(1, triggered.size)
+
+        // Unbound key is not consumed
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F3,
+                action = KeyEvent.ACTION_DOWN,
+                repeatCount = 0,
+                ctrl = true,
+                activeGestures = listOf(gesture),
+                onTriggered = { triggered += it },
+            ),
+        )
+    }
+
+    @Test
+    fun gestureHotkeyRespectsWorldActionPriorityAndInputGating() {
+        val customConfig = InputConfig.DEFAULT.withKeyBinding(
+            WorldAction.TOGGLE_FLY,
+            KeyChord(KeyEvent.KEYCODE_F2, ctrl = true),
+        )
+        val controller = WorldInputController(customConfig)
+        controller.worldActive = true
+        controller.viewportFocused = true
+
+        val gestureF2 = app.linkpoint.core.tools.ActiveGesture(
+            itemId = java.util.UUID.randomUUID(),
+            assetId = java.util.UUID.randomUUID(),
+            name = "Wave",
+            loaded = true,
+            key = app.linkpoint.core.tools.GestureEngine.KEY_F2,
+            mask = app.linkpoint.core.tools.GestureEngine.MASK_CONTROL,
+        )
+        val gestureF5 = app.linkpoint.core.tools.ActiveGesture(
+            itemId = java.util.UUID.randomUUID(),
+            assetId = java.util.UUID.randomUUID(),
+            name = "Cheer",
+            loaded = true,
+            key = app.linkpoint.core.tools.GestureEngine.KEY_F5,
+            mask = app.linkpoint.core.tools.GestureEngine.MASK_SHIFT,
+        )
+        val gestures = listOf(gestureF2, gestureF5)
+        var triggerCount = 0
+
+        // WorldAction binding takes priority over gesture hotkey
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F2,
+                action = KeyEvent.ACTION_DOWN,
+                ctrl = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        assertEquals(0, triggerCount)
+
+        // Blocked when textInputFocused
+        controller.textInputFocused = true
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        controller.textInputFocused = false
+
+        // Blocked when overlayOpen
+        controller.overlayOpen = true
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        controller.overlayOpen = false
+
+        // Blocked when captureListener != null
+        controller.captureListener = {}
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        controller.captureListener = null
+
+        // Blocked when viewport unfocused or world inactive or keyboard disabled
+        controller.viewportFocused = false
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        controller.viewportFocused = true
+
+        controller.worldActive = false
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        controller.worldActive = true
+
+        controller.updateConfig(customConfig.copy(keyboardEnabled = false))
+        assertFalse(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        assertEquals(0, triggerCount)
+
+        // Succeeds once all gates are clear
+        controller.updateConfig(customConfig.copy(keyboardEnabled = true))
+        assertTrue(
+            controller.dispatchGestureHotkeyDirect(
+                keyCode = KeyEvent.KEYCODE_F5,
+                action = KeyEvent.ACTION_DOWN,
+                shift = true,
+                activeGestures = gestures,
+                onTriggered = { triggerCount++ },
+            ),
+        )
+        assertEquals(1, triggerCount)
     }
 }

@@ -130,6 +130,7 @@ class DozeExitRecoveryTest {
         val acquiredTimeouts = CopyOnWriteArrayList<Long>()
         var wakeHeld = false
         var wakeReleaseCalls = 0
+        val wakeReleased = CompletableDeferred<Unit>()
         val fakeWakeLock = object : WakeLockHandle {
             override val isHeld: Boolean get() = wakeHeld
             override fun acquire(timeoutMs: Long) {
@@ -140,6 +141,7 @@ class DozeExitRecoveryTest {
             override fun release() {
                 wakeHeld = false
                 wakeReleaseCalls++
+                wakeReleased.complete(Unit)
             }
         }
         val locks = PowerAndWifiLockManager(
@@ -189,11 +191,8 @@ class DozeExitRecoveryTest {
 
             probeRelease.complete(Unit)
             withTimeout(1_000L) { probeFinished.await() }
-            withTimeout(1_000L) {
-                while (locks.isWakeLockHeld) {
-                    kotlinx.coroutines.delay(5L)
-                }
-            }
+            // Wake on the release itself, not by polling isWakeLockHeld.
+            withTimeout(1_000L) { wakeReleased.await() }
             assertFalse(locks.isWakeLockHeld)
             assertEquals(1, wakeReleaseCalls)
             assertEquals(1, probeCalls.get())
@@ -219,6 +218,192 @@ class DozeExitRecoveryTest {
             assertEquals("Disconnected Doze exit should not run an extra circuit probe", 1, probeCalls.get())
         } finally {
             autoReconnect.cancel()
+            locks.releaseAll()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun dozeExitCoordinatorRunsHttpEvictProbeVoiceHandoverAndParcelAudioInOrderUnderWakeLockWhenOnline(): Unit = runBlocking {
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val acquiredTimeouts = CopyOnWriteArrayList<Long>()
+        var wakeHeld = false
+        var wakeReleased = CompletableDeferred<Unit>()
+        val fakeWakeLock = object : WakeLockHandle {
+            override val isHeld: Boolean get() = wakeHeld
+            override fun acquire(timeoutMs: Long) {
+                wakeHeld = true
+                acquiredTimeouts += timeoutMs
+            }
+
+            override fun release() {
+                wakeHeld = false
+                wakeReleased.complete(Unit)
+            }
+        }
+        val locks = PowerAndWifiLockManager(
+            wifiLockFactory = { null },
+            wakeLockFactory = { fakeWakeLock },
+            clockMs = { 1_000L },
+        )
+
+        var connectionState = ConnectionState.CONNECTED
+        val events = CopyOnWriteArrayList<String>()
+        val heldStates = CopyOnWriteArrayList<Boolean>()
+
+        val coordinator = DozeExitRecoveryCoordinator(
+            scope = sc,
+            connectionStateProvider = { connectionState },
+            wakeAutoReconnect = {},
+            withWakeLock = { reason, timeoutMs, block ->
+                locks.withWakeLock(reason, timeoutMs) {
+                    block()
+                }
+            },
+            probeSession = {
+                events += "probe"
+                heldStates += locks.isWakeLockHeld
+            },
+            isOnlineProvider = { true },
+            onEvictHttpConnections = {
+                events += "evict"
+                heldStates += locks.isWakeLockHeld
+            },
+            onVoiceHandover = {
+                events += "voice"
+                heldStates += locks.isWakeLockHeld
+            },
+            onParcelAudioReconnect = {
+                events += "parcel_audio"
+                heldStates += locks.isWakeLockHeld
+            },
+        )
+
+        try {
+            // 1. CONNECTED + online runs full recovery sequence under bounded wake lock.
+            coordinator.onDozeExited()
+            withTimeout(1_000L) { wakeReleased.await() }
+            withTimeout(1_000L) {
+                sc.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+            }
+            assertEquals(listOf("evict", "probe", "voice", "parcel_audio"), events)
+            assertEquals(listOf(true, true, true, true), heldStates)
+            assertEquals(listOf(DOZE_EXIT_WAKE_LOCK_TIMEOUT_MS), acquiredTimeouts)
+            assertFalse(locks.isWakeLockHeld)
+
+            // 2. RECONNECTING + online also runs full recovery sequence under bounded wake lock.
+            events.clear()
+            heldStates.clear()
+            wakeReleased = CompletableDeferred()
+            connectionState = ConnectionState.RECONNECTING
+
+            coordinator.onDozeExited()
+            withTimeout(1_000L) { wakeReleased.await() }
+            withTimeout(1_000L) {
+                sc.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+            }
+            assertEquals(listOf("evict", "probe", "voice", "parcel_audio"), events)
+            assertEquals(listOf(true, true, true, true), heldStates)
+            assertEquals(
+                listOf(DOZE_EXIT_WAKE_LOCK_TIMEOUT_MS, DOZE_EXIT_WAKE_LOCK_TIMEOUT_MS),
+                acquiredTimeouts,
+            )
+            assertFalse(locks.isWakeLockHeld)
+        } finally {
+            locks.releaseAll()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun dozeExitCoordinatorSkipsVoiceAndParcelAudioWhenDisconnectedOrOfflineAndCoalescesOverlappingExits(): Unit = runBlocking {
+        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var wakeHeld = false
+        var wakeReleased = CompletableDeferred<Unit>()
+        val fakeWakeLock = object : WakeLockHandle {
+            override val isHeld: Boolean get() = wakeHeld
+            override fun acquire(timeoutMs: Long) {
+                wakeHeld = true
+            }
+
+            override fun release() {
+                wakeHeld = false
+                wakeReleased.complete(Unit)
+            }
+        }
+        val locks = PowerAndWifiLockManager(
+            wifiLockFactory = { null },
+            wakeLockFactory = { fakeWakeLock },
+            clockMs = { 1_000L },
+        )
+
+        var connectionState = ConnectionState.DISCONNECTED
+        var isOnline = true
+        val events = CopyOnWriteArrayList<String>()
+        val wakeAutoReconnectCalls = AtomicInteger(0)
+        var probeStarted = CompletableDeferred<Unit>()
+        var probeGate = CompletableDeferred<Unit>()
+
+        val coordinator = DozeExitRecoveryCoordinator(
+            scope = sc,
+            connectionStateProvider = { connectionState },
+            wakeAutoReconnect = { wakeAutoReconnectCalls.incrementAndGet() },
+            withWakeLock = { reason, timeoutMs, block ->
+                locks.withWakeLock(reason, timeoutMs) {
+                    block()
+                }
+            },
+            probeSession = {
+                events += "probe"
+                probeStarted.complete(Unit)
+                probeGate.await()
+            },
+            isOnlineProvider = { isOnline },
+            onEvictHttpConnections = { events += "evict" },
+            onVoiceHandover = { events += "voice" },
+            onParcelAudioReconnect = { events += "parcel_audio" },
+        )
+
+        try {
+            // 1. DISCONNECTED: wakes auto-reconnect, skips wake lock, HTTP eviction, probe, voice, and parcel audio.
+            coordinator.onDozeExited()
+            assertEquals(1, wakeAutoReconnectCalls.get())
+            assertTrue(events.isEmpty())
+            assertFalse(locks.isWakeLockHeld)
+
+            // 2. CONNECTED + offline: runs HTTP eviction and probe, but skips voice handover and parcel audio.
+            connectionState = ConnectionState.CONNECTED
+            isOnline = false
+            probeGate.complete(Unit)
+            coordinator.onDozeExited()
+            withTimeout(1_000L) { wakeReleased.await() }
+            withTimeout(1_000L) {
+                sc.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+            }
+            assertEquals(listOf("evict", "probe"), events)
+            assertFalse(locks.isWakeLockHeld)
+
+            // 3. Overlapping Doze exit events while active are coalesced into a single recovery run.
+            events.clear()
+            isOnline = true
+            probeStarted = CompletableDeferred()
+            probeGate = CompletableDeferred()
+            wakeReleased = CompletableDeferred()
+
+            coordinator.onDozeExited()
+            withTimeout(1_000L) { probeStarted.await() }
+            // Second overlapping Doze exit wakes auto-reconnect but does not launch a concurrent probe/handover.
+            coordinator.onDozeExited()
+            probeGate.complete(Unit)
+            withTimeout(1_000L) { wakeReleased.await() }
+            withTimeout(1_000L) {
+                sc.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+            }
+
+            assertEquals(listOf("evict", "probe", "voice", "parcel_audio"), events)
+            assertEquals(4, wakeAutoReconnectCalls.get())
+            assertFalse(locks.isWakeLockHeld)
+        } finally {
             locks.releaseAll()
             sc.cancel()
         }

@@ -3,7 +3,9 @@ package app.linkpoint.core
 import app.linkpoint.core.scene.AvatarMotionPose
 import app.linkpoint.core.scene.AvatarRig
 import app.linkpoint.core.scene.CameraBookmark
+import app.linkpoint.core.scene.CameraBookmarkCodec
 import app.linkpoint.core.scene.CameraFocusTarget
+import app.linkpoint.core.scene.CameraLookPreferences
 import app.linkpoint.core.scene.CameraMode
 import app.linkpoint.core.scene.CameraRig
 import app.linkpoint.core.scene.CameraSnapAngle
@@ -14,6 +16,7 @@ import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.Vec4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -291,8 +294,11 @@ class CameraRigCouplingTest {
         val clamped = CameraSnapAngle.parse("0.0|9.0|500.0|0")
         assertNotNull(clamped)
         assertEquals(1.42f, clamped!!.pitchRad, 1e-4f)
-        assertEquals(CameraRig.MAX_DISTANCE, clamped.distanceMeters, 1e-4f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, clamped.distanceMeters, 1e-4f)
         assertFalse(clamped.decouplesAvatar)
+        // Applying a wide-distance custom angle with constraints enabled still clamps to MAX_DISTANCE.
+        rig.snapToCustomAngle(clamped, newAvatarYaw)
+        assertEquals(CameraRig.MAX_DISTANCE, rig.distance, 1e-4f)
     }
 
     @Test
@@ -1728,5 +1734,439 @@ class CameraRigCouplingTest {
         assertEquals(head.x + 0.2f, mlPose.eye.x, 1e-4f)
         assertEquals(head.y, mlPose.eye.y, 1e-4f)
         assertEquals(head.z + 0.1f, mlPose.eye.z, 1e-4f)
+    }
+
+    @Test
+    fun disableCameraConstraintsExpandsZoomAndBookmarksTo496mAndReclampsOnDisable() {
+        val rig = CameraRig()
+        val avatarPos = Vec3(128f, 128f, 25f)
+
+        // Default mode clamps zoom to 64m.
+        assertFalse(rig.disableCameraConstraints)
+        assertEquals(CameraRig.MAX_DISTANCE, rig.effectiveMaxDistance(), 1e-4f)
+        rig.zoom(600f)
+        assertEquals(CameraRig.MAX_DISTANCE, rig.distance, 1e-4f)
+
+        // Enabling unconstrained mode allows zooming up to 496m.
+        rig.setDisableCameraConstraints(true)
+        assertTrue(rig.disableCameraConstraints)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, rig.effectiveMaxDistance(), 1e-4f)
+        rig.zoom(600f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, rig.distance, 1e-4f)
+
+        // Custom snap angle capture/parse/restore preserves wide distances up to 496m.
+        rig.yaw = 0.75f
+        rig.pitch = 0.35f
+        val wideAngle = rig.captureCustomAngle(avatarYaw = 0.25f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, wideAngle.distanceMeters, 1e-4f)
+        val parsedAngle = CameraSnapAngle.parse(wideAngle.serialize())
+        assertNotNull(parsedAngle)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, parsedAngle!!.distanceMeters, 1e-4f)
+        rig.distance = 10f
+        rig.snapToCustomAngle(parsedAngle, avatarYaw = 0.25f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, rig.distance, 1e-4f)
+
+        // Bookmark codec & applyBookmark preserve wide distances up to 496m when unconstrained.
+        val wideBookmark = CameraBookmark(
+            id = "wide-shot",
+            name = "Wide Shot",
+            yaw = 1.1f,
+            pitch = 0.4f,
+            distance = 320f,
+            mode = CameraMode.FOCUS,
+        )
+        val decoded = CameraBookmarkCodec.decode(CameraBookmarkCodec.encode(listOf(wideBookmark)))
+        assertEquals(1, decoded.size)
+        assertEquals(320f, decoded[0].distance, 1e-4f)
+        rig.applyBookmark(decoded[0])
+        assertEquals(320f, rig.distance, 1e-4f)
+
+        // Disabling unconstrained mode immediately pulls distance back to 64m without corrupting look vectors.
+        val yawBefore = rig.yaw
+        val pitchBefore = rig.pitch
+        rig.setDisableCameraConstraints(false)
+        assertFalse(rig.disableCameraConstraints)
+        assertEquals(CameraRig.MAX_DISTANCE, rig.distance, 1e-4f)
+        assertEquals(yawBefore, rig.yaw, 1e-5f)
+        assertEquals(pitchBefore, rig.pitch, 1e-5f)
+        val clampedPose = rig.resolveMono(avatarPos)
+        assertTrue(clampedPose.eye.x.isFinite() && clampedPose.center.x.isFinite())
+        assertTrue((clampedPose.center - clampedPose.eye).length() > 1f)
+    }
+
+    @Test
+    fun disableCameraConstraintsBypassesConstraintPlaneInMonoAndStereoAndCopiesAcrossRigs() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val rig = CameraRig()
+        rig.yaw = 0f
+        rig.pitch = 0f
+        rig.distance = 10f
+        // Plane x >= 125 (nx=1, ny=0, nz=0, d=-125); unconstrained eye is at x = 118.
+        rig.applyCameraConstraint(Vec4(1f, 0f, 0f, -125f))
+
+        // With constraints active, both mono and stereo eyes are clamped to x >= 125.
+        val constrainedMono = rig.resolveMono(avatarPos)
+        assertEquals(125f, constrainedMono.eye.x, 1e-4f)
+        val (constrainedLeft, constrainedRight) = rig.resolveStereoEyes(avatarPos)
+        assertTrue(constrainedLeft.eye.x >= 125f - 1e-4f)
+        assertTrue(constrainedRight.eye.x >= 125f - 1e-4f)
+
+        // With disableCameraConstraints enabled, mono and stereo bypass the simulator constraint plane.
+        rig.setDisableCameraConstraints(true)
+        val unconstrainedMono = rig.resolveMono(avatarPos)
+        assertEquals(118f, unconstrainedMono.eye.x, 1e-4f)
+        val (unconstrainedLeft, unconstrainedRight) = rig.resolveStereoEyes(avatarPos)
+        assertEquals(118f, unconstrainedLeft.eye.x, 1e-3f)
+        assertEquals(118f, unconstrainedRight.eye.x, 1e-3f)
+
+        // copyFrom preserves disableCameraConstraints across engine swap.
+        val copied = CameraRig()
+        assertFalse(copied.disableCameraConstraints)
+        copied.copyFrom(rig)
+        assertTrue(copied.disableCameraConstraints)
+        assertEquals(118f, copied.resolveMono(avatarPos).eye.x, 1e-4f)
+    }
+
+    @Test
+    fun disableCameraConstraintsStillEnforcesActiveRlvaDistanceLimits() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val eyeHeight = 1.62f
+        val head = Vec3(avatarPos.x, avatarPos.y, avatarPos.z + eyeHeight)
+        val rig = CameraRig()
+        rig.setDisableCameraConstraints(true)
+        rig.zoom(200f)
+        assertEquals(207.5f, rig.distance, 1e-4f)
+
+        // Active RLVa @camdistmax:12 overrides unconstrained mode immediately and blocks further zoom/bookmarks.
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 12f)
+        assertEquals(12f, rig.effectiveMaxDistance(), 1e-4f)
+        assertEquals(12f, rig.distance, 1e-4f)
+        rig.zoom(300f)
+        assertEquals(12f, rig.distance, 1e-4f)
+        rig.applyBookmark(CameraBookmark(id = "far", name = "Far", yaw = 0f, pitch = 0.2f, distance = 250f))
+        assertEquals(12f, rig.distance, 1e-4f)
+        val clampedPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertTrue((clampedPose.eye - head).length() <= 12f + 1e-3f)
+
+        // Active RLVa @camdistmax:0 still forces mouselook even when disableCameraConstraints is true.
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 0f)
+        assertTrue(rig.isMouselookForced())
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+
+        // Active RLVa @camdistmin:10 without maxDistanceLimit still enforces 10m floor while allowing 496m ceiling.
+        rig.applyDistanceLimits(minMeters = 10f, maxMeters = null)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(10f, rig.effectiveMinDistance(), 1e-4f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, rig.effectiveMaxDistance(), 1e-4f)
+        rig.zoom(500f)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, rig.distance, 1e-4f)
+        val farPose = rig.resolveMono(avatarPos, eyeHeight)
+        assertEquals(CameraRig.UNCONSTRAINED_MAX_DISTANCE, (farPose.eye - head).length(), 1e-2f)
+    }
+
+    @Test
+    fun selectModeTransitionsCleanlyAcrossAllModesAndRestoresOrbitDistanceFromMouselook() {
+        val rig = CameraRig()
+        val avatarYaw = 0.9f
+
+        // Start in FOCUS with an explicit target and non-zero offsets.
+        rig.focusOn(Vec3(140f, 132f, 27f), focusDistance = 2.0f)
+        rig.freeOffset = Vec3(3f, -2f, 1f)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+        assertNotNull(rig.focusTarget)
+
+        // Transition to MOUSELOOK: clears focusTarget, freeOffset, lockedYawOffset, aligns yaw.
+        rig.selectMode(CameraMode.MOUSELOOK, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(CameraMode.MOUSELOOK, rig.modeFlow.value)
+        assertNull(rig.focusTarget)
+        assertEquals(Vec3.ZERO, rig.freeOffset)
+        assertEquals(0f, rig.lockedYawOffset, 1e-5f)
+        assertEquals(avatarYaw, rig.yaw, 1e-4f)
+
+        // Re-selecting MOUSELOOK is idempotent: stays in MOUSELOOK and preserves user aim yaw.
+        rig.yaw = 1.4f
+        rig.selectMode(CameraMode.MOUSELOOK, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(1.4f, rig.yaw, 1e-4f)
+
+        // Exiting MOUSELOOK to ORBIT restores safe orbit distance >= 4.5f and aligns yaw.
+        rig.distance = 1.2f
+        rig.selectMode(CameraMode.ORBIT, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(CameraMode.ORBIT, rig.modeFlow.value)
+        assertEquals(avatarYaw, rig.yaw, 1e-4f)
+        assertEquals(0f, rig.lockedYawOffset, 1e-5f)
+        assertTrue("Leaving MOUSELOOK must restore orbit distance >= 4.5m", rig.distance >= 4.5f)
+
+        // Exiting MOUSELOOK to FREE_PAN also restores safe orbit distance and clears offsets.
+        rig.selectMode(CameraMode.MOUSELOOK, avatarYaw = avatarYaw)
+        rig.distance = 0.8f
+        rig.selectMode(CameraMode.FREE_PAN, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.FREE_PAN, rig.mode)
+        assertEquals(CameraMode.FREE_PAN, rig.modeFlow.value)
+        assertEquals(Vec3.ZERO, rig.freeOffset)
+        assertTrue("Leaving MOUSELOOK to FREE_PAN must restore distance >= 4.5m", rig.distance >= 4.5f)
+
+        // Re-selecting FREE_PAN preserves active pan offset (idempotent).
+        rig.freeOffset = Vec3(2f, 1f, 0f)
+        rig.selectMode(CameraMode.FREE_PAN, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.FREE_PAN, rig.mode)
+        assertEquals(Vec3(2f, 1f, 0f), rig.freeOffset)
+
+        // Transitioning to FOCUS clears freeOffset and lockedYawOffset.
+        rig.selectMode(CameraMode.FOCUS, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.FOCUS, rig.mode)
+        assertEquals(CameraMode.FOCUS, rig.modeFlow.value)
+        assertNull(rig.focusTarget)
+        assertEquals(Vec3.ZERO, rig.freeOffset)
+        assertEquals(0f, rig.lockedYawOffset, 1e-5f)
+    }
+
+    @Test
+    fun selectModeMouselookAfterSnapPresetAndGyroDeltaHasZeroSteeringDrift() {
+        val avatarYaw = 0.65f
+        val rig = CameraRig()
+
+        // Apply SHOULDER snap preset (leaves lockedYawOffset = 0.24f) and handheld gyro delta.
+        rig.snapToPreset(CameraSnapPreset.SHOULDER, avatarYaw = avatarYaw)
+        assertEquals(CameraSnapPreset.SHOULDER.yawOffsetRad, rig.lockedYawOffset, 1e-5f)
+
+        rig.beginGyroViewfinder()
+        rig.applyGyroViewfinderDelta(deltaYawRad = 0.35f, deltaPitchRad = 0.12f, deltaRollDeg = 5f, applyRoll = true)
+
+        // Enter Mouselook via unified selectMode.
+        rig.selectMode(CameraMode.MOUSELOOK, avatarYaw = avatarYaw)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(0f, rig.lockedYawOffset, 1e-5f)
+        assertEquals(Vec3.ZERO, rig.freeOffset)
+        assertEquals(avatarYaw, rig.yaw, 1e-4f)
+
+        // Zero-delta gyro tick must preserve the re-anchored yaw without snapping back to pre-mouselook angle.
+        rig.applyGyroViewfinderDelta(deltaYawRad = 0f, deltaPitchRad = 0f, deltaRollDeg = 0f, applyRoll = true)
+        assertEquals(avatarYaw, rig.yaw, 1e-4f)
+
+        // Steering in Mouselook matches crosshair yaw with zero heading drift.
+        val step = CameraRig.resolveMovementStep(
+            mode = rig.mode,
+            cameraYaw = rig.yaw,
+            lockedYawOffset = rig.lockedYawOffset,
+            currentAvatarYaw = avatarYaw,
+            lastDispatchedAvatarYaw = avatarYaw,
+            hasMovementInput = true,
+            explicitTurn = 0,
+            stateChanged = true,
+            moveRefreshDue = true,
+            autoPilotIdle = true,
+            cameraTurnPulseActive = false,
+        )
+        assertEquals(rig.yaw, step.avatarYaw, 1e-4f)
+    }
+
+    @Test
+    fun selectModeOrbitSuspendsActiveFollowCamAndSitCameraUntilReset() {
+        val avatarPos = Vec3(128f, 128f, 25f)
+        val eyeHeight = 1.62f
+
+        // 1. Active FollowCam
+        val followRig = CameraRig()
+        followRig.applyFollowCam(
+            FollowCamParams(
+                sourceObjectId = UUID.randomUUID(),
+                active = true,
+                explicitPosition = Vec3(145f, 128f, 28f),
+                explicitPositionSeq = 1L,
+                explicitFocus = Vec3(128f, 128f, 26f),
+                explicitFocusSeq = 1L,
+                positionLocked = true,
+                focusLocked = true,
+            ),
+        )
+        followRig.stepFollowCam(0.016f, avatarPos, eyeHeight, avatarHeadingRad = 0f)
+        assertEquals(145f, followRig.resolveMono(avatarPos, eyeHeight).eye.x, 1e-2f)
+
+        followRig.selectMode(CameraMode.ORBIT, avatarYaw = 0f)
+        assertEquals(CameraMode.ORBIT, followRig.mode)
+        assertTrue(
+            "Manual Follow must suspend scripted FollowCam instead of snapping back",
+            followRig.resolveMono(avatarPos, eyeHeight).eye.x < avatarPos.x,
+        )
+
+        // Explicit reset restores FollowCam.
+        followRig.resetToDefault(avatarYaw = 0f)
+        followRig.stepFollowCam(0.016f, avatarPos, eyeHeight, avatarHeadingRad = 0f)
+        assertEquals(145f, followRig.resolveMono(avatarPos, eyeHeight).eye.x, 1e-2f)
+
+        // 2. Active sit camera
+        val sitRig = CameraRig()
+        sitRig.applySitCamera(
+            eyeOffset = Vec3(10f, 0f, 1.62f),
+            atOffset = Vec3(0f, 0f, 1.62f),
+            forceMouselook = false,
+        )
+        sitRig.updateSitFrame(origin = avatarPos, rotation = Quat.IDENTITY)
+        assertEquals(138f, sitRig.resolveMono(avatarPos, eyeHeight).eye.x, 1e-2f)
+
+        sitRig.selectMode(CameraMode.ORBIT, avatarYaw = 0f)
+        assertEquals(CameraMode.ORBIT, sitRig.mode)
+        assertTrue(
+            "Manual Follow must suspend scripted sit camera",
+            sitRig.resolveMono(avatarPos, eyeHeight).eye.x < avatarPos.x,
+        )
+    }
+
+    @Test
+    fun selectModeEnforcesRlvaRestrictionsAndKeepsModeFlowSynchronized() {
+        val rig = CameraRig()
+
+        // @camunlock=n blocks FOCUS and FREE_PAN.
+        rig.applyDistanceLimits(minMeters = null, maxMeters = null, allowCameraUnlock = false)
+        rig.selectMode(CameraMode.FOCUS, avatarYaw = 0.3f)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(CameraMode.ORBIT, rig.modeFlow.value)
+
+        rig.selectMode(CameraMode.FREE_PAN, avatarYaw = 0.3f)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(CameraMode.ORBIT, rig.modeFlow.value)
+
+        // @camdistmin > MIN_DISTANCE blocks MOUSELOOK.
+        rig.applyDistanceLimits(minMeters = 3f, maxMeters = null, allowCameraUnlock = true)
+        rig.selectMode(CameraMode.MOUSELOOK, avatarYaw = 0.3f)
+        assertEquals(CameraMode.ORBIT, rig.mode)
+        assertEquals(CameraMode.ORBIT, rig.modeFlow.value)
+
+        // @camdistmax = 0 forces MOUSELOOK and rejects leaving it.
+        rig.applyDistanceLimits(minMeters = null, maxMeters = 0f, allowCameraUnlock = true)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(CameraMode.MOUSELOOK, rig.modeFlow.value)
+
+        rig.selectMode(CameraMode.ORBIT, avatarYaw = 0.3f)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(CameraMode.MOUSELOOK, rig.modeFlow.value)
+
+        rig.selectMode(CameraMode.FOCUS, avatarYaw = 0.3f)
+        assertEquals(CameraMode.MOUSELOOK, rig.mode)
+        assertEquals(CameraMode.MOUSELOOK, rig.modeFlow.value)
+    }
+
+    @Test
+    fun handleTouchDragAppliesLookPreferencesAcrossOrbitFocusMouselookAndLeavesFreePanUninverted() {
+        for (targetMode in listOf(CameraMode.ORBIT, CameraMode.FOCUS, CameraMode.MOUSELOOK)) {
+            val baseRig = CameraRig().apply {
+                mode = targetMode
+                yaw = 0f
+                pitch = 0.2f
+            }
+            val scaledRig = CameraRig().apply {
+                mode = targetMode
+                yaw = 0f
+                pitch = 0.2f
+                lookPreferences = CameraLookPreferences(sensitivity = 2.0f, invertX = false, invertY = false)
+            }
+            val invertedRig = CameraRig().apply {
+                mode = targetMode
+                yaw = 0f
+                pitch = 0.2f
+                lookPreferences = CameraLookPreferences(sensitivity = 1.5f, invertX = true, invertY = true)
+            }
+
+            baseRig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 25f)
+            scaledRig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 25f)
+            invertedRig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 25f)
+
+            val baseYawDelta = baseRig.yaw
+            val basePitchDelta = baseRig.pitch - 0.2f
+            assertTrue("Expected non-zero yaw delta in $targetMode", abs(baseYawDelta) > 1e-4f)
+            assertTrue("Expected non-zero pitch delta in $targetMode", abs(basePitchDelta) > 1e-4f)
+
+            assertEquals("Sensitivity 2x should double yaw delta in $targetMode", baseYawDelta * 2.0f, scaledRig.yaw, 1e-4f)
+            assertEquals("Sensitivity 2x should double pitch delta in $targetMode", basePitchDelta * 2.0f, scaledRig.pitch - 0.2f, 1e-4f)
+
+            assertEquals("invertX + 1.5x should invert and scale yaw in $targetMode", -baseYawDelta * 1.5f, invertedRig.yaw, 1e-4f)
+            assertEquals("invertY + 1.5x should invert and scale pitch in $targetMode", -basePitchDelta * 1.5f, invertedRig.pitch - 0.2f, 1e-4f)
+        }
+
+        // FREE_PAN must remain uninverted and unscaled by lookPreferences.
+        val normalFreePan = CameraRig().apply {
+            mode = CameraMode.FREE_PAN
+            yaw = 0f
+            pitch = 0.2f
+            distance = 6f
+        }
+        val invertedFreePan = CameraRig().apply {
+            mode = CameraMode.FREE_PAN
+            yaw = 0f
+            pitch = 0.2f
+            distance = 6f
+            lookPreferences = CameraLookPreferences(sensitivity = 2.5f, invertX = true, invertY = true)
+        }
+        normalFreePan.handleTouchDrag(deltaXPx = 50f, deltaYPx = -30f)
+        invertedFreePan.handleTouchDrag(deltaXPx = 50f, deltaYPx = -30f)
+        assertEquals(normalFreePan.freeOffset.x, invertedFreePan.freeOffset.x, 1e-5f)
+        assertEquals(normalFreePan.freeOffset.y, invertedFreePan.freeOffset.y, 1e-5f)
+        assertEquals(normalFreePan.freeOffset.z, invertedFreePan.freeOffset.z, 1e-5f)
+
+        // Two-finger pan must also remain uninverted and unscaled by lookPreferences.
+        val normalTwoFinger = CameraRig().apply { distance = 6f }
+        val invertedTwoFinger = CameraRig().apply {
+            distance = 6f
+            lookPreferences = CameraLookPreferences(sensitivity = 2.5f, invertX = true, invertY = true)
+        }
+        normalTwoFinger.handleTwoFingerPan(deltaXPx = 50f, deltaYPx = -30f)
+        invertedTwoFinger.handleTwoFingerPan(deltaXPx = 50f, deltaYPx = -30f)
+        assertEquals(normalTwoFinger.freeOffset.x, invertedTwoFinger.freeOffset.x, 1e-5f)
+        assertEquals(normalTwoFinger.freeOffset.y, invertedTwoFinger.freeOffset.y, 1e-5f)
+        assertEquals(normalTwoFinger.freeOffset.z, invertedTwoFinger.freeOffset.z, 1e-5f)
+    }
+
+    @Test
+    fun handleTouchDragClampsNonFiniteAndNonPositiveSensitivity() {
+        val defaultRig = CameraRig().apply {
+            yaw = 0f
+            pitch = 0.2f
+        }
+        defaultRig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 20f)
+
+        for (badSensitivity in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            val rig = CameraRig().apply {
+                yaw = 0f
+                pitch = 0.2f
+                lookPreferences = CameraLookPreferences(sensitivity = badSensitivity)
+            }
+            rig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 20f)
+            assertEquals("Non-finite sensitivity ($badSensitivity) must fall back to 1.0x", defaultRig.yaw, rig.yaw, 1e-5f)
+            assertEquals("Non-finite sensitivity ($badSensitivity) must fall back to 1.0x", defaultRig.pitch, rig.pitch, 1e-5f)
+        }
+
+        for (nonPositive in listOf(0f, -1.5f)) {
+            val rig = CameraRig().apply {
+                yaw = 0f
+                pitch = 0.2f
+                lookPreferences = CameraLookPreferences(sensitivity = nonPositive)
+            }
+            rig.handleTouchDrag(deltaXPx = 40f, deltaYPx = 20f)
+            assertEquals(
+                "Non-positive sensitivity ($nonPositive) must clamp to MIN_SENSITIVITY",
+                defaultRig.yaw * CameraLookPreferences.MIN_SENSITIVITY,
+                rig.yaw,
+                1e-5f,
+            )
+            assertEquals(
+                "Non-positive sensitivity ($nonPositive) must clamp to MIN_SENSITIVITY",
+                0.2f + (defaultRig.pitch - 0.2f) * CameraLookPreferences.MIN_SENSITIVITY,
+                rig.pitch,
+                1e-5f,
+            )
+        }
+
+        // Non-finite drag deltas must be ignored safely.
+        val nanDeltaRig = CameraRig().apply {
+            yaw = 0.3f
+            pitch = 0.2f
+        }
+        nanDeltaRig.handleTouchDrag(Float.NaN, 10f)
+        nanDeltaRig.handleTouchDrag(10f, Float.POSITIVE_INFINITY)
+        assertEquals(0.3f, nanDeltaRig.yaw, 1e-5f)
+        assertEquals(0.2f, nanDeltaRig.pitch, 1e-5f)
     }
 }

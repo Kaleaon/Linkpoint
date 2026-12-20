@@ -18,7 +18,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -27,6 +29,7 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.input.WorldInputController
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 
@@ -40,7 +43,7 @@ internal data class ScriptTextBoxByteState(
     val maxBytes: Int = ScriptDialog.MAX_REPLY_BYTES,
 ) {
     val isOverLimit: Boolean get() = byteCount > maxBytes
-    val canSubmit: Boolean get() = byteCount in 1..maxBytes
+    val canSubmit: Boolean get() = byteCount in 0..maxBytes
 }
 
 internal object ScriptDialogLayoutLogic {
@@ -98,10 +101,11 @@ internal fun ScriptDialogInteractionContent(
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "script_dialog_reconnecting_banner")
         } else if (!reconnectingNotice.isNullOrBlank()) {
-            Text(
+            ThemedInlineStatusText(
                 text = reconnectingNotice,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
+                liveRegionMode = LiveRegionMode.Assertive,
                 modifier = Modifier.testTag("script_dialog_disconnected_notice"),
             )
         }
@@ -125,7 +129,12 @@ internal fun ScriptDialogInteractionContent(
                 supportingText = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "${byteState.byteCount} / ${byteState.maxBytes} bytes",
+                            text = pluralStringResource(
+                                R.plurals.world_script_dialog_byte_count,
+                                byteState.maxBytes,
+                                byteState.byteCount,
+                                byteState.maxBytes,
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (byteState.isOverLimit) {
                                 MaterialTheme.colorScheme.error
@@ -135,10 +144,11 @@ internal fun ScriptDialogInteractionContent(
                             modifier = Modifier.testTag("script_dialog_textbox_byte_counter"),
                         )
                         if (byteState.isOverLimit) {
-                            Text(
+                            ThemedInlineStatusText(
                                 text = overLimitMessage.orEmpty(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.error,
+                                liveRegionMode = LiveRegionMode.Polite,
                                 modifier = Modifier.testTag("script_dialog_textbox_error"),
                             )
                         }

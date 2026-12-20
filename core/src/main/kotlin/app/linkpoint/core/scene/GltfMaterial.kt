@@ -37,8 +37,11 @@ import java.util.UUID
  */
 enum class AlphaMode { OPAQUE, BLEND, MASK }
 
-/** Texture slots, in LLGLTFMaterial::TextureInfo order (occlusion shares the metallic-roughness slot). */
-enum class TextureSlot { BASE_COLOR, NORMAL, METALLIC_ROUGHNESS, EMISSIVE }
+/**
+ * Texture slots, in LLGLTFMaterial::TextureInfo order.
+ * Ordinals 0..3 match Second Life 0x4175 override arrays; OCCLUSION is appended at ordinal 4.
+ */
+enum class TextureSlot { BASE_COLOR, NORMAL, METALLIC_ROUGHNESS, EMISSIVE, OCCLUSION }
 
 /** UV transform for one texture slot (KHR_texture_transform; identity when absent). */
 data class TextureTransform(
@@ -100,7 +103,7 @@ data class GltfMaterial(
     val textures: Map<TextureSlot, UUID> = emptyMap(),
     val transforms: Map<TextureSlot, TextureTransform> = emptyMap(),
     val normalScale: Float = 1f,
-    val occlusionStrength: Float = 0f,
+    val occlusionStrength: Float = if (TextureSlot.OCCLUSION in textures) 1f else 0f,
     val emissiveStrength: Float = 1f,
 ) {
     /**
@@ -122,6 +125,14 @@ data class GltfMaterial(
             var idx = 0
             for (slot in TextureSlot.entries) {
                 val id = textures[slot] ?: continue
+                if (slot == TextureSlot.OCCLUSION) {
+                    val mrId = textures[TextureSlot.METALLIC_ROUGHNESS]
+                    val mrIdx = textureIndex[TextureSlot.METALLIC_ROUGHNESS]
+                    if (mrId != null && mrId == id && mrIdx != null) {
+                        textureIndex[TextureSlot.OCCLUSION] = mrIdx
+                        continue
+                    }
+                }
                 textureIndex[slot] = idx++
                 addJsonObject { put("source", JsonPrimitive(images.size)) }
                 images += id
@@ -171,7 +182,11 @@ data class GltfMaterial(
                     textureInfo(TextureSlot.NORMAL, "normalTexture") {
                         if (normalScale != 1f) put("scale", JsonPrimitive(normalScale))
                     }
-                    if (occlusionStrength > 0f) {
+                    if (TextureSlot.OCCLUSION in textures) {
+                        textureInfo(TextureSlot.OCCLUSION, "occlusionTexture") {
+                            if (occlusionStrength != 1f) put("strength", JsonPrimitive(occlusionStrength))
+                        }
+                    } else if (occlusionStrength > 0f) {
                         textureInfo(TextureSlot.METALLIC_ROUGHNESS, "occlusionTexture") {
                             if (occlusionStrength != 1f) put("strength", JsonPrimitive(occlusionStrength))
                         }
@@ -266,19 +281,20 @@ data class GltfMaterial(
             val (mrTex, mrXform) = textureSlot(TextureSlot.METALLIC_ROUGHNESS, pbr["metallicRoughnessTexture"] as? JsonObject)
             val (normalTex, normalXform) = textureSlot(TextureSlot.NORMAL, normalInfo)
             val (emissiveTex, emissiveXform) = textureSlot(TextureSlot.EMISSIVE, mat["emissiveTexture"] as? JsonObject)
+            val (occlusionTex, occlusionXform) = textureSlot(TextureSlot.OCCLUSION, occlusionInfo)
 
             val normalScale = (normalInfo?.get("scale") as? JsonPrimitive)
                 ?.floatOrNull
                 ?.takeIf { it.isFinite() }
                 ?: 1f
-            val occlusionStrength = if (occlusionInfo == null) {
-                0f
-            } else {
-                (occlusionInfo["strength"] as? JsonPrimitive)
+            val occlusionStrength = if (occlusionTex != null) {
+                (occlusionInfo?.get("strength") as? JsonPrimitive)
                     ?.floatOrNull
                     ?.takeIf { it.isFinite() }
                     ?.coerceIn(0f, 1f)
                     ?: 1f
+            } else {
+                0f
             }
             val emissiveStrength = (emissiveStrengthExt?.get("emissiveStrength") as? JsonPrimitive)
                 ?.floatOrNull
@@ -303,12 +319,14 @@ data class GltfMaterial(
                     TextureSlot.NORMAL to normalTex,
                     TextureSlot.METALLIC_ROUGHNESS to mrTex,
                     TextureSlot.EMISSIVE to emissiveTex,
+                    TextureSlot.OCCLUSION to occlusionTex,
                 ),
                 transforms = mapOf(
                     TextureSlot.BASE_COLOR to baseXform,
                     TextureSlot.NORMAL to normalXform,
                     TextureSlot.METALLIC_ROUGHNESS to mrXform,
                     TextureSlot.EMISSIVE to emissiveXform,
+                    TextureSlot.OCCLUSION to occlusionXform,
                 ),
                 normalScale = normalScale,
                 occlusionStrength = occlusionStrength,
@@ -524,7 +542,7 @@ data class ResolvedPbr(
     val textures: Map<TextureSlot, UUID>,
     val transforms: Map<TextureSlot, TextureTransform>,
     val normalScale: Float = 1f,
-    val occlusionStrength: Float = 0f,
+    val occlusionStrength: Float = if (TextureSlot.OCCLUSION in textures) 1f else 0f,
     val emissiveStrength: Float = 1f,
     val legacySpecular: LegacySpecularParams? = null,
 ) {
@@ -533,10 +551,23 @@ data class ResolvedPbr(
             val o = override
             val textures = LinkedHashMap<TextureSlot, UUID>()
             textures.putAll(base?.textures ?: emptyMap())
+            val baseMrId = base?.textures?.get(TextureSlot.METALLIC_ROUGHNESS)
+            val baseOccId = base?.textures?.get(TextureSlot.OCCLUSION)
+            val basePackedOrm = baseMrId != null && baseOccId != null && baseMrId == baseOccId
+            val baseMrXform = base?.transforms?.get(TextureSlot.METALLIC_ROUGHNESS) ?: TextureTransform()
+            val baseOccXform = base?.transforms?.get(TextureSlot.OCCLUSION) ?: TextureTransform()
+            val basePackedOrmTransform = basePackedOrm && baseMrXform == baseOccXform
+
             o?.textures?.forEachIndexed { i, id ->
                 val slot = TextureSlot.entries.getOrNull(i) ?: return@forEachIndexed
                 if (id != null) textures[slot] = id
             }
+            val overrideMrId = o?.textures?.getOrNull(TextureSlot.METALLIC_ROUGHNESS.ordinal)
+            val overrideOccId = o?.textures?.getOrNull(TextureSlot.OCCLUSION.ordinal)
+            if (basePackedOrm && overrideMrId != null && overrideOccId == null) {
+                textures[TextureSlot.OCCLUSION] = overrideMrId
+            }
+
             val transforms = LinkedHashMap<TextureSlot, TextureTransform>()
             transforms.putAll(base?.transforms ?: emptyMap())
             o?.transforms?.forEach { (slot, xformOverride) ->
@@ -544,6 +575,20 @@ data class ResolvedPbr(
                     val baseXform = transforms[slot] ?: TextureTransform()
                     transforms[slot] = xformOverride.applyTo(baseXform)
                 }
+            }
+            val overrideMrXform = o?.transforms?.get(TextureSlot.METALLIC_ROUGHNESS)
+            val overrideOccXform = o?.transforms?.get(TextureSlot.OCCLUSION)
+            if (basePackedOrmTransform && overrideMrXform != null && !overrideMrXform.isEmpty &&
+                (overrideOccXform == null || overrideOccXform.isEmpty)
+            ) {
+                transforms[TextureSlot.OCCLUSION] = overrideMrXform.applyTo(baseOccXform)
+            }
+
+            val hasOcclusion = textures[TextureSlot.OCCLUSION] != null
+            val occlusionStrength = if (hasOcclusion) {
+                (base?.occlusionStrength ?: 1f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+            } else {
+                0f
             }
             return ResolvedPbr(
                 baseColor = o?.baseColor ?: base?.baseColor ?: floatArrayOf(1f, 1f, 1f, 1f),
@@ -556,7 +601,7 @@ data class ResolvedPbr(
                 textures = textures,
                 transforms = transforms,
                 normalScale = (base?.normalScale ?: 1f).takeIf { it.isFinite() } ?: 1f,
-                occlusionStrength = (base?.occlusionStrength ?: 0f).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
+                occlusionStrength = occlusionStrength,
                 emissiveStrength = (base?.emissiveStrength ?: 1f).takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 1f,
             )
         }
@@ -608,7 +653,18 @@ fun resolveBaseColorTexture(base: GltfMaterial?, override: MaterialOverride?): U
  * media texture. [faceTextureId] is null when the face has no texture
  * (null/blank id); the result is null when neither supplies one.
  */
-fun effectiveBaseColorTexture(pbr: ResolvedPbr?, faceTextureId: java.util.UUID?, mediaTextureId: java.util.UUID? = null): java.util.UUID? = mediaTextureId ?: pbr?.textures?.get(TextureSlot.BASE_COLOR) ?: faceTextureId
+fun effectiveBaseColorTexture(
+    pbr: ResolvedPbr?,
+    faceTextureId: java.util.UUID?,
+    mediaTextureId: java.util.UUID? = null,
+): java.util.UUID? {
+    if (mediaTextureId != null) return mediaTextureId
+    pbr?.textures?.get(TextureSlot.BASE_COLOR)?.let { return it }
+    if (pbr?.alphaMode == AlphaMode.OPAQUE && AvatarTextureSlots.isInvisibleTexture(faceTextureId)) {
+        return null
+    }
+    return faceTextureId
+}
 
 /**
  * The texture id a face samples for one of the other three PBR channels (design §6,

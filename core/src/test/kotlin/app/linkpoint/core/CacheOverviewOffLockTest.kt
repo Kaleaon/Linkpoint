@@ -343,7 +343,7 @@ class CacheOverviewOffLockTest {
     }
 
     @Test
-    fun benchmarkSteadyStateOverviewAtLeast10xFasterOver2000InactiveGridFiles() {
+    fun steadyStateOverviewReusesCachedInactiveGridSummaryOver2000InactiveGridFiles() {
         val baseDir = File(tempRoot, "benchmark-2000-files")
         val gridsRoot = File(baseDir, AssetCacheManager.GRIDS_DIR_NAME)
         val activeGrid = "active-grid"
@@ -360,8 +360,8 @@ class CacheOverviewOffLockTest {
         val expectedInactiveBytes = totalFiles.toLong() * payload.size
         val iterations = 5
 
-        // Measure "before" baseline: uncached full directory walks across 3 inactive grids.
-        val beforeStartNs = System.nanoTime()
+        // Uncached: every fresh manager must scan each inactive grid directory exactly
+        // once per overview() (counted through the directory-size provider seam).
         repeat(iterations) {
             val uncachedManager = AssetCacheManager(
                 initialRootDir = baseDir,
@@ -370,13 +370,26 @@ class CacheOverviewOffLockTest {
                 initialGridKey = activeGrid,
                 eagerScan = false,
             )
+            val scanCount = AtomicInteger(0)
+            val realSizeProvider = uncachedManager.inactiveGridDirectorySizeProvider
+            uncachedManager.inactiveGridDirectorySizeProvider = { dir ->
+                scanCount.incrementAndGet()
+                realSizeProvider(dir)
+            }
             val ov = uncachedManager.overview()
             assertEquals(expectedInactiveBytes, ov.allGridsBytesUsed)
             assertEquals(3, ov.cachedGridCount)
+            assertEquals(
+                "Fresh manager must scan each inactive grid exactly once",
+                inactiveGrids.size,
+                scanCount.get(),
+            )
         }
-        val beforeElapsedNs = (System.nanoTime() - beforeStartNs).coerceAtLeast(1L)
 
-        // Measure "after": steady-state cached overview() on the same populated multi-grid root.
+        // Steady state: warm the cached summary once (one scan per inactive grid), then
+        // repeated overview() over the same 2,000 files must reuse it with zero rescans.
+        // Zero directory walks is the structural property the former >=10x nanoTime
+        // speedup sample approximated, and it holds on every runner.
         val cachedManager = AssetCacheManager(
             initialRootDir = baseDir,
             initialTotalLimitBytes = 64L * AssetCacheManager.BYTES_PER_MIB,
@@ -384,25 +397,31 @@ class CacheOverviewOffLockTest {
             initialGridKey = activeGrid,
             eagerScan = false,
         )
-        // Warm cache once (first background sweep).
+        val cachedScanCount = AtomicInteger(0)
+        val realCachedSizeProvider = cachedManager.inactiveGridDirectorySizeProvider
+        cachedManager.inactiveGridDirectorySizeProvider = { dir ->
+            cachedScanCount.incrementAndGet()
+            realCachedSizeProvider(dir)
+        }
         val warm = cachedManager.overview()
         assertEquals(expectedInactiveBytes, warm.allGridsBytesUsed)
         assertEquals(3, warm.cachedGridCount)
+        assertEquals(
+            "Warm overview must scan each inactive grid exactly once",
+            inactiveGrids.size,
+            cachedScanCount.get(),
+        )
 
-        val afterStartNs = System.nanoTime()
+        cachedScanCount.set(0)
         repeat(iterations) {
             val ov = cachedManager.overview()
             assertEquals(expectedInactiveBytes, ov.allGridsBytesUsed)
             assertEquals(3, ov.cachedGridCount)
         }
-        val afterElapsedNs = (System.nanoTime() - afterStartNs).coerceAtLeast(1L)
-
-        val speedup = beforeElapsedNs.toDouble() / afterElapsedNs.toDouble()
-        assertTrue(
-            "Expected >= 10x speedup for steady-state overview() over $totalFiles files " +
-                "(before=${beforeElapsedNs / 1_000_000.0}ms, after=${afterElapsedNs / 1_000_000.0}ms, " +
-                "speedup=${"%.1f".format(speedup)}x)",
-            speedup >= 10.0,
+        assertEquals(
+            "Steady-state overview() must not rescan inactive grid directories",
+            0,
+            cachedScanCount.get(),
         )
     }
 

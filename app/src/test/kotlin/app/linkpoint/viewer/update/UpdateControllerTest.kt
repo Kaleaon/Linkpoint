@@ -4,17 +4,25 @@ import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.net.EndpointBlockedException
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.ui.UiText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,6 +35,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = TestLinkpointApp::class)
@@ -58,15 +68,21 @@ class UpdateControllerTest {
         val _ = File(app.cacheDir, "updates").deleteRecursively()
     }
 
-    private fun sampleRelease(tag: String = "v2.0.0.250") = ReleaseInfo(
+    private fun sampleRelease(
+        tag: String = "v2.0.0.250",
+        assetName: String = "Linkpoint-$tag.apk",
+        downloadUrl: String = "https://github.com/Kaleaon/Linkpoint-Android/releases/download/$tag/Linkpoint-$tag.apk",
+        sizeBytes: Long = fakeApkBytes.size.toLong(),
+        sha256: String? = UpdateSigner.sha256Hex(fakeApkBytes),
+    ) = ReleaseInfo(
         tag = tag,
         name = "Linkpoint $tag",
         run = runFromVersion(tag),
         apk = ReleaseAsset(
-            name = "Linkpoint-$tag.apk",
-            downloadUrl = "https://example.invalid/Linkpoint-$tag.apk",
-            sizeBytes = fakeApkBytes.size.toLong(),
-            sha256 = UpdateSigner.sha256Hex(fakeApkBytes),
+            name = assetName,
+            downloadUrl = downloadUrl,
+            sizeBytes = sizeBytes,
+            sha256 = sha256,
         ),
     )
 
@@ -84,7 +100,7 @@ class UpdateControllerTest {
             .build()
         return UpdateChecker(
             client = client,
-            latestUrl = "https://example.invalid/releases/latest",
+            latestUrl = UpdateChecker.LATEST_RELEASE_URL,
             versionName = "2.0.0",
             ioDispatcher = Dispatchers.Unconfined,
         )
@@ -93,6 +109,7 @@ class UpdateControllerTest {
     private fun buildController(
         appInForeground: MutableStateFlow<Boolean>,
         poster: RecordingNotificationPoster = RecordingNotificationPoster(),
+        checker: UpdateChecker = fakeChecker(),
         signerValid: Boolean = true,
         canRequestInstall: () -> Boolean = { true },
         launchedApks: MutableList<File> = mutableListOf(),
@@ -103,7 +120,7 @@ class UpdateControllerTest {
         prefs = prefs,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
         appInForeground = appInForeground,
-        checker = fakeChecker(),
+        checker = checker,
         notificationPoster = poster,
         ioDispatcher = Dispatchers.Unconfined,
         signerVerifier = { signerValid },
@@ -170,7 +187,10 @@ class UpdateControllerTest {
 
         controller.downloadAndInstall(release)
 
-        assertTrue(controller.state.value is UpdateUiState.Failed)
+        assertEquals(
+            UiText.StringResource(R.string.shell_update_failed_signer_mismatch),
+            (controller.state.value as UpdateUiState.Failed).message,
+        )
         assertTrue(launched.isEmpty())
         assertTrue(poster.postedReleases.isEmpty())
         val expectedFile = File(File(app.cacheDir, "updates"), release.apk!!.name)
@@ -350,6 +370,254 @@ class UpdateControllerTest {
         // Cancel removes posted notification.
         poster.cancel()
         assertNull(shadowNm.getNotification(UpdateNotifications.NOTIFICATION_ID))
+    }
+
+    @Test
+    fun `downloadAndInstall rejects traversal asset names without creating files outside updatesDir`() {
+        val requests = AtomicInteger(0)
+        val countingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                requests.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(fakeApkBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                    .build()
+            }
+            .build()
+        val checker = UpdateChecker(
+            client = countingClient,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val controller = buildController(
+            appInForeground = MutableStateFlow(true),
+            checker = checker,
+        )
+
+        val escapedTarget = File(app.cacheDir, "escaped.apk")
+        val _ = escapedTarget.delete()
+        controller.downloadAndInstall(sampleRelease(assetName = "../escaped.apk"))
+        assertEquals(
+            UiText.StringResource(R.string.shell_update_failed_invalid_file_name),
+            (controller.state.value as UpdateUiState.Failed).message,
+        )
+        assertFalse("Traversal must not create file outside updatesDir", escapedTarget.exists())
+
+        val nestedTarget = File(File(app.cacheDir, "updates"), "sub/dir.apk")
+        controller.downloadAndInstall(sampleRelease(assetName = "sub/dir.apk"))
+        assertTrue(controller.state.value is UpdateUiState.Failed)
+        assertFalse("Subdirectory asset name must not create nested file", nestedTarget.exists())
+        assertEquals("Unsafe filenames must be rejected before hitting network", 0, requests.get())
+    }
+
+    @Test
+    fun `downloadAndInstall rejects non-HTTPS and untrusted host asset URLs`() {
+        val controller = buildController(appInForeground = MutableStateFlow(true))
+
+        for (badUrl in listOf(
+            "http://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.250/Linkpoint.apk",
+            "https://evil.example/Linkpoint.apk",
+        )) {
+            controller.downloadAndInstall(sampleRelease(downloadUrl = badUrl))
+            assertTrue("Expected Failed state for $badUrl", controller.state.value is UpdateUiState.Failed)
+            val updatesDir = File(app.cacheDir, "updates")
+            assertTrue(
+                "No APK file should be created for rejected URL $badUrl",
+                updatesDir.listFiles().orEmpty().isEmpty(),
+            )
+        }
+    }
+
+    @Test
+    fun `UpdateChecker follows allowlisted HTTPS GitHub redirects up to 3 hops and blocks excess hops`() = runBlocking {
+        val hopClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when (url) {
+                    "https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.250/Linkpoint.apk" -> {
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(302)
+                            .message("Found")
+                            .header("Location", "https://objects.githubusercontent.com/hop1/Linkpoint.apk")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                    }
+
+                    "https://objects.githubusercontent.com/hop1/Linkpoint.apk" -> {
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(302)
+                            .message("Found")
+                            .header("Location", "https://release-assets.githubusercontent.com/hop2/Linkpoint.apk")
+                            .body(ByteArray(0).toResponseBody(null))
+                            .build()
+                    }
+
+                    else -> {
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(fakeApkBytes.toResponseBody("application/vnd.android.package-archive".toMediaType()))
+                            .build()
+                    }
+                }
+            }
+            .build()
+        val checker = UpdateChecker(
+            client = hopClient,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val dest = File(File(app.cacheDir, "updates"), "redirect-ok.apk")
+        val asset = sampleRelease(
+            downloadUrl = "https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.250/Linkpoint.apk",
+        ).apk!!
+        val okResult = checker.download(asset, dest) { _, _ -> }
+        assertTrue("Expected valid GitHub CDN redirect to succeed: $okResult", okResult.isSuccess)
+        assertTrue(dest.isFile)
+
+        // 4 redirects must fail (MAX_REDIRECTS = 3).
+        val loopCount = AtomicInteger(0)
+        val loopClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val n = loopCount.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "https://objects.githubusercontent.com/hop$n/Linkpoint.apk")
+                    .body(ByteArray(0).toResponseBody(null))
+                    .build()
+            }
+            .build()
+        val loopChecker = UpdateChecker(
+            client = loopClient,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val tooManyDest = File(File(app.cacheDir, "updates"), "too-many-hops.apk")
+        val tooManyResult = loopChecker.download(asset, tooManyDest) { _, _ -> }
+        assertTrue("Expected >3 redirects to fail", tooManyResult.isFailure)
+        assertFalse(tooManyDest.exists())
+    }
+
+    @Test
+    fun `UpdateChecker blocks redirects to private IPs untrusted hosts and HTTP downgrades`() = runBlocking {
+        val blockedTargets = listOf(
+            "https://127.0.0.1/secret.apk",
+            "https://169.254.169.254/latest/meta-data",
+            "https://evil.example/Linkpoint.apk",
+            "http://objects.githubusercontent.com/downgrade.apk",
+        )
+        for (target in blockedTargets) {
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", target)
+                        .body(ByteArray(0).toResponseBody(null))
+                        .build()
+                }
+                .build()
+            val checker = UpdateChecker(
+                client = client,
+                versionName = "2.0.0",
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            val dest = File(File(app.cacheDir, "updates"), "blocked-redirect.apk")
+            val result = checker.download(sampleRelease().apk!!, dest) { _, _ -> }
+            assertTrue("Expected redirect to $target to be blocked", result.isFailure)
+            assertTrue(
+                "Expected EndpointBlockedException for $target, got ${result.exceptionOrNull()}",
+                result.exceptionOrNull() is EndpointBlockedException,
+            )
+            assertFalse(dest.exists())
+        }
+    }
+
+    @Test
+    fun `UpdateChecker blocks DNS resolution to loopback IP under PUBLIC_ONLY EndpointPolicy`() = runBlocking {
+        val policy = EndpointPolicy.withResolver(allowsLocal = false) {
+            listOf(InetAddress.getByName("127.0.0.1"))
+        }
+        val checker = UpdateChecker(
+            endpointPolicy = policy,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val dest = File(File(app.cacheDir, "updates"), "dns-rebind.apk")
+        val result = checker.download(sampleRelease().apk!!, dest) { _, _ -> }
+        assertTrue("Expected private DNS resolution to be blocked", result.isFailure)
+        assertTrue(
+            "Expected EndpointBlockedException, got ${result.exceptionOrNull()}",
+            result.exceptionOrNull() is EndpointBlockedException,
+        )
+        assertFalse(dest.exists())
+    }
+
+    @Test
+    fun `UpdateChecker rejects oversized metadata responses and oversized download streams`() = runBlocking {
+        val oversizedJson = """{"tag_name":"v2.0.0.250","body":"${"x".repeat(2048)}","assets":[]}"""
+        val metadataClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(oversizedJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val metadataChecker = UpdateChecker(
+            client = metadataClient,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+            maxMetadataBytes = 256,
+        )
+        assertNull("Oversized metadata response must return null", metadataChecker.fetchLatest())
+
+        // Streaming response with unknown Content-Length (-1) exceeding maxDownloadBytes.
+        val oversizedBytes = ByteArray(1024) { 0x42 }
+        val unknownLengthBody = object : ResponseBody() {
+            override fun contentType() = "application/vnd.android.package-archive".toMediaType()
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = Buffer().write(oversizedBytes)
+        }
+        val streamClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(unknownLengthBody)
+                    .build()
+            }
+            .build()
+        val streamChecker = UpdateChecker(
+            client = streamClient,
+            versionName = "2.0.0",
+            ioDispatcher = Dispatchers.Unconfined,
+            maxDownloadBytes = 256L,
+        )
+        val dest = File(File(app.cacheDir, "updates"), "oversized.apk")
+        val asset = sampleRelease(sizeBytes = -1L, sha256 = null).apk!!
+        val result = streamChecker.download(asset, dest) { _, _ -> }
+        assertTrue("Oversized download stream must fail", result.isFailure)
+        assertFalse("Partial oversized download must be deleted", dest.exists())
     }
 
     @Test

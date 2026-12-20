@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Terrain texturing the way the official viewer does it (LLVLComposition::generateHeights): each
@@ -115,6 +116,53 @@ object TerrainComposition {
         noiseCache = null
     }
 
+    /** Sample-space sub-rectangle within a square composition grid (`0 <= x, y` and `x + width <= size`). */
+    data class DirtyRect(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+    ) {
+        val sampleCount: Int get() = width * height
+    }
+
+    /**
+     * Compute the tight sample-space bounding rectangle covering all dirty patches in [dirtyPatches],
+     * or `null` when no patch is marked dirty.
+     */
+    fun dirtyRectForPatches(
+        dirtyPatches: BooleanArray,
+        patchSize: Int = TerrainDecoder.PATCH_SIZE,
+        patchesPerEdge: Int = TerrainDecoder.PATCHES_PER_EDGE,
+    ): DirtyRect? {
+        require(patchSize > 0) { "patchSize must be positive: $patchSize" }
+        require(patchesPerEdge > 0) { "patchesPerEdge must be positive: $patchesPerEdge" }
+        require(dirtyPatches.size >= patchesPerEdge * patchesPerEdge) {
+            "dirtyPatches size ${dirtyPatches.size} < ${patchesPerEdge * patchesPerEdge}"
+        }
+        var minPx = patchesPerEdge
+        var maxPx = -1
+        var minPy = patchesPerEdge
+        var maxPy = -1
+        for (py in 0 until patchesPerEdge) {
+            val row = py * patchesPerEdge
+            for (px in 0 until patchesPerEdge) {
+                if (!dirtyPatches[row + px]) continue
+                if (px < minPx) minPx = px
+                if (px > maxPx) maxPx = px
+                if (py < minPy) minPy = py
+                if (py > maxPy) maxPy = py
+            }
+        }
+        if (maxPx < minPx || maxPy < minPy) return null
+        return DirtyRect(
+            x = minPx * patchSize,
+            y = minPy * patchSize,
+            width = (maxPx - minPx + 1) * patchSize,
+            height = (maxPy - minPy + 1) * patchSize,
+        )
+    }
+
     /** Composition value 0..3 for each height sample; row = y (south to north). */
     fun compose(heights: FloatArray, size: Int, p: Params): FloatArray = compose(heights, size, p, FloatArray(size * size))
 
@@ -122,10 +170,33 @@ object TerrainComposition {
      * Allocation-free overload writing composition values 0..3 into [out] and returning [out].
      * Reuses the cached region-invariant noise table for `(size, p.originX, p.originY)`.
      */
-    fun compose(heights: FloatArray, size: Int, p: Params, out: FloatArray): FloatArray {
+    fun compose(heights: FloatArray, size: Int, p: Params, out: FloatArray): FloatArray = composeSubRect(heights, size, p, DirtyRect(0, 0, size, size), out)
+
+    /**
+     * Compute composition values 0..3 only for samples inside [rect], writing them to their
+     * corresponding `(j * size + i)` indices in [out] and returning [out].
+     * Reuses the cached region-invariant noise table for `(size, p.originX, p.originY)`.
+     */
+    fun composeSubRect(
+        heights: FloatArray,
+        size: Int,
+        p: Params,
+        rect: DirtyRect,
+        out: FloatArray,
+    ): FloatArray {
         val count = size * size
         require(heights.size >= count) { "heights size ${heights.size} < $count" }
         require(out.size >= count) { "out size ${out.size} < $count" }
+        require(
+            rect.x >= 0 &&
+                rect.y >= 0 &&
+                rect.width > 0 &&
+                rect.height > 0 &&
+                rect.x + rect.width <= size &&
+                rect.y + rect.height <= size,
+        ) {
+            "DirtyRect $rect out of bounds for size $size"
+        }
         val twiddle = noiseOffsetsFor(size, p.originX, p.originY)
         val s0 = p.startHeights[0].toDouble()
         val s1 = p.startHeights[1].toDouble()
@@ -135,10 +206,12 @@ object TerrainComposition {
         val r1 = p.heightRanges[1].toDouble()
         val r2 = p.heightRanges[2].toDouble()
         val r3 = p.heightRanges[3].toDouble()
-        for (j in 0 until size) {
+        val yEnd = rect.y + rect.height
+        val xEnd = rect.x + rect.width
+        for (j in rect.y until yEnd) {
             val fy = j.toDouble() / size
             val rowOffset = j * size
-            for (i in 0 until size) {
+            for (i in rect.x until xEnd) {
                 val fx = i.toDouble() / size
                 val start = bilinear(s0, s1, s2, s3, fx, fy)
                 val range = max(bilinear(r0, r1, r2, r3, fx, fy), 0.001)
@@ -157,7 +230,43 @@ object TerrainComposition {
     fun toBytes(values: FloatArray, out: ByteArray): ByteArray {
         require(out.size >= values.size) { "out size ${out.size} < ${values.size}" }
         for (i in values.indices) {
-            out[i] = Math.round(values[i] / 3f * 255f).toByte()
+            val scaled = values[i] / 3f * 255f
+            out[i] = (if (scaled.isNaN()) 0 else scaled.roundToInt()).toByte()
+        }
+        return out
+    }
+
+    /**
+     * Pack composition samples inside [rect] from row-major [values] (`size * size`) tightly into
+     * `out[0 until rect.sampleCount]` for direct `glTexSubImage2D` upload.
+     */
+    fun toSubRectBytes(
+        values: FloatArray,
+        size: Int,
+        rect: DirtyRect,
+        out: ByteArray,
+    ): ByteArray {
+        val count = size * size
+        require(values.size >= count) { "values size ${values.size} < $count" }
+        require(
+            rect.x >= 0 &&
+                rect.y >= 0 &&
+                rect.width > 0 &&
+                rect.height > 0 &&
+                rect.x + rect.width <= size &&
+                rect.y + rect.height <= size,
+        ) {
+            "DirtyRect $rect out of bounds for size $size"
+        }
+        require(out.size >= rect.sampleCount) { "out size ${out.size} < ${rect.sampleCount}" }
+        var dst = 0
+        val yEnd = rect.y + rect.height
+        val xEnd = rect.x + rect.width
+        for (j in rect.y until yEnd) {
+            val rowOffset = j * size
+            for (i in rect.x until xEnd) {
+                out[dst++] = Math.round(values[rowOffset + i] / 3f * 255f).toByte()
+            }
         }
         return out
     }

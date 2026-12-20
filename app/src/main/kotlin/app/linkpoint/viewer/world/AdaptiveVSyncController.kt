@@ -1,5 +1,8 @@
 package app.linkpoint.viewer.world
 
+import androidx.annotation.StringRes
+import app.linkpoint.core.DeviceTier
+import app.linkpoint.viewer.R
 import kotlin.math.roundToInt
 
 /**
@@ -10,24 +13,36 @@ enum class VSyncMode(
     val label: String,
     val shortLabel: String,
     val summary: String,
+    @param:StringRes val labelRes: Int,
+    @param:StringRes val shortLabelRes: Int,
+    @param:StringRes val summaryRes: Int,
 ) {
     ADAPTIVE(
         key = "adaptive",
         label = "Adaptive V-Sync",
         shortLabel = "Adaptive",
         summary = "Dynamically balances frame latency and tearing prevention from live display refresh rate, battery/thermal state, and GPU load",
+        labelRes = R.string.enum_v_sync_mode_adaptive,
+        shortLabelRes = R.string.enum_v_sync_mode_adaptive_short_label,
+        summaryRes = R.string.enum_v_sync_mode_adaptive_summary,
     ),
     STRICT(
         key = "strict",
         label = "Strict V-Sync",
         shortLabel = "Strict",
         summary = "Locks every frame to display V-Sync with extra GPU headroom to prevent tearing and micro-stutter",
+        labelRes = R.string.enum_v_sync_mode_strict,
+        shortLabelRes = R.string.enum_v_sync_mode_strict_short_label,
+        summaryRes = R.string.enum_v_sync_mode_strict_summary,
     ),
     LOW_LATENCY(
         key = "low_latency",
         label = "Low Latency",
         shortLabel = "Low Latency",
         summary = "Minimizes frame queuing and presentation headroom for fastest camera and touch response",
+        labelRes = R.string.enum_v_sync_mode_low_latency,
+        shortLabelRes = R.string.enum_v_sync_mode_low_latency_short_label,
+        summaryRes = R.string.enum_v_sync_mode_low_latency_summary,
     ),
     ;
 
@@ -46,12 +61,13 @@ enum class FrameRateCap(
     /** Target FPS ceiling, or `null` for [AUTO] (no explicit user cap). */
     val targetFps: Int?,
     val shortLabel: String,
+    @param:StringRes val shortLabelRes: Int,
 ) {
-    AUTO(key = "auto", targetFps = null, shortLabel = "Auto"),
-    FPS_24(key = "24", targetFps = 24, shortLabel = "24 FPS"),
-    FPS_30(key = "30", targetFps = 30, shortLabel = "30 FPS"),
-    FPS_45(key = "45", targetFps = 45, shortLabel = "45 FPS"),
-    FPS_60(key = "60", targetFps = 60, shortLabel = "60 FPS"),
+    AUTO(key = "auto", targetFps = null, shortLabel = "Auto", shortLabelRes = R.string.frame_rate_cap_auto),
+    FPS_24(key = "24", targetFps = 24, shortLabel = "24 FPS", shortLabelRes = R.string.frame_rate_cap_24),
+    FPS_30(key = "30", targetFps = 30, shortLabel = "30 FPS", shortLabelRes = R.string.frame_rate_cap_30),
+    FPS_45(key = "45", targetFps = 45, shortLabel = "45 FPS", shortLabelRes = R.string.frame_rate_cap_45),
+    FPS_60(key = "60", targetFps = 60, shortLabel = "60 FPS", shortLabelRes = R.string.frame_rate_cap_60),
     ;
 
     companion object {
@@ -316,13 +332,19 @@ class AdaptiveVSyncController(
 
     /**
      * Resolves concrete Filament + Surface frame-pacing parameters for the active [mode],
-     * [displayRefreshHz], [power] snapshot, and optional [userFrameRateCap].
+     * [displayRefreshHz], [power] snapshot, optional [userFrameRateCap], and [deviceTier].
+     *
+     * On [DeviceTier.CONSTRAINED], [FrameRateCap.AUTO] enforces a 30 FPS ceiling to match planet
+     * viewports and avoid startup pacing jitter and excess thermal load on high-refresh displays,
+     * while still honoring explicit user overrides (such as [FrameRateCap.FPS_24],
+     * [FrameRateCap.FPS_45], or [FrameRateCap.FPS_60]).
      */
     fun resolve(
         mode: VSyncMode,
         displayRefreshHz: Float,
         power: DevicePowerState,
         userFrameRateCap: FrameRateCap = FrameRateCap.AUTO,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
     ): VSyncDecision {
         val refreshHz = sanitizeRefreshHz(displayRefreshHz)
 
@@ -397,7 +419,14 @@ class AdaptiveVSyncController(
             }
         }
 
-        return applyUserFrameRateCap(baseDecision, power, userFrameRateCap)
+        val effectiveUserFrameRateCap =
+            if (deviceTier == DeviceTier.CONSTRAINED && userFrameRateCap == FrameRateCap.AUTO) {
+                FrameRateCap.FPS_30
+            } else {
+                userFrameRateCap
+            }
+
+        return applyUserFrameRateCap(baseDecision, power, effectiveUserFrameRateCap)
     }
 
     private fun applyUserFrameRateCap(

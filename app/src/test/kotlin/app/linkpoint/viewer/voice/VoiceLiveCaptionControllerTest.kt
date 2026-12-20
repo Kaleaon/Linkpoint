@@ -11,6 +11,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.Instant
+import java.util.TimeZone
 import java.util.UUID
 
 class VoiceLiveCaptionControllerTest {
@@ -300,5 +302,21 @@ class VoiceLiveCaptionControllerTest {
         assertEquals(2, recognizer.stopCount)
         assertEquals(2, recognizer.startCount)
         assertFalse(tapEnabled)
+    }
+
+    @Test
+    fun formatCaptionTimestampZeroPadsAndTracksDefaultTimeZone() {
+        val previousZone = TimeZone.getDefault()
+        try {
+            val epochMs = Instant.parse("2026-06-15T04:07:09Z").toEpochMilli()
+
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+            assertEquals("04:07:09", VoiceCaptionState.formatCaptionTimestamp(epochMs))
+
+            TimeZone.setDefault(TimeZone.getTimeZone("GMT-05:00"))
+            assertEquals("23:07:09", VoiceCaptionState.formatCaptionTimestamp(epochMs))
+        } finally {
+            TimeZone.setDefault(previousZone)
+        }
     }
 }

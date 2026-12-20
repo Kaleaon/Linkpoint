@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import kotlin.math.cos
@@ -504,6 +506,26 @@ fun LinkpointLogo(
     bounded: Boolean = true,
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
+    // The English DEFAULT_* constants stay as the pure-JVM test seam; the
+    // production composable resolves the default description from string
+    // resources so TalkBack speaks it in the app locale. A null (decorative)
+    // or caller-supplied custom description is passed through unchanged.
+    val localizedDefaultDescription = stringResource(R.string.shell_logo_content_description)
+    val localizedFullDescription = stringResource(R.string.shell_logo_full_content_description)
+    val effectiveContentDescription = when {
+        contentDescription == null -> null
+
+        contentDescription == LinkpointLogoSpec.DEFAULT_CONTENT_DESCRIPTION &&
+            variant == LinkpointLogoVariant.Full -> localizedFullDescription
+
+        contentDescription == LinkpointLogoSpec.DEFAULT_CONTENT_DESCRIPTION ->
+            localizedDefaultDescription
+
+        contentDescription == LinkpointLogoSpec.DEFAULT_FULL_CONTENT_DESCRIPTION ->
+            localizedFullDescription
+
+        else -> contentDescription
+    }
     val isStatic = !animated || reducedMotion
 
     val animProgress = remember { Animatable(0f) }
@@ -557,7 +579,7 @@ fun LinkpointLogo(
         Canvas(
             modifier = modifier
                 .aspectRatio(1f)
-                .linkpointLogoSemantics(variant, contentDescription),
+                .linkpointLogoSemantics(variant, effectiveContentDescription),
         ) {
             val scale = min(size.width, size.height) / LinkpointLogoSpec.WIDTH
             val tx = (size.width - LinkpointLogoSpec.WIDTH * scale) / 2f
@@ -577,7 +599,7 @@ fun LinkpointLogo(
         BoxWithConstraints(
             modifier = modifier
                 .then(if (plate) Modifier.background(colours.bg) else Modifier)
-                .linkpointLogoSemantics(variant, contentDescription),
+                .linkpointLogoSemantics(variant, effectiveContentDescription),
             contentAlignment = Alignment.Center,
         ) {
             val hasBoundedWidth = constraints.hasBoundedWidth

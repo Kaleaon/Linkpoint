@@ -1,12 +1,30 @@
 package app.linkpoint.core.chat
 
+import java.util.Locale
+
 /**
  * Metadata for an on-device translation language supported by ML Kit Translate (59 languages).
  */
 data class ChatTranslationLanguage(
     val code: String,
     val displayName: String,
-)
+) {
+    /**
+     * Resolves the language name in [locale] using [Locale.forLanguageTag], falling back to
+     * [displayName] if the runtime locale data lacks a localized entry for [code].
+     */
+    fun localizedDisplayName(locale: Locale = Locale.getDefault()): String {
+        val resolved = Locale.forLanguageTag(code)
+            .getDisplayLanguage(locale)
+            .trim()
+        if (resolved.isEmpty() || resolved.equals(code, ignoreCase = true)) {
+            return displayName
+        }
+        return resolved.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(locale) else ch.toString()
+        }
+    }
+}
 
 /**
  * Reason a chat message was intentionally skipped rather than translated.
@@ -109,6 +127,18 @@ interface ChatTranslationEngine {
 
     /** Clears any in-memory translation cache without deleting downloaded offline language packs. */
     fun clearCache() {}
+
+    /**
+     * Releases in-memory caches and idle native translator resources in response to memory
+     * pressure without deleting downloaded offline language packs.
+     */
+    fun trimMemory(aggressive: Boolean = false) {}
+
+    /**
+     * Closes cached native translator instances (e.g., on session reset or disconnect) while
+     * keeping downloaded offline language packs intact for lazy recreation.
+     */
+    fun releaseTranslators() {}
 
     /** Releases any native or client resources held by the engine. */
     fun close()
@@ -229,9 +259,9 @@ object SupportedTranslationLanguages {
 
     fun isSupported(code: String?): Boolean = normalizeCode(code) != null
 
-    fun displayNameFor(code: String?): String {
-        val normalized = normalizeCode(code) ?: return code?.uppercase()?.ifBlank { "—" } ?: "—"
-        return byCode[normalized]?.displayName ?: normalized.uppercase()
+    fun displayNameFor(code: String?, locale: Locale = Locale.getDefault()): String {
+        val normalized = normalizeCode(code) ?: return code?.uppercase(Locale.ROOT)?.ifBlank { "—" } ?: "—"
+        return byCode[normalized]?.localizedDisplayName(locale) ?: normalized.uppercase(Locale.ROOT)
     }
 }
 

@@ -3,6 +3,10 @@ package app.linkpoint.viewer
 import android.content.SharedPreferences
 import app.linkpoint.core.net.BasicNetworkMonitor
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.ui.BatteryComplianceState
+import app.linkpoint.viewer.ui.BatterySettingsLaunchOutcome
+import app.linkpoint.viewer.ui.classifyBatteryComplianceState
+import app.linkpoint.viewer.ui.launchBatterySettingsWithFallback
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -228,6 +232,119 @@ class ReconnectBackoffAndBatteryControlsTest {
             "GraphicsSettingsSection must not contain battery optimization row",
             graphicsSrc.contains("settings_battery_optimization_row"),
         )
+    }
+
+    @Test
+    fun classifyBatteryComplianceStateMapsAllThreeStatesWithCorrectPrecedence() {
+        assertEquals(
+            BatteryComplianceState.UNRESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = true,
+                isBackgroundRestricted = false,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.UNRESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = true,
+                isBackgroundRestricted = true,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.OPTIMIZED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = false,
+                isBackgroundRestricted = false,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.RESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = false,
+                isBackgroundRestricted = true,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.RESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = false,
+                isBackgroundRestricted = false,
+                isStandbyBucketRestricted = true,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.UNRESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = true,
+                isBackgroundRestricted = false,
+                isStandbyBucketRestricted = true,
+            ),
+        )
+        assertEquals(
+            BatteryComplianceState.UNRESTRICTED,
+            classifyBatteryComplianceState(
+                isIgnoringBatteryOptimizations = true,
+                isBackgroundRestricted = true,
+                isStandbyBucketRestricted = true,
+            ),
+        )
+    }
+
+    @Test
+    fun launchBatterySettingsWithFallbackCoversPrimaryFallbackThrowAndUnavailablePaths() {
+        var primaryStarts = 0
+        var fallbackStarts = 0
+
+        // Primary resolves and launches cleanly -> no fallback needed.
+        assertEquals(
+            BatterySettingsLaunchOutcome.OPENED_BATTERY_OPTIMIZATION_LIST,
+            launchBatterySettingsWithFallback(
+                resolvePrimary = { true },
+                startPrimary = { primaryStarts++ },
+                resolveFallback = { true },
+                startFallback = { fallbackStarts++ },
+            ),
+        )
+        assertEquals(1, primaryStarts)
+        assertEquals(0, fallbackStarts)
+
+        // Primary unresolved on OEM firmware -> falls back to package-scoped App Info.
+        assertEquals(
+            BatterySettingsLaunchOutcome.OPENED_APP_DETAILS_FALLBACK,
+            launchBatterySettingsWithFallback(
+                resolvePrimary = { false },
+                startPrimary = { primaryStarts++ },
+                resolveFallback = { true },
+                startFallback = { fallbackStarts++ },
+            ),
+        )
+        assertEquals(1, primaryStarts)
+        assertEquals(1, fallbackStarts)
+
+        // Primary resolves but throws on launch -> falls back to package-scoped App Info.
+        assertEquals(
+            BatterySettingsLaunchOutcome.OPENED_APP_DETAILS_FALLBACK,
+            launchBatterySettingsWithFallback(
+                resolvePrimary = { true },
+                startPrimary = { throw SecurityException("OEM blocked global battery list") },
+                resolveFallback = { true },
+                startFallback = { fallbackStarts++ },
+            ),
+        )
+        assertEquals(2, fallbackStarts)
+
+        // Neither settings activity resolves -> returns UNAVAILABLE so UI shows manual notice.
+        assertEquals(
+            BatterySettingsLaunchOutcome.UNAVAILABLE,
+            launchBatterySettingsWithFallback(
+                resolvePrimary = { false },
+                startPrimary = { primaryStarts++ },
+                resolveFallback = { false },
+                startFallback = { fallbackStarts++ },
+            ),
+        )
+        assertEquals(1, primaryStarts)
+        assertEquals(2, fallbackStarts)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

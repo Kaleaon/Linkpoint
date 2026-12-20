@@ -24,6 +24,7 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.safeLaunch
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -66,6 +67,7 @@ fun rememberQrScannerLauncher(
     val unrecognizedError = stringResource(R.string.qr_scan_error_unrecognized)
     val noQrInImageError = stringResource(R.string.qr_scan_error_no_qr_in_image)
     val nonLanError = stringResource(R.string.qr_scan_error_non_lan)
+    val photoPickerUnavailableError = stringResource(R.string.picker_photo_unavailable)
 
     fun handleRawQrText(rawText: String) {
         val parsed = PairingPayloadCodec.parse(rawText)
@@ -98,9 +100,11 @@ fun rememberQrScannerLauncher(
             onDismiss = { showPhotoPickerFallback = false },
             onChooseImage = {
                 showPhotoPickerFallback = false
-                photoPickerLauncher.launch(
+                val _ = photoPickerLauncher.safeLaunch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                )
+                ) {
+                    onScanError(photoPickerUnavailableError)
+                }
             },
         )
     }

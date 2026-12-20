@@ -1,0 +1,469 @@
+{
+  "schemaVersion": 1,
+  "defaults": {
+    "softThresholdPct": 35.0,
+    "hardThresholdPct": 100.0,
+    "p95SoftThresholdPct": 50.0,
+    "p95HardThresholdPct": 150.0,
+    "minDeltaAbs": 0.05,
+    "minDeltaRelCap": 0.15,
+    "minDeltaAbsByUnit": {
+      "ms": 0.05,
+      "us/pass": 2.0,
+      "us/frame": 0.5,
+      "us/upload": 0.05,
+      "MiB": 0.25,
+      "ratio": 0.05,
+      "percent": 0.5
+    },
+    "minSamples": 5
+  },
+  "commit": {
+    "sha": "7a110f1d4d3b48a6600241e7901b2d2fd8f8e507",
+    "ref": "main",
+    "timestampUtc": "2026-12-19T23:32:28.127994386Z"
+  },
+  "benchmarks": {
+    "AreaSearchCoroutineOffloadBenchmarkTest::main_thread_frame_latency": {
+      "suite": "AreaSearchCoroutineOffloadBenchmarkTest",
+      "metric": "main_thread_frame_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 70,
+      "median": 0.031822,
+      "p95": 4.359746
+    },
+    "AvatarBodyMeshSkinningBenchmarkTest::skin_system_avatar_10_frames": {
+      "suite": "AvatarBodyMeshSkinningBenchmarkTest",
+      "metric": "skin_system_avatar_10_frames",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 1.520394,
+      "p95": 1.948312
+    },
+    "AvatarPrefetchBenchmarkTest::dense_15k_prefetch_pass": {
+      "suite": "AvatarPrefetchBenchmarkTest",
+      "metric": "dense_15k_prefetch_pass",
+      "unit": "us/pass",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 36.6469,
+      "p95": 51.3588
+    },
+    "AvatarPrefetchBenchmarkTest::dense_to_sparse_ratio": {
+      "suite": "AvatarPrefetchBenchmarkTest",
+      "metric": "dense_to_sparse_ratio",
+      "unit": "ratio",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.553808,
+      "p95": 1.115725
+    },
+    "AvatarPrefetchBenchmarkTest::sparse_prefetch_pass": {
+      "suite": "AvatarPrefetchBenchmarkTest",
+      "metric": "sparse_prefetch_pass",
+      "unit": "us/pass",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 73.8564,
+      "p95": 393.2611
+    },
+    "BeaconClassifierBenchmarkTest::cached_steady_3000_objs": {
+      "suite": "BeaconClassifierBenchmarkTest",
+      "metric": "cached_steady_3000_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 60,
+      "median": 0.010978,
+      "p95": 0.021008
+    },
+    "BeaconClassifierBenchmarkTest::indexed_topk_miss_3000_objs": {
+      "suite": "BeaconClassifierBenchmarkTest",
+      "metric": "indexed_topk_miss_3000_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 60,
+      "median": 1.476463,
+      "p95": 4.859354
+    },
+    "BinauralHrtfMixerBenchmarkTest::cpu_overhead_percent": {
+      "suite": "BinauralHrtfMixerBenchmarkTest",
+      "metric": "cpu_overhead_percent",
+      "unit": "percent",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 1.602274,
+      "p95": 3.510418
+    },
+    "BinauralHrtfMixerBenchmarkTest::render_block_latency": {
+      "suite": "BinauralHrtfMixerBenchmarkTest",
+      "metric": "render_block_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 860,
+      "median": 0.08417,
+      "p95": 0.240424
+    },
+    "FrustumCullerBenchmarkTest::from_camera_2000_builds": {
+      "suite": "FrustumCullerBenchmarkTest",
+      "metric": "from_camera_2000_builds",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 2.044022,
+      "p95": 10.204049
+    },
+    "FrustumCullerBenchmarkTest::intersects_aabb_4000_bounds": {
+      "suite": "FrustumCullerBenchmarkTest",
+      "metric": "intersects_aabb_4000_bounds",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.279813,
+      "p95": 1.268448
+    },
+    "FrustumCullerBenchmarkTest::intersects_sphere_4000_bounds": {
+      "suite": "FrustumCullerBenchmarkTest",
+      "metric": "intersects_sphere_4000_bounds",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.087619,
+      "p95": 0.376411
+    },
+    "GroupRosterCoalescingBenchmarkTest::coalesce_10k_members_alloc": {
+      "suite": "GroupRosterCoalescingBenchmarkTest",
+      "metric": "coalesce_10k_members_alloc",
+      "unit": "MiB",
+      "direction": "lower_is_better",
+      "sampleCount": 9,
+      "median": 5.195236,
+      "p95": 5.215591
+    },
+    "GroupRosterCoalescingBenchmarkTest::coalesce_10k_members_latency": {
+      "suite": "GroupRosterCoalescingBenchmarkTest",
+      "metric": "coalesce_10k_members_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 9,
+      "median": 15.709704,
+      "p95": 24.130002
+    },
+    "InventoryBoundedUiProjectionBenchmarkTest::asset_display_name_100_lookups_50k": {
+      "suite": "InventoryBoundedUiProjectionBenchmarkTest",
+      "metric": "asset_display_name_100_lookups_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 0.027551,
+      "p95": 0.058433
+    },
+    "InventoryBoundedUiProjectionBenchmarkTest::filter_add_to_task_50k": {
+      "suite": "InventoryBoundedUiProjectionBenchmarkTest",
+      "metric": "filter_add_to_task_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 101.670832,
+      "p95": 153.001072
+    },
+    "InventoryBoundedUiProjectionBenchmarkTest::filter_picker_entries_50k": {
+      "suite": "InventoryBoundedUiProjectionBenchmarkTest",
+      "metric": "filter_picker_entries_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 23.870361,
+      "p95": 58.263548
+    },
+    "InventoryBoundedUiProjectionBenchmarkTest::select_top_attachable_50k": {
+      "suite": "InventoryBoundedUiProjectionBenchmarkTest",
+      "metric": "select_top_attachable_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 95.78113,
+      "p95": 100.597419
+    },
+    "InventorySearchBenchmarkTest::all_tab_filter_50k": {
+      "suite": "InventorySearchBenchmarkTest",
+      "metric": "all_tab_filter_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 9,
+      "median": 54.834172,
+      "p95": 69.106352
+    },
+    "InventorySearchBenchmarkTest::hex_query_50k": {
+      "suite": "InventorySearchBenchmarkTest",
+      "metric": "hex_query_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 9,
+      "median": 20.235158,
+      "p95": 22.968245
+    },
+    "InventorySearchBenchmarkTest::word_query_50k": {
+      "suite": "InventorySearchBenchmarkTest",
+      "metric": "word_query_50k",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 9,
+      "median": 11.513906,
+      "p95": 14.756521
+    },
+    "J2kDecoderBenchmarkTest::decode_128x128_rgba_discard1": {
+      "suite": "J2kDecoderBenchmarkTest",
+      "metric": "decode_128x128_rgba_discard1",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 9.828756,
+      "p95": 13.822131
+    },
+    "J2kDecoderBenchmarkTest::decode_128x128_rgba_full": {
+      "suite": "J2kDecoderBenchmarkTest",
+      "metric": "decode_128x128_rgba_full",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 29.359532,
+      "p95": 52.049704
+    },
+    "J2kDecoderBenchmarkTest::probe_dimensions_500_calls": {
+      "suite": "J2kDecoderBenchmarkTest",
+      "metric": "probe_dimensions_500_calls",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.525148,
+      "p95": 1.031436
+    },
+    "LegacyBakingBenchmarkTest::cold_bake_6_layers_latency": {
+      "suite": "LegacyBakingBenchmarkTest",
+      "metric": "cold_bake_6_layers_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 159.716562,
+      "p95": 227.13987
+    },
+    "LegacyBakingBenchmarkTest::cold_bake_speedup_vs_sequential": {
+      "suite": "LegacyBakingBenchmarkTest",
+      "metric": "cold_bake_speedup_vs_sequential",
+      "unit": "ratio",
+      "direction": "higher_is_better",
+      "sampleCount": 5,
+      "median": 1.936961,
+      "p95": 2.226088
+    },
+    "LegacyBakingBenchmarkTest::warm_rebake_6_layers_latency": {
+      "suite": "LegacyBakingBenchmarkTest",
+      "metric": "warm_rebake_6_layers_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 155.498193,
+      "p95": 175.77856
+    },
+    "LightSyncBenchmarkTest::active_optimized_100frames": {
+      "suite": "LightSyncBenchmarkTest",
+      "metric": "active_optimized_100frames",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 10,
+      "median": 8.386287,
+      "p95": 11.332792
+    },
+    "LightSyncBenchmarkTest::stationary_optimized_100frames": {
+      "suite": "LightSyncBenchmarkTest",
+      "metric": "stationary_optimized_100frames",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 10,
+      "median": 0.01828,
+      "p95": 0.025657
+    },
+    "LightSyncBenchmarkTest::stationary_speedup_vs_baseline": {
+      "suite": "LightSyncBenchmarkTest",
+      "metric": "stationary_speedup_vs_baseline",
+      "unit": "ratio",
+      "direction": "higher_is_better",
+      "sampleCount": 10,
+      "median": 498.529875,
+      "p95": 1179.680618
+    },
+    "LlMeshDecodeBenchmarkTest::decode_rigged_4face_5ops": {
+      "suite": "LlMeshDecodeBenchmarkTest",
+      "metric": "decode_rigged_4face_5ops",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 6.539496,
+      "p95": 19.684003
+    },
+    "LlsdBinaryBenchmarkTest::encode_complex_map_20ops": {
+      "suite": "LlsdBinaryBenchmarkTest",
+      "metric": "encode_complex_map_20ops",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 5.509476,
+      "p95": 13.035988
+    },
+    "LlsdBinaryBenchmarkTest::parse_binary_map_20ops": {
+      "suite": "LlsdBinaryBenchmarkTest",
+      "metric": "parse_binary_map_20ops",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 4.202775,
+      "p95": 5.60914
+    },
+    "LlsdBinaryBenchmarkTest::parse_notation_map_20ops": {
+      "suite": "LlsdBinaryBenchmarkTest",
+      "metric": "parse_notation_map_20ops",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 3.354004,
+      "p95": 11.125197
+    },
+    "LslScriptEditorLogicBenchmarkTest::syntax_highlight_64kib": {
+      "suite": "LslScriptEditorLogicBenchmarkTest",
+      "metric": "syntax_highlight_64kib",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 25,
+      "median": 2.265952,
+      "p95": 2.644381
+    },
+    "RetainedGlesDrawCacheTieringBenchmarkTest::tiered_resort_1000_objs": {
+      "suite": "RetainedGlesDrawCacheTieringBenchmarkTest",
+      "metric": "tiered_resort_1000_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.046848,
+      "p95": 0.67602
+    },
+    "RetainedGlesDrawCacheTieringBenchmarkTest::tiered_resort_2500_objs": {
+      "suite": "RetainedGlesDrawCacheTieringBenchmarkTest",
+      "metric": "tiered_resort_2500_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 15,
+      "median": 0.159234,
+      "p95": 2.334698
+    },
+    "ServerDmHistoryMergeBenchmarkTest::incremental_merge_20x100_alloc": {
+      "suite": "ServerDmHistoryMergeBenchmarkTest",
+      "metric": "incremental_merge_20x100_alloc",
+      "unit": "MiB",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 3.09153,
+      "p95": 3.137306
+    },
+    "ServerDmHistoryMergeBenchmarkTest::incremental_merge_20x100_latency": {
+      "suite": "ServerDmHistoryMergeBenchmarkTest",
+      "metric": "incremental_merge_20x100_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 16.897159,
+      "p95": 27.837418
+    },
+    "StaticCandidateCacheBenchmarkTest::baseline_sync_1000_objs": {
+      "suite": "StaticCandidateCacheBenchmarkTest",
+      "metric": "baseline_sync_1000_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 100,
+      "median": 0.5021,
+      "p95": 0.9643
+    },
+    "StaticCandidateCacheBenchmarkTest::optimized_sync_1000_objs": {
+      "suite": "StaticCandidateCacheBenchmarkTest",
+      "metric": "optimized_sync_1000_objs",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 100,
+      "median": 0.0911,
+      "p95": 0.3037
+    },
+    "StaticInstanceDeferredFlushBenchmarkTest::deferred_flush_64_members": {
+      "suite": "StaticInstanceDeferredFlushBenchmarkTest",
+      "metric": "deferred_flush_64_members",
+      "unit": "us/frame",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 3.63987,
+      "p95": 5.363735
+    },
+    "StaticInstanceDeferredFlushBenchmarkTest::eager_flush_64_members": {
+      "suite": "StaticInstanceDeferredFlushBenchmarkTest",
+      "metric": "eager_flush_64_members",
+      "unit": "us/frame",
+      "direction": "lower_is_better",
+      "sampleCount": 7,
+      "median": 49.4149,
+      "p95": 60.356005
+    },
+    "TextureEvictionBenchmarkTest::tracker_t2000_at_cap": {
+      "suite": "TextureEvictionBenchmarkTest",
+      "metric": "tracker_t2000_at_cap",
+      "unit": "us/upload",
+      "direction": "lower_is_better",
+      "sampleCount": 40,
+      "median": 0.706,
+      "p95": 1.379375
+    },
+    "TextureEvictionBenchmarkTest::tracker_t2000_under_budget": {
+      "suite": "TextureEvictionBenchmarkTest",
+      "metric": "tracker_t2000_under_budget",
+      "unit": "us/upload",
+      "direction": "lower_is_better",
+      "sampleCount": 40,
+      "median": 0.112938,
+      "p95": 0.31125
+    },
+    "TextureEvictionBenchmarkTest::tracker_t500_at_cap": {
+      "suite": "TextureEvictionBenchmarkTest",
+      "metric": "tracker_t500_at_cap",
+      "unit": "us/upload",
+      "direction": "lower_is_better",
+      "sampleCount": 40,
+      "median": 0.741063,
+      "p95": 2.39175
+    },
+    "TextureEvictionBenchmarkTest::tracker_t500_under_budget": {
+      "suite": "TextureEvictionBenchmarkTest",
+      "metric": "tracker_t500_under_budget",
+      "unit": "us/upload",
+      "direction": "lower_is_better",
+      "sampleCount": 40,
+      "median": 0.230563,
+      "p95": 0.865875
+    },
+    "TransportDnsPinningBenchmarkTest::pooled_http_and_caps_request_latency": {
+      "suite": "TransportDnsPinningBenchmarkTest",
+      "metric": "pooled_http_and_caps_request_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 255,
+      "median": 2.25214,
+      "p95": 5.589599
+    },
+    "TransportDnsPinningBenchmarkTest::pooled_http_and_caps_total_latency": {
+      "suite": "TransportDnsPinningBenchmarkTest",
+      "metric": "pooled_http_and_caps_total_latency",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "sampleCount": 5,
+      "median": 172.771891,
+      "p95": 272.035879
+    }
+  }
+}

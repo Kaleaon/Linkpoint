@@ -16,12 +16,23 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "linkpoint-android"
+val hasLocalTestSuites =
+    file("app/src/test").isDirectory ||
+        file("core/src/test").isDirectory ||
+        file("mockgrid").isDirectory
 val isImportBuild =
-    providers.gradleProperty("linkpoint.importBuild").orNull?.toBoolean() == true
+    providers.gradleProperty("linkpoint.importBuild").orNull?.toBoolean() == true ||
+        !hasLocalTestSuites
 include(":core")
 if (!isImportBuild && file("mockgrid/build.gradle.kts").isFile) {
     include(":mockgrid")
 }
 if (providers.gradleProperty("linkpoint.jvmOnly").orNull?.toBoolean() != true) {
     include(":app")
+    if (!isImportBuild && file("wear/build.gradle.kts").isFile) {
+        include(":wear")
+    }
+    if (!isImportBuild && file("macrobenchmark/build.gradle.kts").isFile) {
+        include(":macrobenchmark")
+    }
 }

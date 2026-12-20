@@ -1,5 +1,6 @@
 package app.linkpoint.core.scene
 
+import app.linkpoint.core.image.LocalTextureRegistry
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.net.Http
@@ -73,8 +74,10 @@ class MaterialWriter(
     fun isValid(update: MaterialUpdate): Boolean {
         if (update.objectId == Llsd.NIL_UUID || update.side < 0) return false
         return when (update) {
-            is MaterialUpdate.Modify -> update.gltfJson.isNotEmpty()
-            is MaterialUpdate.Apply -> true
+            is MaterialUpdate.Modify -> update.gltfJson.isNotEmpty() &&
+                !LocalTextureRegistry.containsSyntheticUuid(update.gltfJson)
+
+            is MaterialUpdate.Apply -> !LocalTextureRegistry.isLocalTextureId(update.assetId)
         }
     }
 

@@ -268,6 +268,14 @@ class McpOkHttpRelayClientTest {
             assertTrue("Expected /relay to be hit at least once", redirectSourceHits.get() >= 1)
             assertEquals("HTTP 3xx redirect target must never be contacted", 0, redirectTargetHits.get())
             assertFalse("Relay client must never report connected on HTTP 302", states.any { it.connected })
+            assertTrue(
+                "HTTP 302 failure must carry a typed reconnecting status",
+                states.any {
+                    it.status is McpRelayStatus.ReconnectingRetry &&
+                        it.status.detail == "HTTP 302" &&
+                        it.statusText == it.status.englishText()
+                },
+            )
         } finally {
             server.stop(0)
         }

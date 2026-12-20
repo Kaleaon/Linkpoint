@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.scene.AreaSearchEngine
 import app.linkpoint.core.scene.AreaSearchItem
 import app.linkpoint.core.scene.AreaSearchQuery
@@ -182,6 +183,12 @@ class AreaSearchCoroutineOffloadBenchmarkTest {
             frameTimesNanos.sort()
             val medianMs = frameTimesNanos[frameTimesNanos.size / 2] / 1_000_000.0
             val mainThreadAreaSearchMs = mainThreadSearchNanos.get() / 1_000_000.0
+            BenchmarkReporter.recordNanos(
+                suite = "AreaSearchCoroutineOffloadBenchmarkTest",
+                metric = "main_thread_frame_latency",
+                samplesNanos = frameTimesNanos,
+                unit = "ms",
+            )
             assertEquals("Area search must never run on main thread", 0, mainThreadSearchCalls.get())
             assertTrue(
                 "Expected main-thread area search work < 0.1 ms, was %.4f ms".format(mainThreadAreaSearchMs),

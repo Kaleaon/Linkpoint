@@ -258,17 +258,21 @@ class MultiHudStateTest {
         assertEquals(-0.05f, state.transformFor(503L).offsetX, 1e-4f)
         assertEquals(0.10f, state.transformFor(503L).offsetY, 1e-4f)
 
-        // Genuine detach of HUD A and HUD B in destination region prunes both layout and manual-hide state.
+        // Temporary detach of HUD A and HUD B during an outfit swap removes them from active
+        // visibility while retaining their durable AttachItem overrides for when they are re-worn.
         assertTrue(state.reconcileWornHuds(listOf(destHudC)))
         assertEquals(listOf(503L), state.visibleHudIds)
         assertFalse(501L in state.layoutSnapshots())
 
-        // Re-wearing HUD A and HUD B auto-shows both with default layouts.
+        // Re-wearing HUD A and HUD B restores HUD A's saved layout and keeps HUD B manually hidden.
         val rewornA = WornHudIdentity(localId = 601L, attachItemId = hudAAttach, fullId = UUID.randomUUID())
         val rewornB = WornHudIdentity(localId = 602L, attachItemId = hudBAttach, fullId = UUID.randomUUID())
         assertTrue(state.reconcileWornHuds(listOf(destHudC, rewornA, rewornB)))
-        assertEquals(listOf(503L, 601L, 602L), state.visibleHudIds)
-        assertEquals(HudLayoutTransform(), state.transformFor(601L))
+        assertEquals(listOf(503L, 601L), state.visibleHudIds)
+        assertFalse("Manually hidden durable HUD B must remain hidden on re-wear", 602L in state.visibleHudIds)
+        assertEquals(1.35f, state.transformFor(601L).scaleFactor, 1e-4f)
+        assertEquals(0.12f, state.transformFor(601L).offsetX, 1e-4f)
+        assertEquals(-0.08f, state.transformFor(601L).offsetY, 1e-4f)
     }
 
     @Test
@@ -483,6 +487,90 @@ class MultiHudStateTest {
     }
 
     @Test
+    fun bringToFrontPromotesVisibleBackgroundHudWithoutMutatingDurableStateOrManualHides() {
+        val state = MultiHudState()
+        val attachA = UUID.randomUUID()
+        val attachB = UUID.randomUUID()
+        val attachC = UUID.randomUUID()
+        val attachHidden = UUID.randomUUID()
+        val worn = listOf(
+            WornHudIdentity(localId = 101L, attachItemId = attachA, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 102L, attachItemId = attachB, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 103L, attachItemId = attachC, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 104L, attachItemId = attachHidden, fullId = UUID.randomUUID()),
+        )
+        assertTrue(state.reconcileWornHuds(worn))
+        assertTrue(state.setVisible(104L, false))
+        assertEquals(listOf(101L, 102L, 103L), state.visibleHudIds)
+
+        val revBefore = state.stateRevision
+        val durableRevBefore = state.durableStateRevision
+
+        // Promoting a background visible HUD moves it to the tail and increments stateRevision only.
+        assertTrue(state.bringToFront(101L))
+        assertEquals(listOf(102L, 103L, 101L), state.visibleHudIds)
+        assertEquals(revBefore + 1L, state.stateRevision)
+        assertEquals(durableRevBefore, state.durableStateRevision)
+
+        // Boundary no-ops: already front-most, hidden, and unknown IDs return false without bumping stateRevision.
+        val revAfterPromote = state.stateRevision
+        assertFalse(state.bringToFront(101L))
+        assertFalse(state.bringToFront(104L))
+        assertFalse(state.bringToFront(999L))
+        assertEquals(listOf(102L, 103L, 101L), state.visibleHudIds)
+        assertEquals(revAfterPromote, state.stateRevision)
+        assertEquals(durableRevBefore, state.durableStateRevision)
+
+        // Promoted order survives reconcileWornHuds with remapped localIds (region crossing) while keeping 104L hidden.
+        val remappedWorn = listOf(
+            WornHudIdentity(localId = 201L, attachItemId = attachA, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 202L, attachItemId = attachB, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 203L, attachItemId = attachC, fullId = UUID.randomUUID()),
+            WornHudIdentity(localId = 204L, attachItemId = attachHidden, fullId = UUID.randomUUID()),
+        )
+        assertTrue(state.reconcileWornHuds(remappedWorn))
+        assertEquals(listOf(202L, 203L, 201L), state.visibleHudIds)
+        assertFalse(204L in state.visibleHudIds)
+
+        // Promoted order survives temporary suppression and restore.
+        val snapshot = state.suppressAllTemporarily()
+        assertTrue(state.visibleHudIds.isEmpty())
+        assertTrue(state.restoreTemporarySuppression(snapshot))
+        assertEquals(listOf(202L, 203L, 201L), state.visibleHudIds)
+
+        // Promoted order survives engine-swap restore().
+        val swapped = MultiHudState()
+        swapped.restore(
+            displayedHudId = state.displayedHudId,
+            scaleFactor = 1f,
+            offsetX = 0f,
+            offsetY = 0f,
+            visibleIds = state.visibleHudIds,
+            savedLayouts = state.layoutSnapshots(),
+            knownWornIds = listOf(201L, 202L, 203L, 204L),
+        )
+        assertEquals(listOf(202L, 203L, 201L), swapped.visibleHudIds)
+    }
+
+    @Test
+    fun focusForEditWithPromoteToFrontRaisesBackgroundHudToTail() {
+        val state = MultiHudState()
+        assertTrue(state.reconcileWornHuds(listOf(11L, 22L, 33L)))
+        assertEquals(listOf(11L, 22L, 33L), state.visibleHudIds)
+
+        val revBefore = state.stateRevision
+        state.focusForEdit(11L, promoteToFront = true)
+        assertEquals(listOf(22L, 33L, 11L), state.visibleHudIds)
+        assertEquals(11L, state.activeEditHudId)
+        assertEquals(revBefore + 1L, state.stateRevision)
+
+        // Calling again when already active and front-most is a no-op.
+        val revAfter = state.stateRevision
+        state.focusForEdit(11L, promoteToFront = true)
+        assertEquals(revAfter, state.stateRevision)
+    }
+
+    @Test
     fun worldScreenAndRenderersWireMultiHudControlsAndDragGrabLifecycle() {
         val projectRoot = File(".").canonicalFile
         val appRoot = if (projectRoot.name == "app") projectRoot else File(projectRoot, "app")
@@ -491,8 +579,8 @@ class MultiHudStateTest {
         val glesRenderer = File(appRoot, "src/main/kotlin/app/linkpoint/viewer/world/gles/GlesWorldRenderer.kt").readText()
         val sharedControls = File(appRoot, "src/main/kotlin/app/linkpoint/viewer/world/shared/SharedHudControlCoordinator.kt").readText()
 
-        assertTrue(worldScreen.contains("visibleHudIds = previous.visibleHudIds"))
-        assertTrue(worldScreen.contains("layouts = previous.hudLayoutSnapshots()"))
+        assertTrue(worldScreen.contains("multiHudState = host.multiHudState"))
+        assertTrue(worldScreen.contains("onHudStateMutated = host::onMultiHudStateMutated"))
         assertTrue(worldScreen.contains("world_hud_show_all"))
         assertTrue(worldScreen.contains("world_hud_hide_all"))
         assertTrue(worldScreen.contains("renderer.showAllHuds()"))

@@ -50,6 +50,7 @@ class SharedViewportPickCoordinator(
     private val pickExecutor: Executor,
     private val heightmapProvider: () -> Heightmap? = { null },
     private val onWorldDoubleTapProvider: () -> ((Vec3) -> Unit)? = { null },
+    private val onEmptyWorldTap: () -> Unit = {},
 ) {
     constructor(
         threadName: String,
@@ -99,6 +100,7 @@ class SharedViewportPickCoordinator(
         },
         heightmapProvider = { session.heightmap },
         onWorldDoubleTapProvider = onWorldDoubleTapProvider,
+        onEmptyWorldTap = session::clearObjectMediaFocus,
     )
 
     private val pickGeneration = AtomicLong(0L)
@@ -191,13 +193,60 @@ class SharedViewportPickCoordinator(
                 geometryProvider = pickingSupport::cpuFacesForPick,
                 transformProvider = pickingSupport::pickTransformForObject,
                 isRiggedProvider = pickingSupport::isRiggedMeshObject,
+                riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
                 derenderedIds = blacklist.objectAndAvatarIds,
                 selfAvatarId = selfAvatarIdProvider(),
             )
-            if (hit != null && !isDestroyed() && pickGeneration.get() == gen) {
-                val anchoredHit = hit.copy(screenX = tapX, screenY = tapY)
+            if (!isDestroyed() && pickGeneration.get() == gen) {
+                if (hit != null) {
+                    val anchoredHit = hit.copy(screenX = tapX, screenY = tapY)
+                    postToMainThread {
+                        if (!isDestroyed()) onWorldPickProvider()?.invoke(anchoredHit)
+                    }
+                } else {
+                    postToMainThread {
+                        if (!isDestroyed()) onEmptyWorldTap()
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Cast a picking ray at ([xPx], [yPx]) on the background pick executor and deliver the hit to
+     * [onHit] on the main thread without triggering HUD touches or quick-touch actions.
+     */
+    fun dispatchStylusContextPick(
+        hostView: View,
+        xPx: Float,
+        yPx: Float,
+        onHit: (PickHit) -> Unit,
+    ): Boolean = dispatchStylusContextPick(
+        xPx = xPx,
+        yPx = yPx,
+        viewWidth = hostView.width,
+        viewHeight = hostView.height,
+        postToMainThread = { action -> hostView.post(action) },
+        onHit = onHit,
+    )
+
+    fun dispatchStylusContextPick(
+        xPx: Float,
+        yPx: Float,
+        viewWidth: Int,
+        viewHeight: Int,
+        postToMainThread: (() -> Unit) -> Unit,
+        onHit: (PickHit) -> Unit,
+    ): Boolean {
+        if (viewWidth <= 0 || viewHeight <= 0) return false
+        val gen = pickGeneration.incrementAndGet()
+        pickExecutor.execute {
+            if (isDestroyed() || pickGeneration.get() != gen) return@execute
+            val hit = pickAtScreen(xPx, yPx, viewWidth, viewHeight) ?: return@execute
+            if (!isDestroyed() && pickGeneration.get() == gen) {
                 postToMainThread {
-                    if (!isDestroyed()) onWorldPickProvider()?.invoke(anchoredHit)
+                    if (!isDestroyed()) onHit(hit)
                 }
             }
         }
@@ -267,6 +316,7 @@ class SharedViewportPickCoordinator(
                 geometryProvider = pickingSupport::cpuFacesForPick,
                 transformProvider = pickingSupport::pickTransformForObject,
                 isRiggedProvider = pickingSupport::isRiggedMeshObject,
+                riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
                 derenderedIds = blacklist.objectAndAvatarIds,
                 selfAvatarId = selfAvatarIdProvider(),
                 ignoreAvatars = true,
@@ -327,9 +377,40 @@ class SharedViewportPickCoordinator(
             geometryProvider = pickingSupport::cpuFacesForPick,
             transformProvider = pickingSupport::pickTransformForObject,
             isRiggedProvider = pickingSupport::isRiggedMeshObject,
+            riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
             derenderedIds = blacklist.objectAndAvatarIds,
             selfAvatarId = selfAvatarIdProvider(),
         )?.copy(screenX = xPx, screenY = yPx)
+    }
+
+    /** Cast a picking ray from screen pixel coordinates ([xPx], [yPx]) against the region heightmap. */
+    fun pickTerrainAtScreen(
+        xPx: Float,
+        yPx: Float,
+        widthPx: Int,
+        heightPx: Int,
+    ): Vec3? {
+        if (widthPx <= 0 || heightPx <= 0) return null
+        val stereoEyes = resolveStereoEyes(widthPx)
+        val eyeMap = cameraRig.resolveEyeViewport(
+            xPx = xPx,
+            yPx = yPx,
+            viewWidth = widthPx,
+            viewHeight = heightPx,
+            stereoEnabled = isStereoPreviewEnabled(),
+            monoPose = lastCameraPoseProvider(),
+            stereoEyes = stereoEyes,
+        )
+        val ray = WorldPicker.screenToRay(
+            normX = eyeMap.normX,
+            normY = eyeMap.normY,
+            eye = eyeMap.pose.eye,
+            lookAt = eyeMap.pose.center,
+            upHint = eyeMap.pose.up,
+            fovYDegrees = fovDegreesProvider(),
+            aspect = eyeMap.aspect,
+        )
+        return heightmapProvider()?.raycast(ray)?.worldPoint
     }
 
     /** Cast a picking ray straight through the center reticle (Mouselook / Gamepad interact). */
@@ -354,6 +435,7 @@ class SharedViewportPickCoordinator(
             geometryProvider = pickingSupport::cpuFacesForPick,
             transformProvider = pickingSupport::pickTransformForObject,
             isRiggedProvider = pickingSupport::isRiggedMeshObject,
+            riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
             derenderedIds = blacklist.objectAndAvatarIds,
             selfAvatarId = selfAvatarIdProvider(),
         )
@@ -474,6 +556,7 @@ class SharedViewportPickCoordinator(
                 geometryProvider = pickingSupport::cpuFacesForPick,
                 transformProvider = pickingSupport::pickTransformForObject,
                 isRiggedProvider = pickingSupport::isRiggedMeshObject,
+                riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
                 derenderedIds = blacklist.objectAndAvatarIds,
                 selfAvatarId = selfAvatarIdProvider(),
             )
@@ -549,6 +632,7 @@ class SharedViewportPickCoordinator(
                 geometryProvider = pickingSupport::cpuFacesForPick,
                 transformProvider = pickingSupport::pickTransformForObject,
                 isRiggedProvider = pickingSupport::isRiggedMeshObject,
+                riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
                 derenderedIds = blacklist.objectAndAvatarIds,
                 selfAvatarId = selfAvatarIdProvider(),
             ) ?: return@execute
@@ -642,6 +726,7 @@ class SharedViewportPickCoordinator(
                 geometryProvider = pickingSupport::cpuFacesForPick,
                 transformProvider = pickingSupport::pickTransformForObject,
                 isRiggedProvider = pickingSupport::isRiggedMeshObject,
+                riggedHalfExtentsProvider = pickingSupport::riggedHalfExtentsForObject,
                 derenderedIds = blacklist.objectAndAvatarIds,
                 selfAvatarId = selfAvatarIdProvider(),
             )

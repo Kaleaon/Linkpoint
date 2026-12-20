@@ -20,7 +20,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MATC_BIN="${MATC:-$(command -v matc || true)}"
 SRC_DIR="${ROOT_DIR}/materials"
 INCLUDE_DIR="${SRC_DIR}/include"
-OUT_DIR="${ROOT_DIR}/app/src/main/assets/materials"
+OUT_DIR="${OUT_DIR:-${ROOT_DIR}/app/src/main/assets/materials}"
 VERSIONS_TOML="${VERSIONS_TOML:-${ROOT_DIR}/gradle/libs.versions.toml}"
 
 # Parse the pinned Filament version from gradle/libs.versions.toml before checking for matc.

@@ -1,6 +1,8 @@
 package app.linkpoint.viewer
 
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.tools.PairingPayload
+import app.linkpoint.core.tools.PairingPayloadCodec
 import app.linkpoint.core.tools.SlurlDestination
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,6 +31,8 @@ class ViewerUriRouterTest {
         var openedParcelInfo: UUID? = null
         var confirmChatCommand: Pair<Int, String>? = null
         var webCaution: Triple<String, String, String?>? = null
+        var localRegionPairing: PairingPayload.LocalRegion? = null
+        var routineTrigger: Pair<PairingPayload.RoutineTrigger, String?>? = null
         val breadcrumbs = mutableListOf<Pair<String, String>>()
 
         override fun onDisconnectedTeleport(
@@ -79,6 +83,17 @@ class ViewerUriRouterTest {
             sourceLabel: String?,
         ) {
             webCaution = Triple(url, host, sourceLabel)
+        }
+
+        override fun onLocalRegionPairing(payload: PairingPayload.LocalRegion) {
+            localRegionPairing = payload
+        }
+
+        override fun onRunRoutineTrigger(
+            payload: PairingPayload.RoutineTrigger,
+            sourceLabel: String?,
+        ) {
+            routineTrigger = payload to sourceLabel
         }
 
         override fun onRecordBreadcrumb(
@@ -178,6 +193,50 @@ class ViewerUriRouterTest {
         assertFalse(router.route("secondlife:///app/group/$groupId/unknown"))
         assertFalse(router.route("secondlife:///app/chat/abc/hi"))
         assertTrue(target.breadcrumbs.isEmpty())
+    }
+
+    @Test
+    fun routesLocalRegionPairingUriAndRejectsNonLanOrMcpPairingUris() {
+        val target = FakeRouteTarget(isConnected = false)
+        val router = ViewerUriRouter(target)
+
+        val localRegionUri = PairingPayloadCodec.encodeLocalRegion(
+            loginUrl = "http://192.168.1.42:9000/login",
+            inviteCode = "48291037",
+            label = "Studio LAN",
+        )!!
+        assertTrue(router.route(localRegionUri))
+        assertEquals(
+            PairingPayload.LocalRegion(
+                loginUrl = "http://192.168.1.42:9000/login",
+                inviteCode = "48291037",
+                label = "Studio LAN",
+            ),
+            target.localRegionPairing,
+        )
+
+        // Loopback local-region URI must be rejected by PairingPayloadCodec
+        assertFalse(router.route("linkpoint://pair/local-region?loginUrl=http%3A%2F%2F127.0.0.1%3A9000%2Flogin&inviteCode=48291037"))
+
+        // MCP pairing URIs are for external clients, not viewer join
+        val mcpUri = PairingPayloadCodec.encodeMcp("https://192.168.1.42:8443/mcp")!!
+        assertFalse(router.route(mcpUri))
+    }
+
+    @Test
+    fun routesValidRoutineTriggerUriAndRejectsMalformedRoutineUris() {
+        val target = FakeRouteTarget(isConnected = true)
+        val router = ViewerUriRouter(target)
+
+        val validUri = PairingPayloadCodec.encodeRoutineTrigger("club_night_01")!!
+        assertTrue(router.route(validUri, sourceLabel = "QR"))
+        assertEquals(PairingPayload.RoutineTrigger("club_night_01") to "QR", target.routineTrigger)
+
+        target.routineTrigger = null
+        assertFalse(router.route("linkpoint://routine/club_night_01?extra=1"))
+        assertFalse(router.route("linkpoint://routine/../escape"))
+        assertFalse(router.route("linkpoint://routine/"))
+        assertNull(target.routineTrigger)
     }
 
     @Test

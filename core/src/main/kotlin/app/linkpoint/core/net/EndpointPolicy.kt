@@ -32,9 +32,20 @@ class EndpointPolicy private constructor(
     /** Returns true if [address] is permitted by this policy. */
     fun isAllowed(address: InetAddress): Boolean = allowsLocal || !isDisallowedPublicAddress(address)
 
-    /** Throws [EndpointBlockedException] if [address] is disallowed by this policy. */
-    fun validateAddress(address: InetAddress, context: String = address.hostAddress.orEmpty()) {
-        if (!isAllowed(address) && !isTrustedGridProxyAddress(address, context)) {
+    /**
+     * Throws [EndpointBlockedException] if [address] is disallowed by this policy.
+     *
+     * When [allowTrustedGridPrivateProxy] is true (HTTPS-verified callers only), RFC 1918 /
+     * CGNAT / ULA proxy addresses (excluding emulator host loopback `10.0.2.2`) are permitted for
+     * Linden Lab grid hostnames because TLS hostname verification still authenticates the peer.
+     * Plain-UDP and cleartext HTTP callers must leave [allowTrustedGridPrivateProxy] as `false`.
+     */
+    fun validateAddress(
+        address: InetAddress,
+        context: String = address.hostAddress.orEmpty(),
+        allowTrustedGridPrivateProxy: Boolean = false,
+    ) {
+        if (!isAllowed(address) && !(allowTrustedGridPrivateProxy && isTrustedGridProxyAddress(address, context))) {
             throw EndpointBlockedException(
                 "Blocked non-public endpoint ${address.hostAddress} ($context) under public-only policy",
             )
@@ -44,14 +55,14 @@ class EndpointPolicy private constructor(
     /**
      * Some networks (cloud device farms, carrier NAT, split-DNS VPNs) resolve public
      * hostnames to RFC 1918 / CGNAT / ULA proxy addresses. For Linden Lab's own grid
-     * hostnames that is not a rebinding attack: HTTPS hostname verification still
+     * hostnames over HTTPS that is not a rebinding attack: HTTPS hostname verification still
      * authenticates the endpoint, and blocking it makes Second Life login impossible
-     * on those networks. Only private-proxy ranges are excused, only for an exact
-     * lindenlab.com / secondlife.com hostname; loopback, link-local, multicast,
-     * reserved, and every other host stay blocked.
+     * on those networks. Only private-proxy ranges (excluding Android emulator loopback
+     * `10.0.2.2`) are excused, only for an exact lindenlab.com / secondlife.com hostname
+     * when the caller explicitly opts in for HTTPS; loopback, link-local, multicast,
+     * reserved, plain-UDP, cleartext HTTP, and every other host stay blocked.
      */
-    private fun isTrustedGridProxyAddress(address: InetAddress, context: String): Boolean =
-        isTrustedGridHost(context) && isPrivateProxyAddress(address)
+    private fun isTrustedGridProxyAddress(address: InetAddress, context: String): Boolean = isTrustedGridHost(context) && isPrivateProxyAddress(address)
 
     private fun isPrivateProxyAddress(address: InetAddress): Boolean {
         if (address.isAnyLocalAddress ||
@@ -66,12 +77,21 @@ class EndpointPolicy private constructor(
             4 -> {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
+                val b2 = bytes[2].toInt() and 0xFF
+                val b3 = bytes[3].toInt() and 0xFF
+                // Exclude Android emulator host loopback (10.0.2.2), consistent with isLoopbackHost.
+                if (b0 == 10 && b1 == 0 && b2 == 2 && b3 == 2) {
+                    return false
+                }
                 b0 == 10 ||
                     (b0 == 172 && b1 in 16..31) ||
                     (b0 == 192 && b1 == 168) ||
                     (b0 == 100 && (b1 and 0xC0) == 64)
             }
-            16 -> (bytes[0].toInt() and 0xFE) == 0xFC // fc00::/7 unique local
+
+            16 -> (bytes[0].toInt() and 0xFE) == 0xFC
+
+            // fc00::/7 unique local
             else -> false
         }
     }
@@ -107,7 +127,10 @@ class EndpointPolicy private constructor(
      * permitted by this policy. Callers should connect directly to one of the returned
      * [InetAddress] instances to prevent DNS rebinding.
      */
-    fun resolveAndValidate(host: String): List<InetAddress> {
+    fun resolveAndValidate(
+        host: String,
+        allowTrustedGridPrivateProxy: Boolean = false,
+    ): List<InetAddress> {
         validateHostLiteral(host)
         val cleanHost = host.trim().removeSurrounding("[", "]")
         val resolved = try {
@@ -119,7 +142,11 @@ class EndpointPolicy private constructor(
             throw UnknownHostException(cleanHost)
         }
         for (addr in resolved) {
-            validateAddress(addr, cleanHost)
+            validateAddress(
+                addr,
+                cleanHost,
+                allowTrustedGridPrivateProxy = allowTrustedGridPrivateProxy,
+            )
         }
         return resolved
     }
@@ -135,8 +162,9 @@ class EndpointPolicy private constructor(
     fun validateUrl(rawUrl: String, allowUnresolvedHost: Boolean = false): URI {
         val uri = parseHttpUri(rawUrl)
         val host = uri.host ?: throw EndpointBlockedException("URL is missing a host")
+        val isHttps = uri.scheme.equals("https", ignoreCase = true)
         try {
-            resolveAndValidate(host)
+            val _ = resolveAndValidate(host, allowTrustedGridPrivateProxy = isHttps)
         } catch (e: UnknownHostException) {
             if (!allowUnresolvedHost) throw e
         }
@@ -221,7 +249,8 @@ class EndpointPolicy private constructor(
         locationHeader: String,
     ): Pair<URI, List<InetAddress>> {
         val resolvedUri = validateRedirectUri(method, currentUri, locationHeader)
-        val addresses = resolveAndValidate(resolvedUri.host)
+        val isHttps = resolvedUri.scheme.equals("https", ignoreCase = true)
+        val addresses = resolveAndValidate(resolvedUri.host, allowTrustedGridPrivateProxy = isHttps)
         return resolvedUri to addresses
     }
 
@@ -327,6 +356,25 @@ class EndpointPolicy private constructor(
             throw IllegalArgumentException(
                 "HTTPS is required for remote host '${uri.host}' (cleartext http:// is only allowed for loopback)",
             )
+        }
+
+        /**
+         * Parcel media/music scope for cleartext: Second Life parcel streams
+         * live on arbitrary third-party hosts and are commonly plain HTTP, so
+         * `http://` is permitted for public non-grid hosts (the media clients
+         * additionally enforce public-only DNS/IPs and redirect validation).
+         * Cleartext to Linden Lab grid hosts is never permitted here, and
+         * loopback/private IP literals stay blocked. Credentials, caps,
+         * login, splash, updater, and MCP traffic do not use this scope;
+         * they keep [requireHttpsOrLoopback] / `wss://` enforcement.
+         */
+        fun isParcelMediaUrlAllowed(rawUrl: String): Boolean {
+            val uri = runCatching { parseHttpUri(rawUrl) }.getOrNull() ?: return false
+            val host = uri.host ?: return false
+            if (uri.scheme.equals("http", ignoreCase = true) && isTrustedGridHost(host)) {
+                return false
+            }
+            return runCatching { PUBLIC_ONLY.validateHostLiteral(host) }.isSuccess
         }
 
         /**

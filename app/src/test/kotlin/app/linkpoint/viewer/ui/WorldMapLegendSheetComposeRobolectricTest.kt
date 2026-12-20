@@ -27,7 +27,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class WorldMapLegendSheetComposeRobolectricTest {
 
     @get:Rule
@@ -68,6 +68,7 @@ class WorldMapLegendSheetComposeRobolectricTest {
             "world_map_legend_toggle_general_events",
             "world_map_legend_toggle_moderate_events",
             "world_map_legend_toggle_adult_events",
+            "world_map_legend_toggle_photo_memories",
         )
         for (tag in allTags) {
             val _ = composeRule.onNodeWithTag(tag).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
@@ -77,26 +78,32 @@ class WorldMapLegendSheetComposeRobolectricTest {
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
 
-        // Default states: first 5 enabled, Adult Events disabled
+        // Default states: People, Land, Photo Memories enabled; Adult Events disabled
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_people").assertIsOn()
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_land_for_sale").assertIsOn()
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_adult_events").assertIsOff()
+        val _ = composeRule.onNodeWithTag("world_map_legend_toggle_photo_memories").assertIsOn()
 
-        // Toggle People off and Adult Events on -> persists to Prefs
+        // Toggle People off, Photo Memories off, and Adult Events on -> persists to Prefs
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_people")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        val _ = composeRule.onNodeWithTag("world_map_legend_toggle_photo_memories")
             .performSemanticsAction(SemanticsActions.OnClick)
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_adult_events")
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
         assertFalse(prefs.worldMapShowPeople)
+        assertFalse(prefs.worldMapShowPhotoMemories)
         assertTrue(prefs.worldMapShowAdultEvents)
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_people").assertIsOff()
+        val _ = composeRule.onNodeWithTag("world_map_legend_toggle_photo_memories").assertIsOff()
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_adult_events").assertIsOn()
 
         // Reloading from Prefs reproduces persisted selections
         val reloaded = WorldMapOverlayLayers.fromPrefs(prefs)
         assertFalse(reloaded.showPeople)
+        assertFalse(reloaded.showPhotoMemories)
         assertTrue(reloaded.showAdultEvents)
 
         // Reset restores defaults and persists them
@@ -106,6 +113,7 @@ class WorldMapLegendSheetComposeRobolectricTest {
 
         assertEquals(WorldMapOverlayLayers.DEFAULT, WorldMapOverlayLayers.fromPrefs(prefs))
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_people").assertIsOn()
+        val _ = composeRule.onNodeWithTag("world_map_legend_toggle_photo_memories").assertIsOn()
         val _ = composeRule.onNodeWithTag("world_map_legend_toggle_adult_events").assertIsOff()
     }
 }

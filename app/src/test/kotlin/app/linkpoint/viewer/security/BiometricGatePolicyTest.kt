@@ -129,6 +129,10 @@ class BiometricGatePolicyTest {
         )
         assertEquals(GateDecision.FallbackUnavailable(BiometricCapability.NONE_ENROLLED), noEnrollment)
         assertTrue(noEnrollment.shouldProceedWithoutPrompt)
+        assertTrue(
+            "Unavailable authentication must fail closed for saved-credential release",
+            noEnrollment.blocksCredentialRelease,
+        )
 
         val noHardware = BiometricGatePolicy.evaluateSavedAccountGate(
             enabled = true,
@@ -137,6 +141,9 @@ class BiometricGatePolicyTest {
         )
         assertEquals(GateDecision.FallbackUnavailable(BiometricCapability.NO_HARDWARE), noHardware)
         assertTrue(noHardware.shouldProceedWithoutPrompt)
+        assertTrue(noHardware.blocksCredentialRelease)
+        assertTrue(requirePrompt.blocksCredentialRelease)
+        assertFalse(GateDecision.AllowDirectly.blocksCredentialRelease)
     }
 
     @Test
@@ -216,6 +223,43 @@ class BiometricGatePolicyTest {
         assertTrue(BiometricGatePolicy.isCancellationErrorCode(BiometricPrompt.ERROR_CANCELED))
         assertFalse(BiometricGatePolicy.isCancellationErrorCode(BiometricPrompt.ERROR_LOCKOUT))
         assertFalse(BiometricGatePolicy.isCancellationErrorCode(BiometricPrompt.ERROR_HW_UNAVAILABLE))
+    }
+
+    @Test
+    fun failureReasonMapsErrorCodesToLocalizedCategories() {
+        assertEquals(
+            BiometricUnlockFailureReason.LOCKOUT,
+            BiometricGatePolicy.failureReasonFor(BiometricPrompt.ERROR_LOCKOUT),
+        )
+        assertEquals(
+            BiometricUnlockFailureReason.LOCKOUT,
+            BiometricGatePolicy.failureReasonFor(BiometricPrompt.ERROR_LOCKOUT_PERMANENT),
+        )
+        assertEquals(
+            BiometricUnlockFailureReason.TIMEOUT,
+            BiometricGatePolicy.failureReasonFor(BiometricPrompt.ERROR_TIMEOUT),
+        )
+        for (code in listOf(
+            BiometricPrompt.ERROR_HW_UNAVAILABLE,
+            BiometricPrompt.ERROR_HW_NOT_PRESENT,
+            BiometricPrompt.ERROR_NO_BIOMETRICS,
+            BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL,
+            BiometricPrompt.ERROR_SECURITY_UPDATE_REQUIRED,
+        )) {
+            assertEquals(
+                BiometricUnlockFailureReason.HARDWARE_UNAVAILABLE,
+                BiometricGatePolicy.failureReasonFor(code),
+            )
+        }
+        // Vendor/unknown/absent codes never surface raw errString text.
+        assertEquals(
+            BiometricUnlockFailureReason.GENERIC,
+            BiometricGatePolicy.failureReasonFor(BiometricPrompt.ERROR_VENDOR),
+        )
+        assertEquals(
+            BiometricUnlockFailureReason.GENERIC,
+            BiometricGatePolicy.failureReasonFor(null),
+        )
     }
 
     @Test

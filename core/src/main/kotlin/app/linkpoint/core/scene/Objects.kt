@@ -40,6 +40,12 @@ object PCode {
     const val NEW_TREE = 111
     const val PARTICLE_SYSTEM = 143
     const val TREE = 255
+
+    fun isTree(pcode: Int): Boolean = pcode == TREE || pcode == NEW_TREE
+
+    fun isGrass(pcode: Int): Boolean = pcode == GRASS
+
+    fun isFoliage(pcode: Int): Boolean = isTree(pcode) || isGrass(pcode)
 }
 
 /** Values of the `ClickAction` byte sent in `ObjectUpdate` and `ObjectUpdateCompressed`. */
@@ -91,6 +97,12 @@ data class SimObject(
      */
     val attachItemId: UUID? = null,
     val pcode: Int = PCode.PRIM,
+    /**
+     * 1-byte species index decoded from `ObjectUpdate` `Data` or `ObjectUpdateCompressed`
+     * species byte for [PCode.TREE], [PCode.NEW_TREE], and [PCode.GRASS] objects, or null
+     * for non-foliage objects or when omitted by the simulator.
+     */
+    val treeSpecies: Int? = null,
     val clickAction: Int = ClickAction.TOUCH,
     val scale: Vec3 = Vec3(0.5f, 0.5f, 0.5f),
     /** Relative to the parent when [parentId] is non-zero, otherwise region-relative. */
@@ -172,8 +184,17 @@ data class SimObject(
     val updateFlags: Long = 0,
     val sound: ObjectSound? = null,
     val physicsData: ObjectPhysicsData? = null,
+    val costData: ObjectCostData? = null,
+    /** Unsigned 32-bit wire `CRC` from `ObjectUpdate` / `ObjectUpdateCompressed`. */
+    val crc: Long = 0L,
 ) {
     val isAvatar get() = pcode == PCode.AVATAR
+
+    val isTree: Boolean get() = PCode.isTree(pcode)
+
+    val isGrass: Boolean get() = PCode.isGrass(pcode)
+
+    val isFoliage: Boolean get() = PCode.isFoliage(pcode)
 
     /** True when the simulator flagged this object as temporary-on-rez (`FLAGS_TEMPORARY_ON_REZ`, e.g. `llAttachToAvatarTemp`). */
     val isTemporaryOnRez: Boolean get() = (updateFlags and FLAGS_TEMPORARY_ON_REZ) != 0L
@@ -203,6 +224,8 @@ data class SimObject(
      */
     fun resolvedFaceCount(meshFaceCount: Int? = null): Int {
         if (meshFaceCount != null && meshFaceCount > 0) return meshFaceCount
+        if (isTree) return FoliageMeshGenerator.TREE_FACE_COUNT
+        if (isGrass) return FoliageMeshGenerator.GRASS_FACE_COUNT
         return when (sculpt?.kind) {
             SculptKind.SCULPT -> 1
 
@@ -229,6 +252,13 @@ data class SimObject(
     }
 }
 
+/** One entry from an `ObjectUpdateCached` packet (`ID`, `CRC`, `UpdateFlags`). */
+data class CachedObjectRef(
+    val localId: Long,
+    val crc: Long,
+    val updateFlags: Long,
+)
+
 /** A change reported by a decoded update message. */
 sealed class ObjectChange {
     data class Full(val obj: SimObject) : ObjectChange()
@@ -245,9 +275,10 @@ sealed class ObjectChange {
         val angularVelocity: Vec3 = Vec3.ZERO,
         val collisionPlane: Vec4? = null,
         val motionTimestampNanos: Long = 0L,
+        val attachmentPoint: Int = 0,
     ) : ObjectChange()
     data class Killed(val localId: Long) : ObjectChange()
 
-    /** Objects the simulator says exist but expects the viewer to request: we keep no cache. */
-    data class NeedsFull(val localIds: List<Long>) : ObjectChange()
+    /** Objects announced by `ObjectUpdateCached`; each entry's CRC is checked against live scene state and, on a hit, its UpdateFlags are adopted. */
+    data class NeedsFull(val entries: List<CachedObjectRef>) : ObjectChange()
 }

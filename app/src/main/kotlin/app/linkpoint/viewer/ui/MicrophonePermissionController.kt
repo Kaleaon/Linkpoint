@@ -8,9 +8,11 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,11 +23,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -38,64 +40,172 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 
 /**
  * Context-specific explanation shown in the microphone permission recovery dialog when
- * `RECORD_AUDIO` has been permanently denied on Android 11+.
+ * `RECORD_AUDIO` has been permanently denied on Android 10–17.
  */
 enum class MicrophonePermissionReason {
     VOICE,
     DICTATION,
+    SOUND_UPLOAD,
 }
 
-internal enum class MicrophonePermissionAction {
+/**
+ * Context-specific explanation shown in the camera permission recovery dialog when
+ * `CAMERA` has been permanently denied on Android 10–17.
+ */
+enum class CameraPermissionReason {
+    TEXTURE_CAPTURE,
+    POSE_CAPTURE,
+}
+
+internal enum class RuntimePermissionAction {
     GRANTED,
     REQUEST_RUNTIME_PERMISSION,
     SHOW_SETTINGS_RECOVERY,
 }
 
-private data class PendingMicrophoneRequest(
+internal typealias MicrophonePermissionAction = RuntimePermissionAction
+
+private data class PendingPermissionRequest(
     val onGranted: () -> Unit,
     val onDenied: () -> Unit,
 )
 
+internal data class RuntimePermissionRecoveryConfig(
+    val icon: ImageVector,
+    @StringRes val titleRes: Int,
+    @StringRes val bodyRes: Int,
+    val dialogTag: String,
+    val openSettingsTag: String,
+    val dismissTag: String,
+)
+
+internal fun microphoneRecoveryConfig(
+    reason: MicrophonePermissionReason,
+): RuntimePermissionRecoveryConfig = RuntimePermissionRecoveryConfig(
+    icon = Icons.Filled.MicOff,
+    titleRes = when (reason) {
+        MicrophonePermissionReason.VOICE -> R.string.mic_permission_recovery_voice_title
+        MicrophonePermissionReason.DICTATION -> R.string.mic_permission_recovery_dictation_title
+        MicrophonePermissionReason.SOUND_UPLOAD -> R.string.mic_permission_recovery_sound_upload_title
+    },
+    bodyRes = when (reason) {
+        MicrophonePermissionReason.VOICE -> R.string.mic_permission_recovery_voice_body
+        MicrophonePermissionReason.DICTATION -> R.string.mic_permission_recovery_dictation_body
+        MicrophonePermissionReason.SOUND_UPLOAD -> R.string.mic_permission_recovery_sound_upload_body
+    },
+    dialogTag = "mic_permission_recovery_dialog",
+    openSettingsTag = "mic_permission_open_settings_button",
+    dismissTag = "mic_permission_dismiss_button",
+)
+
+internal fun cameraRecoveryConfig(
+    reason: CameraPermissionReason,
+): RuntimePermissionRecoveryConfig = RuntimePermissionRecoveryConfig(
+    icon = Icons.Filled.VideocamOff,
+    titleRes = when (reason) {
+        CameraPermissionReason.TEXTURE_CAPTURE -> R.string.camera_permission_recovery_texture_title
+        CameraPermissionReason.POSE_CAPTURE -> R.string.camera_permission_recovery_pose_title
+    },
+    bodyRes = when (reason) {
+        CameraPermissionReason.TEXTURE_CAPTURE -> R.string.camera_permission_recovery_texture_body
+        CameraPermissionReason.POSE_CAPTURE -> R.string.camera_permission_recovery_pose_body
+    },
+    dialogTag = "camera_permission_recovery_dialog",
+    openSettingsTag = "camera_permission_open_settings_button",
+    dismissTag = "camera_permission_dismiss_button",
+)
+
 /**
- * Pure decision helper determining whether `RECORD_AUDIO` is already granted, eligible for the
- * standard runtime permission prompt, or permanently denied (requiring Android App Settings).
+ * Pure decision helper determining whether a runtime permission (`CAMERA`, `RECORD_AUDIO`, etc.)
+ * is already granted, eligible for the standard runtime permission prompt, or permanently denied
+ * (requiring Android App Settings).
+ */
+internal fun resolveRuntimePermissionAction(
+    isGranted: Boolean,
+    alreadyRequested: Boolean,
+    shouldShowRationale: Boolean,
+): RuntimePermissionAction = when {
+    isGranted -> RuntimePermissionAction.GRANTED
+    !alreadyRequested || shouldShowRationale -> RuntimePermissionAction.REQUEST_RUNTIME_PERMISSION
+    else -> RuntimePermissionAction.SHOW_SETTINGS_RECOVERY
+}
+
+/**
+ * Returns `true` when a runtime permission is permanently denied (not granted, previously
+ * requested, and Android will no longer display the runtime permission prompt).
+ */
+internal fun isRuntimePermissionPermanentlyDenied(
+    isGranted: Boolean,
+    alreadyRequested: Boolean,
+    shouldShowRationale: Boolean,
+): Boolean = resolveRuntimePermissionAction(
+    isGranted = isGranted,
+    alreadyRequested = alreadyRequested,
+    shouldShowRationale = shouldShowRationale,
+) == RuntimePermissionAction.SHOW_SETTINGS_RECOVERY
+
+/**
+ * Backward-compatible alias for [resolveRuntimePermissionAction].
  */
 internal fun resolveMicrophonePermissionAction(
     isGranted: Boolean,
     alreadyRequested: Boolean,
     shouldShowRationale: Boolean,
-): MicrophonePermissionAction = when {
-    isGranted -> MicrophonePermissionAction.GRANTED
-    !alreadyRequested || shouldShowRationale -> MicrophonePermissionAction.REQUEST_RUNTIME_PERMISSION
-    else -> MicrophonePermissionAction.SHOW_SETTINGS_RECOVERY
-}
+): MicrophonePermissionAction = resolveRuntimePermissionAction(
+    isGranted = isGranted,
+    alreadyRequested = alreadyRequested,
+    shouldShowRationale = shouldShowRationale,
+)
 
 /**
- * Returns `true` when `RECORD_AUDIO` is permanently denied (not granted, previously requested,
- * and Android will no longer display the runtime permission prompt).
+ * Backward-compatible alias for [isRuntimePermissionPermanentlyDenied].
  */
 internal fun isMicrophonePermissionPermanentlyDenied(
     isGranted: Boolean,
     alreadyRequested: Boolean,
     shouldShowRationale: Boolean,
-): Boolean = resolveMicrophonePermissionAction(
+): Boolean = isRuntimePermissionPermanentlyDenied(
     isGranted = isGranted,
     alreadyRequested = alreadyRequested,
     shouldShowRationale = shouldShowRationale,
-) == MicrophonePermissionAction.SHOW_SETTINGS_RECOVERY
+)
 
-internal fun hasRecordAudioPermission(context: Context): Boolean = ContextCompat.checkSelfPermission(
-    context,
-    Manifest.permission.RECORD_AUDIO,
-) == PackageManager.PERMISSION_GRANTED
+internal fun hasRuntimePermission(
+    context: Context,
+    permission: String,
+): Boolean = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-internal fun shouldShowRecordAudioRationale(context: Context): Boolean {
+internal fun shouldShowRuntimePermissionRationale(
+    context: Context,
+    permission: String,
+): Boolean {
     val activity = context.findActivity() ?: return false
-    return ActivityCompat.shouldShowRequestPermissionRationale(
-        activity,
-        Manifest.permission.RECORD_AUDIO,
-    )
+    return ActivityCompat.shouldShowRequestPermissionRationale(activity, permission)
 }
+
+internal fun hasRecordAudioPermission(context: Context): Boolean = hasRuntimePermission(
+    context = context,
+    permission = Manifest.permission.RECORD_AUDIO,
+)
+
+internal fun shouldShowRecordAudioRationale(context: Context): Boolean = shouldShowRuntimePermissionRationale(
+    context = context,
+    permission = Manifest.permission.RECORD_AUDIO,
+)
+
+internal fun hasCameraPermission(context: Context): Boolean = hasRuntimePermission(
+    context = context,
+    permission = Manifest.permission.CAMERA,
+)
+
+internal fun shouldShowCameraRationale(context: Context): Boolean = shouldShowRuntimePermissionRationale(
+    context = context,
+    permission = Manifest.permission.CAMERA,
+)
+
+internal fun hasCameraHardware(context: Context): Boolean = context.packageManager.hasSystemFeature(
+    PackageManager.FEATURE_CAMERA_ANY,
+)
 
 internal fun buildAppDetailsSettingsIntent(packageName: String): Intent = Intent(
     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -114,9 +224,10 @@ internal fun launchAppDetailsSettings(context: Context): Boolean = runCatching {
 }.isSuccess
 
 /**
- * Shared microphone permission requester returned by [rememberMicrophonePermissionRequester].
+ * Shared runtime permission requester returned by [rememberRuntimePermissionRequester],
+ * [rememberMicrophonePermissionRequester], and [rememberCameraPermissionRequester].
  */
-class MicrophonePermissionRequester internal constructor(
+class RuntimePermissionRequester internal constructor(
     private val checkPermission: () -> Boolean,
     private val requestPermission: (onGranted: () -> Unit, onDenied: () -> Unit) -> Unit,
 ) {
@@ -129,6 +240,9 @@ class MicrophonePermissionRequester internal constructor(
         requestPermission(onGranted, onDenied)
     }
 }
+
+typealias MicrophonePermissionRequester = RuntimePermissionRequester
+typealias CameraPermissionRequester = RuntimePermissionRequester
 
 /**
  * Creates a shared Compose controller for `RECORD_AUDIO` requests that:
@@ -151,8 +265,8 @@ fun rememberMicrophonePermissionRequester(
     ) { granted ->
         onResultCallback(granted)
     }
-    return rememberMicrophonePermissionRequester(
-        reason = reason,
+    return rememberRuntimePermissionRequester(
+        recoveryConfig = microphoneRecoveryConfig(reason),
         hasRequestedPermission = { host.hasRequestedMicrophonePermission() },
         markPermissionRequested = { host.markMicrophonePermissionRequested() },
         checkPermission = { hasRecordAudioPermission(context) },
@@ -174,8 +288,92 @@ internal fun rememberMicrophonePermissionRequester(
     shouldShowRationale: () -> Boolean,
     launchPermissionRequest: ((Boolean) -> Unit) -> Unit,
     openSettings: () -> Boolean,
-): MicrophonePermissionRequester {
-    var pendingRequest by remember { mutableStateOf<PendingMicrophoneRequest?>(null) }
+): MicrophonePermissionRequester = rememberRuntimePermissionRequester(
+    recoveryConfig = microphoneRecoveryConfig(reason),
+    hasRequestedPermission = hasRequestedPermission,
+    markPermissionRequested = markPermissionRequested,
+    checkPermission = checkPermission,
+    shouldShowRationale = shouldShowRationale,
+    launchPermissionRequest = launchPermissionRequest,
+    openSettings = openSettings,
+)
+
+/**
+ * Creates a shared Compose controller for `CAMERA` requests backed by [ViewerHost]'s persisted
+ * camera permission request flag.
+ */
+@Composable
+fun rememberCameraPermissionRequester(
+    host: ViewerHost,
+    reason: CameraPermissionReason,
+): CameraPermissionRequester = rememberCameraPermissionRequester(
+    reason = reason,
+    hasRequestedPermission = { host.hasRequestedCameraPermission() },
+    markPermissionRequested = { host.markCameraPermissionRequested() },
+)
+
+/**
+ * Creates a shared Compose controller for `CAMERA` requests using explicit persistence callbacks
+ * (for composables like `PoseCaptureDialog` that may be composed standalone without a [ViewerHost]).
+ */
+@Composable
+fun rememberCameraPermissionRequester(
+    reason: CameraPermissionReason,
+    hasRequestedPermission: () -> Boolean,
+    markPermissionRequested: () -> Unit,
+    checkPermissionOverride: (() -> Boolean)? = null,
+): CameraPermissionRequester {
+    val context = LocalContext.current
+    var onResultCallback by remember { mutableStateOf<(Boolean) -> Unit>({}) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        onResultCallback(granted)
+    }
+    return rememberRuntimePermissionRequester(
+        recoveryConfig = cameraRecoveryConfig(reason),
+        hasRequestedPermission = hasRequestedPermission,
+        markPermissionRequested = markPermissionRequested,
+        checkPermission = checkPermissionOverride ?: { hasCameraPermission(context) },
+        shouldShowRationale = { shouldShowCameraRationale(context) },
+        launchPermissionRequest = { onResult ->
+            onResultCallback = onResult
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        },
+        openSettings = { launchAppDetailsSettings(context) },
+    )
+}
+
+@Composable
+internal fun rememberCameraPermissionRequester(
+    reason: CameraPermissionReason,
+    hasRequestedPermission: () -> Boolean,
+    markPermissionRequested: () -> Unit,
+    checkPermission: () -> Boolean,
+    shouldShowRationale: () -> Boolean,
+    launchPermissionRequest: ((Boolean) -> Unit) -> Unit,
+    openSettings: () -> Boolean,
+): CameraPermissionRequester = rememberRuntimePermissionRequester(
+    recoveryConfig = cameraRecoveryConfig(reason),
+    hasRequestedPermission = hasRequestedPermission,
+    markPermissionRequested = markPermissionRequested,
+    checkPermission = checkPermission,
+    shouldShowRationale = shouldShowRationale,
+    launchPermissionRequest = launchPermissionRequest,
+    openSettings = openSettings,
+)
+
+@Composable
+internal fun rememberRuntimePermissionRequester(
+    recoveryConfig: RuntimePermissionRecoveryConfig,
+    hasRequestedPermission: () -> Boolean,
+    markPermissionRequested: () -> Unit,
+    checkPermission: () -> Boolean,
+    shouldShowRationale: () -> Boolean,
+    launchPermissionRequest: ((Boolean) -> Unit) -> Unit,
+    openSettings: () -> Boolean,
+): RuntimePermissionRequester {
+    var pendingRequest by remember { mutableStateOf<PendingPermissionRequest?>(null) }
     var showRecoveryDialog by remember { mutableStateOf(false) }
     var awaitingSettingsResume by remember { mutableStateOf(false) }
 
@@ -196,7 +394,7 @@ internal fun rememberMicrophonePermissionRequester(
             request?.onGranted?.invoke()
             return
         }
-        val permanentlyDenied = isMicrophonePermissionPermanentlyDenied(
+        val permanentlyDenied = isRuntimePermissionPermanentlyDenied(
             isGranted = false,
             alreadyRequested = currentHasRequestedPermission(),
             shouldShowRationale = currentShouldShowRationale(),
@@ -233,8 +431,8 @@ internal fun rememberMicrophonePermissionRequester(
     }
 
     if (showRecoveryDialog) {
-        MicrophonePermissionRecoveryDialog(
-            reason = reason,
+        RuntimePermissionRecoveryDialog(
+            config = recoveryConfig,
             onOpenSettings = {
                 showRecoveryDialog = false
                 awaitingSettingsResume = true
@@ -257,24 +455,24 @@ internal fun rememberMicrophonePermissionRequester(
     }
 
     return remember {
-        MicrophonePermissionRequester(
+        RuntimePermissionRequester(
             checkPermission = { currentCheckPermission() },
             requestPermission = { onGranted, onDenied ->
-                val action = resolveMicrophonePermissionAction(
+                val action = resolveRuntimePermissionAction(
                     isGranted = currentCheckPermission(),
                     alreadyRequested = currentHasRequestedPermission(),
                     shouldShowRationale = currentShouldShowRationale(),
                 )
                 when (action) {
-                    MicrophonePermissionAction.GRANTED -> {
+                    RuntimePermissionAction.GRANTED -> {
                         pendingRequest = null
                         showRecoveryDialog = false
                         awaitingSettingsResume = false
                         onGranted()
                     }
 
-                    MicrophonePermissionAction.REQUEST_RUNTIME_PERMISSION -> {
-                        pendingRequest = PendingMicrophoneRequest(
+                    RuntimePermissionAction.REQUEST_RUNTIME_PERMISSION -> {
+                        pendingRequest = PendingPermissionRequest(
                             onGranted = onGranted,
                             onDenied = onDenied,
                         )
@@ -284,8 +482,8 @@ internal fun rememberMicrophonePermissionRequester(
                         currentLaunchPermissionRequest(::handlePermissionResult)
                     }
 
-                    MicrophonePermissionAction.SHOW_SETTINGS_RECOVERY -> {
-                        pendingRequest = PendingMicrophoneRequest(
+                    RuntimePermissionAction.SHOW_SETTINGS_RECOVERY -> {
+                        pendingRequest = PendingPermissionRequest(
                             onGranted = onGranted,
                             onDenied = onDenied,
                         )
@@ -299,39 +497,31 @@ internal fun rememberMicrophonePermissionRequester(
 }
 
 @Composable
-internal fun MicrophonePermissionRecoveryDialog(
-    reason: MicrophonePermissionReason,
+internal fun RuntimePermissionRecoveryDialog(
+    config: RuntimePermissionRecoveryConfig,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val titleRes = when (reason) {
-        MicrophonePermissionReason.VOICE -> R.string.mic_permission_recovery_voice_title
-        MicrophonePermissionReason.DICTATION -> R.string.mic_permission_recovery_dictation_title
-    }
-    val bodyRes = when (reason) {
-        MicrophonePermissionReason.VOICE -> R.string.mic_permission_recovery_voice_body
-        MicrophonePermissionReason.DICTATION -> R.string.mic_permission_recovery_dictation_body
-    }
     ThemedAlertDialog(
         onDismissRequest = onDismiss,
         icon = {
             Icon(
-                imageVector = Icons.Filled.MicOff,
+                imageVector = config.icon,
                 contentDescription = null,
             )
         },
         title = {
-            Text(text = stringResource(titleRes))
+            Text(text = stringResource(config.titleRes))
         },
         text = {
-            Text(text = stringResource(bodyRes))
+            Text(text = stringResource(config.bodyRes))
         },
         confirmButton = {
             ThemedButton(
                 onClick = onOpenSettings,
                 modifier = Modifier
                     .defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)
-                    .testTag("mic_permission_open_settings_button"),
+                    .testTag(config.openSettingsTag),
             ) {
                 Text(text = stringResource(R.string.mic_permission_recovery_open_settings))
             }
@@ -342,11 +532,24 @@ internal fun MicrophonePermissionRecoveryDialog(
                 variant = ThemedButtonVariant.TEXT,
                 modifier = Modifier
                     .defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)
-                    .testTag("mic_permission_dismiss_button"),
+                    .testTag(config.dismissTag),
             ) {
                 Text(text = stringResource(R.string.mic_permission_recovery_cancel))
             }
         },
-        modifier = Modifier.testTag("mic_permission_recovery_dialog"),
+        modifier = Modifier.testTag(config.dialogTag),
+    )
+}
+
+@Composable
+internal fun MicrophonePermissionRecoveryDialog(
+    reason: MicrophonePermissionReason,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    RuntimePermissionRecoveryDialog(
+        config = microphoneRecoveryConfig(reason),
+        onOpenSettings = onOpenSettings,
+        onDismiss = onDismiss,
     )
 }

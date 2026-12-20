@@ -183,24 +183,50 @@ class WaterPrimRenderer(
      * refracted colour until then.
      */
     private var appliedRefractionMap: Texture? = null
+    private var appliedRefractionDepthMap: Texture? = null
+    private var waterReceiveShadows: Boolean = false
+
+    /** Enable or disable directional CSM shadow reception across all live and future water prim surfaces. */
+    fun setWaterReceiveShadows(enabled: Boolean) {
+        if (waterReceiveShadows == enabled) return
+        waterReceiveShadows = enabled
+        for (pw in prims.values) {
+            pw.water.setReceiveShadows(pw.entity, enabled)
+        }
+    }
 
     /**
-     * Bind the refraction texture into every live prim-water instance
-     * (Killer Frost water prims, spec §3 R/D/P; Phase 5 track, step
-     * (c)+(d)). The caller is [WorldRenderer.syncEnvironment], beside
-     * the cubemap bind, so both water kinds always see the same texture:
-     * [texture] is `RefractionPass.texture`, or null before the first
-     * resize. A null bind leaves the analytic path in place (the flag
-     * stays 0, so the texture is never read). Rebinds only when the
-     * texture identity moves; a prim created after a bind starts in the
-     * bound state — see [create].
+     * Lazily attach `water_lit.mat` to all live water prim drivers after a runtime tier upgrade and
+     * re-apply the current shadow reception preference without hitting the unchanged-flag early return.
      */
-    fun bindRefractionMap(texture: Texture?) {
-        val bind = resolveEnvironmentMapBind(texture, appliedRefractionMap)
-        if (bind.changed) {
-            for (pw in prims.values) pw.water.bindRefractionMap(texture)
+    fun onWaterLitMaterialAttached() {
+        for (pw in prims.values) {
+            val _ = pw.water.attachLitMaterialIfAvailable(pw.entity)
+            pw.water.setReceiveShadows(pw.entity, waterReceiveShadows)
         }
-        appliedRefractionMap = texture
+    }
+
+    /**
+     * Bind the refraction color and optional sampleable depth textures into every live prim-water
+     * instance (Killer Frost water prims, spec §3 R/D/P; Phase 5 track, step (c)+(d)). The caller
+     * is [WorldRenderer.bindWaterRefractionMap], so both water kinds always see the same textures:
+     * [texture] is `RefractionPass.texture` and [depthTexture] is `RefractionPass.depthTexture`,
+     * or null before the first resize / when sampleable depth is unavailable. A null color bind
+     * unbinds both color and depth and leaves the analytic path in place. Rebinds only when either
+     * texture identity moves; a prim created after a bind starts in the bound state — see [create].
+     */
+    fun bindRefractionMap(texture: Texture?, depthTexture: Texture? = null) {
+        val bind = resolveRefractionTextureBind(
+            requestedColor = texture,
+            appliedColor = appliedRefractionMap,
+            requestedDepth = depthTexture,
+            appliedDepth = appliedRefractionDepthMap,
+        )
+        if (bind.colorChanged || bind.depthChanged) {
+            for (pw in prims.values) pw.water.bindRefractionMap(bind.colorTexture, bind.depthTexture)
+        }
+        appliedRefractionMap = bind.colorTexture
+        appliedRefractionDepthMap = bind.depthTexture
     }
 
     /**
@@ -264,7 +290,15 @@ class WaterPrimRenderer(
                 prims[id] = pw
             } else {
                 if (!entry.geometry.positions.contentEquals(pw.positions)) {
-                    rebuildGeometry(pw, entry.geometry)
+                    rebuildGeometry(pw, entry.geometry, entry.plan.waterLevel)
+                } else if (entry.plan.waterLevel != pw.waterLevel) {
+                    val inst = engine.renderableManager.getInstance(pw.entity)
+                    if (inst != 0) {
+                        engine.renderableManager.setAxisAlignedBoundingBox(
+                            inst,
+                            footprintBounds(entry.geometry.positions, entry.plan.waterLevel),
+                        )
+                    }
                 }
                 pw.worldBounds = computeWorldAabb(entry.geometry.positions, entry.plan.waterLevel, entry.walls.positions)
                 pw.eyeInsideVolume = entry.underwater
@@ -296,8 +330,9 @@ class WaterPrimRenderer(
 
     /**
      * Lightweight per-frame uniform tick for active Killer Frost water prims:
-     * updates `uCameraPos` and scaled `uTime` every frame without running full
-     * mesh reconciliation in [sync]. Allocates nothing on the heap.
+     * updates scaled `uTime`, refraction side state, and underwater material swaps
+     * every frame without running full mesh reconciliation in [sync]. Allocates
+     * nothing on the heap.
      */
     fun updateFrame(camera: FloatArray, timeSeconds: Float) {
         val count = activePrims.size
@@ -349,6 +384,7 @@ class WaterPrimRenderer(
                         0,
                         walls.indexCount,
                     )
+                    engine.renderableManager.setAxisAlignedBoundingBox(inst, newFace.bounds)
                 } catch (e: Throwable) {
                     newFace.destroy(engine)
                     throw e
@@ -381,7 +417,7 @@ class WaterPrimRenderer(
         val entity = EntityManager.get().create()
         RenderableManager.Builder(1).boundingBox(gpuFace.bounds)
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, gpuFace.vb, gpuFace.ib, 0, entry.walls.indexCount).material(0, mi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_WATER).castShadows(false).receiveShadows(false)
+            .culling(true).priority(FilamentRenderPolicy.PRIORITY_WATER).castShadows(false).receiveShadows(false)
             // Water layer only: the refraction pass deselects this bit, so the
             // walls never appear in the behind-water target (see WaterRenderLayers).
             .layerMask(WaterRenderLayers.WATER_LAYER_SELECT, WaterRenderLayers.WATER_LAYER_VALUES)
@@ -426,17 +462,21 @@ class WaterPrimRenderer(
             gpuTextures = gpuTextures,
             initialEnvironmentMap = appliedEnvironmentMap,
             initialRefractionMap = appliedRefractionMap,
+            initialRefractionDepthMap = appliedRefractionDepthMap,
         )
         val (vb, ib) = buildBuffers(entry.geometry)
         val entity = EntityManager.get().create()
         val bounds = footprintBounds(entry.geometry.positions, entry.plan.waterLevel)
         RenderableManager.Builder(1).boundingBox(bounds)
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, entry.geometry.indexCount).material(0, water.waterMi)
-            .culling(false).priority(FilamentRenderPolicy.PRIORITY_WATER).castShadows(false).receiveShadows(false)
+            .culling(true).priority(FilamentRenderPolicy.PRIORITY_WATER).castShadows(false).receiveShadows(false)
             // Water layer only: the refraction pass deselects this bit, so the
             // surface never appears in the behind-water target (see WaterRenderLayers).
             .layerMask(WaterRenderLayers.WATER_LAYER_SELECT, WaterRenderLayers.WATER_LAYER_VALUES)
             .build(engine, entity)
+        if (waterReceiveShadows) {
+            water.setReceiveShadows(entity, true)
+        }
         scene.addEntity(entity)
         val worldBounds = computeWorldAabb(entry.geometry.positions, entry.plan.waterLevel, entry.walls.positions)
         return PrimWater(
@@ -455,7 +495,7 @@ class WaterPrimRenderer(
         )
     }
 
-    private fun rebuildGeometry(pw: PrimWater, geometry: WaterPrimRender.SurfaceGeometry) {
+    private fun rebuildGeometry(pw: PrimWater, geometry: WaterPrimRender.SurfaceGeometry, waterLevel: Float) {
         val inst = engine.renderableManager.getInstance(pw.entity)
         if (inst != 0) {
             val (vb, ib) = buildBuffers(geometry)
@@ -469,13 +509,15 @@ class WaterPrimRenderer(
                     0,
                     geometry.indexCount,
                 )
+                engine.renderableManager.setAxisAlignedBoundingBox(
+                    inst,
+                    footprintBounds(geometry.positions, waterLevel),
+                )
             } catch (e: Throwable) {
                 engine.destroyVertexBuffer(vb)
                 engine.destroyIndexBuffer(ib)
                 throw e
             }
-            // No setBoundingBox on RenderableManager: the entity is built
-            // with culling(false), so the stale box is never consulted.
             val oldVb = pw.vb
             val oldIb = pw.ib
             pw.vb = vb
@@ -489,8 +531,11 @@ class WaterPrimRenderer(
     }
 
     private fun buildBuffers(geometry: WaterPrimRender.SurfaceGeometry): Pair<VertexBuffer, IndexBuffer> {
-        val vb = VertexBuffer.Builder().bufferCount(1).vertexCount(geometry.indexCount)
-            .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, 12).build(engine)
+        val vb = VertexBuffer.Builder().bufferCount(2).vertexCount(geometry.indexCount)
+            .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, 12)
+            .attribute(VertexBuffer.VertexAttribute.TANGENTS, 1, VertexBuffer.AttributeType.SHORT4, 0, 8)
+            .normalized(VertexBuffer.VertexAttribute.TANGENTS)
+            .build(engine)
         var ib: IndexBuffer? = null
         try {
             val vd = ByteBuffer.allocateDirect(geometry.positions.size * 4).order(ByteOrder.nativeOrder())
@@ -499,6 +544,14 @@ class WaterPrimRenderer(
                     b.flip()
                 }
             vb.setBufferAt(engine, 0, vd)
+            val td = ByteBuffer.allocateDirect(geometry.indexCount * 8).order(ByteOrder.nativeOrder())
+                .also { b ->
+                    repeat(geometry.indexCount) {
+                        b.putShort(0).putShort(0).putShort(0).putShort(Short.MAX_VALUE)
+                    }
+                    b.flip()
+                }
+            vb.setBufferAt(engine, 1, td)
             val builtIb = IndexBuffer.Builder().indexCount(geometry.indexCount).bufferType(IndexBuffer.Builder.IndexType.USHORT).build(engine)
             ib = builtIb
             val id = ByteBuffer.allocateDirect(geometry.indexCount * 2).order(ByteOrder.nativeOrder())
@@ -526,7 +579,14 @@ class WaterPrimRenderer(
             if (positions[i + 1] < minY) minY = positions[i + 1]
             if (positions[i + 1] > maxY) maxY = positions[i + 1]
         }
-        return Box((minX + maxX) / 2, (minY + maxY) / 2, waterLevel, (maxX - minX) / 2, (maxY - minY) / 2, 1f)
+        return Box(
+            (minX + maxX) / 2,
+            (minY + maxY) / 2,
+            waterLevel,
+            (maxX - minX) / 2,
+            (maxY - minY) / 2,
+            SURFACE_BOUNDS_HALF_Z_METERS,
+        )
     }
 
     private fun computeWorldAabb(positions: FloatArray, waterLevel: Float, wallPositions: FloatArray): WaterAabb {
@@ -665,5 +725,10 @@ class WaterPrimRenderer(
         activePrims.clear()
         cachedWaterPrimBounds = emptyList()
         cachedEyeInsideAnyWaterPrim = false
+    }
+
+    companion object {
+        /** Vertical half-extent (meters) around `waterLevel` for surface wave displacement culling margin. */
+        internal const val SURFACE_BOUNDS_HALF_Z_METERS: Float = 1f
     }
 }

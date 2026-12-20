@@ -11,6 +11,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
@@ -31,7 +32,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ParcelPassSellingRobolectricTest {
 
     @get:Rule
@@ -142,10 +143,12 @@ class ParcelPassSellingRobolectricTest {
         val _ =
             composeRule
                 .onNodeWithText(app.getString(R.string.settings_parcel_admin_pass_price_invalid))
+                .performScrollTo()
                 .assertIsDisplayed()
         val _ =
             composeRule
                 .onNodeWithText(app.getString(R.string.settings_parcel_admin_pass_hours_invalid))
+                .performScrollTo()
                 .assertIsDisplayed()
 
         // Entering valid values clears errors.

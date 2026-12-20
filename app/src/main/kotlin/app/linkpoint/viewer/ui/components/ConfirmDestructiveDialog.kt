@@ -74,3 +74,31 @@ fun ConfirmDestructiveDialog(
         )
     }
 }
+
+/**
+ * Standard unsaved-draft discard confirmation dialog shared across guarded forms.
+ * Delegates to [ConfirmDestructiveDialog] so all guarded forms share consistent
+ * Keep Editing / Discard Changes copy, >= 48dp touch targets, and TalkBack pane semantics.
+ */
+@Composable
+fun ConfirmDiscardChangesDialog(
+    onDiscard: () -> Unit,
+    onKeepEditing: () -> Unit,
+    title: String = stringResource(R.string.form_discard_changes_title),
+    message: String = stringResource(R.string.form_discard_changes_body),
+    discardLabel: String = stringResource(R.string.form_discard_changes_confirm),
+    keepEditingLabel: String = stringResource(R.string.form_discard_changes_keep_editing),
+    discardTestTag: String = "form_discard_confirm",
+    keepEditingTestTag: String = "form_discard_keep_editing",
+) {
+    ConfirmDestructiveDialog(
+        title = title,
+        message = message,
+        confirmLabel = discardLabel,
+        dismissLabel = keepEditingLabel,
+        onConfirm = onDiscard,
+        onDismiss = onKeepEditing,
+        confirmTestTag = discardTestTag,
+        dismissTestTag = keepEditingTestTag,
+    )
+}

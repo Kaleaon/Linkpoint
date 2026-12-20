@@ -16,6 +16,7 @@ import kotlin.math.sqrt
  */
 internal class GlesRenderScaleController(
     private val minTransitionCooldownNanos: Long = DEFAULT_TRANSITION_COOLDOWN_NANOS,
+    private val minScaleUpCooldownNanos: Long = maxOf(DEFAULT_SCALE_UP_COOLDOWN_NANOS, minTransitionCooldownNanos),
 ) {
     private var currentScale: Float = 1.0f
     private var lastTransitionNanos: Long = 0L
@@ -56,6 +57,7 @@ internal class GlesRenderScaleController(
             fboBroken = false,
             emaFrameTimeMs = emaFrameTimeMs,
             targetFrameTimeMs = targetFrameTimeMs,
+            currentScale = currentScale,
         )
         val quantizedTarget = quantizeScale(rawTarget)
 
@@ -68,9 +70,16 @@ internal class GlesRenderScaleController(
             return currentScale
         }
 
+        val isScalingUp = quantizedTarget > currentScale + 0.001f
+        val requiredCooldownNanos =
+            if (isScalingUp) {
+                minScaleUpCooldownNanos
+            } else {
+                minTransitionCooldownNanos
+            }
         if (!forceImmediate && hasTransitioned) {
             val elapsedNanos = nowNanos - lastTransitionNanos
-            if (elapsedNanos in 0L until minTransitionCooldownNanos) {
+            if (elapsedNanos in 0L until requiredCooldownNanos) {
                 return currentScale
             }
         }
@@ -86,7 +95,9 @@ internal class GlesRenderScaleController(
         const val MAX_SCALE: Float = 1.00f
         const val HYSTERESIS_BAND: Float = 0.03f
         const val LOAD_PRESSURE_RATIO: Float = 1.08f
+        const val LOAD_RECOVERY_RATIO: Float = 0.85f
         const val DEFAULT_TRANSITION_COOLDOWN_NANOS: Long = 500_000_000L
+        const val DEFAULT_SCALE_UP_COOLDOWN_NANOS: Long = 1_500_000_000L
 
         /**
          * Discrete linear render-scale ladder aligned with [app.linkpoint.viewer.world.WorldRenderOptimization]
@@ -109,22 +120,61 @@ internal class GlesRenderScaleController(
             return best
         }
 
+        fun stepUpScale(currentScale: Float, maxScale: Float = MAX_SCALE): Float {
+            val ceiling = maxScale.coerceIn(MIN_SCALE, MAX_SCALE)
+            val clampedCurrent = currentScale.coerceIn(MIN_SCALE, ceiling)
+            for (step in DISCRETE_SCALE_STEPS) {
+                if (step > clampedCurrent + 0.001f) {
+                    return minOf(step, ceiling)
+                }
+            }
+            return ceiling
+        }
+
+        fun stepDownScale(currentScale: Float, minScale: Float = MIN_SCALE): Float {
+            val floor = minScale.coerceIn(MIN_SCALE, MAX_SCALE)
+            val clampedCurrent = currentScale.coerceIn(floor, MAX_SCALE)
+            for (i in DISCRETE_SCALE_STEPS.lastIndex downTo 0) {
+                val step = DISCRETE_SCALE_STEPS[i]
+                if (step < clampedCurrent - 0.001f) {
+                    return maxOf(step, floor)
+                }
+            }
+            return floor
+        }
+
         fun resolveTargetScale(
             profile: RenderResolutionProfile,
             isEs3: Boolean,
             fboBroken: Boolean,
             emaFrameTimeMs: Float,
             targetFrameTimeMs: Float,
+            currentScale: Float = MAX_SCALE,
         ): Float {
             if (!isEs3 || fboBroken || !profile.enabled) return MAX_SCALE
             val maxScale = profile.maxScale.coerceIn(MIN_SCALE, MAX_SCALE)
             val minScale = profile.minScale.coerceIn(MIN_SCALE, maxScale)
-            if (emaFrameTimeMs > 0f && targetFrameTimeMs > 0f && emaFrameTimeMs > targetFrameTimeMs * LOAD_PRESSURE_RATIO) {
-                // Fragment fill-rate scales quadratically with linear render scale.
-                val loadScale = sqrt(targetFrameTimeMs / emaFrameTimeMs).coerceIn(minScale, maxScale)
-                return minOf(maxScale, loadScale)
+            val clampedCurrent = currentScale.coerceIn(minScale, maxScale)
+            if (emaFrameTimeMs <= 0f || targetFrameTimeMs <= 0f) {
+                return clampedCurrent
             }
-            return maxScale
+            return when {
+                emaFrameTimeMs > targetFrameTimeMs * LOAD_PRESSURE_RATIO -> {
+                    // Fragment fill-rate scales quadratically with linear render scale.
+                    // Compute load-adjusted scale relative to the active scale and ensure at least
+                    // one discrete downward step whenever headroom remains above minScale.
+                    val relativeScale = (clampedCurrent * sqrt(targetFrameTimeMs / emaFrameTimeMs))
+                        .coerceIn(minScale, maxScale)
+                    minOf(relativeScale, stepDownScale(clampedCurrent, minScale)).coerceIn(minScale, maxScale)
+                }
+
+                emaFrameTimeMs < targetFrameTimeMs * LOAD_RECOVERY_RATIO -> {
+                    // Step up by at most one discrete ladder rung per recovery window.
+                    stepUpScale(clampedCurrent, maxScale)
+                }
+
+                else -> clampedCurrent
+            }
         }
 
         fun scaledDimensions(

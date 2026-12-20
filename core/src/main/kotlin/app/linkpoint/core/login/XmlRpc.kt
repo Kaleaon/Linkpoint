@@ -6,8 +6,8 @@ import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.ext.DefaultHandler2
 import java.io.StringReader
-import java.util.Base64
 import javax.xml.parsers.SAXParserFactory
+import kotlin.io.encoding.Base64
 
 /**
  * The small slice of XML-RPC the login service speaks. Values map to Kotlin types:
@@ -412,7 +412,7 @@ object XmlRpc {
             "int", "i4", "i8" -> text.trim().toLongOrNull()?.let { if (it in Int.MIN_VALUE..Int.MAX_VALUE) it.toInt() else it } ?: 0
             "boolean" -> text.trim() == "1" || text.trim().equals("true", true)
             "double" -> text.trim().toDoubleOrNull() ?: 0.0
-            "base64" -> Base64.getMimeDecoder().decode(text.trim())
+            "base64" -> Base64.Mime.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(text.trim())
             "dateTime.iso8601" -> text.trim()
             "nil" -> null
             else -> throw IllegalArgumentException("Unknown XML-RPC type <$tag>")

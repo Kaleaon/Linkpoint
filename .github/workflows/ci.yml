@@ -13,12 +13,12 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true  # superseded main-push runs too: merge bursts queued 90+ PR runs ahead of main and main verdicts sat pending for tens of minutes
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}  # cancel superseded PR runs immediately, but let main pushes (and merge_group/workflow_dispatch) queue cleanly so active runs finish
 
 jobs:
   verify:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action != 'closed')
     uses: ./.github/workflows/reusable-verify.yml
     with:
-      assemble_apks: true
+      assemble_apks: ${{ github.event_name != 'pull_request' }}
       verify_mockgrid_oar: true

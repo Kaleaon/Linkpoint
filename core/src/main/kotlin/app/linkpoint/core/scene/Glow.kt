@@ -95,16 +95,19 @@ import kotlin.math.min
  *   the strength parameter and added to the scene").
  * - `threshold` = true: Filament applies "a threshold at 1.0 on the source
  *   image" (`Options.h:251–253`). That is what makes the mapping work:
- *   the trunk's unlit materials already add `uGlow` to the fragment
- *   colour (`prim.mat:54`, `c.rgb * light + c.rgb * uGlow`), so a glowing
- *   face exceeds 1.0 and the threshold picks it up — the analogue of the
+ *   the trunk's unlit materials add `uGlow` to the fragment colour
+ *   (`prim.mat:54`, `c.rgb * light + c.rgb * uGlow`), so a glowing face
+ *   exceeds 1.0 and the threshold picks it up — the analogue of the
  *   viewer's alpha-driven extract, which has no Filament counterpart.
  *   The mismatch is recorded honestly: Filament blooms ANY pixel over 1.0,
  *   not only glow faces, while the viewer blooms only the glow alpha
- *   (auto-glow inert at the defaults). The trunk's materials tone-map
- *   in-shader (`toneMapSky`) and stay ≤ 1.0 without the `uGlow` additive,
- *   so in practice the threshold fires on glowing faces; on-device tuning
- *   is owed, not faked.
+ *   (auto-glow inert at the defaults). Filament's sky (`sky.mat`), clouds
+ *   (`clouds.mat`), and water (`water.mat`) emit calibrated linear
+ *   scene-referred HDR radiance scaled by `getExposure()` without in-shader
+ *   tone mapping (leaving `Env.toneMapSky` strictly for the separate GLES
+ *   fallback path), so sunlit sky midtones stay below 1.0 while the sun
+ *   disc, sunlit cloud rims, water specular glints, and glowing faces
+ *   exceed 1.0 and bloom cleanly at baseline exposure.
  * - `RenderGlowWidth` 1.3 has NO Filament analogue — Filament's blur
  *   spread comes from `resolution` + `levels`, not a sample width; the
  *   viewer `delta = width / glow_res` (halved when `pow < 9`) is kept
@@ -113,9 +116,11 @@ import kotlin.math.min
  *   bloom works on its own HDR buffer — no trunk action.
  * - The noise/dither path has no Filament analogue (no noise input on
  *   `BloomOptions`) and is dropped.
- * - Tone mapping: the trunk's materials already output display-ready
- *   colour, so the view uses `ToneMapping.LINEAR` when post-processing is
- *   on — the post chain must not tone-map twice.
+ * - Tone mapping: Filament world materials emit linear scene-referred HDR
+ *   radiance and the view's full-screen `ColorGrading` stage applies the
+ *   selected Phototools tone mapper (`ToneMapperCurve.NEUTRAL` / `Generic`
+ *   by default, or `ACES`, `FILMIC`, `LINEAR`) and linear-to-sRGB/Display-P3
+ *   OETF once per frame without double tone-mapping.
  * - `RenderGlowMinLuminance` is inert in the viewer (hardcoded 9999) and
  *   is carried here only as the default, so a future settings UI cannot
  *   "fix" it into doing something the viewer does not do.

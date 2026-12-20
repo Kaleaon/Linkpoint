@@ -17,6 +17,7 @@ import app.linkpoint.core.mcp.McpPolicyController
 import app.linkpoint.core.mcp.McpRelayProtocol
 import app.linkpoint.core.mcp.McpSessionBridge
 import app.linkpoint.core.mcp.McpUrlValidation
+import app.linkpoint.core.mcp.McpUrlValidationReason
 import app.linkpoint.viewer.data.Prefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -83,6 +84,18 @@ object McpRuntime {
     @Volatile var policyController: McpPolicyController? = null
 
     @Volatile var sessionBridge: McpSessionBridge? = null
+
+    @Volatile var quickRoutineRunner: app.linkpoint.core.mcp.QuickRoutineRunner? = null
+
+    @Volatile var routinesProvider: () -> List<app.linkpoint.core.mcp.QuickRoutine> = {
+        app.linkpoint.core.mcp.BuiltInRoutines.ALL
+    }
+
+    @Volatile var appFunctionsEnabledProvider: () -> Boolean = { true }
+
+    @Volatile var externalRoutineIntentEnabledProvider: () -> Boolean = { false }
+
+    @Volatile var externalRoutineTriggerTokenProvider: () -> String = { "" }
 
     @Volatile var isSessionConnected: () -> Boolean = { false }
 
@@ -258,11 +271,12 @@ open class McpBridgeService : Service() {
                         rawRelayUrl = rawRelayUrl,
                         relayRegistrationToken = relayToken,
                         mcpServer = instance,
+                        clientToken = token,
                         onStateChanged = { st ->
                             McpRuntime.updateRelayState(st)
                             if (server != null) {
                                 updateNotification(
-                                    localizedString(R.string.mcp_bridge_status_internet_relay, st.statusText),
+                                    localizedString(R.string.mcp_bridge_status_internet_relay, localizedRelayStatusText(st)),
                                 )
                             }
                         },
@@ -315,7 +329,12 @@ open class McpBridgeService : Service() {
                         false
                     } else {
                         if (relayOffStatusText != null) {
-                            McpRuntime.updateRelayState(McpRelayConnectionState(statusText = relayOffStatusText))
+                            McpRuntime.updateRelayState(
+                                McpRelayConnectionState(
+                                    statusText = relayOffStatusText,
+                                    status = McpRelayStatus.Detail(relayOffStatusText),
+                                ),
+                            )
                         }
                         McpRuntime.updateStatus(runningStatus)
                         previousWatchdog = startIdleWatchdogLocked()
@@ -400,6 +419,9 @@ open class McpBridgeService : Service() {
             }
         }.getOrNull().orEmpty()
     }
+
+    private fun localizedRelayStatusText(state: McpRelayConnectionState): String =
+        localizedRelayStatusText(LocalizedContextProvider.wrap(this), state)
 
     private fun localizedScopeLabelSafe(scope: McpAccessScope): String = runCatching { localizedScopeLabel(LocalizedContextProvider.wrap(this), scope) }
         .getOrNull()
@@ -738,6 +760,97 @@ open class McpBridgeService : Service() {
                 }
             }
             instance.updateNotification(text)
+        }
+
+        internal fun localizedRelayStatusText(context: Context, state: McpRelayConnectionState): String =
+            when (val status = state.status) {
+                // A custom statusText with no typed status (test seams) wins over the Off label.
+                McpRelayStatus.Off ->
+                    if (state.statusText == McpRelayStatus.Off.englishText()) {
+                        context.getString(R.string.mcp_bridge_relay_status_off)
+                    } else {
+                        state.statusText
+                    }
+
+                McpRelayStatus.Connecting -> context.getString(R.string.mcp_bridge_relay_status_connecting)
+                McpRelayStatus.Connected -> context.getString(R.string.mcp_bridge_relay_status_connected)
+                McpRelayStatus.Disconnected -> context.getString(R.string.mcp_bridge_relay_status_disconnected)
+                is McpRelayStatus.ClosedRetry -> context.getString(
+                    R.string.mcp_bridge_relay_status_closed_retry,
+                    status.code,
+                    status.delaySec,
+                )
+
+                is McpRelayStatus.ReconnectingRetry -> context.getString(
+                    R.string.mcp_bridge_relay_status_reconnecting_retry,
+                    status.detail,
+                    status.delaySec,
+                )
+
+                McpRelayStatus.TokenTooShort ->
+                    context.getString(R.string.mcp_bridge_relay_token_too_short)
+
+                McpRelayStatus.TokenMatchesBearer ->
+                    context.getString(R.string.mcp_bridge_relay_token_matches_bearer)
+
+                is McpRelayStatus.Validation -> localizedUrlValidationReason(context, status.invalid)
+
+                is McpRelayStatus.Detail -> status.text
+            }
+
+        /** Localized text for a core MCP URL validation failure; English seam is [McpUrlValidation.Invalid.reason]. */
+        internal fun localizedUrlValidationReason(
+            context: Context,
+            invalid: McpUrlValidation.Invalid,
+        ): String = when (invalid.kind) {
+            McpUrlValidationReason.RELAY_EMPTY ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_empty)
+
+            McpUrlValidationReason.RELAY_MALFORMED ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_malformed)
+
+            McpUrlValidationReason.RELAY_SCHEME ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_scheme)
+
+            McpUrlValidationReason.RELAY_CREDENTIALS ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_credentials)
+
+            McpUrlValidationReason.RELAY_HOST_MISSING ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_host_missing)
+
+            McpUrlValidationReason.RELAY_PLAIN_WS ->
+                context.getString(R.string.mcp_bridge_relay_validation_relay_plain_ws)
+
+            McpUrlValidationReason.PUBLIC_EMPTY ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_empty)
+
+            McpUrlValidationReason.PUBLIC_MALFORMED ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_malformed)
+
+            McpUrlValidationReason.PUBLIC_SCHEME ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_scheme)
+
+            McpUrlValidationReason.PUBLIC_CREDENTIALS ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_credentials)
+
+            McpUrlValidationReason.PUBLIC_HOST_MISSING ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_host_missing)
+
+            McpUrlValidationReason.PUBLIC_PLAIN_HTTP ->
+                context.getString(R.string.mcp_bridge_relay_validation_public_plain_http)
+
+            McpUrlValidationReason.BLOCKED_METADATA_HOST ->
+                context.getString(R.string.mcp_bridge_relay_validation_blocked_metadata_host)
+
+            McpUrlValidationReason.BLOCKED_NON_PUBLIC_HOST ->
+                invalid.detail?.let { detail ->
+                    context.getString(
+                        R.string.mcp_bridge_relay_validation_blocked_non_public_host_detail,
+                        detail,
+                    )
+                } ?: context.getString(R.string.mcp_bridge_relay_validation_blocked_non_public_host)
+
+            null -> invalid.reason
         }
 
         internal fun localizedScopeLabel(context: Context, scope: McpAccessScope): String = when (scope) {

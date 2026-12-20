@@ -16,6 +16,13 @@ internal enum class GraphicsCapabilityBadgeKey {
     FILAMENT_ONLY,
     BATTERY_SAVER,
     CONSTRAINED_TIER,
+    VULKAN_BELOW_1_2,
+}
+
+internal enum class PbrMaterialsSummaryKey {
+    VULKAN_BELOW_1_2,
+    ENABLED,
+    DISABLED,
 }
 
 internal enum class DynamicResolutionSummaryKey {
@@ -69,6 +76,27 @@ internal enum class OptionalPostFxSummaryKey {
     AVAILABLE,
 }
 
+internal enum class PredictivePreloadSummaryKey {
+    BATTERY_SAVER,
+    CONSTRAINED_TIER,
+    ENABLED,
+    DISABLED,
+}
+
+internal enum class SunMoonShadowSummaryKey {
+    UNSUPPORTED_ES2,
+    BATTERY_SAVER,
+    CONSTRAINED_TIER,
+    AVAILABLE,
+}
+
+internal enum class ProjectorsShadowSummaryKey {
+    GLES,
+    BATTERY_SAVER,
+    CONSTRAINED_TIER,
+    AVAILABLE,
+}
+
 internal enum class PhototoolsPostFxNoticeKey {
     BATTERY_SAVER,
     CONSTRAINED_TIER,
@@ -96,11 +124,20 @@ internal data class GraphicsControlCapabilities(
     val dynamicResolutionBadgeKey: GraphicsCapabilityBadgeKey?,
     val dynamicResolutionMinScalePercent: Int,
     val dynamicResolutionMaxScalePercent: Int,
+    val predictivePreloadEnabled: Boolean,
+    val predictivePreloadBadgeKey: GraphicsCapabilityBadgeKey?,
+    val sunMoonShadowEnabled: Boolean,
+    val projectorsShadowEnabled: Boolean,
+    val sunMoonShadowBadgeKey: GraphicsCapabilityBadgeKey?,
+    val projectorsShadowBadgeKey: GraphicsCapabilityBadgeKey?,
+    val sunMoonShadowSummaryKey: SunMoonShadowSummaryKey,
+    val projectorsShadowSummaryKey: ProjectorsShadowSummaryKey,
     val optionalPostFxEnabled: Boolean,
     val optionalPostFxBadgeKey: GraphicsCapabilityBadgeKey?,
     val glowBloomEnabled: Boolean,
     val glowBloomBadgeKey: GraphicsCapabilityBadgeKey?,
     val bloomStrengthBadgeKey: GraphicsCapabilityBadgeKey?,
+    val filamentBloomOptionsBadgeKey: GraphicsCapabilityBadgeKey? = null,
     val godRaysEnabled: Boolean,
     val godRaysBadgeKey: GraphicsCapabilityBadgeKey?,
     val godRaysSummaryKey: OptionalPostFxSummaryKey,
@@ -117,7 +154,21 @@ internal data class GraphicsControlCapabilities(
     val ssrBadgeKey: GraphicsCapabilityBadgeKey?,
     val phototoolsPostFxNoticeKey: PhototoolsPostFxNoticeKey?,
     val phototoolsQualityNoteKey: PhototoolsQualityNoteKey?,
+    val pbrAutoDisabledForVulkan: Boolean = false,
+    val pbrMaterialsControlEnabled: Boolean = !pbrAutoDisabledForVulkan,
+    val pbrMaterialsBadgeKey: GraphicsCapabilityBadgeKey? = if (pbrAutoDisabledForVulkan) {
+        GraphicsCapabilityBadgeKey.VULKAN_BELOW_1_2
+    } else {
+        null
+    },
 ) {
+    fun effectivePbrMaterialsChecked(rawEnabled: Boolean): Boolean = pbrMaterialsControlEnabled && rawEnabled
+
+    fun pbrMaterialsSummaryKey(rawEnabled: Boolean): PbrMaterialsSummaryKey = when {
+        pbrAutoDisabledForVulkan -> PbrMaterialsSummaryKey.VULKAN_BELOW_1_2
+        rawEnabled -> PbrMaterialsSummaryKey.ENABLED
+        else -> PbrMaterialsSummaryKey.DISABLED
+    }
     fun effectiveDynamicResolutionChecked(rawEnabled: Boolean): Boolean = when {
         !backend.dynamicResolutionEnabled -> false
         dynamicResolutionLockedOn -> true
@@ -132,6 +183,21 @@ internal data class GraphicsControlCapabilities(
         else -> DynamicResolutionSummaryKey.DISABLED
     }
 
+    fun effectivePredictivePreloadChecked(rawEnabled: Boolean): Boolean = predictivePreloadEnabled && rawEnabled
+
+    fun predictivePreloadSummaryKey(rawEnabled: Boolean): PredictivePreloadSummaryKey = when {
+        batterySaverEnabled -> PredictivePreloadSummaryKey.BATTERY_SAVER
+        tierPolicy.tier == DeviceTier.CONSTRAINED -> PredictivePreloadSummaryKey.CONSTRAINED_TIER
+        rawEnabled -> PredictivePreloadSummaryKey.ENABLED
+        else -> PredictivePreloadSummaryKey.DISABLED
+    }
+
+    fun effectiveShadowDetail(rawDetail: Int): Int = when {
+        !sunMoonShadowEnabled -> 0
+        !projectorsShadowEnabled && rawDetail >= 2 -> 1
+        else -> rawDetail.coerceIn(0, 2)
+    }
+
     fun effectiveGlowBloomChecked(rawGlowOn: Boolean): Boolean = glowBloomEnabled && rawGlowOn
 
     fun glowBloomSummaryKey(rawGlowOn: Boolean): GlowBloomSummaryKey = when {
@@ -142,6 +208,10 @@ internal data class GraphicsControlCapabilities(
     }
 
     fun isBloomStrengthEnabled(rawGlowOn: Boolean): Boolean = glowBloomEnabled && rawGlowOn
+
+    fun isFilamentBloomOptionsEnabled(rawGlowOn: Boolean): Boolean = filamentQualityEnabled && isBloomStrengthEnabled(rawGlowOn)
+
+    fun effectiveBloomLensFlareChecked(rawGlowOn: Boolean, rawLensFlare: Boolean): Boolean = isFilamentBloomOptionsEnabled(rawGlowOn) && rawLensFlare
 
     fun bloomStrengthSummaryKey(rawGlowOn: Boolean): BloomStrengthSummaryKey = when {
         batterySaverEnabled -> BloomStrengthSummaryKey.BATTERY_SAVER
@@ -201,9 +271,11 @@ internal fun resolveGraphicsControlCapabilities(
     status: RenderBackendStatus,
     deviceTier: DeviceTier = DeviceTier.STANDARD,
     batterySaverEnabled: Boolean = false,
+    labels: RenderBackendLabels = RenderBackendLabels(),
 ): GraphicsControlCapabilities {
-    val backend = resolveRenderBackendCapabilities(status)
+    val backend = resolveRenderBackendCapabilities(status, labels)
     val tierPolicy = RenderTierPolicy.forTier(deviceTier)
+    val isConstrainedTier = tierPolicy.tier == DeviceTier.CONSTRAINED
 
     val dynamicResolutionLockedOn = backend.dynamicResolutionEnabled &&
         (batterySaverEnabled || tierPolicy.forceDynamicResolution)
@@ -213,6 +285,42 @@ internal fun resolveGraphicsControlCapabilities(
         batterySaverEnabled -> GraphicsCapabilityBadgeKey.BATTERY_SAVER
         tierPolicy.forceDynamicResolution -> GraphicsCapabilityBadgeKey.CONSTRAINED_TIER
         else -> null
+    }
+
+    val predictivePreloadEnabled = !batterySaverEnabled && !isConstrainedTier
+    val predictivePreloadBadgeKey = when {
+        batterySaverEnabled -> GraphicsCapabilityBadgeKey.BATTERY_SAVER
+        isConstrainedTier -> GraphicsCapabilityBadgeKey.CONSTRAINED_TIER
+        else -> null
+    }
+
+    val glesSunMoonCapped = backend.isGlesActive && (batterySaverEnabled || isConstrainedTier)
+    val sunMoonShadowEnabled = backend.sunMoonEnabled && !glesSunMoonCapped
+    val sunMoonShadowBadgeKey = when {
+        !backend.sunMoonEnabled -> GraphicsCapabilityBadgeKey.ES_3_0_PLUS
+        backend.isGlesActive && batterySaverEnabled -> GraphicsCapabilityBadgeKey.BATTERY_SAVER
+        backend.isGlesActive && isConstrainedTier -> GraphicsCapabilityBadgeKey.CONSTRAINED_TIER
+        else -> null
+    }
+    val sunMoonShadowSummaryKey = when {
+        !backend.sunMoonEnabled -> SunMoonShadowSummaryKey.UNSUPPORTED_ES2
+        backend.isGlesActive && batterySaverEnabled -> SunMoonShadowSummaryKey.BATTERY_SAVER
+        backend.isGlesActive && isConstrainedTier -> SunMoonShadowSummaryKey.CONSTRAINED_TIER
+        else -> SunMoonShadowSummaryKey.AVAILABLE
+    }
+
+    val projectorsShadowEnabled = backend.projectorsEnabled && !batterySaverEnabled && !isConstrainedTier
+    val projectorsShadowBadgeKey = when {
+        !backend.projectorsEnabled -> GraphicsCapabilityBadgeKey.FILAMENT_ONLY
+        batterySaverEnabled -> GraphicsCapabilityBadgeKey.BATTERY_SAVER
+        isConstrainedTier -> GraphicsCapabilityBadgeKey.CONSTRAINED_TIER
+        else -> null
+    }
+    val projectorsShadowSummaryKey = when {
+        !backend.projectorsEnabled -> ProjectorsShadowSummaryKey.GLES
+        batterySaverEnabled -> ProjectorsShadowSummaryKey.BATTERY_SAVER
+        isConstrainedTier -> ProjectorsShadowSummaryKey.CONSTRAINED_TIER
+        else -> ProjectorsShadowSummaryKey.AVAILABLE
     }
 
     val optionalPostFxEnabled = !batterySaverEnabled && !tierPolicy.capOptionalPostFx
@@ -233,6 +341,12 @@ internal fun resolveGraphicsControlCapabilities(
     }
 
     val filamentQualityEnabled = !backend.isGlesActive
+    val filamentBloomOptionsBadgeKey = when {
+        !filamentQualityEnabled -> GraphicsCapabilityBadgeKey.FILAMENT_ONLY
+        batterySaverEnabled -> GraphicsCapabilityBadgeKey.BATTERY_SAVER
+        tierPolicy.capOptionalPostFx -> GraphicsCapabilityBadgeKey.CONSTRAINED_TIER
+        else -> null
+    }
     val heavyPostAndAaEnabled = filamentQualityEnabled && !batterySaverEnabled && tierPolicy.allowHeavyPostAndAa
     val heavyQualityBadgeKey = when {
         !filamentQualityEnabled -> GraphicsCapabilityBadgeKey.FILAMENT_ONLY
@@ -268,11 +382,20 @@ internal fun resolveGraphicsControlCapabilities(
         dynamicResolutionBadgeKey = dynamicResolutionBadgeKey,
         dynamicResolutionMinScalePercent = (tierPolicy.dynamicResMinScale * 100f).roundToInt(),
         dynamicResolutionMaxScalePercent = (tierPolicy.dynamicResMaxScale * 100f).roundToInt(),
+        predictivePreloadEnabled = predictivePreloadEnabled,
+        predictivePreloadBadgeKey = predictivePreloadBadgeKey,
+        sunMoonShadowEnabled = sunMoonShadowEnabled,
+        projectorsShadowEnabled = projectorsShadowEnabled,
+        sunMoonShadowBadgeKey = sunMoonShadowBadgeKey,
+        projectorsShadowBadgeKey = projectorsShadowBadgeKey,
+        sunMoonShadowSummaryKey = sunMoonShadowSummaryKey,
+        projectorsShadowSummaryKey = projectorsShadowSummaryKey,
         optionalPostFxEnabled = optionalPostFxEnabled,
         optionalPostFxBadgeKey = optionalPostFxBadgeKey,
         glowBloomEnabled = optionalPostFxEnabled,
         glowBloomBadgeKey = optionalPostFxBadgeKey,
         bloomStrengthBadgeKey = optionalPostFxBadgeKey,
+        filamentBloomOptionsBadgeKey = filamentBloomOptionsBadgeKey,
         godRaysEnabled = optionalPostFxEnabled,
         godRaysBadgeKey = optionalPostFxBadgeKey,
         godRaysSummaryKey = optionalPostFxSummaryKey,
@@ -289,5 +412,6 @@ internal fun resolveGraphicsControlCapabilities(
         ssrBadgeKey = heavyQualityBadgeKey,
         phototoolsPostFxNoticeKey = phototoolsPostFxNoticeKey,
         phototoolsQualityNoteKey = phototoolsQualityNoteKey,
+        pbrAutoDisabledForVulkan = status.pbrAutoDisabledForVulkan,
     )
 }

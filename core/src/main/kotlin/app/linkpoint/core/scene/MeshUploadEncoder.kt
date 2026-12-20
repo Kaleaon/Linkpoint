@@ -10,8 +10,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.Base64
 import java.util.zip.Deflater
+import kotlin.io.encoding.Base64
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -110,10 +110,10 @@ object MeshUploadEncoder {
         val header = LlsdBinary.encode(headerMap)
         val out = ByteArray(header.size + offset)
         var cursor = 0
-        System.arraycopy(header, 0, out, cursor, header.size)
+        header.copyInto(out, destinationOffset = cursor, startIndex = 0, endIndex = header.size)
         cursor += header.size
         for ((_, block) in blocks) {
-            System.arraycopy(block, 0, out, cursor, block.size)
+            block.copyInto(out, destinationOffset = cursor, startIndex = 0, endIndex = block.size)
             cursor += block.size
         }
 
@@ -549,7 +549,8 @@ object MeshUploadEncoder {
             val marker = ";base64,"
             val idx = uri.indexOf(marker)
             if (uri.startsWith("data:") && idx >= 0) {
-                Base64.getDecoder().decode(uri.substring(idx + marker.length).trim())
+                Base64.Default.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL)
+                    .decode(uri.substring(idx + marker.length).trim())
             } else {
                 throw IllegalArgumentException(
                     "External .bin buffers in .gltf files are not self-contained. Export as binary .glb or embedded .gltf.",

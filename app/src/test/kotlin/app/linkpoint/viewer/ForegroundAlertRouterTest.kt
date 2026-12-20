@@ -17,10 +17,14 @@ import app.linkpoint.core.model.PaymentDirection
 import app.linkpoint.core.model.PaymentNotice
 import app.linkpoint.core.model.PaymentStatus
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.RadarPresenceEvent
+import app.linkpoint.core.model.RadarPresenceTransition
+import app.linkpoint.core.model.RadarPresenceZone
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.core.model.ScriptTeleportRequestEvent
 import app.linkpoint.viewer.audio.AudioSettings
+import app.linkpoint.viewer.audio.SpokenAlertEvent
 import app.linkpoint.viewer.audio.UiSoundEffect
 import app.linkpoint.viewer.audio.UiSoundPolicy
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -63,6 +67,7 @@ class ForegroundAlertRouterTest {
         val keywordMatcherProvider: () -> KeywordAlertMatcher? = { null },
         val isGroupMuted: (UUID) -> Boolean = { false },
         val isMcpApprovalsEnabled: () -> Boolean = { true },
+        val isInPictureInPictureMode: () -> Boolean = { false },
     ) {
         val chat = MutableStateFlow(initialChat)
         val groupChat = MutableStateFlow(initialGroupChat)
@@ -108,6 +113,7 @@ class ForegroundAlertRouterTest {
             isGroupMuted = isGroupMuted,
             mcpPendingApprovals = mcpPendingApprovals,
             isMcpApprovalsEnabled = isMcpApprovalsEnabled,
+            isInPictureInPictureMode = isInPictureInPictureMode,
             experiencePermissions = experiencePermissions,
         )
     }
@@ -845,5 +851,177 @@ class ForegroundAlertRouterTest {
         runCurrent()
         assertEquals(2, fixture.played.size)
         assertEquals(AlertBackgroundChannel.WORLD_ALERTS, fixture.playedChannels.last())
+    }
+
+    @Test
+    fun `mcp pending approvals suppress in-app chime during Picture-in-Picture and chime in foreground`() = runTest {
+        var inPip = true
+        val fixture = RouterFixture(
+            scope = this,
+            isInPictureInPictureMode = { inPip },
+        )
+        fixture.router.start()
+        runCurrent()
+
+        // While in Picture-in-Picture, McpApprovalNotificationController owns the OS alert so
+        // ForegroundAlertRouter must emit zero in-app chimes.
+        val pipApproval = sampleMcpApproval(id = "req-pip")
+        fixture.mcpPendingApprovals.value = listOf(pipApproval)
+        runCurrent()
+        assertTrue("In-app MCP chime must be suppressed during PiP", fixture.played.isEmpty())
+
+        // Returning to full-screen foreground does not replay a chime for the already-seen approval.
+        inPip = false
+        fixture.mcpPendingApprovals.value = listOf(pipApproval.copy(expiresAtMs = 100_000L, extensionsUsed = 1))
+        runCurrent()
+        assertTrue("Exiting PiP must not replay chime for an approval already alerted in PiP", fixture.played.isEmpty())
+
+        // A new approval arriving in non-PiP foreground plays the in-app chime.
+        val foregroundApproval = sampleMcpApproval(id = "req-fg")
+        fixture.mcpPendingApprovals.value = listOf(pipApproval, foregroundApproval)
+        runCurrent()
+        assertEquals(listOf(SoundCall(UiSoundEffect.ALERT, null, true)), fixture.played)
+        assertEquals(listOf(AlertBackgroundChannel.MCP_APPROVALS), fixture.playedChannels)
+    }
+
+    @Test
+    fun `forwards live chat group conference radar and script dialogs to spoken readout while preserving chimes`() = runTest {
+        val chat = MutableStateFlow<List<ChatEntry>>(emptyList())
+        val groupChat = MutableStateFlow<Map<UUID, List<GroupChatEntry>>>(emptyMap())
+        val conferenceChat = MutableStateFlow<Map<UUID, List<ConferenceChatEntry>>>(emptyMap())
+        val dialogs = MutableStateFlow<List<ScriptDialog>>(emptyList())
+        val radar = MutableSharedFlow<RadarPresenceEvent>(extraBufferCapacity = 8)
+        val spokenEvents = mutableListOf<SpokenAlertEvent>()
+        val chimes = mutableListOf<UiSoundEffect>()
+
+        val router = ForegroundAlertRouter(
+            scope = backgroundScope,
+            chat = chat,
+            groupChat = groupChat,
+            conferenceChat = conferenceChat,
+            offers = MutableStateFlow(emptyList()),
+            dialogs = dialogs,
+            scriptPermissions = MutableStateFlow(emptyList()),
+            paymentNotices = MutableStateFlow(emptyList()),
+            groupNotices = MutableStateFlow(emptyList()),
+            playSound = { effect, _, _, _, _ -> chimes += effect },
+            radarPresenceEvents = radar,
+            shouldPlayRadarPresenceSound = { true },
+            onSpokenAlert = { spokenEvents += it },
+            shouldSpeakRadarPresence = { true },
+        )
+        router.start()
+        runCurrent()
+
+        val peerId = UUID.randomUUID()
+        chat.value = listOf(
+            ChatEntry(id = 1001L, kind = ChatKind.IM, fromId = peerId, fromName = "Aria", text = "Hi!", timestampMs = 1_000L),
+        )
+        val groupId = UUID.randomUUID()
+        groupChat.value = mapOf(
+            groupId to listOf(GroupChatEntry(id = 1002L, groupId = groupId, fromId = UUID.randomUUID(), fromName = "Ben", text = "Group update", timestampMs = 2_000L)),
+        )
+        val confId = UUID.randomUUID()
+        conferenceChat.value = mapOf(
+            confId to listOf(ConferenceChatEntry(id = 1003L, sessionId = confId, fromId = UUID.randomUUID(), fromName = "Cora", text = "Conf note", timestampMs = 3_000L)),
+        )
+        dialogs.value = listOf(
+            ScriptDialog(
+                objectId = UUID.randomUUID(),
+                objectName = "Vendor",
+                ownerName = "Shop Owner",
+                message = "Pick a color",
+                channel = 7,
+                imageId = UUID.randomUUID(),
+                buttons = listOf("Red", "Blue"),
+            ),
+        )
+        val _ = radar.tryEmit(
+            RadarPresenceEvent(
+                avatarId = UUID.randomUUID(),
+                displayName = "Devon",
+                zone = RadarPresenceZone.CHAT_RANGE,
+                transition = RadarPresenceTransition.ENTER,
+                distanceMeters = 10.0,
+                timestampMs = 4_000L,
+            ),
+        )
+        runCurrent()
+
+        assertTrue(chimes.contains(UiSoundEffect.IM_RECEIVED))
+        assertTrue(chimes.contains(UiSoundEffect.ALERT))
+        assertEquals(5, spokenEvents.size)
+        assertTrue(spokenEvents.any { it is SpokenAlertEvent.Chat && it.classification.priority == AlertPriority.HIGH })
+        assertTrue(spokenEvents.any { it is SpokenAlertEvent.GroupChat })
+        assertTrue(spokenEvents.any { it is SpokenAlertEvent.ConferenceChat })
+        assertTrue(spokenEvents.any { it is SpokenAlertEvent.ScriptDialogAlert })
+        assertTrue(spokenEvents.any { it is SpokenAlertEvent.RadarPresence })
+    }
+
+    @Test
+    fun `muted group suppresses new group notice chime and does not replay after unmuting`() = runTest {
+        val mutedGroupId = UUID.randomUUID()
+        val activeGroupId = UUID.randomUUID()
+        var mutedGroups = setOf(mutedGroupId)
+        val fixture = RouterFixture(
+            scope = this,
+            isGroupMuted = { it in mutedGroups },
+        )
+        fixture.router.start()
+        runCurrent()
+
+        val silencedNotice = GroupNotice(
+            id = UUID.randomUUID(),
+            groupId = mutedGroupId,
+            groupName = "Noisy Group",
+            senderName = "Officer",
+            subject = "Muted Announcement",
+            body = "Should stay silent",
+            timestampMs = 1_000L,
+        )
+        fixture.groupNotices.value = listOf(silencedNotice)
+        runCurrent()
+
+        assertTrue("Muted group notice must emit zero foreground chimes", fixture.played.isEmpty())
+
+        // Unmuting the group and re-emitting the same notice must not replay the previously silenced notice.
+        mutedGroups = emptySet()
+        val unmutedGroupNotice = GroupNotice(
+            id = UUID.randomUUID(),
+            groupId = activeGroupId,
+            groupName = "Active Group",
+            senderName = "Leader",
+            subject = "Live Update",
+            body = "Should chime once",
+            timestampMs = 2_000L,
+        )
+        fixture.groupNotices.value = listOf(silencedNotice, unmutedGroupNotice)
+        runCurrent()
+
+        assertEquals(
+            listOf(SoundCall(UiSoundEffect.GROUP_NOTICE, activeGroupId, true)),
+            fixture.played,
+        )
+
+        // A brand-new notice in the newly unmuted group chimes normally.
+        val postUnmuteNotice = GroupNotice(
+            id = UUID.randomUUID(),
+            groupId = mutedGroupId,
+            groupName = "Noisy Group",
+            senderName = "Officer",
+            subject = "After Unmute",
+            body = "Now audible",
+            timestampMs = 3_000L,
+        )
+        fixture.groupNotices.value = listOf(silencedNotice, unmutedGroupNotice, postUnmuteNotice)
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                SoundCall(UiSoundEffect.GROUP_NOTICE, activeGroupId, true),
+                SoundCall(UiSoundEffect.GROUP_NOTICE, mutedGroupId, true),
+            ),
+            fixture.played,
+        )
     }
 }

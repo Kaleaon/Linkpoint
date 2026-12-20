@@ -6,9 +6,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +32,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -43,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.data.JoystickHorizontalMode
 import app.linkpoint.viewer.theme.ColorContrast
+import app.linkpoint.viewer.theme.LinkpointColors
+import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.linkpointFocusable
@@ -339,8 +344,10 @@ fun VirtualTouchJoystick(
     onSwitchToDpad: (() -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
+    val lp = LocalLinkpoint.current
     val layout = LocalLinkpointLayout.current
     val density = LocalDensity.current
+    val windowInfo = LocalWindowInfo.current
     val scope = rememberCoroutineScope()
     val performHaptic = rememberHapticPerformer()
     val maxRadiusPx = with(density) { (diameter * 0.34f).toPx() }
@@ -354,6 +361,7 @@ fun VirtualTouchJoystick(
     var knobNormY by remember { mutableFloatStateOf(0f) }
     var isPressed by remember { mutableStateOf(false) }
     var isRunDetent by remember { mutableStateOf(false) }
+    var isShiftHeld by remember { mutableStateOf(false) }
     val pressedDirections = remember { mutableSetOf<JoystickDirection>() }
     var stepPulseJob by remember { mutableStateOf<Job?>(null) }
 
@@ -364,6 +372,7 @@ fun VirtualTouchJoystick(
         knobNormY = 0f
         isPressed = false
         isRunDetent = false
+        isShiftHeld = false
         currentOnStateChanged(TouchJoystickState.NEUTRAL)
     }
 
@@ -429,6 +438,40 @@ fun VirtualTouchJoystick(
         onDispose { resetToNeutral() }
     }
 
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (!windowInfo.isWindowFocused) {
+            resetToNeutral()
+        }
+    }
+
+    LaunchedEffect(horizontalMode) {
+        when {
+            pressedDirections.isNotEmpty() -> {
+                val (state, knob) = VirtualJoystickAccessibility.resolveKeysState(
+                    pressedDirections = pressedDirections,
+                    horizontalMode = horizontalMode,
+                    shiftHeld = isShiftHeld,
+                )
+                knobNormX = knob.first
+                knobNormY = knob.second
+                isPressed = state.active
+                isRunDetent = state.runDetent
+                currentOnStateChanged(state)
+            }
+
+            isPressed -> {
+                val (state, _) = VirtualJoystickMath.resolve(
+                    dxPx = knobNormX * currentMaxRadiusPx,
+                    dyPx = -knobNormY * currentMaxRadiusPx,
+                    maxRadiusPx = currentMaxRadiusPx,
+                    horizontalMode = horizontalMode,
+                )
+                isRunDetent = state.runDetent
+                currentOnStateChanged(state)
+            }
+        }
+    }
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -440,6 +483,7 @@ fun VirtualTouchJoystick(
             }
             .linkpointFocusable(shape = CircleShape)
             .onKeyEvent { event ->
+                isShiftHeld = event.isShiftPressed
                 VirtualJoystickAccessibility.handleJoystickKeyEvent(
                     key = event.key,
                     type = event.type,
@@ -526,39 +570,61 @@ fun VirtualTouchJoystick(
             val outerRadius = size.minDimension * 0.46f
             val runRingRadius = VirtualJoystickMath.runRingRadiusPx(maxRadiusPx)
             val strokePx = layout.borderWidth.coerceAtLeast(1.dp).toPx()
+            val colors = resolveJoystickContrastColors(
+                colorScheme = cs,
+                extra = lp,
+                isPressed = isPressed,
+                isRunDetent = isRunDetent,
+            )
 
-            // Translucent themed base ring
+            // High-opacity themed base fill for strong separation over bright/dark 3D scenes
             drawCircle(
-                color = cs.surface.copy(alpha = if (isPressed) 0.72f else 0.56f),
+                color = colors.baseFill,
                 radius = outerRadius,
                 center = center,
             )
-            // Outer border highlighting active run detent in tertiary/primary color
+            // Dual-ring outer halo + border (matching WorldCenterReticle) for >= 3.0:1 over black & white scenes
+            val outerStrokeWidth = if (isRunDetent) strokePx * 2.2f else strokePx * 1.6f
             drawCircle(
-                color = when {
-                    isRunDetent -> cs.tertiary
-                    isPressed -> cs.primary
-                    else -> cs.outlineVariant.copy(alpha = 0.85f)
-                },
+                color = colors.outerHalo,
                 radius = outerRadius,
                 center = center,
-                style = Stroke(width = if (isRunDetent) strokePx * 2.2f else strokePx * 1.4f),
+                style = Stroke(width = outerStrokeWidth + strokePx * 2.0f),
             )
-            // Subtle inner run-threshold guide ring
             drawCircle(
-                color = (if (isRunDetent) cs.tertiary else cs.onSurfaceVariant).copy(alpha = if (isRunDetent) 0.45f else 0.18f),
+                color = colors.outerBorder,
+                radius = outerRadius,
+                center = center,
+                style = Stroke(width = outerStrokeWidth),
+            )
+            // Contrasting inner run-threshold guide ring with subtle halo
+            drawCircle(
+                color = colors.guideHalo,
                 radius = runRingRadius,
                 center = center,
-                style = Stroke(width = strokePx),
+                style = Stroke(width = strokePx * 2.4f),
             )
-            // Crosshair direction ticks
+            drawCircle(
+                color = colors.runGuideRing,
+                radius = runRingRadius,
+                center = center,
+                style = Stroke(width = strokePx * 1.25f),
+            )
+            // Crosshair direction ticks with contrasting outer halo
             val tickInner = outerRadius * 0.72f
             val tickOuter = outerRadius * 0.88f
-            val tickColor = cs.onSurfaceVariant.copy(alpha = 0.42f)
-            drawLine(tickColor, Offset(center.x, center.y - tickInner), Offset(center.x, center.y - tickOuter), strokeWidth = strokePx * 1.5f)
-            drawLine(tickColor, Offset(center.x, center.y + tickInner), Offset(center.x, center.y + tickOuter), strokeWidth = strokePx * 1.5f)
-            drawLine(tickColor, Offset(center.x - tickInner, center.y), Offset(center.x - tickOuter, center.y), strokeWidth = strokePx * 1.5f)
-            drawLine(tickColor, Offset(center.x + tickInner, center.y), Offset(center.x + tickOuter, center.y), strokeWidth = strokePx * 1.5f)
+            val tickHaloWidth = strokePx * 3.0f
+            val tickWidth = strokePx * 1.6f
+            val tickSegments = arrayOf(
+                Offset(center.x, center.y - tickInner) to Offset(center.x, center.y - tickOuter),
+                Offset(center.x, center.y + tickInner) to Offset(center.x, center.y + tickOuter),
+                Offset(center.x - tickInner, center.y) to Offset(center.x - tickOuter, center.y),
+                Offset(center.x + tickInner, center.y) to Offset(center.x + tickOuter, center.y),
+            )
+            for ((start, end) in tickSegments) {
+                drawLine(colors.tickHalo, start, end, strokeWidth = tickHaloWidth)
+                drawLine(colors.directionTick, start, end, strokeWidth = tickWidth)
+            }
 
             // Thumbstick knob
             val knobCenter = Offset(
@@ -596,4 +662,73 @@ fun VirtualTouchJoystick(
             )
         }
     }
+}
+
+internal const val JOYSTICK_BASE_FILL_IDLE_ALPHA: Float = 0.80f
+internal const val JOYSTICK_BASE_FILL_PRESSED_ALPHA: Float = 0.88f
+internal const val JOYSTICK_RUN_GUIDE_IDLE_ALPHA: Float = 1.0f
+internal const val JOYSTICK_RUN_GUIDE_ACTIVE_ALPHA: Float = 1.0f
+internal const val JOYSTICK_DIRECTION_TICK_ALPHA: Float = 1.0f
+
+/** Resolved high-contrast colors for [VirtualTouchJoystick] rings, halos, and direction ticks. */
+internal data class JoystickContrastColors(
+    val baseFill: Color,
+    val outerBorder: Color,
+    val outerHalo: Color,
+    val runGuideRing: Color,
+    val guideHalo: Color,
+    val directionTick: Color,
+    val tickHalo: Color,
+)
+
+/**
+ * Resolves [VirtualTouchJoystick] ring, halo, and tick colors so the dual-ring pattern
+ * maintains >= 3.0:1 non-text contrast over both pure black and pure white 3D scenes.
+ */
+internal fun resolveJoystickContrastColors(
+    colorScheme: ColorScheme,
+    extra: LinkpointColors,
+    isPressed: Boolean,
+    isRunDetent: Boolean,
+): JoystickContrastColors {
+    val baseFill = colorScheme.surface.copy(
+        alpha = if (isPressed) JOYSTICK_BASE_FILL_PRESSED_ALPHA else JOYSTICK_BASE_FILL_IDLE_ALPHA,
+    )
+    val outerBorder = when {
+        isRunDetent -> colorScheme.tertiary
+        isPressed -> colorScheme.primary
+        else -> extra.trackOutline
+    }
+    val outerHalo = ColorContrast.bestOnColor(
+        container = outerBorder,
+        preferred = extra.reticleHalo,
+        alternate = colorScheme.surface,
+        minRatio = ColorContrast.WCAG_AA_CHROME,
+    )
+    val runGuideBase = if (isRunDetent) colorScheme.tertiary else extra.trackOutline
+    val runGuideRing = runGuideBase.copy(
+        alpha = if (isRunDetent) JOYSTICK_RUN_GUIDE_ACTIVE_ALPHA else JOYSTICK_RUN_GUIDE_IDLE_ALPHA,
+    )
+    val guideHalo = ColorContrast.bestOnColor(
+        container = runGuideBase,
+        preferred = extra.reticleHalo,
+        alternate = colorScheme.surface,
+        minRatio = ColorContrast.WCAG_AA_CHROME,
+    )
+    val directionTick = colorScheme.onSurface.copy(alpha = JOYSTICK_DIRECTION_TICK_ALPHA)
+    val tickHalo = ColorContrast.bestOnColor(
+        container = colorScheme.onSurface,
+        preferred = extra.reticleHalo,
+        alternate = colorScheme.surface,
+        minRatio = ColorContrast.WCAG_AA_CHROME,
+    )
+    return JoystickContrastColors(
+        baseFill = baseFill,
+        outerBorder = outerBorder,
+        outerHalo = outerHalo,
+        runGuideRing = runGuideRing,
+        guideHalo = guideHalo,
+        directionTick = directionTick,
+        tickHalo = tickHalo,
+    )
 }

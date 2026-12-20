@@ -33,11 +33,12 @@ MAX_LOG_CHARS = _shared.MAX_LOG_CHARS
 escape_annotation_value = _shared.escape_annotation_value
 escape_annotation_property = _shared.escape_annotation_property
 parse_junit_reports = _shared.parse_junit_reports
+parse_latency_reports = _shared.parse_latency_reports
 read_log_tail = _shared.read_log_tail
 emit_annotations = _shared.emit_annotations
 
 
-def render_markdown(totals, failures, step_outcome, log_tail):
+def render_markdown(totals, failures, step_outcome, log_tail, latency_reports=None):
     return _shared.render_markdown(
         totals,
         failures,
@@ -47,12 +48,14 @@ def render_markdown(totals, failures, step_outcome, log_tail):
         include_log_section=bool(step_outcome and step_outcome != "success"),
         log_title="OpenSim Console Log (tail)",
         log_name="opensim.log",
+        latency_reports=latency_reports,
     )
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Publish JUnit summary and annotations for OpenSim Live Tests.")
     ap.add_argument("--results-dir", default="core/build/test-results/liveTest")
+    ap.add_argument("--latency-dir", default="core/build/reports/live-latency")
     ap.add_argument("--opensim-log", default="/tmp/linkpoint-opensim/opensim.log")
     ap.add_argument("--step-outcome", default="")
     ap.add_argument("--summary-file", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
@@ -61,6 +64,7 @@ def main(argv=None):
     shared_argv = [
         "--title", "OpenSim Live Protocol Tests",
         "--results-dir", args.results_dir,
+        "--latency-dir", args.latency_dir,
         "--step-outcome", args.step_outcome,
         "--log-file", args.opensim_log,
         "--log-title", "OpenSim Console Log (tail)",

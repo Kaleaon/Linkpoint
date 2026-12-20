@@ -2,9 +2,11 @@ package app.linkpoint.viewer
 
 import android.app.NotificationManager
 import android.content.Context
+import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.tiles.requestQuickSettingsTilesRefresh
 import app.linkpoint.viewer.update.UpdateNotifications
 import app.linkpoint.viewer.voice.VoiceCallNotifications
+import app.linkpoint.viewer.wear.WearPresencePublisher
 import app.linkpoint.viewer.widgets.PresenceGlanceWidget
 
 /**
@@ -29,21 +31,54 @@ object LocaleRefreshCoordinator {
         val app = appContext as? LinkpointApp
         refreshInternal(
             refreshBackgroundNotifications = {
-                val manager = app?.let { runCatching { it.host.backgroundNotifications }.getOrNull() }
+                val manager = app?.hostOrNull?.backgroundNotifications
                 if (manager != null) {
                     manager.ensureChannelsRegistered(context)
                 } else {
-                    AndroidBackgroundNotificationPoster(context).ensureChannelsRegistered()
+                    val prefs = Prefs(appContext)
+                    AndroidBackgroundNotificationPoster(
+                        context = context,
+                        channelConfigProvider = backgroundNotificationChannelConfigProvider(prefs),
+                        onChannelRevisionUpdated = { channel, nextRevision ->
+                            prefs.setNotificationChannelRevision(channel.channelId, nextRevision)
+                        },
+                    ).ensureChannelsRegistered()
                 }
             },
             refreshVoiceCallNotifications = {
                 val nm = context.getSystemService(NotificationManager::class.java)
                 if (nm != null) {
-                    VoiceCallNotifications.ensureChannels(context, nm)
+                    val host = app?.hostOrNull
+                    if (host != null) {
+                        VoiceCallNotifications.ensureChannels(
+                            context = context,
+                            nm = nm,
+                            incomingRevision = host.incomingVoiceCallChannelRevision.value,
+                            incomingToneUri = host.incomingVoiceCallRingtoneUri.value,
+                            missedRevision = host.missedVoiceCallChannelRevision.value,
+                            missedToneUri = host.missedVoiceCallToneUri.value,
+                        )
+                    } else {
+                        VoiceCallNotifications.ensureChannels(context, nm)
+                    }
                 }
+                VoiceCallNotifications.refreshActiveNotifications(context)
+            },
+            refreshMcpApprovalNotifications = {
+                val host = app?.hostOrNull
+                host?.mcpApprovalNotifications?.refreshActiveNotification(context)
             },
             refreshUpdateNotifications = {
-                UpdateNotifications.ensureChannel(context)
+                val host = app?.hostOrNull
+                if (host != null) {
+                    UpdateNotifications.ensureChannel(
+                        context = context,
+                        revision = host.appUpdatesChannelRevision.value,
+                        toneUri = host.appUpdatesToneUri.value,
+                    )
+                } else {
+                    UpdateNotifications.ensureChannel(context)
+                }
                 UpdateNotifications.refreshActiveNotification(context)
             },
             refreshViewerService = {
@@ -51,12 +86,12 @@ object LocaleRefreshCoordinator {
                 ViewerService.refreshActiveNotification(context)
             },
             refreshParcelAudioMedia = {
-                val host = app?.let { runCatching { it.host }.getOrNull() }
-                host?.refreshParcelAudioLocale()
+                val host = app?.hostOrNull
+                host?.refreshParcelAudioLocale(context)
             },
             refreshVoiceLiveCaptions = {
-                val host = app?.let { runCatching { it.host }.getOrNull() }
-                host?.refreshVoiceLiveCaptionsLocale()
+                val host = app?.hostOrNull
+                host?.refreshVoiceLiveCaptionsLocale(context)
             },
             refreshLocalGridService = {
                 LocalGridService.ensureNotificationChannel(context)
@@ -73,7 +108,7 @@ object LocaleRefreshCoordinator {
                 requestQuickSettingsTilesRefresh(context)
             },
             refreshLauncherShortcuts = {
-                val host = app?.let { runCatching { it.host }.getOrNull() }
+                val host = app?.hostOrNull
                 if (host != null) {
                     LauncherShortcutPublisher.publish(
                         context = context,
@@ -82,12 +117,20 @@ object LocaleRefreshCoordinator {
                     )
                 }
             },
+            refreshPresenceConfig = {
+                val host = app?.hostOrNull
+                host?.refreshPresenceConfigForLocale(context)
+            },
+            refreshWearLocale = {
+                val _ = WearPresencePublisher.publishLocaleUpdate(appContext)
+            },
         )
     }
 
     internal fun refreshInternal(
         refreshBackgroundNotifications: () -> Unit,
         refreshVoiceCallNotifications: () -> Unit = {},
+        refreshMcpApprovalNotifications: () -> Unit = {},
         refreshUpdateNotifications: () -> Unit = {},
         refreshViewerService: () -> Unit,
         refreshParcelAudioMedia: () -> Unit = {},
@@ -97,9 +140,12 @@ object LocaleRefreshCoordinator {
         refreshPresenceWidget: () -> Unit,
         refreshQuickSettingsTiles: () -> Unit,
         refreshLauncherShortcuts: () -> Unit = {},
+        refreshPresenceConfig: () -> Unit = {},
+        refreshWearLocale: () -> Unit = {},
     ) {
         val _ = runCatching { refreshBackgroundNotifications() }
         val _ = runCatching { refreshVoiceCallNotifications() }
+        val _ = runCatching { refreshMcpApprovalNotifications() }
         val _ = runCatching { refreshUpdateNotifications() }
         val _ = runCatching { refreshViewerService() }
         val _ = runCatching { refreshParcelAudioMedia() }
@@ -109,5 +155,7 @@ object LocaleRefreshCoordinator {
         val _ = runCatching { refreshPresenceWidget() }
         val _ = runCatching { refreshQuickSettingsTiles() }
         val _ = runCatching { refreshLauncherShortcuts() }
+        val _ = runCatching { refreshPresenceConfig() }
+        val _ = runCatching { refreshWearLocale() }
     }
 }

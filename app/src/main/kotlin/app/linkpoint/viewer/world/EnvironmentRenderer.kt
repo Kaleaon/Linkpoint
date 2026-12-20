@@ -5,6 +5,8 @@ import app.linkpoint.core.env.Env
 import app.linkpoint.core.env.EnvSample
 import app.linkpoint.core.env.StarField
 import app.linkpoint.core.env.WaterFog
+import app.linkpoint.core.env.WaterRippleTierConfig
+import app.linkpoint.core.env.WaterTransitionEvaluator
 import app.linkpoint.core.env.resolveCloudBind
 import app.linkpoint.core.env.resolveHaloRainbowBind
 import app.linkpoint.core.env.resolveStarBind
@@ -14,6 +16,7 @@ import app.linkpoint.core.scene.DisplacerCut
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.WaterPrimRender
 import app.linkpoint.core.scene.WaterRenderLayers
+import app.linkpoint.viewer.world.shared.TextureColorSpace
 import com.google.android.filament.Box
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
@@ -26,6 +29,7 @@ import com.google.android.filament.VertexBuffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /** Float3 helper for the atmosphere uniforms below. */
@@ -73,6 +77,7 @@ class EnvironmentRenderer(
 ) {
     private val skyMi: MaterialInstance = materials.sky.createInstance()
     private val waterDriver = WaterMaterialDriver(engine, materials, gpuTextures)
+    private val rippleField = WaterRippleGpuField(engine)
     private var lastRegionWaterHeight = 20f
 
     /** True when the camera eye is currently below the region water surface. */
@@ -108,6 +113,7 @@ class EnvironmentRenderer(
     private var waterInScene = false
     private var skyLayerVisible = true
     private var waterLayerVisible = true
+    private var waterReceiveShadows = false
     private var cloudsAndStarsVisible = true
     private var lastAppliedGodRaysStrength = 0f
 
@@ -182,6 +188,7 @@ class EnvironmentRenderer(
     private var appliedBloomTex: Texture? = null
     private var appliedBloomNext: UUID? = null
     private var appliedBloomNextTex: Texture? = null
+    private var appliedBloomUseFlag = 1f
 
     /** Sun/moon disc-texture ids currently bound to uSunTexture / uSunTextureNext /
      * uMoonTexture, so the bind only re-issues when the bound id moves (same
@@ -195,8 +202,8 @@ class EnvironmentRenderer(
     private var appliedSunBlend = -1.0
     private var appliedMoon: UUID? = null
     private var appliedMoonTex: Texture? = null
-    private var sunDiscEnabled = false
-    private var moonDiscEnabled = false
+    private var appliedSunUseFlag = 0f
+    private var appliedMoonUseFlag = 0f
 
     /** Rainbow/halo texture ids currently bound to uRainbowTexture /
      * uHaloTexture, so the bind only re-issues when the bound id moves (same
@@ -207,8 +214,8 @@ class EnvironmentRenderer(
     private var appliedRainbowTex: Texture? = null
     private var appliedHalo: UUID? = null
     private var appliedHaloTex: Texture? = null
-    private var rainbowEnabled = false
-    private var haloEnabled = false
+    private var appliedRainbowUseFlag = 0f
+    private var appliedHaloUseFlag = 0f
 
     /** Whether the cloud renderable is currently in the scene: it is added on the first
      * successful noise-texture bind and removed again if the bound id moves to a map that
@@ -274,6 +281,7 @@ class EnvironmentRenderer(
         starsMi.setParameter("uBloom", materials.white, materials.sampler)
         starsMi.setParameter("uBloomNext", materials.white, materials.sampler)
         starsMi.setParameter("uBlendFactor", 0f)
+        starsMi.setParameter("uUseTexture", 1f)
         starsMi.setParameter("uCustomAlpha", 0f)
         starsMi.setParameter("uStarTime", 0f)
         starsMi.setParameter("uStarAngle", 0f)
@@ -401,12 +409,19 @@ class EnvironmentRenderer(
     private fun buildWater() {
         val lo = 128f - 1536f
         val hi = 128f + 1536f
-        val vb = VertexBuffer.Builder().bufferCount(1).vertexCount(4)
-            .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, 12).build(engine)
+        val vb = VertexBuffer.Builder().bufferCount(2).vertexCount(4)
+            .attribute(VertexBuffer.VertexAttribute.POSITION, 0, VertexBuffer.AttributeType.FLOAT3, 0, 12)
+            .attribute(VertexBuffer.VertexAttribute.TANGENTS, 1, VertexBuffer.AttributeType.SHORT4, 0, 8)
+            .normalized(VertexBuffer.VertexAttribute.TANGENTS)
+            .build(engine)
         val vd = ByteBuffer.allocateDirect(48).order(ByteOrder.nativeOrder())
         for ((x, y) in listOf(lo to lo, hi to lo, hi to hi, lo to hi)) vd.putFloat(x).putFloat(y).putFloat(0f)
         vd.flip()
         vb.setBufferAt(engine, 0, vd)
+        val td = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder())
+        repeat(4) { td.putShort(0).putShort(0).putShort(0).putShort(Short.MAX_VALUE) }
+        td.flip()
+        vb.setBufferAt(engine, 1, td)
         val ib = IndexBuffer.Builder().indexCount(6).bufferType(IndexBuffer.Builder.IndexType.USHORT).build(engine)
         val id = ByteBuffer.allocateDirect(12).order(ByteOrder.nativeOrder())
         for (i in shortArrayOf(0, 1, 2, 0, 2, 3)) id.putShort(i)
@@ -420,6 +435,9 @@ class EnvironmentRenderer(
             // region water never appears in the behind-water target (see WaterRenderLayers).
             .layerMask(WaterRenderLayers.WATER_LAYER_SELECT, WaterRenderLayers.WATER_LAYER_VALUES)
             .build(engine, e)
+        if (waterReceiveShadows) {
+            waterDriver.setReceiveShadows(e, true)
+        }
         if (waterLayerVisible) {
             scene.addEntity(e)
             waterInScene = true
@@ -488,8 +506,9 @@ class EnvironmentRenderer(
         RenderableManager.Builder(1).boundingBox(Box(0f, 0f, 0f, 1.0e6f, 1.0e6f, 1.0e6f))
             .geometry(0, RenderableManager.PrimitiveType.TRIANGLES, vb, ib, 0, idx.size).material(0, mi)
             .culling(false).priority(FilamentRenderPolicy.PRIORITY_GOD_RAYS).castShadows(false).receiveShadows(false)
-            // Keep sky god rays out of the projector shadow pass.
-            .layerMask(WaterRenderLayers.NON_CASTER_LAYER_SELECT, WaterRenderLayers.NON_CASTER_LAYER_VALUES)
+            // Isolate screen-space god rays on SCREEN_OVERLAY_LAYER so they only render in the
+            // mono main View and never leak into offscreen, panorama, stereo, or shadow passes.
+            .layerMask(WaterRenderLayers.SCREEN_OVERLAY_LAYER_SELECT, WaterRenderLayers.SCREEN_OVERLAY_LAYER_VALUES)
             .build(engine, e)
         godRaysEntity = e
         godRaysVb = vb
@@ -566,8 +585,8 @@ class EnvironmentRenderer(
      * Lightweight per-frame animation tick for clouds, stars, region water
      * waves/reflections, and immediate underwater surface/fog transitions.
      * Safely no-ops and returns `false` before the first [EnvSample] arrives.
-     * Returns `true` only when the underwater state (or water level) changed
-     * and [Materials.refog] should be invoked.
+     * Returns `true` only when the effective fog density, underwater state,
+     * or water level changed and [Materials.refog] should be invoked.
      */
     fun updateFrame(
         waterHeight: Float,
@@ -599,10 +618,43 @@ class EnvironmentRenderer(
                     wantUnderwater = eyeBelow,
                 )
             },
+            onMeniscusChanged = { meniscusFactor ->
+                waterDriver.setMeniscusFactor(meniscusFactor)
+            },
             onFogChanged = { modifiedFogDensity, resolvedWaterHeight ->
                 lighting.fogDensity = modifiedFogDensity
                 lighting.waterHeight = resolvedWaterHeight
             },
+        )
+    }
+
+    /**
+     * Advances the tier-gated interactive 2D ripple/wake heightfield around the local avatar
+     * and binds the resulting slope texture into region water when active.
+     */
+    fun updateWaterRipples(
+        avatarX: Float,
+        avatarY: Float,
+        avatarZ: Float,
+        waterHeight: Float,
+        dtSeconds: Float,
+        config: WaterRippleTierConfig,
+    ) {
+        val _ = rippleField.update(
+            avatarX = avatarX,
+            avatarY = avatarY,
+            avatarZ = avatarZ,
+            waterHeight = waterHeight,
+            dtSeconds = dtSeconds,
+            config = config,
+            onBeforeDestroyTexture = { waterDriver.bindRippleField(null, 0f, 0f, 0f, 0f) },
+        )
+        waterDriver.bindRippleField(
+            texture = rippleField.activeTexture,
+            centerX = rippleField.centerX,
+            centerY = rippleField.centerY,
+            invWorldSize = rippleField.invWorldSize,
+            strength = config.normalStrength,
         )
     }
 
@@ -629,7 +681,13 @@ class EnvironmentRenderer(
         setAtmosphereUniforms(cloudMi, s)
         val c = s.sky
         val w = s.water
-        val eyeBelow = WaterFog.cameraUnderWater(camera[2].toDouble(), waterHeight.toDouble())
+        val transition = WaterTransitionEvaluator.evaluate(
+            cameraZ = camera[2],
+            waterHeight = waterHeight,
+            rawFogDensity = w.fogDensity.toFloat(),
+            fogModifier = w.fogMod,
+        )
+        val eyeBelow = transition.isUnderwater
         val cd = f3(c.cloudColor)
         cloudMi.setParameter("uCloudColor", cd[0], cd[1], cd[2])
         // Scroll fold (design §6, CLOUD_SCROLL resolved): the accumulated delta is
@@ -644,6 +702,7 @@ class EnvironmentRenderer(
             waterFogMod = w.fogMod,
             waterHeight = waterHeight,
             eyeUnderwater = eyeBelow,
+            effectiveFogDensity = transition.effectiveFogDensity,
             timeSeconds = timeSeconds,
             onUpdateCloudScroll = { x, y, z ->
                 cloudMi.setParameter("uCloudPosDensity1", x, y, z)
@@ -658,6 +717,7 @@ class EnvironmentRenderer(
 
         val fog = f3(w.fogColor)
         val lc = f3(st.lightDiffuse)
+        val zenithSky = Env.atmosphereColor(sky, st, doubleArrayOf(0.0, 0.0, 1.0))
         lastRegionWaterHeight = waterHeight
         val ns = f3(w.normalScale)
         waterDriver.update(
@@ -690,6 +750,11 @@ class EnvironmentRenderer(
                 refractionBelow = w.scaleBelow.toFloat(),
                 displacers = regionDisplacers,
                 displacerTarget = DisplacerCut.REGION,
+                snellStrength = 1f,
+                meniscusFactor = transition.meniscusIntensity,
+                skyZenithR = zenithSky[0].toFloat().coerceIn(0f, 4f),
+                skyZenithG = zenithSky[1].toFloat().coerceIn(0f, 4f),
+                skyZenithB = zenithSky[2].toFloat().coerceIn(0f, 4f),
             ),
             wantUnderwater = eyeBelow,
         )
@@ -715,8 +780,7 @@ class EnvironmentRenderer(
         // Filament's `getWorldCameraPosition()`, so camera movement needs no
         // per-frame fog uniform broadcasts.
         lighting.fogColor = f3(w.fogColor)
-        val modifiedFogDensity = WaterFog.modifiedWaterFogDensity(w.fogDensity, w.fogMod, eyeBelow)
-        lighting.fogDensity = modifiedFogDensity.toFloat()
+        lighting.fogDensity = transition.effectiveFogDensity
         lighting.fogKS = WaterFog.waterFogKS(st.lightDirection[2]).toFloat()
         lighting.waterHeight = waterHeight
         // The clear colour behind everything, for pixels the dome does not cover: the horizon colour.
@@ -732,15 +796,36 @@ class EnvironmentRenderer(
     }
 
     /**
-     * Bind the refraction texture into the region water via [WaterMaterialDriver].
+     * Bind the refraction color and optional sampleable depth textures into the region water via
+     * [WaterMaterialDriver].
      */
-    fun bindRefractionMap(texture: Texture?) {
-        waterDriver.bindRefractionMap(texture)
+    fun bindRefractionMap(texture: Texture?, depthTexture: Texture? = null) {
+        waterDriver.bindRefractionMap(texture, depthTexture)
     }
 
     /** Rebind region water normal-map samplers after [Materials.sampler] anisotropy changes. */
     fun rebindWaterSamplers() {
         waterDriver.rebindNormalMapSamplers()
+    }
+
+    /** Enable or disable directional CSM shadow reception on the region water plane. */
+    fun setWaterReceiveShadows(enabled: Boolean) {
+        if (waterReceiveShadows == enabled) return
+        waterReceiveShadows = enabled
+        if (waterEntity != 0) {
+            waterDriver.setReceiveShadows(waterEntity, enabled)
+        }
+    }
+
+    /**
+     * Lazily attach `water_lit.mat` to the region water driver after a runtime tier upgrade and
+     * re-apply the current shadow reception preference without hitting the unchanged-flag early return.
+     */
+    fun onWaterLitMaterialAttached() {
+        val _ = waterDriver.attachLitMaterialIfAvailable(waterEntity)
+        if (waterEntity != 0) {
+            waterDriver.setReceiveShadows(waterEntity, waterReceiveShadows)
+        }
     }
 
     private fun bindCloudNoise(s: EnvSample) {
@@ -818,17 +903,27 @@ class EnvironmentRenderer(
             return
         }
         val alpha = starAlpha(s.sky.starBrightness)
-        val curFetched = gpuTextures.get(s.sky.bloomId)
-        val nxt = if (s.skyNext.bloomId != s.sky.bloomId) gpuTextures.get(s.skyNext.bloomId) else curFetched
-        val cur = if (s.skyNext.bloomId != s.sky.bloomId) gpuTextures.peekResident(s.sky.bloomId) else nxt
+        val curFetched = gpuTextures.get(s.sky.bloomId, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        val nxt = if (s.skyNext.bloomId != s.sky.bloomId) {
+            gpuTextures.get(s.skyNext.bloomId, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        } else {
+            curFetched
+        }
+        val cur = if (s.skyNext.bloomId != s.sky.bloomId) {
+            gpuTextures.peekResident(s.sky.bloomId, colorSpace = TextureColorSpace.SRGB)
+        } else {
+            nxt
+        }
         val bind = resolveStarBind(s.sky.bloomId, s.skyNext.bloomId, cur != null, nxt != null, alpha)
         if (bind.bind) {
             if (!starInScene) {
                 scene.addEntity(starEntity)
                 starInScene = true
             }
-            val curTex = cur!!.texture
-            val nxtTex = (nxt ?: cur).texture
+            val curGpu = cur!!
+            val nxtGpu = nxt ?: curGpu
+            val curTex = curGpu.texture
+            val nxtTex = nxtGpu.texture
             if (appliedBloom != bind.currentId || appliedBloomTex !== curTex) {
                 starsMi.setParameter("uBloom", curTex, materials.sampler)
                 appliedBloom = bind.currentId
@@ -839,6 +934,14 @@ class EnvironmentRenderer(
                 appliedBloomNext = bind.nextId
                 appliedBloomNextTex = nxtTex
             }
+            val bloomUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+                hasTexture = true,
+                requiresShaderSrgbDecode = curGpu.requiresShaderSrgbDecode || nxtGpu.requiresShaderSrgbDecode,
+            )
+            if (appliedBloomUseFlag != bloomUseFlag) {
+                starsMi.setParameter("uUseTexture", bloomUseFlag)
+                appliedBloomUseFlag = bloomUseFlag
+            }
             starsMi.setParameter("uCustomAlpha", alpha.toFloat())
             starsMi.setParameter("uStarTime", timeSeconds)
             starsMi.setParameter("uStarAngle", timeSeconds * 0.01f)
@@ -846,6 +949,10 @@ class EnvironmentRenderer(
             scene.remove(starEntity)
             starsMi.setParameter("uBloom", materials.white, materials.sampler)
             starsMi.setParameter("uBloomNext", materials.white, materials.sampler)
+            if (appliedBloomUseFlag != 1f) {
+                starsMi.setParameter("uUseTexture", 1f)
+                appliedBloomUseFlag = 1f
+            }
             starInScene = false
             appliedBloom = null
             appliedBloomTex = null
@@ -868,11 +975,15 @@ class EnvironmentRenderer(
      * turns that disc back off until it lands.
      */
     private fun bindSunMoonTextures(s: EnvSample) {
-        val sunCurFetched = s.sky.sunId?.let { gpuTextures.get(it) }
-        val _ = if (s.skyNext.sunId != null && s.skyNext.sunId != s.sky.sunId) gpuTextures.get(s.skyNext.sunId!!) else sunCurFetched
-        val moonCurTex = gpuTextures.get(s.sky.moonId)
-        val sunCurTex = s.sky.sunId?.let { gpuTextures.peekResident(it) }
-        val sunNxtTex = s.skyNext.sunId?.let { gpuTextures.peekResident(it) }
+        val sunCurFetched = s.sky.sunId?.let { gpuTextures.get(it, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false) }
+        val _ = if (s.skyNext.sunId != null && s.skyNext.sunId != s.sky.sunId) {
+            gpuTextures.get(s.skyNext.sunId!!, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        } else {
+            sunCurFetched
+        }
+        val moonCurTex = gpuTextures.get(s.sky.moonId, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        val sunCurTex = s.sky.sunId?.let { gpuTextures.peekResident(it, colorSpace = TextureColorSpace.SRGB) }
+        val sunNxtTex = s.skyNext.sunId?.let { gpuTextures.peekResident(it, colorSpace = TextureColorSpace.SRGB) }
         val bind = resolveSunMoonBind(
             s.sky.sunId, s.skyNext.sunId, sunCurTex != null, sunNxtTex != null, s.state.sunUp, s.skyBlend,
             s.sky.moonId, moonCurTex != null, s.state.moonUp,
@@ -886,8 +997,10 @@ class EnvironmentRenderer(
             else -> null
         }
         if (bind.bindSun) {
-            val sunTex = sunTexFor(bind.sunCurrentId)!!.texture
-            val sunNxt = sunTexFor(bind.sunNextId)!!.texture
+            val sunCurGpu = sunTexFor(bind.sunCurrentId)!!
+            val sunNxtGpu = sunTexFor(bind.sunNextId)!!
+            val sunTex = sunCurGpu.texture
+            val sunNxt = sunNxtGpu.texture
             if (appliedSun != bind.sunCurrentId || appliedSunTex !== sunTex) {
                 skyMi.setParameter("uSunTexture", sunTex, materials.sampler)
                 appliedSun = bind.sunCurrentId
@@ -902,15 +1015,19 @@ class EnvironmentRenderer(
                 skyMi.setParameter("uSunBlend", bind.sunBlend.toFloat())
                 appliedSunBlend = bind.sunBlend
             }
-            if (!sunDiscEnabled) {
-                skyMi.setParameter("uUseSunTexture", 1f)
-                sunDiscEnabled = true
+            val sunUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+                hasTexture = true,
+                requiresShaderSrgbDecode = sunCurGpu.requiresShaderSrgbDecode || sunNxtGpu.requiresShaderSrgbDecode,
+            )
+            if (appliedSunUseFlag != sunUseFlag) {
+                skyMi.setParameter("uUseSunTexture", sunUseFlag)
+                appliedSunUseFlag = sunUseFlag
             }
-        } else if (sunDiscEnabled) {
+        } else if (appliedSunUseFlag != 0f) {
             skyMi.setParameter("uSunTexture", materials.white, materials.sampler)
             skyMi.setParameter("uSunTextureNext", materials.white, materials.sampler)
             skyMi.setParameter("uUseSunTexture", 0f)
-            sunDiscEnabled = false
+            appliedSunUseFlag = 0f
             appliedSun = null
             appliedSunTex = null
             appliedSunNext = null
@@ -918,20 +1035,25 @@ class EnvironmentRenderer(
             appliedSunBlend = -1.0
         }
         if (bind.bindMoon) {
-            val moonTex = moonCurTex!!.texture
+            val moonGpu = moonCurTex!!
+            val moonTex = moonGpu.texture
             if (appliedMoon != bind.moonCurrentId || appliedMoonTex !== moonTex) {
                 skyMi.setParameter("uMoonTexture", moonTex, materials.sampler)
                 appliedMoon = bind.moonCurrentId
                 appliedMoonTex = moonTex
             }
-            if (!moonDiscEnabled) {
-                skyMi.setParameter("uUseMoonTexture", 1f)
-                moonDiscEnabled = true
+            val moonUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+                hasTexture = true,
+                requiresShaderSrgbDecode = moonGpu.requiresShaderSrgbDecode,
+            )
+            if (appliedMoonUseFlag != moonUseFlag) {
+                skyMi.setParameter("uUseMoonTexture", moonUseFlag)
+                appliedMoonUseFlag = moonUseFlag
             }
-        } else if (moonDiscEnabled) {
+        } else if (appliedMoonUseFlag != 0f) {
             skyMi.setParameter("uMoonTexture", materials.white, materials.sampler)
             skyMi.setParameter("uUseMoonTexture", 0f)
-            moonDiscEnabled = false
+            appliedMoonUseFlag = 0f
             appliedMoon = null
             appliedMoonTex = null
         }
@@ -951,9 +1073,9 @@ class EnvironmentRenderer(
      * deliberate trunk improvement over the viewer's init-only fetch (design §6, W-8).
      */
     private fun bindRainbowHaloTextures(s: EnvSample) {
-        val _ = gpuTextures.get(s.sky.rainbowId)
-        val haloTex = gpuTextures.get(s.sky.haloId)
-        val rainbowTex = gpuTextures.peekResident(s.sky.rainbowId)
+        val _ = gpuTextures.get(s.sky.rainbowId, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        val haloTex = gpuTextures.get(s.sky.haloId, colorSpace = TextureColorSpace.SRGB, allowCompactRgb565 = false)
+        val rainbowTex = gpuTextures.peekResident(s.sky.rainbowId, colorSpace = TextureColorSpace.SRGB)
         val bind = resolveHaloRainbowBind(
             s.sky.rainbowId, rainbowTex != null, s.sky.moistureLevel, s.sky.dropletRadius,
             s.sky.haloId, haloTex != null, s.sky.iceLevel,
@@ -963,38 +1085,48 @@ class EnvironmentRenderer(
         skyMi.setParameter("uDropletRadius", bind.dropletRadius.toFloat())
         skyMi.setParameter("uIceLevel", bind.iceLevel.toFloat())
         if (bind.bindRainbow) {
-            val rTex = rainbowTex!!.texture
+            val rGpu = rainbowTex!!
+            val rTex = rGpu.texture
             if (appliedRainbow != bind.rainbowId || appliedRainbowTex !== rTex) {
                 skyMi.setParameter("uRainbowTexture", rTex, materials.sampler)
                 appliedRainbow = bind.rainbowId
                 appliedRainbowTex = rTex
             }
-            if (!rainbowEnabled) {
-                skyMi.setParameter("uUseRainbowTexture", 1f)
-                rainbowEnabled = true
+            val rainbowUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+                hasTexture = true,
+                requiresShaderSrgbDecode = rGpu.requiresShaderSrgbDecode,
+            )
+            if (appliedRainbowUseFlag != rainbowUseFlag) {
+                skyMi.setParameter("uUseRainbowTexture", rainbowUseFlag)
+                appliedRainbowUseFlag = rainbowUseFlag
             }
-        } else if (rainbowEnabled) {
+        } else if (appliedRainbowUseFlag != 0f) {
             skyMi.setParameter("uRainbowTexture", materials.white, materials.sampler)
             skyMi.setParameter("uUseRainbowTexture", 0f)
-            rainbowEnabled = false
+            appliedRainbowUseFlag = 0f
             appliedRainbow = null
             appliedRainbowTex = null
         }
         if (bind.bindHalo) {
-            val hTex = haloTex!!.texture
+            val hGpu = haloTex!!
+            val hTex = hGpu.texture
             if (appliedHalo != bind.haloId || appliedHaloTex !== hTex) {
                 skyMi.setParameter("uHaloTexture", hTex, materials.sampler)
                 appliedHalo = bind.haloId
                 appliedHaloTex = hTex
             }
-            if (!haloEnabled) {
-                skyMi.setParameter("uUseHaloTexture", 1f)
-                haloEnabled = true
+            val haloUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+                hasTexture = true,
+                requiresShaderSrgbDecode = hGpu.requiresShaderSrgbDecode,
+            )
+            if (appliedHaloUseFlag != haloUseFlag) {
+                skyMi.setParameter("uUseHaloTexture", haloUseFlag)
+                appliedHaloUseFlag = haloUseFlag
             }
-        } else if (haloEnabled) {
+        } else if (appliedHaloUseFlag != 0f) {
             skyMi.setParameter("uHaloTexture", materials.white, materials.sampler)
             skyMi.setParameter("uUseHaloTexture", 0f)
-            haloEnabled = false
+            appliedHaloUseFlag = 0f
             appliedHalo = null
             appliedHaloTex = null
         }
@@ -1015,8 +1147,16 @@ class EnvironmentRenderer(
     }
 
     /** Rebind or safely unbind any environment sampler referencing [oldTexture] before Filament destroys it. */
-    fun onBeforeDestroyTexture(oldTexture: Texture, replacement: Texture?) {
+    fun onBeforeDestroyTexture(
+        oldTexture: Texture,
+        replacement: Texture?,
+        replacementRequiresShaderSrgbDecode: Boolean = false,
+    ) {
         val target = replacement ?: materials.white
+        val replacementUseFlag = TextureRebindLogic.resolveLitColorUseFlag(
+            hasTexture = replacement != null,
+            requiresShaderSrgbDecode = replacementRequiresShaderSrgbDecode,
+        )
         waterDriver.onBeforeDestroyTexture(oldTexture, replacement)
         if (appliedCloudNoiseTex === oldTexture || appliedCloudNoiseNextTex === oldTexture) {
             if (appliedCloudNoiseTex === oldTexture) {
@@ -1046,9 +1186,18 @@ class EnvironmentRenderer(
                 appliedBloomNextTex = replacement
                 if (replacement == null) appliedBloomNext = null
             }
-            if (replacement == null && starInScene) {
+            if (replacement != null) {
+                if (appliedBloomUseFlag != replacementUseFlag) {
+                    starsMi.setParameter("uUseTexture", replacementUseFlag)
+                    appliedBloomUseFlag = replacementUseFlag
+                }
+            } else if (starInScene) {
                 scene.remove(starEntity)
                 starInScene = false
+                if (appliedBloomUseFlag != 1f) {
+                    starsMi.setParameter("uUseTexture", 1f)
+                    appliedBloomUseFlag = 1f
+                }
             }
         }
         if (appliedSunTex === oldTexture || appliedSunNextTex === oldTexture) {
@@ -1062,42 +1211,62 @@ class EnvironmentRenderer(
                 appliedSunNextTex = replacement
                 if (replacement == null) appliedSunNext = null
             }
-            if (replacement == null && sunDiscEnabled) {
+            if (replacement != null) {
+                if (appliedSunUseFlag != 0f && appliedSunUseFlag != replacementUseFlag) {
+                    skyMi.setParameter("uUseSunTexture", replacementUseFlag)
+                    appliedSunUseFlag = replacementUseFlag
+                }
+            } else if (appliedSunUseFlag != 0f) {
                 skyMi.setParameter("uUseSunTexture", 0f)
-                sunDiscEnabled = false
+                appliedSunUseFlag = 0f
                 appliedSunBlend = -1.0
             }
         }
         if (appliedMoonTex === oldTexture) {
             skyMi.setParameter("uMoonTexture", target, materials.sampler)
             appliedMoonTex = replacement
-            if (replacement == null) {
+            if (replacement != null) {
+                if (appliedMoonUseFlag != 0f && appliedMoonUseFlag != replacementUseFlag) {
+                    skyMi.setParameter("uUseMoonTexture", replacementUseFlag)
+                    appliedMoonUseFlag = replacementUseFlag
+                }
+            } else {
                 appliedMoon = null
-                if (moonDiscEnabled) {
+                if (appliedMoonUseFlag != 0f) {
                     skyMi.setParameter("uUseMoonTexture", 0f)
-                    moonDiscEnabled = false
+                    appliedMoonUseFlag = 0f
                 }
             }
         }
         if (appliedRainbowTex === oldTexture) {
             skyMi.setParameter("uRainbowTexture", target, materials.sampler)
             appliedRainbowTex = replacement
-            if (replacement == null) {
+            if (replacement != null) {
+                if (appliedRainbowUseFlag != 0f && appliedRainbowUseFlag != replacementUseFlag) {
+                    skyMi.setParameter("uUseRainbowTexture", replacementUseFlag)
+                    appliedRainbowUseFlag = replacementUseFlag
+                }
+            } else {
                 appliedRainbow = null
-                if (rainbowEnabled) {
+                if (appliedRainbowUseFlag != 0f) {
                     skyMi.setParameter("uUseRainbowTexture", 0f)
-                    rainbowEnabled = false
+                    appliedRainbowUseFlag = 0f
                 }
             }
         }
         if (appliedHaloTex === oldTexture) {
             skyMi.setParameter("uHaloTexture", target, materials.sampler)
             appliedHaloTex = replacement
-            if (replacement == null) {
+            if (replacement != null) {
+                if (appliedHaloUseFlag != 0f && appliedHaloUseFlag != replacementUseFlag) {
+                    skyMi.setParameter("uUseHaloTexture", replacementUseFlag)
+                    appliedHaloUseFlag = replacementUseFlag
+                }
+            } else {
                 appliedHalo = null
-                if (haloEnabled) {
+                if (appliedHaloUseFlag != 0f) {
                     skyMi.setParameter("uUseHaloTexture", 0f)
-                    haloEnabled = false
+                    appliedHaloUseFlag = 0f
                 }
             }
         }
@@ -1153,6 +1322,7 @@ class EnvironmentRenderer(
         godRaysVb?.let { engine.destroyVertexBuffer(it) }
         godRaysIb?.let { engine.destroyIndexBuffer(it) }
         engine.destroyMaterialInstance(skyMi)
+        rippleField.destroy { waterDriver.bindRippleField(null, 0f, 0f, 0f, 0f) }
         waterDriver.destroy()
         engine.destroyMaterialInstance(cloudMi)
         engine.destroyMaterialInstance(starsMi)
@@ -1225,6 +1395,8 @@ internal class EnvironmentFrameAnimationState {
         private set
     var lastEyeUnderwater: Boolean = false
         private set
+    var lastEffectiveFogDensity: Float = 0f
+        private set
 
     private var lastCloudTimeSeconds: Float = Float.NaN
     private var hasCloudScrollRate: Boolean = false
@@ -1245,6 +1417,7 @@ internal class EnvironmentFrameAnimationState {
         eyeUnderwater: Boolean,
         timeSeconds: Float,
         onUpdateCloudScroll: (x: Float, y: Float, z: Float) -> Unit,
+        effectiveFogDensity: Float = WaterFog.modifiedWaterFogDensity(waterFogDensity, waterFogMod, eyeUnderwater).toFloat(),
     ) {
         hasSample = true
         if (cloudScrollRate.size >= 2) {
@@ -1261,6 +1434,7 @@ internal class EnvironmentFrameAnimationState {
         this.waterFogMod = waterFogMod
         this.lastWaterHeight = waterHeight
         this.lastEyeUnderwater = eyeUnderwater
+        this.lastEffectiveFogDensity = effectiveFogDensity
 
         advanceCloudScrollInPlace(timeSeconds)
         onUpdateCloudScroll(
@@ -1280,6 +1454,7 @@ internal class EnvironmentFrameAnimationState {
         onUpdateStars: (starTime: Float, starAngle: Float) -> Unit,
         onUpdateWater: (waterHeight: Float, eyeUnderwater: Boolean) -> Unit,
         onFogChanged: (modifiedFogDensity: Float, waterHeight: Float) -> Unit,
+        onMeniscusChanged: (meniscusFactor: Float) -> Unit = {},
     ): Boolean {
         if (!hasSample) return false
         advanceCloudScrollInPlace(timeSeconds)
@@ -1293,19 +1468,32 @@ internal class EnvironmentFrameAnimationState {
         if (starInScene) {
             onUpdateStars(timeSeconds, timeSeconds * 0.01f)
         }
-        val eyeBelow = WaterFog.cameraUnderWater(cameraZ.toDouble(), waterHeight.toDouble())
+        val transition = WaterTransitionEvaluator.evaluate(
+            cameraZ = cameraZ,
+            waterHeight = waterHeight,
+            rawFogDensity = waterFogDensity.toFloat(),
+            fogModifier = waterFogMod,
+        )
+        val eyeBelow = transition.isUnderwater
+        val nextEffectiveFogDensity = transition.effectiveFogDensity
+        onMeniscusChanged(transition.meniscusIntensity)
         onUpdateWater(waterHeight, eyeBelow)
 
         val waterHeightChanged = waterHeight != lastWaterHeight
         val underwaterChanged = eyeBelow != lastEyeUnderwater
+        val fogDensityChanged = abs(nextEffectiveFogDensity - lastEffectiveFogDensity) >= FOG_DENSITY_EPSILON
         lastWaterHeight = waterHeight
-        if (underwaterChanged || waterHeightChanged) {
+        if (underwaterChanged || waterHeightChanged || fogDensityChanged) {
             lastEyeUnderwater = eyeBelow
-            val modifiedFogDensity = WaterFog.modifiedWaterFogDensity(waterFogDensity, waterFogMod, eyeBelow).toFloat()
-            onFogChanged(modifiedFogDensity, waterHeight)
+            lastEffectiveFogDensity = nextEffectiveFogDensity
+            onFogChanged(nextEffectiveFogDensity, waterHeight)
             return true
         }
         return false
+    }
+
+    companion object {
+        const val FOG_DENSITY_EPSILON = 1e-4f
     }
 
     /**

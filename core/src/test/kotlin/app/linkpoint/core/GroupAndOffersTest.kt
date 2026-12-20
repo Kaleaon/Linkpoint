@@ -22,6 +22,7 @@ import app.linkpoint.core.net.WireWriter
 import app.linkpoint.core.tools.Ics
 import app.linkpoint.core.tools.PresenceConfig
 import app.linkpoint.core.tools.PresenceStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -62,6 +63,8 @@ class GroupAndOffersTest {
         val agentDataUpdateRequests = AtomicInteger(0)
         val moneyBalanceRequests = AtomicInteger(0)
         val knownGroupNames = java.util.concurrent.ConcurrentHashMap<UUID, String>()
+        val udpFolderFetchRequests = CopyOnWriteArrayList<UUID>()
+        val udpFolderReplies = java.util.concurrent.ConcurrentHashMap<UUID, Pair<List<InventoryFolder>, List<Triple<UUID, UUID, String>>>>()
         val activitySignal = TestSignal()
 
         @Volatile private var running = true
@@ -156,6 +159,21 @@ class GroupAndOffersTest {
                         val folderId = r.uuid()
                         val txId = r.uuid()
                         createdItemTxIds += folderId to txId
+                    }
+
+                    Msg.FetchInventoryDescendents -> {
+                        val r = WireReader(pkt.body)
+                        r.uuid() // AgentID
+                        r.uuid() // SessionID
+                        val folderId = r.uuid()
+                        udpFolderFetchRequests += folderId
+                        udpFolderReplies[folderId]?.let { (folders, items) ->
+                            injectInventoryDescendents(
+                                folderId = folderId,
+                                folders = folders,
+                                items = items,
+                            )
+                        }
                     }
 
                     Msg.UUIDGroupNameRequest -> {
@@ -376,6 +394,8 @@ class GroupAndOffersTest {
     private fun login(
         sim: GroupTestSim,
         seedCap: String = "",
+        inventoryRootId: UUID? = invRoot,
+        inventorySkeleton: List<InventoryFolder> = defaultSkeleton(),
         libraryRootId: UUID? = null,
         libraryOwnerId: UUID? = null,
         librarySkeleton: List<InventoryFolder> = emptyList(),
@@ -393,8 +413,8 @@ class GroupAndOffersTest {
         regionY = 256256,
         message = "",
         buddies = emptyList(),
-        inventoryRootId = invRoot.toString(),
-        inventorySkeleton = defaultSkeleton(),
+        inventoryRootId = inventoryRootId?.toString(),
+        inventorySkeleton = inventorySkeleton,
         libraryRootId = libraryRootId?.toString(),
         libraryOwnerId = libraryOwnerId?.toString(),
         librarySkeleton = librarySkeleton,
@@ -1110,8 +1130,17 @@ class GroupAndOffersTest {
             assertEquals(NoticeAttachmentState.AVAILABLE, notice1.attachmentState)
             assertTrue("Group notice must not leak into chat transcript", s.chat.value.none { it.text.contains("Friday Rooftop Set") })
 
-            // One-tap attachment accept -> sends dialog = 33 with Landmarks folder UUID in binaryBucket.
+            // Pre-load Landmarks folder so we can verify acceptGroupNoticeAttachment invalidates and re-fetches it.
+            sim.udpFolderReplies[landmarksFolder] = emptyList<InventoryFolder>() to emptyList()
+            s.fetchInventoryFolder(landmarksFolder)
+            assertTrue("Landmarks folder should be loaded before accept", landmarksFolder in s.inventory.value.loaded)
+            val _ = sim.udpFolderReplies.remove(landmarksFolder)
+            sim.udpFolderFetchRequests.clear()
+
+            // One-tap attachment accept -> sends dialog = 33 with Landmarks folder UUID in binaryBucket,
+            // marks Landmarks stale, and triggers a background folder fetch.
             s.acceptGroupNoticeAttachment(notice1)
+            assertFalse("Target folder must be marked stale immediately on accept", landmarksFolder in s.inventory.value.loaded)
             val acceptedNoticeIm =
                 sim.activitySignal.awaitValue(what = "notice1 accept IM") {
                     sim.imsReceived.firstOrNull { it.sessionId == notice1Id }
@@ -1120,6 +1149,23 @@ class GroupAndOffersTest {
             assertEquals(groupId, acceptedNoticeIm.toAgentId)
             assertArrayEquals(Messages.uuidBytes(landmarksFolder), acceptedNoticeIm.binaryBucket)
             assertEquals(NoticeAttachmentState.ACCEPTED, s.groupNotices.value.first { it.id == notice1Id }.attachmentState)
+            val fetchedFolder =
+                sim.activitySignal.awaitValue(what = "notice1 target folder fetch") {
+                    sim.udpFolderFetchRequests.firstOrNull { it == landmarksFolder }
+                }
+            assertEquals(landmarksFolder, fetchedFolder)
+            val acceptedLandmarkId = UUID.randomUUID()
+            sim.injectInventoryDescendents(
+                folderId = landmarksFolder,
+                items = listOf(Triple(acceptedLandmarkId, landmarksFolder, "Rooftop Stage LM")),
+                assetType = 3,
+            )
+            val deliveredItem =
+                s.inventory.awaitStateValue(what = "notice1 attachment refreshed into Landmarks") { inv ->
+                    inv.items[landmarksFolder]?.firstOrNull { it.id == acceptedLandmarkId }
+                }
+            assertEquals("Rooftop Stage LM", deliveredItem.name)
+            assertTrue("Target folder should be loaded after background refresh completes", landmarksFolder in s.inventory.value.loaded)
 
             // One-tap attachment decline -> sends dialog = 34.
             val notice2Id = UUID.randomUUID()
@@ -1590,7 +1636,14 @@ class GroupAndOffersTest {
             assertEquals(0, s.unreadNotificationCount.value)
             assertTrue(s.notifications.value.isEmpty())
 
+            sim.udpFolderReplies[landmarksFolder] = emptyList<InventoryFolder>() to emptyList()
+            s.fetchInventoryFolder(landmarksFolder)
+            assertTrue("Landmarks folder should be loaded before accept", landmarksFolder in s.inventory.value.loaded)
+            val _ = sim.udpFolderReplies.remove(landmarksFolder)
+            sim.udpFolderFetchRequests.clear()
+
             s.acceptGroupNoticeAttachment(notice)
+            assertFalse("Target folder must be marked stale immediately on accept", landmarksFolder in s.inventory.value.loaded)
             val accepted =
                 sim.activitySignal.awaitValue(what = "historical notice accept IM") {
                     sim.imsReceived.firstOrNull { it.sessionId == historicalNoticeId }
@@ -1599,6 +1652,68 @@ class GroupAndOffersTest {
             assertEquals(groupId, accepted.toAgentId)
             assertArrayEquals(Messages.uuidBytes(landmarksFolder), accepted.binaryBucket)
             assertEquals(NoticeAttachmentState.ACCEPTED, s.groupNotices.value.first { it.id == historicalNoticeId }.attachmentState)
+            val fetchedFolder =
+                sim.activitySignal.awaitValue(what = "historical notice target folder fetch") {
+                    sim.udpFolderFetchRequests.firstOrNull { it == landmarksFolder }
+                }
+            assertEquals(landmarksFolder, fetchedFolder)
+            val historicalLmId = UUID.randomUUID()
+            sim.injectInventoryDescendents(
+                folderId = landmarksFolder,
+                items = listOf(Triple(historicalLmId, landmarksFolder, "Guild Hall LM")),
+                assetType = 3,
+            )
+            val deliveredItem =
+                s.inventory.awaitStateValue(what = "historical notice attachment refreshed into Landmarks") { inv ->
+                    inv.items[landmarksFolder]?.firstOrNull { it.id == historicalLmId }
+                }
+            assertEquals("Guild Hall LM", deliveredItem.name)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun acceptGroupNoticeAttachmentSkipsRefreshWhenInventoryRootUnloaded() = runBlocking {
+        GroupTestSim().use { sim ->
+            val groupId = UUID.randomUUID()
+            sim.knownGroupNames[groupId] = "Unloaded Inventory Group"
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = createTestViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, inventoryRootId = null, inventorySkeleton = emptyList()))
+
+            val noticeId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = groupId,
+                fromName = "Archivist",
+                dialog = ImDialog.GROUP_NOTICE,
+                sessionId = noticeId,
+                message = "No Root|Attachment when inventory root is unloaded.",
+                binaryBucket = Messages.encodeGroupNoticeBucket(
+                    groupId = groupId,
+                    hasAttachment = true,
+                    assetType = 3,
+                    itemName = "Fallback LM",
+                ),
+                fromGroup = true,
+            )
+
+            val notice =
+                s.groupNotices.awaitStateValue(what = "notice with unloaded inventory root") { list ->
+                    list.firstOrNull { it.id == noticeId }
+                }
+
+            s.acceptGroupNoticeAttachment(notice)
+            val accepted =
+                sim.activitySignal.awaitValue(what = "unloaded root accept IM") {
+                    sim.imsReceived.firstOrNull { it.sessionId == noticeId }
+                }
+            assertEquals(ImDialog.GROUP_NOTICE_INVENTORY_ACCEPTED, accepted.dialog)
+            assertArrayEquals(Messages.uuidBytes(Messages.NULL_UUID), accepted.binaryBucket)
+            assertEquals(NoticeAttachmentState.ACCEPTED, s.groupNotices.value.first { it.id == noticeId }.attachmentState)
+            assertTrue("Must not fetch NULL_UUID folder when inventory root is unloaded", sim.udpFolderFetchRequests.isEmpty())
 
             s.logout()
             sc.cancel()
@@ -1970,5 +2085,681 @@ class GroupAndOffersTest {
             s.logout()
             sc.cancel()
         }
+    }
+
+    @Test
+    fun decliningUnloadedOfflineItemOfferFetchesItemDirectlyViaFetchInventory2WithoutFolderFetch() = runBlocking {
+        GroupTestSim().use { sim ->
+            val unloadedItemId = UUID.randomUUID()
+            val fetchItemCalls = AtomicInteger(0)
+            val fetchFolderCalls = AtomicInteger(0)
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "FetchInventory2" to "http://127.0.0.1/fetch-items",
+                                "FetchInventoryDescendents2" to "http://127.0.0.1/fetch-folders",
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-items" -> {
+                        fetchItemCalls.incrementAndGet()
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "items" to listOf(
+                                        mapOf(
+                                            "item_id" to unloadedItemId,
+                                            "parent_id" to objectsFolder,
+                                            "owner_id" to sim.agent,
+                                            "name" to "Unloaded Offline Gift",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                        ),
+                                    ),
+                                ),
+                            ).toByteArray(),
+                        )
+                    }
+
+                    "http://127.0.0.1/fetch-folders" -> {
+                        fetchFolderCalls.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(mapOf("folders" to emptyList<Any>())).toByteArray())
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventory2 cap") { it["FetchInventory2"] }
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Unloaded Offline Gift",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = unloadedItemId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "offline item offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+            assertTrue(offer.isOffline)
+            assertEquals(null, s.inventory.value.findItem(unloadedItemId))
+
+            s.declineOffer(offer)
+
+            val movedItem = sim.activitySignal.awaitValue(what = "unloaded offline item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == unloadedItemId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+            assertEquals(1, fetchItemCalls.get())
+            assertEquals("Direct item lookup must not fetch full parent folders", 0, fetchFolderCalls.get())
+            assertTrue("Direct item lookup must not fall back to UDP folder fetch", sim.udpFolderFetchRequests.isEmpty())
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningUnloadedOfflineItemOfferFallsBackToAisV3WhenFetchInventory2Unavailable() = runBlocking {
+        GroupTestSim().use { sim ->
+            val unloadedNotecardId = UUID.randomUUID()
+            val aisGetCalls = AtomicInteger(0)
+            val fetchFolderCalls = AtomicInteger(0)
+            val aisMovedItems = CopyOnWriteArrayList<Pair<UUID, UUID>>()
+            val aisMoveSignal = TestSignal()
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse {
+                    if (url == "http://127.0.0.1/ais/item/$unloadedNotecardId") {
+                        aisGetCalls.incrementAndGet()
+                        return HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "item_id" to unloadedNotecardId,
+                                    "parent_id" to notecardsFolder,
+                                    "owner_id" to sim.agent,
+                                    "name" to "Offline Notecard",
+                                    "desc" to "",
+                                    "type" to 7,
+                                    "inv_type" to 7,
+                                ),
+                            ).toByteArray(),
+                        )
+                    }
+                    return HttpResponse(404, ByteArray(0))
+                }
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "InventoryAPIv3" to "http://127.0.0.1/ais",
+                                "FetchInventoryDescendents2" to "http://127.0.0.1/fetch-folders",
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-folders" -> {
+                        fetchFolderCalls.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(mapOf("folders" to emptyList<Any>())).toByteArray())
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+
+                override suspend fun request(
+                    method: String,
+                    url: String,
+                    body: ByteArray?,
+                    contentType: String?,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse {
+                    if (method.equals("PATCH", ignoreCase = true) && url == "http://127.0.0.1/ais/item/$unloadedNotecardId") {
+                        val payload = body?.let { Llsd.parseXml(it).asLlsdMap() }
+                        val targetParent = payload?.get("parent_id") as? UUID
+                        if (targetParent != null) {
+                            aisMovedItems += unloadedNotecardId to targetParent
+                            aisMoveSignal.signal()
+                        }
+                        return HttpResponse(
+                            200,
+                            Llsd.toXml(mapOf("item_id" to unloadedNotecardId)).toByteArray(),
+                        )
+                    }
+                    return super.request(method, url, body, contentType, headers, timeoutMs, maxResponseBytes)
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "InventoryAPIv3 cap") { it["InventoryAPIv3"] }
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Offline Notecard",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 7, objectId = unloadedNotecardId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "offline notecard offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+
+            s.declineOffer(offer)
+
+            val movedItem = aisMoveSignal.awaitValue(what = "AISv3-resolved offline item moved to trash") {
+                aisMovedItems.firstOrNull { it.first == unloadedNotecardId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+            assertEquals(1, aisGetCalls.get())
+            assertEquals("AISv3 direct lookup must not fetch full parent folders", 0, fetchFolderCalls.get())
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningUnloadedOfflineItemOfferFallsBackToUdpFolderFetchWhenHttpItemCapsUnavailable() = runBlocking {
+        GroupTestSim().use { sim ->
+            val unloadedItemId = UUID.randomUUID()
+            sim.udpFolderReplies[objectsFolder] = emptyList<InventoryFolder>() to listOf(
+                Triple(unloadedItemId, objectsFolder, "UDP Offline Gift"),
+            )
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim))
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "UDP Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "UDP Offline Gift",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = unloadedItemId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "UDP offline item offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+
+            s.declineOffer(offer)
+
+            val movedItem = sim.activitySignal.awaitValue(what = "UDP-resolved offline item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == unloadedItemId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+            assertTrue("Expected UDP folder fetch for Objects folder", objectsFolder in sim.udpFolderFetchRequests)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun autoDecliningMutedOfflineOfferFetchesUnloadedItemAndMovesToTrash() = runBlocking {
+        GroupTestSim().use { sim ->
+            val unloadedItemId = UUID.randomUUID()
+            val fetchItemCalls = AtomicInteger(0)
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("FetchInventory2" to "http://127.0.0.1/fetch-items")).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-items" -> {
+                        fetchItemCalls.incrementAndGet()
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "items" to listOf(
+                                        mapOf(
+                                            "item_id" to unloadedItemId,
+                                            "parent_id" to objectsFolder,
+                                            "owner_id" to sim.agent,
+                                            "name" to "Spam Offline Object",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                        ),
+                                    ),
+                                ),
+                            ).toByteArray(),
+                        )
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventory2 cap") { it["FetchInventory2"] }
+
+            val mutedGiver = UUID.randomUUID()
+            s.muteEntity(mutedGiver, "Muted Spammer", muteType = MuteType.AGENT)
+
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = mutedGiver,
+                fromName = "Muted Spammer",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Spam Offline Object",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = unloadedItemId),
+                offline = 1,
+            )
+
+            val declineIm = sim.activitySignal.awaitValue(what = "muted offline decline IM") {
+                sim.imsReceived.firstOrNull { it.sessionId == offerId && it.dialog == ImDialog.INVENTORY_DECLINED }
+            }
+            assertEquals(mutedGiver, declineIm.toAgentId)
+            val movedItem = sim.activitySignal.awaitValue(what = "muted offline item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == unloadedItemId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+            assertEquals(1, fetchItemCalls.get())
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningUnloadedOfflineFolderOfferFetchesCandidateParentFoldersAndMovesFolderToTrash() = runBlocking {
+        GroupTestSim().use { sim ->
+            val unloadedFolderId = UUID.randomUUID()
+            val fetchItemCalls = AtomicInteger(0)
+            val fetchedFolderIds = CopyOnWriteArrayList<UUID>()
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "FetchInventory2" to "http://127.0.0.1/fetch-items",
+                                "FetchInventoryDescendents2" to "http://127.0.0.1/fetch-folders",
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-items" -> {
+                        fetchItemCalls.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(mapOf("items" to emptyList<Any>())).toByteArray())
+                    }
+
+                    "http://127.0.0.1/fetch-folders" -> {
+                        val reqMap = Llsd.parseXml(body).asLlsdMap()
+                        val reqFolders = (reqMap?.get("folders") as? List<*>)
+                            ?.mapNotNull { it.asLlsdMap()?.get("folder_id") as? UUID }
+                            .orEmpty()
+                        fetchedFolderIds.addAll(reqFolders)
+                        val responseFolders = reqFolders.map { fid ->
+                            val categories = if (fid == invRoot) {
+                                listOf(
+                                    mapOf(
+                                        "category_id" to trashFolder,
+                                        "parent_id" to invRoot,
+                                        "name" to "Trash",
+                                        "type_default" to 14,
+                                        "version" to 1,
+                                    ),
+                                    mapOf(
+                                        "category_id" to objectsFolder,
+                                        "parent_id" to invRoot,
+                                        "name" to "Objects",
+                                        "type_default" to 6,
+                                        "version" to 1,
+                                    ),
+                                    mapOf(
+                                        "category_id" to unloadedFolderId,
+                                        "parent_id" to invRoot,
+                                        "name" to "Unloaded Offline Folder",
+                                        "type_default" to -1,
+                                        "version" to 1,
+                                    ),
+                                )
+                            } else {
+                                emptyList()
+                            }
+                            mapOf(
+                                "folder_id" to fid,
+                                "categories" to categories,
+                                "items" to emptyList<Any>(),
+                            )
+                        }
+                        HttpResponse(200, Llsd.toXml(mapOf("folders" to responseFolders)).toByteArray())
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventoryDescendents2 cap") { it["FetchInventoryDescendents2"] }
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Offline Folder Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Unloaded Offline Folder",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 8, objectId = unloadedFolderId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "offline folder offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+
+            s.declineOffer(offer)
+
+            val movedFolder = sim.activitySignal.awaitValue(what = "unloaded offline folder moved to trash") {
+                sim.movedFolders.firstOrNull { it.first == unloadedFolderId }
+            }
+            assertEquals(trashFolder, movedFolder.second)
+            assertEquals("Folder offers must not query FetchInventory2", 0, fetchItemCalls.get())
+            assertTrue("Expected root folder to be fetched for assetType == 8", invRoot in fetchedFolderIds)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun slowOfflineDeclinedOfferLookupDoesNotExpireBeforeResponseArrives() = runBlocking {
+        GroupTestSim().use { sim ->
+            val nowMs = AtomicLong(2_000_000L)
+            val unloadedItemId = UUID.randomUUID()
+            val lookupStarted = CompletableDeferred<Unit>()
+            val releaseResponse = CompletableDeferred<Unit>()
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("FetchInventory2" to "http://127.0.0.1/fetch-items")).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-items" -> {
+                        val _ = lookupStarted.complete(Unit)
+                        releaseResponse.await()
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "items" to listOf(
+                                        mapOf(
+                                            "item_id" to unloadedItemId,
+                                            "parent_id" to objectsFolder,
+                                            "owner_id" to sim.agent,
+                                            "name" to "Slow Offline Gift",
+                                            "desc" to "",
+                                            "type" to 6,
+                                            "inv_type" to 6,
+                                        ),
+                                    ),
+                                ),
+                            ).toByteArray(),
+                        )
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(
+                http = capHttp,
+                scope = sc,
+                clock = { nowMs.get() },
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            s.connect(login(sim, seedCap = "http://127.0.0.1/seed"))
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventory2 cap") { it["FetchInventory2"] }
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Slow Offline Giver",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Slow Offline Gift",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = unloadedItemId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "slow offline item offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+
+            s.declineOffer(offer)
+            lookupStarted.await()
+            // Advance clock beyond the 60s TTL while the lookup is still in flight.
+            nowMs.addAndGet(ViewerSession.PENDING_DECLINED_OFFER_TTL_MS + 10_000L)
+            val _ = releaseResponse.complete(Unit)
+
+            val movedItem = sim.activitySignal.awaitValue(what = "slow offline item moved to trash") {
+                sim.movedItems.firstOrNull { it.first == unloadedItemId }
+            }
+            assertEquals(trashFolder, movedItem.second)
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun decliningUnloadedOfflineOfferResolvingToLibraryItemNeverTrashesIt() = runBlocking {
+        GroupTestSim().use { sim ->
+            val libRootId = UUID.fromString("f1f1f1f1-0000-4000-8000-000000000001")
+            val libOwnerId = UUID.fromString("f1f1f1f1-0000-4000-8000-000000000002")
+            val libObjectsFolderId = UUID.fromString("f1f1f1f1-0000-4000-8000-000000000003")
+            val unloadedLibItemId = UUID.fromString("f1f1f1f1-0000-4000-8000-000000000004")
+            val libSkeleton = listOf(
+                InventoryFolder(libRootId, Messages.NULL_UUID, "Library", typeDefault = 8, version = 1),
+                InventoryFolder(libObjectsFolderId, libRootId, "Library Objects", typeDefault = -1, version = 1),
+            )
+            val fetchFolderCalls = AtomicInteger(0)
+            val capHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse = when (url) {
+                    "http://127.0.0.1/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "FetchInventory2" to "http://127.0.0.1/fetch-items",
+                                "FetchInventoryDescendents2" to "http://127.0.0.1/fetch-folders",
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-items" -> HttpResponse(
+                        200,
+                        Llsd.toXml(
+                            mapOf(
+                                "items" to listOf(
+                                    mapOf(
+                                        "item_id" to unloadedLibItemId,
+                                        "parent_id" to libObjectsFolderId,
+                                        "owner_id" to libOwnerId,
+                                        "name" to "Unloaded Library Item",
+                                        "desc" to "",
+                                        "type" to 6,
+                                        "inv_type" to 6,
+                                    ),
+                                ),
+                            ),
+                        ).toByteArray(),
+                    )
+
+                    "http://127.0.0.1/fetch-folders" -> {
+                        fetchFolderCalls.incrementAndGet()
+                        HttpResponse(200, Llsd.toXml(mapOf("folders" to emptyList<Any>())).toByteArray())
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val s = ViewerSession(capHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
+            s.connect(
+                login(
+                    sim = sim,
+                    seedCap = "http://127.0.0.1/seed",
+                    libraryRootId = libRootId,
+                    libraryOwnerId = libOwnerId,
+                    librarySkeleton = libSkeleton,
+                ),
+            )
+            val _ = s.capabilities.awaitStateValue(what = "FetchInventory2 cap") { it["FetchInventory2"] }
+
+            val giver = UUID.randomUUID()
+            val offerId = UUID.randomUUID()
+            sim.injectIm(
+                fromId = giver,
+                fromName = "Spoofed Library Offer",
+                dialog = ImDialog.INVENTORY_OFFERED,
+                sessionId = offerId,
+                message = "Library Item",
+                binaryBucket = Messages.encodeInventoryOfferBucket(assetType = 6, objectId = unloadedLibItemId),
+                offline = 1,
+            )
+            val offer = s.offers.awaitStateValue(what = "spoofed library offer") { list ->
+                list.filterIsInstance<PendingOffer.InventoryOffer>().firstOrNull { it.id == offerId }
+            }
+
+            s.declineOffer(offer)
+            val resolvedItem = s.inventory.awaitStateValue(what = "library item resolved") { it.findItem(unloadedLibItemId) }
+            assertTrue(s.inventory.value.isLibraryItem(resolvedItem))
+            delay(150)
+            assertTrue("Library item resolved via FetchInventory2 must never be trashed", sim.movedItems.isEmpty())
+            assertEquals("Resolved library item must not trigger folder fallback", 0, fetchFolderCalls.get())
+
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun groupNoticeSummaryAttachmentTypeLabelReflectsAttachmentAndAssetType() {
+        val groupId = UUID.fromString("00000000-0000-0000-0000-000000000100")
+        val noAttachment = app.linkpoint.core.model.GroupNoticeSummary(
+            groupId = groupId,
+            noticeId = UUID.fromString("00000000-0000-0000-0000-000000000101"),
+            timestamp = 1_700_000_000L,
+            fromName = "Alice",
+            subject = "Plain notice",
+            hasAttachment = false,
+            assetType = 7,
+        )
+        val notecardAttachment = noAttachment.copy(
+            noticeId = UUID.fromString("00000000-0000-0000-0000-000000000102"),
+            hasAttachment = true,
+            assetType = 7,
+        )
+        val landmarkAttachment = noAttachment.copy(
+            noticeId = UUID.fromString("00000000-0000-0000-0000-000000000103"),
+            hasAttachment = true,
+            assetType = 3,
+        )
+        val objectAttachment = noAttachment.copy(
+            noticeId = UUID.fromString("00000000-0000-0000-0000-000000000104"),
+            hasAttachment = true,
+            assetType = 6,
+        )
+        val unknownAttachment = noAttachment.copy(
+            noticeId = UUID.fromString("00000000-0000-0000-0000-000000000105"),
+            hasAttachment = true,
+            assetType = 255,
+        )
+
+        assertEquals(null, noAttachment.attachmentTypeLabel)
+        assertEquals("Notecard", notecardAttachment.attachmentTypeLabel)
+        assertEquals("Landmark", landmarkAttachment.attachmentTypeLabel)
+        assertEquals("Object", objectAttachment.attachmentTypeLabel)
+        assertEquals("Item", unknownAttachment.attachmentTypeLabel)
     }
 }

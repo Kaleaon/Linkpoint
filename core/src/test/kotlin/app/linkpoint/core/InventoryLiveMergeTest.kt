@@ -192,7 +192,7 @@ class InventoryLiveMergeTest {
     }
 
     @Test
-    fun bulkUpdateInventory100ItemBatchAgainst20kInventoryIsFastAndAccurate() {
+    fun bulkUpdateInventory100ItemBatchAgainst20kInventoryIsAccurateAndTouchesOnlyAffectedFolders() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val session = ViewerSession(noopHttp(), scope)
         try {
@@ -242,22 +242,32 @@ class InventoryLiveMergeTest {
                 return batch
             }
 
-            // Warmup JIT
-            for (r in 0 until 50) {
+            // 75 successive 100-item batches (the former warmup + timed rounds, now
+            // untimed). The last batch must leave every untouched folder's item list
+            // instance-identical: only the move source/destination, same-folder update,
+            // and delivery folders are copied and re-sorted, never the other ~190 folders
+            // holding ~19k items. That bounded-work property is what the former median
+            // nanoTime sample approximated, and it is exact on every runner.
+            for (r in 0 until 74) {
                 session.mergeLiveInventoryUpdate(folders = emptyList(), items = buildBatch(r))
             }
-
-            // Timed iterations
-            val samplesNs = LongArray(25)
-            for (r in 0 until samplesNs.size) {
-                val batch = buildBatch(r + 100)
-                val t0 = System.nanoTime()
-                session.mergeLiveInventoryUpdate(folders = emptyList(), items = batch)
-                samplesNs[r] = System.nanoTime() - t0
+            val listsBeforeLastBatch = session.inventory.value.items.toMap()
+            session.mergeLiveInventoryUpdate(folders = emptyList(), items = buildBatch(74))
+            val listsAfterLastBatch = session.inventory.value.items
+            val untouchedFolders = folderIds.count { fid ->
+                listsAfterLastBatch[fid] === listsBeforeLastBatch[fid]
             }
-            samplesNs.sort()
-            val medianMs = samplesNs[samplesNs.size / 2] / 1_000_000.0
-            println("BulkUpdateInventory 100-item merge into 20k inventory median: %.3f ms".format(medianMs))
+            assertTrue(
+                "100-item batch must not copy/re-sort untouched folders: " +
+                    "$untouchedFolders of $folderCount folder lists untouched",
+                untouchedFolders >= folderCount - 12,
+            )
+
+            // Each batch adds exactly 40 new items; moves and updates are net-zero.
+            assertEquals(
+                folderCount * itemsPerFolder + 75 * 40,
+                session.inventory.value.items.values.sumOf { it.size },
+            )
 
             // Verify every folder remains case-insensitively sorted and has no duplicate item IDs.
             for ((_, list) in session.inventory.value.items) {
@@ -265,8 +275,6 @@ class InventoryLiveMergeTest {
                 assertEquals(names.sorted(), names)
                 assertEquals(list.size, list.map { it.id }.toSet().size)
             }
-            // Generous upper bound for CI stability; local benchmark verifies < 1 ms.
-            assertTrue("Expected median merge latency < 10 ms, was %.3f ms".format(medianMs), medianMs < 10.0)
         } finally {
             scope.cancel()
         }

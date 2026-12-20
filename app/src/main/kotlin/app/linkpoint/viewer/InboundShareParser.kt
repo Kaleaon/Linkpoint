@@ -5,16 +5,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.storage.StorageManager
 import android.provider.OpenableColumns
 import androidx.core.content.IntentCompat
 import androidx.core.content.pm.ShortcutManagerCompat
+import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.tools.SlurlParser
 import app.linkpoint.core.tools.ViewerUriAction
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.InputStream
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Resolved Direct Share conversation target from Android's `EXTRA_SHORTCUT_ID`. */
 sealed class DirectShareTarget {
@@ -60,15 +64,44 @@ sealed class PendingInboundUpload {
         val text: String,
         val subject: String? = null,
     ) : PendingInboundUpload()
+
+    /** One-tap promotion of a session-scoped Local Texture into Upload Studio's two-step quote flow. */
+    data class LocalTexturePromotion(
+        val localTextureId: UUID,
+        val displayName: String,
+    ) : PendingInboundUpload()
 }
 
-/** Queued launcher shortcut action deferred until the resident signs in. */
+/** Queued launcher shortcut or AppSearch deep-link action deferred until the resident signs in. */
 sealed class PendingShortcutAction {
     data object TeleportHome : PendingShortcutAction()
 
     data class TeleportLandmark(
         val assetId: UUID,
         val landmarkName: String,
+    ) : PendingShortcutAction()
+
+    data class TeleportLocation(
+        val regionName: String,
+        val x: Int,
+        val y: Int,
+        val z: Int,
+        val landmarkName: String,
+    ) : PendingShortcutAction()
+
+    data class EquipOutfit(
+        val folderId: UUID,
+        val outfitName: String,
+    ) : PendingShortcutAction()
+
+    data class OpenFriendIm(
+        val agentId: UUID,
+        val friendName: String,
+    ) : PendingShortcutAction()
+
+    data class OpenFriendProfile(
+        val agentId: UUID,
+        val friendName: String,
     ) : PendingShortcutAction()
 }
 
@@ -110,6 +143,8 @@ data class StagedShareImageBatchResult(
     val readyItems: List<StagedShareImageResult.Ready>,
     val oversizedCount: Int = 0,
     val errorCount: Int = 0,
+    val totalStagedBytes: Long = readyItems.sumOf { it.byteSize },
+    val skippedDueToLowSpaceCount: Int = 0,
 )
 
 /** Result of copying a shared `content://` image stream into internal cache before permission expiry. */
@@ -449,6 +484,14 @@ object InboundShareParser {
 object InboundShareStager {
     private const val STAGING_DIR_NAME = "inbound_shares"
     private const val COPY_BUFFER_SIZE = 16 * 1024
+    const val DEFAULT_MIN_FREE_SPACE_BYTES: Long = 64L * 1024L * 1024L
+
+    private val activeStagingDirPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    internal class BatchStageSource(
+        val resolveDisplayName: () -> String,
+        val openStream: () -> InputStream?,
+    )
 
     /** Pure JVM-testable streaming copy with strict byte-limit enforcement. */
     fun stageStream(
@@ -456,6 +499,7 @@ object InboundShareStager {
         targetFile: File,
         displayName: String,
         maxBytes: Long = InboundShareParser.MAX_SHARED_IMAGE_BYTES,
+        checkCancelled: () -> Unit = {},
     ): StagedShareImageResult {
         val parent = targetFile.parentFile
         if (parent != null && !parent.exists()) {
@@ -466,6 +510,7 @@ object InboundShareStager {
         val copyResult = runCatching {
             targetFile.outputStream().use { out ->
                 while (true) {
+                    checkCancelled()
                     val read = input.read(buffer)
                     if (read <= 0) break
                     totalBytes += read
@@ -484,6 +529,11 @@ object InboundShareStager {
                     byteSize = totalBytes,
                 )
             }
+        }
+        val failure = copyResult.exceptionOrNull()
+        if (failure is CancellationException) {
+            val _ = targetFile.delete()
+            throw failure
         }
         val outcome = copyResult.getOrElse { err ->
             StagedShareImageResult.Error(err.message ?: "Could not read shared image.")
@@ -515,7 +565,9 @@ object InboundShareStager {
         for (entry in stagingDir.listFiles().orEmpty()) {
             val candidatePath = runCatching { entry.canonicalPath }.getOrElse { entry.absolutePath }
             if (entry.isDirectory) {
-                if (keepDirCanonical != null && candidatePath == keepDirCanonical) continue
+                if ((keepDirCanonical != null && candidatePath == keepDirCanonical) || candidatePath in activeStagingDirPaths) {
+                    continue
+                }
                 for (child in entry.listFiles().orEmpty()) {
                     if (runCatching { child.delete() }.getOrDefault(false)) {
                         deleted++
@@ -592,53 +644,98 @@ object InboundShareStager {
     }
 
     /**
-     * Copies multiple shared image [uris] into a dedicated batch subdirectory under
-     * `cacheDir/inbound_shares/batch_<timestamp>_<uuid>/`, enforcing [maxBytes] per image.
+     * Pure JVM-testable batch staging helper that sweeps stale unreferenced files before creating
+     * a new `batch_*` directory, enforces per-item and cumulative batch byte budgets plus a
+     * minimum free-space reserve, and deletes the partial `batchDir` on cancellation or failure.
      */
-    fun stageSharedUris(
-        context: Context,
-        uris: List<Uri>,
+    internal fun stageBatchStreams(
+        cacheDir: File,
+        sources: List<BatchStageSource>,
         maxBytes: Long = InboundShareParser.MAX_SHARED_IMAGE_BYTES,
+        maxTotalBatchBytes: Long = DeviceTierDefaults.DEFAULT_INBOUND_SHARE_BATCH_MAX_BYTES,
+        minFreeSpaceBytes: Long = DEFAULT_MIN_FREE_SPACE_BYTES,
+        keepFilePath: String? = null,
+        keepDirPath: String? = null,
+        usableSpaceProvider: () -> Long = { cacheDir.usableSpace },
+        checkCancelled: () -> Unit = {},
     ): StagedShareImageBatchResult {
-        val stagingRoot = File(context.cacheDir, STAGING_DIR_NAME)
+        checkCancelled()
+        val _ = cleanupStaleFiles(
+            cacheDir = cacheDir,
+            keepFilePath = keepFilePath,
+            keepDirPath = keepDirPath,
+        )
+        val stagingRoot = File(cacheDir, STAGING_DIR_NAME)
         if (!stagingRoot.exists()) {
             val _ = stagingRoot.mkdirs()
         }
         val batchDir = File(stagingRoot, "batch_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}")
+        val batchDirCanonical = runCatching { batchDir.canonicalPath }.getOrElse { batchDir.absolutePath }
+        val _ = activeStagingDirPaths.add(batchDirCanonical)
         val _ = batchDir.mkdirs()
-        val ready = ArrayList<StagedShareImageResult.Ready>(uris.size)
+        val ready = ArrayList<StagedShareImageResult.Ready>(sources.size)
+        var stagedBytes = 0L
         var oversized = 0
         var errors = 0
+        var skippedLowSpace = 0
 
-        for ((index, uri) in uris.withIndex()) {
-            if (!isAllowedExternalContentUri(context, uri)) {
-                errors++
-                continue
+        try {
+            for ((index, source) in sources.withIndex()) {
+                checkCancelled()
+                if (minFreeSpaceBytes > 0L && usableSpaceProvider() < minFreeSpaceBytes) {
+                    errors++
+                    skippedLowSpace++
+                    continue
+                }
+                val remainingBatchBytes = maxTotalBatchBytes - stagedBytes
+                val perItemMaxBytes = minOf(maxBytes, remainingBatchBytes)
+                if (perItemMaxBytes <= 0L) {
+                    oversized++
+                    continue
+                }
+                val inputStream = try {
+                    source.openStream()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                if (inputStream == null) {
+                    errors++
+                    continue
+                }
+                val result = inputStream.use { stream ->
+                    val displayName = source.resolveDisplayName()
+                    val safeExtension = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+                        .filter { it.isLetterOrDigit() }
+                        .take(8)
+                        .ifEmpty { "img" }
+                    val targetFile = File(batchDir, "item_${index}_$safeExtension.$safeExtension")
+                    stageStream(
+                        input = stream,
+                        targetFile = targetFile,
+                        displayName = displayName,
+                        maxBytes = perItemMaxBytes,
+                        checkCancelled = checkCancelled,
+                    )
+                }
+                when (result) {
+                    is StagedShareImageResult.Ready -> {
+                        ready += result
+                        stagedBytes += result.byteSize
+                    }
+
+                    is StagedShareImageResult.TooLarge -> oversized++
+
+                    is StagedShareImageResult.Error -> errors++
+                }
             }
-            val displayName = resolveDisplayName(context, uri)
-            val safeExtension = displayName.substringAfterLast('.', "").lowercase(Locale.US)
-                .filter { it.isLetterOrDigit() }
-                .take(8)
-                .ifEmpty { "img" }
-            val targetFile = File(batchDir, "item_${index}_$safeExtension.$safeExtension")
-            val inputStream = runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
-            if (inputStream == null) {
-                errors++
-                continue
-            }
-            val result = inputStream.use { stream ->
-                stageStream(
-                    input = stream,
-                    targetFile = targetFile,
-                    displayName = displayName,
-                    maxBytes = maxBytes,
-                )
-            }
-            when (result) {
-                is StagedShareImageResult.Ready -> ready += result
-                is StagedShareImageResult.TooLarge -> oversized++
-                is StagedShareImageResult.Error -> errors++
-            }
+            checkCancelled()
+        } catch (t: Throwable) {
+            val _ = runCatching { batchDir.deleteRecursively() }
+            throw t
+        } finally {
+            val _ = activeStagingDirPaths.remove(batchDirCanonical)
         }
         if (ready.isEmpty()) {
             val _ = runCatching { batchDir.deleteRecursively() }
@@ -648,6 +745,65 @@ object InboundShareStager {
             readyItems = ready,
             oversizedCount = oversized,
             errorCount = errors,
+            totalStagedBytes = stagedBytes,
+            skippedDueToLowSpaceCount = skippedLowSpace,
+        )
+    }
+
+    /**
+     * Bytes allocatable in [dir]'s volume, counting clearable cached data from other
+     * apps (`StorageManager.getAllocatableBytes`, API 26+; minSdk is 29). Falls back
+     * to [File.getUsableSpace] if the volume lookup fails.
+     */
+    internal fun allocatableSpaceBytes(context: Context, dir: File): Long {
+        val storageManager = context.getSystemService(StorageManager::class.java)
+        if (storageManager != null) {
+            val allocatable = runCatching {
+                storageManager.getAllocatableBytes(storageManager.getUuidForPath(dir))
+            }.getOrNull()
+            if (allocatable != null) return allocatable
+        }
+        return dir.usableSpace
+    }
+
+    /**
+     * Copies multiple shared image [uris] into a dedicated batch subdirectory under
+     * `cacheDir/inbound_shares/batch_<timestamp>_<uuid>/`, cleaning stale unreferenced caches
+     * first and enforcing [maxBytes] per image, [maxTotalBatchBytes] across the batch, and
+     * [minFreeSpaceBytes] usable disk headroom.
+     */
+    fun stageSharedUris(
+        context: Context,
+        uris: List<Uri>,
+        maxBytes: Long = InboundShareParser.MAX_SHARED_IMAGE_BYTES,
+        maxTotalBatchBytes: Long = DeviceTierDefaults.DEFAULT_INBOUND_SHARE_BATCH_MAX_BYTES,
+        minFreeSpaceBytes: Long = DEFAULT_MIN_FREE_SPACE_BYTES,
+        keepFilePath: String? = null,
+        keepDirPath: String? = null,
+        checkCancelled: () -> Unit = {},
+    ): StagedShareImageBatchResult {
+        val sources = uris.map { uri ->
+            BatchStageSource(
+                resolveDisplayName = { resolveDisplayName(context, uri) },
+                openStream = {
+                    if (!isAllowedExternalContentUri(context, uri)) {
+                        null
+                    } else {
+                        runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()
+                    }
+                },
+            )
+        }
+        return stageBatchStreams(
+            cacheDir = context.cacheDir,
+            usableSpaceProvider = { allocatableSpaceBytes(context, context.cacheDir) },
+            sources = sources,
+            maxBytes = maxBytes,
+            maxTotalBatchBytes = maxTotalBatchBytes,
+            minFreeSpaceBytes = minFreeSpaceBytes,
+            keepFilePath = keepFilePath,
+            keepDirPath = keepDirPath,
+            checkCancelled = checkCancelled,
         )
     }
 

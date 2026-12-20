@@ -30,11 +30,11 @@ private fun readProbeF32Le(data: ByteArray, offset: Int): Float {
         ((data[offset + 1].toInt() and 0xFF) shl 8) or
         ((data[offset + 2].toInt() and 0xFF) shl 16) or
         ((data[offset + 3].toInt() and 0xFF) shl 24)
-    return java.lang.Float.intBitsToFloat(bits)
+    return Float.fromBits(bits)
 }
 
 private fun writeProbeF32Le(out: ByteArray, offset: Int, value: Float) {
-    val bits = java.lang.Float.floatToRawIntBits(value)
+    val bits = value.toRawBits()
     out[offset] = (bits and 0xFF).toByte()
     out[offset + 1] = ((bits ushr 8) and 0xFF).toByte()
     out[offset + 2] = ((bits ushr 16) and 0xFF).toByte()
@@ -107,6 +107,10 @@ object ReflectionProbeEvaluator {
     private const val MIN_HALF_EXTENT = 1e-4f
     private const val MAX_PARENT_DEPTH = 8
 
+    /** Default spatial hysteresis margin (meters) to prevent probe toggling at boundaries. */
+    const val DEFAULT_HYSTERESIS_METERS = 0.25f
+    private const val MAX_HYSTERESIS_HALF_EXTENT_RATIO = 0.25f
+
     /** Volume of a probe prim's influence region (`|sx*sy*sz|` for box, `(pi/6)*|sx*sy*sz|` for ellipsoid). */
     fun volume(scaleX: Float, scaleY: Float, scaleZ: Float, isBox: Boolean): Float {
         val boxVol = abs(scaleX * scaleY * scaleZ)
@@ -134,11 +138,17 @@ object ReflectionProbeEvaluator {
         scaleY: Float,
         scaleZ: Float,
         isBox: Boolean,
+        marginMeters: Float = 0f,
     ): Boolean {
-        val hx = abs(scaleX) * 0.5f
-        val hy = abs(scaleY) * 0.5f
-        val hz = abs(scaleZ) * 0.5f
-        if (hx < MIN_HALF_EXTENT || hy < MIN_HALF_EXTENT || hz < MIN_HALF_EXTENT) return false
+        val baseHx = abs(scaleX) * 0.5f
+        val baseHy = abs(scaleY) * 0.5f
+        val baseHz = abs(scaleZ) * 0.5f
+        if (baseHx < MIN_HALF_EXTENT || baseHy < MIN_HALF_EXTENT || baseHz < MIN_HALF_EXTENT) return false
+
+        val safeMargin = if (marginMeters.isFinite() && marginMeters > 0f) marginMeters else 0f
+        val hx = baseHx + minOf(safeMargin, baseHx * MAX_HYSTERESIS_HALF_EXTENT_RATIO)
+        val hy = baseHy + minOf(safeMargin, baseHy * MAX_HYSTERESIS_HALF_EXTENT_RATIO)
+        val hz = baseHz + minOf(safeMargin, baseHz * MAX_HYSTERESIS_HALF_EXTENT_RATIO)
 
         val dx = camX - posX
         val dy = camY - posY
@@ -175,6 +185,11 @@ object ReflectionProbeEvaluator {
      *
      * When [includeMirrors] is `false`, planar mirror probes (`probe.isMirror == true`) are skipped
      * so local cubemap capture and ambient volume attenuation select only non-mirror room probes.
+     *
+     * When [previousProbeLocalId] is non-null and [hysteresisMeters] > 0, keeps the previous probe
+     * active while the camera remains within its expanded hysteresis boundary (up to
+     * `min(hysteresisMeters, halfExtent * 0.25)`) unless the camera enters a strictly smaller
+     * enclosing probe. This prevents rapid oscillation when hovering near room doorways or probe edges.
      */
     fun findEnclosingProbe(
         scene: SceneStore,
@@ -182,6 +197,8 @@ object ReflectionProbeEvaluator {
         camY: Float,
         camZ: Float,
         includeMirrors: Boolean = true,
+        previousProbeLocalId: Long? = null,
+        hysteresisMeters: Float = 0f,
     ): SimObject? {
         if (!scene.hasReflectionProbes) return null
         var best: SimObject? = null
@@ -199,58 +216,91 @@ object ReflectionProbeEvaluator {
                 return@forEachReflectionProbe
             }
 
-            // Accumulate world transform in scalar registers (zero allocation).
-            var px = obj.position.x
-            var py = obj.position.y
-            var pz = obj.position.z
-            var rx = obj.rotation.x
-            var ry = obj.rotation.y
-            var rz = obj.rotation.z
-            var rw = obj.rotation.w
-
-            var curParentId = obj.parentId
-            var depth = 0
-            var validTransform = true
-            while (curParentId != 0L) {
-                val parent = scene.get(curParentId)
-                if (parent == null || ++depth > MAX_PARENT_DEPTH) {
-                    validTransform = false
-                    break
-                }
-                val prx = parent.rotation.x
-                val pry = parent.rotation.y
-                val prz = parent.rotation.z
-                val prw = parent.rotation.w
-
-                // p.position + p.rotation.rotate(pos)
-                val tx = 2f * (pry * pz - prz * py)
-                val ty = 2f * (prz * px - prx * pz)
-                val tz = 2f * (prx * py - pry * px)
-                px = parent.position.x + px + prw * tx + (pry * tz - prz * ty)
-                py = parent.position.y + py + prw * ty + (prz * tx - prx * tz)
-                pz = parent.position.z + pz + prw * tz + (prx * ty - pry * tx)
-
-                // p.rotation * rot
-                val nrx = prw * rx + prx * rw + pry * rz - prz * ry
-                val nry = prw * ry - prx * rz + pry * rw + prz * rx
-                val nrz = prw * rz + prx * ry - pry * rx + prz * rw
-                val nrw = prw * rw - prx * rx - pry * ry - prz * rz
-                rx = nrx
-                ry = nry
-                rz = nrz
-                rw = nrw
-                curParentId = parent.parentId
-            }
-
-            if (!validTransform) return@forEachReflectionProbe
-
-            if (containsPoint(camX, camY, camZ, px, py, pz, rx, ry, rz, rw, sx, sy, sz, probe.isBox)) {
+            if (containsObjectPoint(scene, obj, probe.isBox, camX, camY, camZ, marginMeters = 0f)) {
                 best = obj
                 bestVolume = vol
                 bestLocalId = obj.localId
             }
         }
+
+        if (previousProbeLocalId != null &&
+            hysteresisMeters.isFinite() &&
+            hysteresisMeters > 0f &&
+            best?.localId != previousProbeLocalId
+        ) {
+            val prevObj = scene.get(previousProbeLocalId)
+            val prevProbe = prevObj?.reflectionProbe
+            if (prevObj != null && prevProbe != null && (includeMirrors || !prevProbe.isMirror)) {
+                val prevVolume = volume(prevObj.scale.x, prevObj.scale.y, prevObj.scale.z, prevProbe.isBox)
+                val enteringSmallerNestedProbe = best != null && bestVolume < prevVolume
+                if (!enteringSmallerNestedProbe &&
+                    containsObjectPoint(scene, prevObj, prevProbe.isBox, camX, camY, camZ, marginMeters = hysteresisMeters)
+                ) {
+                    return prevObj
+                }
+            }
+        }
         return best
+    }
+
+    private fun containsObjectPoint(
+        scene: SceneStore,
+        obj: SimObject,
+        isBox: Boolean,
+        camX: Float,
+        camY: Float,
+        camZ: Float,
+        marginMeters: Float,
+    ): Boolean {
+        // Accumulate world transform in scalar registers (zero allocation).
+        var px = obj.position.x
+        var py = obj.position.y
+        var pz = obj.position.z
+        var rx = obj.rotation.x
+        var ry = obj.rotation.y
+        var rz = obj.rotation.z
+        var rw = obj.rotation.w
+
+        var curParentId = obj.parentId
+        var depth = 0
+        while (curParentId != 0L) {
+            val parent = scene.get(curParentId)
+            if (parent == null || ++depth > MAX_PARENT_DEPTH) {
+                return false
+            }
+            val prx = parent.rotation.x
+            val pry = parent.rotation.y
+            val prz = parent.rotation.z
+            val prw = parent.rotation.w
+
+            // p.position + p.rotation.rotate(pos)
+            val tx = 2f * (pry * pz - prz * py)
+            val ty = 2f * (prz * px - prx * pz)
+            val tz = 2f * (prx * py - pry * px)
+            px = parent.position.x + px + prw * tx + (pry * tz - prz * ty)
+            py = parent.position.y + py + prw * ty + (prz * tx - prx * tz)
+            pz = parent.position.z + pz + prw * tz + (prx * ty - pry * tx)
+
+            // p.rotation * rot
+            val nrx = prw * rx + prx * rw + pry * rz - prz * ry
+            val nry = prw * ry - prx * rz + pry * rw + prz * rx
+            val nrz = prw * rz + prx * ry - pry * rx + prz * rw
+            val nrw = prw * rw - prx * rx - pry * ry - prz * rz
+            rx = nrx
+            ry = nry
+            rz = nrz
+            rw = nrw
+            curParentId = parent.parentId
+        }
+
+        return containsPoint(
+            camX, camY, camZ,
+            px, py, pz,
+            rx, ry, rz, rw,
+            obj.scale.x, obj.scale.y, obj.scale.z,
+            isBox,
+            marginMeters = marginMeters,
+        )
     }
 }
 

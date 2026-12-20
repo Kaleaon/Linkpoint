@@ -33,6 +33,51 @@ data class BugBreadcrumb(
     val message: String,
 )
 
+/**
+ * Last session context persisted to disk as it changes, so a native crash / ANR / LMK
+ * report built on next launch (ApplicationExitInfo) carries the previous run's
+ * breadcrumbs, screen, region and connection state instead of the new run's empty ring.
+ * All fields are sanitized before persist and again on load.
+ */
+@Serializable
+data class PersistedSessionContext(
+    val savedAtMs: Long,
+    val currentScreen: String = "—",
+    val gridName: String = "—",
+    val avatarName: String = "—",
+    val regionName: String = "—",
+    val connectionState: String = "—",
+    val layoutPack: String = "—",
+    val palette: String = "—",
+    val breadcrumbs: List<BugBreadcrumb> = emptyList(),
+    val telemetryLines: List<String> = emptyList(),
+) {
+    fun sanitized(): PersistedSessionContext = copy(
+        currentScreen = BugReportSanitizer.sanitize(currentScreen).take(60),
+        gridName = BugReportSanitizer.sanitize(gridName).take(120),
+        avatarName = BugReportSanitizer.sanitize(avatarName).take(120),
+        regionName = BugReportSanitizer.sanitize(regionName).take(120),
+        connectionState = BugReportSanitizer.sanitize(connectionState).take(60),
+        layoutPack = BugReportSanitizer.sanitize(layoutPack).take(60),
+        palette = BugReportSanitizer.sanitize(palette).take(60),
+        breadcrumbs = breadcrumbs.takeLast(60).map { b ->
+            b.copy(
+                category = BugReportSanitizer.sanitize(b.category).take(40),
+                message = BugReportSanitizer.sanitize(b.message).take(240),
+            )
+        },
+        telemetryLines = telemetryLines.takeLast(20).map { BugReportSanitizer.sanitize(it).take(240) },
+    )
+
+    /**
+     * This context if it plausibly belongs to the run that exited at [exitTimestampMs]:
+     * saved no earlier than a day before the exit and not after it (60 s slack for clock
+     * granularity). A context persisted by the current run after relaunch is excluded,
+     * so stale context is never attached to an unrelated later report.
+     */
+    fun forExit(exitTimestampMs: Long): PersistedSessionContext? = takeIf { savedAtMs in (exitTimestampMs - 24 * 60 * 60 * 1000L)..(exitTimestampMs + 60_000L) }
+}
+
 @Serializable
 data class MaterialCompileRecord(
     val name: String,
@@ -63,6 +108,7 @@ data class BugReport(
     val avatarName: String = "—",
     val regionName: String = "—",
     val connectionState: String = "—",
+    val currentScreen: String = "—",
     val layoutPack: String = "—",
     val palette: String = "—",
     val materialStatuses: List<MaterialCompileRecord> = emptyList(),
@@ -219,6 +265,7 @@ object BugReportSanitizer {
         avatarName = sanitize(report.avatarName).take(120),
         regionName = sanitize(report.regionName).take(120),
         connectionState = sanitize(report.connectionState).take(60),
+        currentScreen = sanitize(report.currentScreen).take(60),
         layoutPack = sanitize(report.layoutPack).take(60),
         palette = sanitize(report.palette).take(60),
         materialStatuses = report.materialStatuses.map { m ->
@@ -250,7 +297,16 @@ object BugReportSanitizer {
         snapshotThumbnailDataUri = sanitizeSnapshotDataUri(report.snapshotThumbnailDataUri),
     )
 
-    /** Compute a stable deduplication fingerprint from severity, exception class, and top app frames. */
+    /**
+     * Compute a stable deduplication fingerprint from severity, exception class, and top app frames.
+     *
+     * Native/exit-info traces have no JVM `at …` frames; seeding those on title alone made every
+     * SIG11 on every device share one fingerprint (identical to the synthetic seed report, so real
+     * crashes commented on the synthetic-seeded issue). When there are no JVM frames, fold a
+     * normalized trace head into the seed instead: signal + fault-address class, top native
+     * backtrace frames (library basename + symbol, addresses/offsets stripped), abort/cause lines.
+     * Same crash on another device → same fingerprint; different top frame → different.
+     */
     fun fingerprint(
         severity: BugReportSeverity,
         exceptionClass: String?,
@@ -266,10 +322,78 @@ object BugReportSanitizer {
         val seed = buildString {
             append(severity.name).append('|')
             append(exceptionClass ?: title.take(80)).append('|')
-            if (topFrames.isNotEmpty()) append(topFrames) else append(title.take(120))
+            when {
+                topFrames.isNotEmpty() -> append(topFrames)
+
+                else -> {
+                    val nativeHead = nativeTraceHead(stackTrace)
+                    if (nativeHead.isNotEmpty()) {
+                        append("native:").append(nativeHead)
+                    } else {
+                        append(title.take(120))
+                    }
+                }
+            }
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(seed.toByteArray(Charsets.UTF_8))
         return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private val nativeFrameRegex =
+        Regex("""^#\d+\s+pc\s+[0-9a-fA-F]+\s+(\S+)(?:\s+\(([^)]*)\))?""")
+    private val signalRegex = Regex("""\b(SIG[A-Z]+)\b""")
+    private val faultAddrRegex = Regex("""(?i)fault addr\s+(0x[0-9a-fA-F]+|\S+)""")
+    private val hexRegex = Regex("""0x[0-9a-fA-F]+""")
+    private val offsetRegex = Regex("""\+\d+$""")
+
+    /** Normalized, device-stable head of a native/tombstone/exit-info trace; "" if none found. */
+    internal fun nativeTraceHead(stackTrace: String): String {
+        if (stackTrace.isBlank()) return ""
+        val parts = mutableListOf<String>()
+        signalRegex.find(stackTrace)?.let { parts += "signal=${it.groupValues[1]}" }
+        faultAddrRegex.find(stackTrace)?.let { m ->
+            val raw = m.groupValues[1]
+            val addr = raw.removePrefix("0x").removePrefix("0X").toLongOrNull(16)
+            val cls = when {
+                addr == null -> "unknown"
+                addr == 0L -> "null"
+                addr < 0x10000L -> "low"
+                else -> "ptr"
+            }
+            parts += "fault=$cls"
+        }
+        var frames = 0
+        for (line in stackTrace.lineSequence()) {
+            if (frames >= 5) break
+            val m = nativeFrameRegex.find(line.trim()) ?: continue
+            val lib = m.groupValues[1].substringAfterLast('/')
+            val symbol = offsetRegex.replace(m.groupValues[2].trim(), "").trim()
+            // Skip libc signal-trampoline frames: they head every native crash and
+            // would make distinct crashes look alike if the real frames are absent.
+            if (symbol.isEmpty() && (lib.startsWith("libc") || lib.startsWith("libdl"))) continue
+            parts += if (symbol.isEmpty()) lib else "$lib:$symbol"
+            frames++
+        }
+        for (line in stackTrace.lineSequence()) {
+            val t = line.trim()
+            if (t.startsWith("Abort message:") || t.startsWith("Cause:")) {
+                parts += hexRegex.replace(t, "0x#").take(120)
+                break
+            }
+        }
+        // Binary-tombstone string extraction: no structured frames, but the
+        // extracted lines still name libraries/symbols. Use the first few
+        // library-bearing lines, addresses stripped.
+        if (frames == 0 && parts.size <= 2) {
+            val libLines = stackTrace.lineSequence()
+                .map { it.trim() }
+                .filter { it.contains(".so") && !it.startsWith("ApplicationExitInfo") }
+                .map { hexRegex.replace(it.substringAfterLast('/'), "0x#").take(100) }
+                .take(3)
+                .toList()
+            parts += libLines
+        }
+        return parts.joinToString("|")
     }
 }
 
@@ -277,6 +401,8 @@ object BugReportFormatter {
     const val DEFAULT_ENDPOINT = "https://bug-report-endpoint.kalaeon.workers.dev/report"
     const val MAX_ENDPOINT_PAYLOAD_BYTES = 240 * 1024
     const val RETRY_413_PAYLOAD_BYTES = 96 * 1024
+    const val MAX_ENDPOINT_DETAIL_CHARS = 8_192
+    const val MIN_SCENE_REPORT_DETAIL_CHARS = 3_500
 
     val json = Json {
         prettyPrint = true
@@ -294,6 +420,10 @@ object BugReportFormatter {
 
     fun fromJson(raw: String): BugReport? = runCatching { BugReportSanitizer.sanitizeReport(json.decodeFromString<BugReport>(raw)) }.getOrNull()
 
+    fun persistedContextToJson(context: PersistedSessionContext): String = json.encodeToString(context.sanitized())
+
+    fun persistedContextFromJson(raw: String): PersistedSessionContext? = runCatching { json.decodeFromString<PersistedSessionContext>(raw).sanitized() }.getOrNull()
+
     fun endpointKindFor(severity: BugReportSeverity): String = when (severity) {
         BugReportSeverity.FATAL_CRASH,
         BugReportSeverity.NATIVE_OR_ANR,
@@ -309,17 +439,20 @@ object BugReportFormatter {
 
     /**
      * Serializes [report] as BugReport schema v1 JSON for the hands-off bug-report endpoint,
-     * keeping all fields redacted and guaranteeing the encoded UTF-8 payload stays within [maxBytes]
-     * (safely below the endpoint's 256 KB cap).
+     * keeping all fields redacted, prioritizing structured 3D scene diagnostics ahead of any
+     * inline base64 viewport snapshot within [maxDetailChars], and guaranteeing the encoded
+     * UTF-8 payload stays within [maxBytes] (safely below the endpoint's 256 KB cap).
      */
     fun toEndpointV1Json(
         report: BugReport,
         extraContext: Map<String, String> = emptyMap(),
         maxBytes: Int = MAX_ENDPOINT_PAYLOAD_BYTES,
         maxLogTailLines: Int = 80,
+        maxDetailChars: Int = MAX_ENDPOINT_DETAIL_CHARS,
     ): String {
         val clean = BugReportSanitizer.sanitizeReport(report)
         val safeMaxBytes = maxBytes.coerceAtLeast(1024)
+        val safeMaxDetailChars = maxDetailChars.coerceAtLeast(256)
 
         val coreDetail = buildString {
             if (clean.userNotes.isNotBlank()) {
@@ -345,20 +478,31 @@ object BugReportFormatter {
             }
         }.trim()
 
-        val hasSnapshot = !clean.snapshotThumbnailDataUri.isNullOrBlank() || !clean.snapshotFileName.isNullOrBlank()
+        val inlineSnapshotUri = clean.snapshotThumbnailDataUri?.takeIf { it.isNotBlank() }
+        val hasInlineSnapshot = inlineSnapshotUri != null
+        val hasSnapshot = hasInlineSnapshot || !clean.snapshotFileName.isNullOrBlank()
+        val snapshotDims = if (clean.snapshotWidthPx > 0 && clean.snapshotHeightPx > 0) {
+            "${clean.snapshotWidthPx}x${clean.snapshotHeightPx}"
+        } else {
+            "unknown"
+        }
+        val snapshotMime = clean.snapshotMimeType ?: "image/jpeg"
         val snapshotSectionFull = buildString {
-            val dims = if (clean.snapshotWidthPx > 0 && clean.snapshotHeightPx > 0) {
-                "${clean.snapshotWidthPx}x${clean.snapshotHeightPx}"
-            } else {
-                "unknown"
-            }
-            val mime = clean.snapshotMimeType ?: "image/jpeg"
-            if (!clean.snapshotThumbnailDataUri.isNullOrBlank()) {
-                appendLine("Viewport Snapshot ($dims, $mime):")
-                append(clean.snapshotThumbnailDataUri)
+            if (inlineSnapshotUri != null) {
+                appendLine("Viewport Snapshot ($snapshotDims, $snapshotMime):")
+                append(inlineSnapshotUri)
             } else if (!clean.snapshotFileName.isNullOrBlank()) {
-                append("Viewport Snapshot ($dims, $mime): local file `${clean.snapshotFileName}`")
+                append("Viewport Snapshot ($snapshotDims, $snapshotMime): local file `${clean.snapshotFileName}`")
             }
+        }
+        val snapshotOmittedSection = when {
+            inlineSnapshotUri != null -> {
+                val inlineChars = inlineSnapshotUri.length
+                val fileSuffix = clean.snapshotFileName?.let { "; local file `$it`" }.orEmpty()
+                "Viewport Snapshot ($snapshotDims, $snapshotMime): omitted inline thumbnail ($inlineChars chars) to fit endpoint detail budget$fileSuffix"
+            }
+
+            else -> snapshotSectionFull
         }
         val sceneHeader = if (clean.sceneReportMarkdown.isNotBlank()) {
             "Full 3D Scene Report (${clean.sceneDrawnCount} drawn / ${clean.sceneObjectCount} scene objects):\n"
@@ -386,6 +530,9 @@ object BugReportFormatter {
             if (clean.avatarName.isNotBlank() && clean.avatarName != "—") put("avatar", clean.avatarName)
             if (clean.connectionState.isNotBlank() && clean.connectionState != "—") {
                 put("connectionState", clean.connectionState)
+            }
+            if (clean.currentScreen.isNotBlank() && clean.currentScreen != "—") {
+                put("screen", clean.currentScreen)
             }
             put("severity", clean.severity.name)
             put("fingerprint", clean.fingerprint)
@@ -417,16 +564,96 @@ object BugReportFormatter {
             }
         }
 
-        fun joinDetail(core: String, snap: String, scene: String): String = listOf(core, snap, scene)
+        val truncationSuffix = "\n... [truncated]"
+
+        fun joinDetail(core: String, scene: String, snap: String): String = listOf(core, scene, snap)
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
 
+        fun assembleBudgetedDetail(detailBudget: Int): String {
+            val budget = detailBudget.coerceAtLeast(1)
+            val hasScene = clean.sceneReportMarkdown.isNotBlank()
+            val fullSceneSection = if (hasScene) "$sceneHeader${clean.sceneReportMarkdown}" else ""
+            val fullDetail = joinDetail(core = coreDetail, scene = fullSceneSection, snap = snapshotSectionFull)
+            if (fullDetail.length <= budget) return fullDetail
+
+            fun sepChars(hasCore: Boolean, hasScenePart: Boolean, hasSnapPart: Boolean): Int {
+                val count = (if (hasCore) 1 else 0) + (if (hasScenePart) 1 else 0) + (if (hasSnapPart) 1 else 0)
+                return if (count > 1) (count - 1) * 2 else 0
+            }
+
+            // Cap coreDetail only if it would crowd out an attached 3D scene report.
+            val minSceneTarget = if (hasScene) {
+                minOf(fullSceneSection.length, minOf(MIN_SCENE_REPORT_DETAIL_CHARS, budget / 2))
+            } else {
+                0
+            }
+            val coreBudget = when {
+                hasScene -> (budget - minSceneTarget - if (coreDetail.isNotBlank()) 2 else 0).coerceAtLeast(budget / 3)
+                else -> budget
+            }
+            val fittedCore = trimTextCleanly(coreDetail, coreBudget, truncationSuffix)
+            val hasCore = fittedCore.isNotBlank()
+
+            if (hasScene) {
+                // Keep inline base64 snapshot intact only if core + reserved scene diagnostics + full snapshot fit.
+                val sepWithFullSnap = sepChars(hasCore, hasScenePart = true, hasSnapPart = snapshotSectionFull.isNotBlank())
+                val remainingForSceneWithFullSnap = budget - fittedCore.length - snapshotSectionFull.length - sepWithFullSnap
+                if (snapshotSectionFull.isNotBlank() && remainingForSceneWithFullSnap >= minSceneTarget) {
+                    val fittedScene = fitSceneSection(
+                        sceneHeader = sceneHeader,
+                        sceneMarkdown = clean.sceneReportMarkdown,
+                        maxChars = remainingForSceneWithFullSnap,
+                        truncationSuffix = truncationSuffix,
+                    )
+                    return joinDetail(core = fittedCore, scene = fittedScene, snap = snapshotSectionFull)
+                }
+
+                // Otherwise omit the inline base64 data URI cleanly (never truncating mid-base64)
+                // and give the freed budget to the structured 3D scene diagnostics.
+                val sepWithMarker = sepChars(hasCore, hasScenePart = true, hasSnapPart = snapshotOmittedSection.isNotBlank())
+                val remainingForSceneWithMarker = budget - fittedCore.length - snapshotOmittedSection.length - sepWithMarker
+                if (snapshotOmittedSection.isNotBlank() && remainingForSceneWithMarker >= minOf(minSceneTarget, 64)) {
+                    val fittedScene = fitSceneSection(
+                        sceneHeader = sceneHeader,
+                        sceneMarkdown = clean.sceneReportMarkdown,
+                        maxChars = remainingForSceneWithMarker,
+                        truncationSuffix = truncationSuffix,
+                    )
+                    return joinDetail(core = fittedCore, scene = fittedScene, snap = snapshotOmittedSection)
+                }
+
+                val sepSceneOnly = sepChars(hasCore, hasScenePart = true, hasSnapPart = false)
+                val sceneOnlyBudget = (budget - fittedCore.length - sepSceneOnly).coerceAtLeast(0)
+                val fittedScene = fitSceneSection(
+                    sceneHeader = sceneHeader,
+                    sceneMarkdown = clean.sceneReportMarkdown,
+                    maxChars = sceneOnlyBudget,
+                    truncationSuffix = truncationSuffix,
+                )
+                return joinDetail(core = fittedCore, scene = fittedScene, snap = "")
+            }
+
+            // No 3D scene report attached: preserve intact snapshot if it fits alongside coreDetail,
+            // otherwise omit inline base64 cleanly without mid-URI corruption.
+            if (snapshotSectionFull.isNotBlank()) {
+                val sepWithSnap = sepChars(hasCore, hasScenePart = false, hasSnapPart = true)
+                if (fittedCore.length + snapshotSectionFull.length + sepWithSnap <= budget) {
+                    return joinDetail(core = fittedCore, scene = "", snap = snapshotSectionFull)
+                }
+                val sepWithMarker = sepChars(hasCore, hasScenePart = false, hasSnapPart = snapshotOmittedSection.isNotBlank())
+                val coreBudgetWithMarker = (budget - snapshotOmittedSection.length - sepWithMarker).coerceAtLeast(0)
+                if (snapshotOmittedSection.isNotBlank() && coreBudgetWithMarker >= minOf(fittedCore.length, budget / 2)) {
+                    val refittedCore = trimTextCleanly(coreDetail, coreBudgetWithMarker, truncationSuffix)
+                    return joinDetail(core = refittedCore, scene = "", snap = snapshotOmittedSection)
+                }
+            }
+
+            return trimTextCleanly(coreDetail, budget, truncationSuffix)
+        }
+
         var currentTail = rawTail
-        var currentDetail = joinDetail(
-            core = coreDetail,
-            snap = snapshotSectionFull,
-            scene = if (clean.sceneReportMarkdown.isNotBlank()) "$sceneHeader${clean.sceneReportMarkdown}" else "",
-        )
+        var currentDetail = assembleBudgetedDetail(safeMaxDetailChars)
 
         fun encodeCandidate(detailOverride: String = currentDetail): String = wireJson.encodeToString(
             BugReportEndpointPayload(
@@ -453,65 +680,14 @@ object BugReportFormatter {
         }
         if (encoded.toByteArray(Charsets.UTF_8).size <= safeMaxBytes) return encoded
 
-        val truncationSuffix = "\n... [truncated]"
-
-        // Step 2: If a huge 3D scene report pushed payload over budget, trim only the tail of
-        // sceneReportMarkdown first so error details and intact snapshot thumbnail data URI survive.
-        if (clean.sceneReportMarkdown.isNotBlank()) {
-            val baseWithoutScene = joinDetail(core = coreDetail, snap = snapshotSectionFull, scene = "")
-            val emptySceneDetail = joinDetail(
-                core = coreDetail,
-                snap = snapshotSectionFull,
-                scene = "$sceneHeader[truncated to fit 256 KB endpoint limit]",
-            )
-            if (encodeCandidate(emptySceneDetail).toByteArray(Charsets.UTF_8).size <= safeMaxBytes) {
-                var low = 0
-                var high = clean.sceneReportMarkdown.length
-                var bestSceneDetail = emptySceneDetail
-                var bestEncoded = encodeCandidate(emptySceneDetail)
-                while (low <= high) {
-                    val mid = (low + high) ushr 1
-                    val slice = safeSliceText(clean.sceneReportMarkdown, mid)
-                    val sceneBody = if (mid < clean.sceneReportMarkdown.length) {
-                        "$sceneHeader$slice$truncationSuffix"
-                    } else {
-                        "$sceneHeader$slice"
-                    }
-                    val candidateDetail = joinDetail(core = coreDetail, snap = snapshotSectionFull, scene = sceneBody)
-                    val candidate = encodeCandidate(candidateDetail)
-                    if (candidate.toByteArray(Charsets.UTF_8).size <= safeMaxBytes) {
-                        bestSceneDetail = candidateDetail
-                        bestEncoded = candidate
-                        low = mid + 1
-                    } else {
-                        high = mid - 1
-                    }
-                }
-                return bestEncoded
-            }
-            // If even coreDetail + thumbnail still exceed budget, keep coreDetail + scene without inline image data URI.
-            currentDetail = baseWithoutScene
-        }
-
-        // Step 3: Binary-search remaining detail text (dropping base64 image before stack trace if tight).
-        val detailWithoutDataUri = joinDetail(
-            core = coreDetail,
-            snap = if (hasSnapshot) "Viewport Snapshot: omitted inline thumbnail to fit endpoint budget" else "",
-            scene = "",
-        )
-        val detailTarget = if (encodeCandidate(detailWithoutDataUri).toByteArray(Charsets.UTF_8).size <= safeMaxBytes) {
-            return encodeCandidate(detailWithoutDataUri)
-        } else {
-            coreDetail.ifBlank { currentDetail }
-        }
-
+        // Step 2: Binary-search the detail character budget via assembleBudgetedDetail so
+        // 3D scene diagnostics stay ahead of the snapshot and base64 URIs are never corrupted.
         var low = 0
-        var high = detailTarget.length
+        var high = currentDetail.length
         var bestDetail = ""
         while (low <= high) {
             val mid = (low + high) ushr 1
-            val slice = safeSliceText(detailTarget, mid)
-            val candidateDetail = if (mid < detailTarget.length) "$slice$truncationSuffix" else slice
+            val candidateDetail = if (mid == 0) "" else assembleBudgetedDetail(mid)
             val candidate = encodeCandidate(candidateDetail)
             if (candidate.toByteArray(Charsets.UTF_8).size <= safeMaxBytes) {
                 bestDetail = candidateDetail
@@ -525,7 +701,7 @@ object BugReportFormatter {
         encoded = encodeCandidate()
         if (encoded.toByteArray(Charsets.UTF_8).size <= safeMaxBytes) return encoded
 
-        // Step 4: If metadata + remaining logTail still exceed budget, clear logTail and keep safe fit.
+        // Step 3: If metadata + remaining logTail still exceed budget, clear logTail and keep safe fit.
         currentTail = emptyList()
         currentDetail = bestDetail
         encoded = encodeCandidate()
@@ -533,6 +709,57 @@ object BugReportFormatter {
 
         currentDetail = truncationSuffix.trim()
         return encodeCandidate()
+    }
+
+    private fun trimToLineBoundary(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        val sliced = safeSliceText(text, maxChars)
+        if (sliced.length < text.length && text[sliced.length] == '\n') {
+            return sliced.trimEnd()
+        }
+        val lastNewline = sliced.lastIndexOf('\n')
+        return if (lastNewline > 0) {
+            sliced.substring(0, lastNewline).trimEnd()
+        } else {
+            sliced.trimEnd()
+        }
+    }
+
+    private fun trimTextCleanly(text: String, maxChars: Int, truncationSuffix: String): String {
+        if (text.isEmpty() || maxChars <= 0) return ""
+        if (text.length <= maxChars) return text
+        val bodyBudget = maxChars - truncationSuffix.length
+        if (bodyBudget <= 0) return safeSliceText(text, maxChars)
+        val trimmed = trimToLineBoundary(text, bodyBudget)
+        return if (trimmed.isEmpty()) {
+            safeSliceText(text, maxChars)
+        } else {
+            "$trimmed$truncationSuffix"
+        }
+    }
+
+    private fun fitSceneSection(
+        sceneHeader: String,
+        sceneMarkdown: String,
+        maxChars: Int,
+        truncationSuffix: String,
+    ): String {
+        if (sceneMarkdown.isBlank() || maxChars <= 0) return ""
+        val full = "$sceneHeader$sceneMarkdown"
+        if (full.length <= maxChars) return full
+        val bodyBudget = maxChars - sceneHeader.length - truncationSuffix.length
+        if (bodyBudget <= 0) {
+            val compact = "${sceneHeader.trimEnd()} [truncated]"
+            return if (compact.length <= maxChars) compact else safeSliceText(compact, maxChars)
+        }
+        val trimmedBody = trimToLineBoundary(sceneMarkdown, bodyBudget)
+        return if (trimmedBody.isEmpty()) {
+            val compact = "${sceneHeader.trimEnd()} [truncated]"
+            if (compact.length <= maxChars) compact else safeSliceText(compact, maxChars)
+        } else {
+            "$sceneHeader$trimmedBody$truncationSuffix"
+        }
     }
 
     private fun safeSliceText(text: String, maxChars: Int): String {

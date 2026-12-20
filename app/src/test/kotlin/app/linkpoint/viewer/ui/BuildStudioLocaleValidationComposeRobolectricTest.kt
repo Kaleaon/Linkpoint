@@ -48,7 +48,7 @@ import java.util.UUID
  * and inline field validation across Object transform and Texture repeat inputs.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class BuildStudioLocaleValidationComposeRobolectricTest {
 
     @get:Rule

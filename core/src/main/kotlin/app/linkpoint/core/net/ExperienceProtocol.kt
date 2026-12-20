@@ -27,9 +27,20 @@ data class AgentExperiencesLists(
 )
 
 /**
+ * Parsed `RegionExperiences` capability response containing estate Key (`trusted`), Allowed,
+ * and Blocked Experience UUID lists.
+ */
+data class RegionExperiencesLists(
+    val key: List<UUID> = emptyList(),
+    val allowed: List<UUID> = emptyList(),
+    val blocked: List<UUID> = emptyList(),
+)
+
+/**
  * Pure LLSD parsers and encoders for Second Life Experience `EventQueueGet` events
  * (`ExperiencePermissionRequest`, `ExperienceMessage`) and HTTP capabilities
- * (`AgentExperiences`, `GetExperienceInfo`, `UpdateAgentExperiences`).
+ * (`AgentExperiences`, `GetExperienceInfo`, `UpdateAgentExperiences`, `RegionExperiences`,
+ * `FindExperienceByName`).
  */
 object ExperienceProtocol {
 
@@ -331,6 +342,70 @@ object ExperienceProtocol {
         ExperiencePermissionDecision.ALLOW -> encodeUpdateAgentExperiencesPayload(experienceId, AgentExperienceAction.ALLOW)
         ExperiencePermissionDecision.BLOCK -> encodeUpdateAgentExperiencesPayload(experienceId, AgentExperienceAction.BLOCK)
         ExperiencePermissionDecision.IGNORE -> null
+    }
+
+    /**
+     * Parses a `RegionExperiences` LLSD response into deduplicated Key (`trusted`), Allowed,
+     * and Blocked Experience UUID lists, filtering out nil or malformed UUIDs.
+     */
+    fun parseRegionExperiences(raw: Any?): RegionExperiencesLists? {
+        val rootMap = raw.asLlsdMap() ?: return null
+        val key = parseUuidList(rootMap["trusted"], rootMap["key"], rootMap["key_experiences"])
+        val allowed = parseUuidList(rootMap["allowed"], rootMap["experiences"])
+        val blocked = parseUuidList(rootMap["blocked"], rootMap["blocked_experiences"])
+        return RegionExperiencesLists(
+            key = key,
+            allowed = allowed,
+            blocked = blocked,
+        )
+    }
+
+    /**
+     * Encodes the LLSD XML payload for `RegionExperiences` HTTP POST updates:
+     * `{"trusted": [...], "allowed": [...], "blocked": [...]}`.
+     */
+    fun encodeRegionExperiencesPayload(
+        key: Collection<UUID>,
+        allowed: Collection<UUID>,
+        blocked: Collection<UUID>,
+    ): ByteArray {
+        val payload = linkedMapOf<String, Any>(
+            "trusted" to sanitizeUuidList(key),
+            "allowed" to sanitizeUuidList(allowed),
+            "blocked" to sanitizeUuidList(blocked),
+        )
+        return Llsd.toXml(payload).toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Builds the `FindExperienceByName` HTTP GET URL with `page`, `page_size`, and URL-encoded
+     * `query` query parameters.
+     */
+    fun buildFindExperienceByNameUrl(
+        capUrl: String,
+        query: String,
+        page: Int = 1,
+        pageSize: Int = 20,
+    ): String {
+        val safePage = page.coerceAtLeast(1)
+        val safePageSize = pageSize.coerceIn(1, 100)
+        val encodedQuery = URLEncoder.encode(query.trim(), Charsets.UTF_8.name())
+        val separator = if ('?' in capUrl) '&' else '?'
+        return "${capUrl}${separator}page=$safePage&page_size=$safePageSize&query=$encodedQuery"
+    }
+
+    /**
+     * Parses a `FindExperienceByName` LLSD response (`{"experience_keys": [...]}`) into a list
+     * of [ExperienceSummary] records.
+     */
+    fun parseFindExperienceByName(raw: Any?): List<ExperienceSummary> = parseExperienceSummaries(raw, requestedExperienceIds = null)
+
+    private fun sanitizeUuidList(uuids: Collection<UUID>): List<UUID> {
+        val unique = LinkedHashSet<UUID>()
+        for (id in uuids) {
+            if (id != NIL_UUID) unique += id
+        }
+        return unique.toList()
     }
 
     private fun parseUuidList(vararg rawLists: Any?): List<UUID> {

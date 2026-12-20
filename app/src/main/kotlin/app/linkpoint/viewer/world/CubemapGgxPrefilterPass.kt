@@ -6,6 +6,7 @@ import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
 import com.google.android.filament.IndexBuffer
 import com.google.android.filament.Material
+import com.google.android.filament.MaterialInstance
 import com.google.android.filament.RenderTarget
 import com.google.android.filament.RenderableManager
 import com.google.android.filament.Renderer
@@ -44,6 +45,17 @@ internal class CubemapGgxPrefilterPass(
         val indexBuffer: IndexBuffer,
         val quadEntity: Int,
         val sampler: TextureSampler,
+    )
+
+    internal class PrefilterSession(
+        val destCubemap: Texture,
+        val material: Material,
+        val materialInstance: MaterialInstance,
+        val size: Int,
+        val levels: Int,
+        var activeLevel: Int = -1,
+        var activeLevelTargets: Array<RenderTarget?>? = null,
+        var renderSubmitted: Boolean = false,
     )
 
     private var resources: PrefilterResources? = null
@@ -269,6 +281,157 @@ internal class CubemapGgxPrefilterPass(
             rm.setMaterialInstanceAt(renderableInstance, 0, material.defaultInstance)
             engine.destroyMaterialInstance(mi)
         }
+    }
+
+    /**
+     * Begin an amortized per-mip GGX prefilter session for [sourceCubemap] (whose box mip chain
+     * has already been generated via [Texture.generateMipmaps]). Callers advance one mip level per
+     * frame via [renderMipLevel] (at most 6 face passes and 6 cached [RenderTarget]s per frame)
+     * and MUST release the session's [MaterialInstance] and any targets via [finishSession].
+     *
+     * Ownership of [PrefilterSession.destCubemap] transfers to the caller once returned.
+     */
+    fun beginSession(
+        sourceCubemap: Texture,
+        size: Int,
+        levels: Int,
+        format: Texture.InternalFormat,
+        usage: Int = OUTPUT_CUBEMAP_USAGE,
+        allocateDestination: (() -> Texture?)? = null,
+    ): PrefilterSession? {
+        val material = materialProvider() ?: return null
+        val res = ensureResources(material) ?: return null
+        val destCubemap = if (allocateDestination != null) {
+            allocateDestination()
+        } else {
+            try {
+                Texture.Builder()
+                    .width(size)
+                    .height(size)
+                    .levels(levels)
+                    .sampler(Texture.Sampler.SAMPLER_CUBEMAP)
+                    .format(format)
+                    .usage(usage)
+                    .build(engine)
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return null
+
+        val renderableInstance = engine.renderableManager.getInstance(res.quadEntity)
+        if (renderableInstance == 0) {
+            destroyTextureImmediately(destCubemap)
+            return null
+        }
+
+        val mi = try {
+            material.createInstance()
+        } catch (_: Exception) {
+            destroyTextureImmediately(destCubemap)
+            return null
+        }
+
+        return try {
+            mi.setParameter("uSourceCubemap", sourceCubemap, res.sampler)
+            mi.setParameter("uSourceResolution", size.toFloat())
+            mi.setParameter("uMaxMipLevel", (levels - 1).toFloat())
+            PrefilterSession(
+                destCubemap = destCubemap,
+                material = material,
+                materialInstance = mi,
+                size = size,
+                levels = levels,
+            )
+        } catch (_: Exception) {
+            engine.destroyMaterialInstance(mi)
+            destroyTextureImmediately(destCubemap)
+            null
+        }
+    }
+
+    private fun destroySessionLevelTargets(session: PrefilterSession) {
+        resources?.view?.renderTarget = null
+        val targets = session.activeLevelTargets
+        if (targets != null) {
+            for (i in targets.indices) {
+                targets[i]?.let { engine.destroyRenderTarget(it) }
+                targets[i] = null
+            }
+        }
+        session.activeLevelTargets = null
+        session.activeLevel = -1
+    }
+
+    private fun ensureSessionLevelTargets(
+        session: PrefilterSession,
+        level: Int,
+    ): Array<RenderTarget?> {
+        val existing = session.activeLevelTargets
+        if (existing != null && session.activeLevel == level) {
+            return existing
+        }
+        destroySessionLevelTargets(session)
+        val targets = arrayOfNulls<RenderTarget>(CUBEMAP_FACES.size)
+        session.activeLevelTargets = targets
+        session.activeLevel = level
+        for (faceIndex in CUBEMAP_FACES.indices) {
+            val face = CUBEMAP_FACES[faceIndex]
+            targets[faceIndex] = RenderTarget.Builder()
+                .texture(RenderTarget.AttachmentPoint.COLOR0, session.destCubemap)
+                .mipLevel(RenderTarget.AttachmentPoint.COLOR0, level)
+                .layer(RenderTarget.AttachmentPoint.COLOR0, face.ordinal)
+                .build(engine)
+        }
+        return targets
+    }
+
+    /**
+     * Render all 6 faces of a single GGX prefilter mip [level] (`0 until session.levels`).
+     * Rebinds [PrefilterSession.materialInstance] for the duration of the call and restores
+     * `defaultInstance` on exit so synchronous [prefilter] callers (such as [ReflectionsManager])
+     * can safely share this pass on intervening frames.
+     */
+    fun renderMipLevel(
+        renderer: Renderer,
+        session: PrefilterSession,
+        level: Int,
+    ): Boolean {
+        val res = resources ?: return false
+        val rm = engine.renderableManager
+        val renderableInstance = rm.getInstance(res.quadEntity)
+        if (renderableInstance == 0) return false
+        return try {
+            rm.setMaterialInstanceAt(renderableInstance, 0, session.materialInstance)
+            val levelSize = DynamicCubemap.mipSizeForLevel(session.size, level)
+            val roughness = DynamicCubemap.ggxPerceptualRoughnessForLevel(level, session.levels)
+            val sampleCount = DynamicCubemap.ggxSampleCountForLevel(level)
+            session.materialInstance.setParameter("uRoughness", roughness)
+            session.materialInstance.setParameter("uSampleCount", sampleCount.toFloat())
+            session.materialInstance.setParameter("uMipLevel", level.toFloat())
+            res.view.viewport = Viewport(0, 0, levelSize, levelSize)
+
+            val levelTargets = ensureSessionLevelTargets(session, level)
+            for (faceIndex in CUBEMAP_FACES.indices) {
+                val target = levelTargets[faceIndex] ?: return false
+                session.materialInstance.setParameter("uFaceIndex", faceIndex.toFloat())
+                res.view.renderTarget = target
+                session.renderSubmitted = true
+                renderer.render(res.view)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            res.view.renderTarget = null
+            destroySessionLevelTargets(session)
+            rm.setMaterialInstanceAt(renderableInstance, 0, session.material.defaultInstance)
+        }
+    }
+
+    /** Destroy the session's [MaterialInstance] and any remaining per-level [RenderTarget]s. */
+    fun finishSession(session: PrefilterSession) {
+        destroySessionLevelTargets(session)
+        engine.destroyMaterialInstance(session.materialInstance)
     }
 
     /** Destroy the shared fullscreen-triangle resources. Call on the Filament render thread during teardown. */

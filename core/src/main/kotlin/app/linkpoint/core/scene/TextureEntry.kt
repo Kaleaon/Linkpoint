@@ -1,6 +1,9 @@
 package app.linkpoint.core.scene
 
 import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Appearance of one prim face, from the TextureEntry block. */
 data class FaceAppearance(
@@ -17,12 +20,64 @@ data class FaceAppearance(
     val fullbright: Boolean = false,
     /** Legacy Blinn-Phong material hash (RenderMaterials capability), or [NULL_ID] if absent. */
     val materialId: UUID = NULL_ID,
+    /** Procedural bumpiness preset (0..31, [TEM_BUMP_MASK] in material byte). */
+    val bumpiness: Int = 0,
+    /** Specular shininess level (0..3, [TEM_SHINY_MASK] shifted by [TEM_SHINY_SHIFT] in material byte). */
+    val shininess: Int = 0,
+    /** Texture mapping mode ([TEX_GEN_DEFAULT] = 0x00, [TEX_GEN_PLANAR] = 0x02, masked by [TEM_TEX_GEN_MASK]). */
+    val texGen: Int = TEX_GEN_DEFAULT,
+    /** Shared Media (Media on a Prim) flag ([TEM_MEDIA_MASK] in media byte). */
+    val hasMedia: Boolean = false,
+    /** Reserved/unknown bits in the media/texGen byte ([TEM_MEDIA_RESERVED_MASK], bits 3..7). */
+    val mediaReservedFlags: Int = 0,
 ) {
-    override fun equals(other: Any?) = other is FaceAppearance && textureId == other.textureId && color.contentEquals(other.color) &&
-        repeatU == other.repeatU && repeatV == other.repeatV && glow == other.glow &&
-        offsetU == other.offsetU && offsetV == other.offsetV && rotation == other.rotation && fullbright == other.fullbright &&
-        materialId == other.materialId
-    override fun hashCode() = (((textureId.hashCode() * 31 + color.contentHashCode()) * 31 + repeatU.hashCode()) * 31 + offsetU.hashCode() + (if (fullbright) 1 else 0)) * 31 + materialId.hashCode()
+    /** Encoded material flags byte matching Official Second Life `lltextureentry.h`. */
+    val materialByte: Int
+        get() = (bumpiness and TEM_BUMP_MASK) or
+            (if (fullbright) (1 shl TEM_FULLBRIGHT_SHIFT) else 0) or
+            ((shininess and TEM_SHINY_MASK) shl TEM_SHINY_SHIFT)
+
+    /** Encoded media/texGen flags byte matching Official Second Life `lltextureentry.h`, preserving reserved bits. */
+    val mediaFlagsByte: Int
+        get() = (if (hasMedia) TEM_MEDIA_MASK else 0) or
+            (texGen and TEM_TEX_GEN_MASK) or
+            (mediaReservedFlags and TEM_MEDIA_RESERVED_MASK)
+
+    override fun equals(other: Any?) = other is FaceAppearance &&
+        textureId == other.textureId &&
+        color.contentEquals(other.color) &&
+        repeatU == other.repeatU &&
+        repeatV == other.repeatV &&
+        glow == other.glow &&
+        offsetU == other.offsetU &&
+        offsetV == other.offsetV &&
+        rotation == other.rotation &&
+        fullbright == other.fullbright &&
+        materialId == other.materialId &&
+        bumpiness == other.bumpiness &&
+        shininess == other.shininess &&
+        texGen == other.texGen &&
+        hasMedia == other.hasMedia &&
+        mediaReservedFlags == other.mediaReservedFlags
+
+    override fun hashCode(): Int {
+        var result = textureId.hashCode()
+        result = 31 * result + color.contentHashCode()
+        result = 31 * result + repeatU.hashCode()
+        result = 31 * result + repeatV.hashCode()
+        result = 31 * result + glow.hashCode()
+        result = 31 * result + offsetU.hashCode()
+        result = 31 * result + offsetV.hashCode()
+        result = 31 * result + rotation.hashCode()
+        result = 31 * result + fullbright.hashCode()
+        result = 31 * result + materialId.hashCode()
+        result = 31 * result + bumpiness
+        result = 31 * result + shininess
+        result = 31 * result + texGen
+        result = 31 * result + hasMedia.hashCode()
+        result = 31 * result + mediaReservedFlags
+        return result
+    }
 
     /** True when the face has a texture that must be fetched (not the null id and not the viewer's blank white texture). */
     val hasTexture: Boolean get() = textureId != NULL_ID && textureId != BLANK_ID
@@ -32,6 +87,19 @@ data class FaceAppearance(
 
         /** The grid's built-in plain white texture. */
         val BLANK_ID: UUID = UUID.fromString("5748decc-f629-461c-9a36-a35a221fe21f")
+
+        // Official Second Life lltextureentry.h material byte masks & shifts
+        const val TEM_BUMP_MASK: Int = 0x1F
+        const val TEM_FULLBRIGHT_SHIFT: Int = 5
+        const val TEM_SHINY_SHIFT: Int = 6
+        const val TEM_SHINY_MASK: Int = 0x03
+
+        // Official Second Life lltextureentry.h media/texGen byte masks & values
+        const val TEM_MEDIA_MASK: Int = 0x01
+        const val TEM_TEX_GEN_MASK: Int = 0x06
+        const val TEX_GEN_DEFAULT: Int = 0x00
+        const val TEX_GEN_PLANAR: Int = 0x02
+        const val TEM_MEDIA_RESERVED_MASK: Int = 0xF8
     }
 }
 
@@ -52,15 +120,16 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
             for (s in 56 downTo 0 step 8) out.write(((u.leastSignificantBits ushr s) and 0xFF).toInt())
         }
         fun writeFloat(v: Float) {
-            val bits = java.lang.Float.floatToIntBits(v)
+            val bits = v.toBits()
             out.write(bits and 0xFF)
             out.write((bits ushr 8) and 0xFF)
             out.write((bits ushr 16) and 0xFF)
             out.write((bits ushr 24) and 0xFF)
         }
+        fun roundOrZero(v: Float): Int = if (v.isNaN()) 0 else v.roundToInt()
         fun writeColor(c: FloatArray) {
             for (i in 0 until 4) {
-                val inv = (255 - Math.round((c.getOrNull(i) ?: 1f).coerceIn(0f, 1f) * 255f)).coerceIn(0, 255)
+                val inv = (255 - roundOrZero((c.getOrNull(i) ?: 1f).coerceIn(0f, 1f) * 255f)).coerceIn(0, 255)
                 out.write(inv)
             }
         }
@@ -116,26 +185,27 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
         writeSection(default.color, { it.color }, { a, b -> a.contentEquals(b) }, ::writeColor)
         writeSection(default.repeatU, { it.repeatU }, { a, b -> a == b }, ::writeFloat)
         writeSection(default.repeatV, { it.repeatV }, { a, b -> a == b }, ::writeFloat)
-        writeSection(default.offsetU, { it.offsetU }, { a, b -> Math.abs(a - b) < 1e-4f }) { v ->
-            writeS16(Math.round(v.coerceIn(-1f, 1f) * 32767f))
+        writeSection(default.offsetU, { it.offsetU }, { a, b -> abs(a - b) < 1e-4f }) { v ->
+            writeS16(roundOrZero(v.coerceIn(-1f, 1f) * 32767f))
         }
-        writeSection(default.offsetV, { it.offsetV }, { a, b -> Math.abs(a - b) < 1e-4f }) { v ->
-            writeS16(Math.round(v.coerceIn(-1f, 1f) * 32767f))
+        writeSection(default.offsetV, { it.offsetV }, { a, b -> abs(a - b) < 1e-4f }) { v ->
+            writeS16(roundOrZero(v.coerceIn(-1f, 1f) * 32767f))
         }
-        writeSection(default.rotation, { it.rotation }, { a, b -> Math.abs(a - b) < 1e-4f }) { v ->
-            val twoPi = (2.0 * Math.PI).toFloat()
+        writeSection(default.rotation, { it.rotation }, { a, b -> abs(a - b) < 1e-4f }) { v ->
+            val twoPi = (2.0 * PI).toFloat()
             val norm = ((v % twoPi) + twoPi) % twoPi
-            writeU16(Math.round(norm / twoPi * 32768f).coerceIn(0, 65535))
+            writeU16(roundOrZero(norm / twoPi * 32768f).coerceIn(0, 65535))
         }
-        writeSection(default.fullbright, { it.fullbright }, { a, b -> a == b }) { fb ->
-            out.write(if (fb) 0x20 else 0x00)
+        writeSection(default.materialByte, { it.materialByte }, { a, b -> a == b }) { matByte ->
+            out.write(matByte and 0xFF)
         }
-        // Media flags section (default 0)
-        out.write(0)
-        out.write(0)
+        // Media & texGen flags section
+        writeSection(default.mediaFlagsByte, { it.mediaFlagsByte }, { a, b -> a == b }) { mediaByte ->
+            out.write(mediaByte and 0xFF)
+        }
         // Glow section
-        writeSection(default.glow, { it.glow }, { a, b -> Math.abs(a - b) < 1f / 510f }) { g ->
-            out.write(Math.round(g.coerceIn(0f, 1f) * 255f).coerceIn(0, 255))
+        writeSection(default.glow, { it.glow }, { a, b -> abs(a - b) < 1f / 510f }) { g ->
+            out.write(roundOrZero(g.coerceIn(0f, 1f) * 255f).coerceIn(0, 255))
         }
         // Trailing legacy Blinn-Phong materialId hash section (16 bytes per face); omitted when all faces are null.
         if (default.materialId != FaceAppearance.NULL_ID || faces.values.any { it.materialId != FaceAppearance.NULL_ID }) {
@@ -184,7 +254,7 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
                 for (i in 8 until 16) lsb = (lsb shl 8) or (data[p + i].toLong() and 0xFF)
                 return UUID(msb, lsb)
             }
-            fun floatAt(p: Int) = java.lang.Float.intBitsToFloat(
+            fun floatAt(p: Int) = Float.fromBits(
                 (data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8) or ((data[p + 2].toInt() and 0xFF) shl 16) or ((data[p + 3].toInt() and 0xFF) shl 24),
             )
 
@@ -196,15 +266,53 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
             fun s16(p: Int) = ((data[p].toInt() and 0xFF) or (data[p + 1].toInt() shl 8)).toShort().toInt()
             val offU = section(2) { p -> s16(p) / 32767f }
             val offV = section(2) { p -> s16(p) / 32767f }
-            val rot = section(2) { p -> ((data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8)) / 32768f * (2f * Math.PI.toFloat()) }
-            val mat = section(1) { p -> data[p].toInt() and 0xFF } // bit 0x20: fullbright
-            section(1) { 0 } // media flags
+            val rot = section(2) { p -> ((data[p].toInt() and 0xFF) or ((data[p + 1].toInt() and 0xFF) shl 8)) / 32768f * (2f * PI.toFloat()) }
+            val mat = section(1) { p -> data[p].toInt() and 0xFF }
+            val media = section(1) { p -> data[p].toInt() and 0xFF }
             val glow = if (more()) section(1) { p -> (data[p].toInt() and 0xFF) / 255f } else 0f to emptyMap()
             val materialIds = if (pos + 16 <= end) section(16, ::uuidAt) else FaceAppearance.NULL_ID to emptyMap()
 
-            val default = FaceAppearance(
-                textures.first, colors.first, repU.first, repV.first, glow.first,
-                offU.first, offV.first, rot.first, mat.first and 0x20 != 0,
+            fun buildFace(
+                textureId: UUID,
+                color: FloatArray,
+                repeatU: Float,
+                repeatV: Float,
+                glowVal: Float,
+                offsetU: Float,
+                offsetV: Float,
+                rotation: Float,
+                matByte: Int,
+                mediaByte: Int,
+                materialId: UUID,
+            ): FaceAppearance = FaceAppearance(
+                textureId = textureId,
+                color = color,
+                repeatU = repeatU,
+                repeatV = repeatV,
+                glow = glowVal,
+                offsetU = offsetU,
+                offsetV = offsetV,
+                rotation = rotation,
+                fullbright = (matByte and (1 shl FaceAppearance.TEM_FULLBRIGHT_SHIFT)) != 0,
+                materialId = materialId,
+                bumpiness = matByte and FaceAppearance.TEM_BUMP_MASK,
+                shininess = (matByte ushr FaceAppearance.TEM_SHINY_SHIFT) and FaceAppearance.TEM_SHINY_MASK,
+                texGen = mediaByte and FaceAppearance.TEM_TEX_GEN_MASK,
+                hasMedia = (mediaByte and FaceAppearance.TEM_MEDIA_MASK) != 0,
+                mediaReservedFlags = mediaByte and FaceAppearance.TEM_MEDIA_RESERVED_MASK,
+            )
+
+            val default = buildFace(
+                textureId = textures.first,
+                color = colors.first,
+                repeatU = repU.first,
+                repeatV = repV.first,
+                glowVal = glow.first,
+                offsetU = offU.first,
+                offsetV = offV.first,
+                rotation = rot.first,
+                matByte = mat.first,
+                mediaByte = media.first,
                 materialId = materialIds.first,
             )
             val all = HashSet<Int>().apply {
@@ -217,14 +325,21 @@ class TextureEntry(val default: FaceAppearance, private val faces: Map<Int, Face
                 addAll(offV.second.keys)
                 addAll(rot.second.keys)
                 addAll(mat.second.keys)
+                addAll(media.second.keys)
                 addAll(materialIds.second.keys)
             }
             val faces = all.associateWith { f ->
-                FaceAppearance(
-                    textures.second[f] ?: textures.first, colors.second[f] ?: colors.first,
-                    repU.second[f] ?: repU.first, repV.second[f] ?: repV.first, glow.second[f] ?: glow.first,
-                    offU.second[f] ?: offU.first, offV.second[f] ?: offV.first, rot.second[f] ?: rot.first,
-                    ((mat.second[f] ?: mat.first) and 0x20) != 0,
+                buildFace(
+                    textureId = textures.second[f] ?: textures.first,
+                    color = colors.second[f] ?: colors.first,
+                    repeatU = repU.second[f] ?: repU.first,
+                    repeatV = repV.second[f] ?: repV.first,
+                    glowVal = glow.second[f] ?: glow.first,
+                    offsetU = offU.second[f] ?: offU.first,
+                    offsetV = offV.second[f] ?: offV.first,
+                    rotation = rot.second[f] ?: rot.first,
+                    matByte = mat.second[f] ?: mat.first,
+                    mediaByte = media.second[f] ?: media.first,
                     materialId = materialIds.second[f] ?: materialIds.first,
                 )
             }

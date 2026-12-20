@@ -179,7 +179,7 @@ class ControllerMappingAccessibilityTest {
         assertTrue(source.contains("ControllerMappingAccessibility.hotspotStateDescription"))
         assertTrue(source.contains("ControllerMappingAccessibility.pickerChipContentDescription"))
         assertTrue(source.contains("ControllerMappingAccessibility.buildAnalogStickCanvasSemantics"))
-        assertTrue(source.contains(".selectable("))
+        assertTrue(source.contains(".audioSelectable("))
         assertFalse(
             "Old mismatched contentDescription override must be removed",
             source.contains("contentDescription = \"\${spec.fullName}: \${boundAction?.label ?: \"Unbound\"}\""),

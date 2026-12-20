@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.scene.MatFileParser
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,9 +36,13 @@ class TerrainMaterialTest {
     }
 
     private fun terrainMat(): String {
-        val f = File(materialsDir(), "terrain.mat")
-        assertTrue("terrain.mat missing under ${materialsDir()}", f.isFile)
-        return f.readText()
+        val dir = materialsDir()
+        val f = File(dir, "terrain.mat")
+        assertTrue("terrain.mat missing under $dir", f.isFile)
+        return MatFileParser.expandIncludes(f.readText()) { includePath ->
+            File(File(dir, "include"), includePath).takeIf { it.isFile }?.readText()
+                ?: File(dir, includePath).takeIf { it.isFile }?.readText()
+        }
     }
 
     @Test
@@ -46,18 +52,38 @@ class TerrainMaterialTest {
         assertFalse("terrain.mat must not use shadingModel : unlit", src.contains("shadingModel : unlit"))
         assertTrue("terrain.mat must require uv0 and tangents", src.contains("requires : [ uv0, tangents ]"))
         val pbrRequired = listOf(
+            "{ type : sampler2dArray, name : uDetailArray }",
             "{ type : sampler2dArray, name : uNormalArray }",
             "{ type : sampler2dArray, name : uMrArray }",
-            "material.normal = normalize(mix(lowerNormal, upperNormal, f));",
+            "{ type : sampler2dArray, name : uEmissiveArray }",
+            "{ type : float4, name : uOcclusionUse }",
+            "{ type : float4, name : uEmissiveUse }",
+            "{ type : float3, name : uEmissiveFactor0 }",
+            "{ type : float3, name : uEmissiveFactor1 }",
+            "{ type : float3, name : uEmissiveFactor2 }",
+            "{ type : float3, name : uEmissiveFactor3 }",
+            "{ type : float,  name : uUseTriplanar }",
+            "reflections : screenspace,",
+            "material.normal = safeNormalize(mix(lowerNormal, upperNormal, f), vec3(0.0, 0.0, 1.0));",
+            "textureGrad(materialParams_uMrArray, vec3(occuv, layer), occddx, occddy).a",
             "material.roughness = clamp(mrAo.x, 0.04, 1.0);",
             "material.metallic = clamp(mrAo.y, 0.0, 1.0);",
             "material.ambientOcclusion = clamp(mrAo.z, 0.0, 1.0);",
+            "material.emissive = vec4(emissive, 1.0);",
             "{ type : float4, name : uBaseOffset01 }",
             "{ type : float4, name : uBaseOffset23 }",
             "{ type : float4, name : uNormalOffset01 }",
             "{ type : float4, name : uNormalOffset23 }",
             "{ type : float4, name : uMrOffset01 }",
             "{ type : float4, name : uMrOffset23 }",
+            "{ type : float4, name : uOcclusionOffset01 }",
+            "{ type : float4, name : uOcclusionOffset23 }",
+            "{ type : float4, name : uEmissiveXform0 }",
+            "{ type : float4, name : uEmissiveXform1 }",
+            "{ type : float4, name : uEmissiveXform2 }",
+            "{ type : float4, name : uEmissiveXform3 }",
+            "{ type : float4, name : uEmissiveOffset01 }",
+            "{ type : float4, name : uEmissiveOffset23 }",
         )
         for (snippet in pbrRequired) {
             assertTrue("terrain.mat missing PBR snippet: $snippet", snippet in src)
@@ -66,9 +92,9 @@ class TerrainMaterialTest {
         assertFalse("terrain.mat must not use legacy scalar rotation uniform uNormalRot", "uNormalRot" in src)
         assertFalse("terrain.mat must not use legacy scalar rotation uniform uMrRot", "uMrRot" in src)
 
-        // Stay within Filament Feature Level 1 / OpenGL ES 3.0 budget (<= 10 user samplers).
+        // Stay well within Filament Feature Level 1 / OpenGL ES 3.0 budget with screenspace reflections (7 user samplers <= 9).
         val samplerCount = Regex("""\{\s*type\s*:\s*sampler2d(?:Array)?\b""").findAll(src).count()
-        assertTrue("terrain.mat must stay within <= 10 user samplers for ES 3.0, found $samplerCount", samplerCount <= 10)
+        assertTrue("terrain.mat must use exactly 7 user samplers for ES 3.0 + SSR, found $samplerCount", samplerCount == 7)
     }
 
     @Test
@@ -85,13 +111,17 @@ class TerrainMaterialTest {
             add("else if (base < 1.5)")
             add("vec3 srgbToLinear(vec3 c)")
             add("srgbToLinear(materialParams.uWaterFogColor)")
+            add("materialParams_uDetailArray,")
+            add("materialParams_uEmissiveArray,")
             add("material.baseColor = vec4(albedo, 1.0);")
+            add("material.emissive = vec4(emissive, 1.0);")
             val channels = listOf("x", "y", "z", "w")
             for (i in 0..3) {
                 add("materialParams.uDetailUse.${channels[i]} > 0.5")
-                add("materialParams_uDetail$i,")
+                add("materialParams.uEmissiveUse.${channels[i]}")
                 add("materialParams.uFallback$i")
                 add("materialParams.uBaseColorFactor$i")
+                add("materialParams.uEmissiveFactor$i")
             }
         }
         for (snippet in requiredSnippets) {
@@ -100,9 +130,11 @@ class TerrainMaterialTest {
 
         val forbiddenSnippets = buildList {
             for (i in 0..3) {
+                add("{ type : sampler2d, name : uDetail$i }")
                 add("srgbToLinear(materialParams.uFallback$i)")
                 add("srgbToLinear(texture(materialParams_uDetail$i")
                 add("texture(materialParams_uDetail$i")
+                add("materialParams_uDetail$i")
             }
         }
         for (snippet in forbiddenSnippets) {
@@ -114,6 +146,101 @@ class TerrainMaterialTest {
         val ddyIdx = src.indexOf("vec2 ddy = dFdy(tiled);")
         assertTrue("terrain.mat must compute dFdx(tiled) before branching on base", ddxIdx in 0 until branch0Idx)
         assertTrue("terrain.mat must compute dFdy(tiled) before branching on base", ddyIdx in 0 until branch0Idx)
+    }
+
+    @Test
+    fun terrainMaterialUsesSlopeGatedTriplanarProjectionWithPreBranchDerivatives() {
+        val src = terrainMat()
+        val requiredSnippets = listOf(
+            "{ type : float,  name : uUseTriplanar }",
+            "vec3 worldPos = getWorldPosition();",
+            "mat3 worldTbn = getWorldTangentFrame();",
+            "float triScale = materialParams.uTileScale / 256.0;",
+            "vec2 rawDdxXZ = dFdx(rawUvXZ);",
+            "vec2 rawDdyXZ = dFdy(rawUvXZ);",
+            "vec2 rawDdxYZ = dFdx(rawUvYZ);",
+            "vec2 rawDdyYZ = dFdy(rawUvYZ);",
+            "bool useTriplanar = materialParams.uUseTriplanar > 0.5 && abs(worldGeoNormal.z) < slopeThreshold;",
+            "transpose(worldTbn)",
+            "vec3 safeNormalize(vec3 v, vec3 fallback)",
+        )
+        for (snippet in requiredSnippets) {
+            assertTrue("terrain.mat missing triplanar snippet: $snippet", snippet in src)
+        }
+
+        fun offsetOf(token: String): Int = src.indexOf(token)
+
+        val prepareIdx = offsetOf("prepareMaterial(material);")
+        val useTriBranchIdx = offsetOf("if (useTriplanar)")
+        val baseBranchIdx = offsetOf("if (base < 0.5)")
+        val sampleLowerBranchIdx = offsetOf("if (sampleLower)")
+        val sampleUpperBranchIdx = offsetOf("if (sampleUpper)")
+        assertTrue("worldPos must be read before prepareMaterial", offsetOf("vec3 worldPos = getWorldPosition();") in 0 until prepareIdx)
+        assertTrue("worldTbn must be read before prepareMaterial", offsetOf("mat3 worldTbn = getWorldTangentFrame();") in 0 until prepareIdx)
+
+        for (deriv in listOf(
+            "vec2 ddx = dFdx(tiled);",
+            "vec2 ddy = dFdy(tiled);",
+            "vec2 rawDdxXZ = dFdx(rawUvXZ);",
+            "vec2 rawDdyXZ = dFdy(rawUvXZ);",
+            "vec2 rawDdxYZ = dFdx(rawUvYZ);",
+            "vec2 rawDdyYZ = dFdy(rawUvYZ);",
+        )) {
+            val derivIdx = offsetOf(deriv)
+            assertTrue("derivative '$deriv' must precede if (useTriplanar)", derivIdx in 0 until useTriBranchIdx)
+            assertTrue("derivative '$deriv' must precede if (base < 0.5)", derivIdx in 0 until baseBranchIdx)
+            assertTrue("derivative '$deriv' must precede if (sampleLower)", derivIdx in 0 until sampleLowerBranchIdx)
+            assertTrue("derivative '$deriv' must precede if (sampleUpper)", derivIdx in 0 until sampleUpperBranchIdx)
+        }
+    }
+
+    @Test
+    fun terrainMaterialPrunesNearZeroTriplanarAxesAndZeroWeightLayers() {
+        val src = terrainMat()
+        val pruningSnippets = listOf(
+            "const float triWeightEps = 0.01;",
+            "triW *= step(vec3(triWeightEps), triW);",
+            "float prunedTriWSum = triW.x + triW.y + triW.z;",
+            "triW = prunedTriWSum > 1e-5 ? (triW / prunedTriWSum) : vec3(0.0, 0.0, 1.0);",
+            "if (triW.x <= 0.0 && triW.y <= 0.0)",
+            "useTriplanar = false;",
+            "const float layerWeightEps = 0.004;",
+            "bool sampleLower = f < (1.0 - layerWeightEps);",
+            "bool sampleUpper = f > layerWeightEps;",
+            "f = !sampleUpper ? 0.0 : (!sampleLower ? 1.0 : f);",
+            "anyNormal = (sampleLower && materialParams.uNormalUse.x > 0.5)",
+            "|| (sampleUpper && materialParams.uNormalUse.y > 0.5);",
+            "anyNormal = (sampleLower && materialParams.uNormalUse.y > 0.5)",
+            "|| (sampleUpper && materialParams.uNormalUse.z > 0.5);",
+            "anyNormal = (sampleLower && materialParams.uNormalUse.z > 0.5)",
+            "|| (sampleUpper && materialParams.uNormalUse.w > 0.5);",
+            "upperNormal = lowerNormal;",
+            "lowerNormal = upperNormal;",
+            "upper = lower;",
+            "lower = upper;",
+            "upperMrAo = lowerMrAo;",
+            "lowerMrAo = upperMrAo;",
+            "upperEmissive = lowerEmissive;",
+            "lowerEmissive = upperEmissive;",
+        )
+        for (snippet in pruningSnippets) {
+            assertTrue("terrain.mat missing pruning snippet: $snippet", snippet in src)
+        }
+
+        val helperSpecs = listOf(
+            "vec3 sampleLayerDetail(" to "vec3 sampleLayerEmissive(",
+            "vec3 sampleLayerEmissive(" to "vec3 sampleLayerNormalPlane(",
+            "vec3 sampleLayerNormal(" to "vec3 sampleLayerMrPlane(",
+            "vec3 sampleLayerMr(" to "void material(",
+        )
+        for ((startToken, endToken) in helperSpecs) {
+            val afterStart = src.split(startToken, limit = 2)
+            assertEquals("Expected single definition of $startToken", 2, afterStart.size)
+            val body = afterStart[1].split(endToken, limit = 2)[0]
+            for (guard in listOf("if (!useTriplanar)", "if (triW.z > 0.0)", "if (triW.y > 0.0)", "if (triW.x > 0.0)")) {
+                assertTrue("Helper '$startToken' missing triplanar guard '$guard'", guard in body)
+            }
+        }
     }
 
     @Test
@@ -170,7 +297,7 @@ class TerrainMaterialTest {
             src.contains("postLightingBlending : transparent,"),
         )
         assertTrue("terrain.mat must initialize postAdd accumulator", src.contains("vec3 postAdd = vec3(0.0);"))
-        assertTrue("terrain.mat must accumulate projector term into postAdd", src.contains("postAdd += projDiffuse + projAmb;"))
+        assertTrue("terrain.mat must accumulate projector term into postAdd", src.contains("postAdd += projDiffuse + projSpec + projAmb;"))
         assertTrue("terrain.mat must accumulate amblit term into postAdd", src.contains("postAdd += amblitTerm;"))
         assertFalse(
             "terrain.mat must never overwrite postLightingColor with alpha 1.0",
@@ -211,11 +338,15 @@ class TerrainMaterialTest {
 
     @Test
     fun compiledLitAndTerrainFilamatAssetsContainProjectorShadowMapUniforms() {
-        val assetDir = listOf(
+        val prop = System.getProperty("linkpoint.generated.materials.dir")
+        val assetDir = listOfNotNull(
+            prop?.let { File(it) },
+            File("build/generated/assets/materials"),
+            File("app/build/generated/assets/materials"),
             File("src/main/assets/materials"),
             File("app/src/main/assets/materials"),
         ).firstOrNull { it.isDirectory }
-            ?: throw AssertionError("assets/materials dir not found")
+            ?: throw AssertionError("generated assets/materials dir not found")
 
         val requiredUniforms = listOf("uUseProjShadowMap", "uProjLightSpaceMatrix", "uProjShadowMap", "uProjShadow")
         for (bundleName in listOf("prim_lit.filamat", "prim_lit_mask.filamat", "prim_lit_blend.filamat", "terrain.filamat")) {
@@ -231,6 +362,16 @@ class TerrainMaterialTest {
             }
         }
 
+        for (bundleName in listOf("prim_lit.filamat", "prim_lit_mask.filamat", "prim_lit_blend.filamat")) {
+            val litFilamat = File(assetDir, bundleName).readBytes().toString(Charsets.ISO_8859_1)
+            for (occUniform in listOf("uUseOcclusionMap", "uOcclusionMap", "uKhrOcclusionXform", "uKhrOcclusionRotation")) {
+                assertTrue(
+                    "$bundleName is stale or missing occlusion uniform '$occUniform'",
+                    litFilamat.contains(occUniform),
+                )
+            }
+        }
+
         val terrainFilamat = File(assetDir, "terrain.filamat").readBytes().toString(Charsets.ISO_8859_1)
         for (fogUniform in listOf("uWaterFogColor", "uWaterFogDensity", "uWaterFogKS", "uWaterHeight")) {
             assertTrue(
@@ -240,10 +381,15 @@ class TerrainMaterialTest {
         }
         for (
         pbrUniform in listOf(
+            "uDetailArray",
             "uNormalArray",
             "uMrArray",
+            "uEmissiveArray",
             "uNormalUse",
             "uMrUse",
+            "uOcclusionUse",
+            "uEmissiveUse",
+            "uEmissiveFactor0",
             "uRoughnessFactors",
             "uMetallicFactors",
             "uNormalScales",
@@ -253,6 +399,13 @@ class TerrainMaterialTest {
             "uBaseOffset23",
             "uNormalOffset01",
             "uMrOffset01",
+            "uOcclusionXform0",
+            "uOcclusionOffset01",
+            "uOcclusionOffset23",
+            "uEmissiveXform0",
+            "uEmissiveOffset01",
+            "uEmissiveOffset23",
+            "uUseTriplanar",
         )
         ) {
             assertTrue(
@@ -264,5 +417,13 @@ class TerrainMaterialTest {
             "terrain.filamat must not contain dead postLighting( symbol",
             terrainFilamat.contains("postLighting("),
         )
+    }
+
+    @Test
+    fun resolveTerrainSrgbUseFlagEncodesHardwareSrgbAndLinearFallback() {
+        assertEquals(0f, resolveTerrainSrgbUseFlag(applied = false, supportsSrgb8A8 = true), 0f)
+        assertEquals(0f, resolveTerrainSrgbUseFlag(applied = false, supportsSrgb8A8 = false), 0f)
+        assertEquals(1f, resolveTerrainSrgbUseFlag(applied = true, supportsSrgb8A8 = true), 0f)
+        assertEquals(2f, resolveTerrainSrgbUseFlag(applied = true, supportsSrgb8A8 = false), 0f)
     }
 }

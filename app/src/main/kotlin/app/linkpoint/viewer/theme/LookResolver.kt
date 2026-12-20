@@ -202,15 +202,25 @@ data class ResolvedDensityTokens(
     val densityProfile: DensityProfile,
     val controlHorizontalPadding: Dp,
     val controlVerticalPadding: Dp,
+    val textButtonHorizontalPadding: Dp,
     val menuItemHorizontalPadding: Dp,
     val menuItemVerticalPadding: Dp,
     val rowVerticalPadding: Dp,
     val listSpacing: Dp,
+    val screenPadding: Dp,
+    val cardPadding: Dp,
+    val sectionSpacing: Dp,
     val minTouchTarget: Dp = MIN_TOUCH_TARGET,
 ) {
     val buttonContentPadding: PaddingValues
         get() = PaddingValues(
             horizontal = controlHorizontalPadding,
+            vertical = controlVerticalPadding,
+        )
+
+    val textButtonContentPadding: PaddingValues
+        get() = PaddingValues(
+            horizontal = textButtonHorizontalPadding,
             vertical = controlVerticalPadding,
         )
 
@@ -225,6 +235,12 @@ data class ResolvedDensityTokens(
             horizontal = controlHorizontalPadding,
             vertical = rowVerticalPadding,
         )
+
+    val screenContentPadding: PaddingValues
+        get() = PaddingValues(screenPadding)
+
+    val cardContentPadding: PaddingValues
+        get() = PaddingValues(cardPadding)
 
     companion object {
         val MIN_TOUCH_TARGET: Dp = 48.dp
@@ -249,6 +265,7 @@ data class ResolvedLook(
     val panelShape: Shape,
     val feedShape: Shape,
     val cardSurface: Color,
+    val cardContrastSurface: Color,
     val tileSurface: Color,
     val sectionSurface: Color,
     val panelSurface: Color,
@@ -343,6 +360,7 @@ object LookResolver {
 
     /** Resolves semantic surface treatment descriptor from [LayoutPack.navChrome] per `skin-contracts.v1.json`. */
     fun surfaceTreatmentFor(layout: LayoutPack): SurfaceTreatment = when (layout.navChrome) {
+        NavChrome.BOTTOM_DOCK,
         NavChrome.LIQUID_GLASS,
         NavChrome.ORBITAL_HUD,
         NavChrome.PSP_XMB,
@@ -357,7 +375,6 @@ object LookResolver {
         NavChrome.WINAMP_CLASSIC,
         -> SurfaceTreatment.BEVEL
 
-        NavChrome.BOTTOM_DOCK,
         NavChrome.BOTTOM_EDITORIAL,
         NavChrome.BOTTOM_TERMINAL,
         NavChrome.BRUTALIST,
@@ -373,14 +390,20 @@ object LookResolver {
         -> SurfaceTreatment.STANDARD
     }
 
+    /**
+     * Returns true for sharp-cornered [CardStyle.BEVEL] packs such as Retro OS / Win95
+     * (`cornerMedium == 0.dp || cornerSmall == 0.dp`), matching `docs/shared/look.js` (`isSharpBevel`).
+     */
+    fun isSharpBevel(layout: LayoutPack): Boolean = layout.look.card == CardStyle.BEVEL && (layout.cornerMedium == 0.dp || layout.cornerSmall == 0.dp)
+
     /** Resolves semantic button shape purely from a [LayoutPack] and its [LayoutLook]. */
     fun buttonShapeFor(layout: LayoutPack): Shape = when (layout.look.card) {
         CardStyle.FLAT -> RectangleShape
         CardStyle.CAP -> RoundedCornerShape(999.dp)
         CardStyle.CHAMFER -> CutCornerShape(layout.cornerSmall.coerceAtLeast(4.dp))
-        CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
         CardStyle.RULE, CardStyle.QUIET -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
-        CardStyle.BEVEL -> RoundedCornerShape(layout.cornerSmall.coerceAtLeast(8.dp))
+        CardStyle.BEVEL -> if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerSmall.coerceAtLeast(8.dp))
         CardStyle.GLOSS -> RoundedCornerShape(999.dp)
         CardStyle.FROSTED -> RoundedCornerShape(layout.cornerSmall.coerceAtLeast(10.dp))
         CardStyle.SOFT -> if (layout.cornerSmall >= 10.dp) RoundedCornerShape(999.dp) else RoundedCornerShape(layout.cornerSmall.coerceAtLeast(8.dp))
@@ -390,15 +413,26 @@ object LookResolver {
     /** Resolves semantic badge/chip shape purely from a [LayoutPack] and its [LayoutLook]. */
     fun badgeShapeFor(layout: LayoutPack): Shape = when (layout.look.card) {
         CardStyle.FLAT -> RectangleShape
+
         CardStyle.CAP, CardStyle.TONAL, CardStyle.GLOSS, CardStyle.FROSTED -> RoundedCornerShape(999.dp)
+
         CardStyle.CHAMFER -> CutCornerShape(layout.cornerSmall.coerceAtLeast(4.dp))
-        CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+
         CardStyle.RULE, CardStyle.QUIET -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
-        CardStyle.SOFT, CardStyle.BEVEL -> if (layout.look.chips) RoundedCornerShape(999.dp) else RoundedCornerShape(layout.cornerSmall.coerceAtLeast(6.dp))
+
+        CardStyle.BEVEL -> when {
+            isSharpBevel(layout) -> RectangleShape
+            layout.look.chips -> RoundedCornerShape(999.dp)
+            else -> RoundedCornerShape(layout.cornerSmall.coerceAtLeast(6.dp))
+        }
+
+        CardStyle.SOFT -> if (layout.look.chips) RoundedCornerShape(999.dp) else RoundedCornerShape(layout.cornerSmall.coerceAtLeast(6.dp))
     }
 
-    /** Resolves semantic list spacing directly from [LayoutLook.gap]. */
-    fun listSpacingFor(layout: LayoutPack): Dp = layout.look.gap.coerceAtLeast(0.dp)
+    /** Resolves semantic list spacing from [densityTokensFor] so it scales monotonically with [DensityProfile]. */
+    fun listSpacingFor(layout: LayoutPack): Dp = densityTokensFor(layout).listSpacing
 
     /**
      * Resolves monotonically scaled control & row density tokens from [DensityProfile]
@@ -410,10 +444,14 @@ object LookResolver {
             densityProfile = DensityProfile.COMPACT,
             controlHorizontalPadding = 12.dp,
             controlVerticalPadding = 6.dp,
+            textButtonHorizontalPadding = 6.dp,
             menuItemHorizontalPadding = 10.dp,
             menuItemVerticalPadding = 6.dp,
             rowVerticalPadding = 6.dp,
             listSpacing = 6.dp,
+            screenPadding = 8.dp,
+            cardPadding = 8.dp,
+            sectionSpacing = 12.dp,
             minTouchTarget = ResolvedDensityTokens.MIN_TOUCH_TARGET,
         )
 
@@ -421,10 +459,14 @@ object LookResolver {
             densityProfile = DensityProfile.STANDARD,
             controlHorizontalPadding = 18.dp,
             controlVerticalPadding = 10.dp,
+            textButtonHorizontalPadding = 8.dp,
             menuItemHorizontalPadding = 14.dp,
             menuItemVerticalPadding = 8.dp,
             rowVerticalPadding = 10.dp,
             listSpacing = 10.dp,
+            screenPadding = 12.dp,
+            cardPadding = 12.dp,
+            sectionSpacing = 16.dp,
             minTouchTarget = ResolvedDensityTokens.MIN_TOUCH_TARGET,
         )
 
@@ -432,10 +474,14 @@ object LookResolver {
             densityProfile = DensityProfile.COMFORTABLE,
             controlHorizontalPadding = 24.dp,
             controlVerticalPadding = 12.dp,
+            textButtonHorizontalPadding = 10.dp,
             menuItemHorizontalPadding = 18.dp,
             menuItemVerticalPadding = 12.dp,
             rowVerticalPadding = 14.dp,
             listSpacing = 14.dp,
+            screenPadding = 16.dp,
+            cardPadding = 16.dp,
+            sectionSpacing = 20.dp,
             minTouchTarget = ResolvedDensityTokens.MIN_TOUCH_TARGET,
         )
     }
@@ -444,21 +490,23 @@ object LookResolver {
     fun densityTokensFor(layout: LayoutPack): ResolvedDensityTokens = densityTokensFor(layout.densityProfile)
 
     /**
-     * Resolves the navigation indicator shape from [LayoutPack.navr] (linkpoint-design `s.navr`).
+     * Resolves the navigation indicator shape directly from [LayoutPack.navIndicatorRadius]
+     * (linkpoint-design schema v4 `navIndicatorRadiusDp`).
      * LCARS uses asymmetric outer-end-cap pill rounding (`0 999dp 999dp 0`), Material 3 uses a
      * symmetric `999.dp` pill, and sharp 0dp packs collapse to [RectangleShape].
      */
-    fun navIndicatorShapeFor(layout: LayoutPack): Shape = when {
-        layout.look.card == CardStyle.CAP -> RoundedCornerShape(
-            topStart = 0.dp,
-            topEnd = layout.navr,
-            bottomEnd = layout.navr,
-            bottomStart = 0.dp,
-        )
-
-        layout.navr == 0.dp -> RectangleShape
-
-        else -> RoundedCornerShape(layout.navr)
+    fun navIndicatorShapeFor(layout: LayoutPack): Shape {
+        val radius = layout.navIndicatorRadius
+        return if (radius.isZero) {
+            RectangleShape
+        } else {
+            RoundedCornerShape(
+                topStart = radius.topStart,
+                topEnd = radius.topEnd,
+                bottomEnd = radius.bottomEnd,
+                bottomStart = radius.bottomStart,
+            )
+        }
     }
 
     /** Resolves card shape for the given [LayoutPack] and [LayoutLook]. */
@@ -474,12 +522,14 @@ object LookResolver {
 
         CardStyle.CHAMFER -> CutCornerShape(layout.cornerMedium.coerceAtLeast(6.dp))
 
-        CardStyle.BOX -> if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
         CardStyle.RULE, CardStyle.QUIET ->
             if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
-        CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED -> RoundedCornerShape(layout.cornerMedium)
+        CardStyle.BEVEL -> if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerMedium)
+
+        CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED -> RoundedCornerShape(layout.cornerMedium)
 
         CardStyle.TONAL -> RoundedCornerShape(layout.cornerMedium)
     }
@@ -497,12 +547,14 @@ object LookResolver {
 
         CardStyle.CHAMFER -> CutCornerShape(8.dp)
 
-        CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
         CardStyle.RULE, CardStyle.QUIET ->
             if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
-        CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED -> RoundedCornerShape(layout.cornerLarge)
+        CardStyle.BEVEL -> if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerLarge)
+
+        CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED -> RoundedCornerShape(layout.cornerLarge)
 
         CardStyle.TONAL -> RoundedCornerShape(layout.cornerLarge)
     }
@@ -520,12 +572,14 @@ object LookResolver {
 
         CardStyle.CHAMFER -> CutCornerShape(layout.cornerSmall.coerceAtLeast(4.dp))
 
-        CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
         CardStyle.RULE, CardStyle.QUIET ->
             if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
-        CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
+        CardStyle.BEVEL -> if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerSmall.coerceAtLeast(10.dp))
+
+        CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
             RoundedCornerShape(layout.cornerSmall.coerceAtLeast(10.dp))
     }
 
@@ -537,12 +591,18 @@ object LookResolver {
 
         CardStyle.CHAMFER -> CutCornerShape(layout.cornerSmall.coerceAtLeast(4.dp))
 
-        CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+        CardStyle.BOX, CardStyle.CRT -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
         CardStyle.RULE, CardStyle.QUIET ->
             if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
-        CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED -> if (layout.cornerSmall >= 10.dp) {
+        CardStyle.BEVEL -> when {
+            isSharpBevel(layout) -> RectangleShape
+            layout.cornerSmall >= 10.dp -> RoundedCornerShape(999.dp)
+            else -> RoundedCornerShape(layout.cornerSmall.coerceAtLeast(6.dp))
+        }
+
+        CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED -> if (layout.cornerSmall >= 10.dp) {
             RoundedCornerShape(999.dp)
         } else {
             RoundedCornerShape(layout.cornerSmall.coerceAtLeast(6.dp))
@@ -560,7 +620,8 @@ object LookResolver {
     ): Pair<Color, Color> {
         val look = layout.look
         return when {
-            look.head == HeadStyle.SWEEP && look.card != CardStyle.CHAMFER -> {
+            (look.head == HeadStyle.SWEEP && look.card != CardStyle.CHAMFER) ||
+                look.head == HeadStyle.TITLEBAR -> {
                 val bg = accentColor.copy(alpha = 1f)
                 val preferred = when {
                     bg == colorScheme.primary -> colorScheme.onPrimary
@@ -583,7 +644,7 @@ object LookResolver {
                 fg to bg
             }
 
-            look.card == CardStyle.BOX && layout.uppercaseHeaders -> {
+            (look.card == CardStyle.BOX || look.card == CardStyle.CRT) && layout.uppercaseHeaders -> {
                 val baseBg = if (layout.cornerSmall == 0.dp) colorScheme.surfaceContainerHighest else colorScheme.background
                 val bg = ColorContrast.blend(baseBg, accentColor, 0.14f)
                 val fg = ColorContrast.ensureMinContrast(accentColor, bg, ColorContrast.WCAG_AA_TEXT)
@@ -755,25 +816,27 @@ object LookResolver {
 
         NavChrome.LCARS_SPLIT_FRAME -> SliderTrackStyle.SEGMENTED_PILLS
 
-        NavChrome.SWISS_GRID -> SliderTrackStyle.HAIRLINE
+        NavChrome.SWISS_GRID,
+        NavChrome.BOTTOM_EDITORIAL,
+        -> SliderTrackStyle.HAIRLINE
 
         NavChrome.BRUTALIST,
         NavChrome.TOP_PIVOT,
         NavChrome.WINAMP_CLASSIC,
         NavChrome.WIN95_CLASSIC,
         NavChrome.PSP_XMB,
+        NavChrome.LEFT_RAIL,
         -> SliderTrackStyle.SHARP
 
         NavChrome.SKEUOMORPH -> SliderTrackStyle.TACTILE_GROOVE
 
-        NavChrome.CYBERPUNK -> SliderTrackStyle.CHAMFERED
+        NavChrome.CYBERPUNK,
+        NavChrome.STARGATE_COMMAND,
+        -> SliderTrackStyle.CHAMFERED
 
         NavChrome.BOTTOM_DOCK,
         NavChrome.ORBITAL_HUD,
         NavChrome.COMPACT_DOCK,
-        NavChrome.LEFT_RAIL,
-        NavChrome.BOTTOM_EDITORIAL,
-        NavChrome.STARGATE_COMMAND,
         NavChrome.FRUTIGER_AERO,
         NavChrome.MAC_AQUA,
         NavChrome.LIQUID_GLASS,
@@ -1042,11 +1105,15 @@ object LookResolver {
 
             CardStyle.CAP -> RoundedCornerShape(layout.cornerMedium)
 
-            CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+            CardStyle.BOX, CardStyle.CRT ->
+                if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
             CardStyle.RULE, CardStyle.QUIET -> if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
-            CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
+            CardStyle.BEVEL ->
+                if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerMedium)
+
+            CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
                 RoundedCornerShape(layout.cornerMedium)
         }
         val feedShape = when (look.card) {
@@ -1056,11 +1123,15 @@ object LookResolver {
 
             CardStyle.CAP -> RoundedCornerShape(topStart = 16.dp, topEnd = 8.dp, bottomStart = 8.dp, bottomEnd = 8.dp)
 
-            CardStyle.BOX -> if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
+            CardStyle.BOX, CardStyle.CRT ->
+                if (layout.cornerSmall == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerSmall)
 
             CardStyle.RULE, CardStyle.QUIET -> if (layout.cornerMedium == 0.dp) RectangleShape else RoundedCornerShape(layout.cornerMedium)
 
-            CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
+            CardStyle.BEVEL ->
+                if (isSharpBevel(layout)) RectangleShape else RoundedCornerShape(layout.cornerMedium)
+
+            CardStyle.SOFT, CardStyle.GLOSS, CardStyle.FROSTED, CardStyle.TONAL ->
                 RoundedCornerShape(layout.cornerMedium)
         }
         val segShape = when (look.seg) {
@@ -1071,6 +1142,7 @@ object LookResolver {
         // Surfaces derived from CardStyle (modeled on look.js cardLooks)
         val cardSurface = when (look.card) {
             CardStyle.BOX -> if (layout.cornerSmall == 0.dp) colorScheme.surfaceContainer else colorScheme.surfaceContainerLow
+            CardStyle.CRT -> colorScheme.surfaceContainerLow
             CardStyle.FLAT -> colorScheme.surfaceContainerLow
             CardStyle.SOFT -> colorScheme.surfaceContainerHigh
             CardStyle.BEVEL -> colorScheme.surfaceContainer
@@ -1084,6 +1156,7 @@ object LookResolver {
         val cardContrastSurface = if (cardSurface == Color.Transparent) colorScheme.surface else cardSurface
         val tileSurface = when (look.card) {
             CardStyle.BOX -> if (layout.cornerSmall == 0.dp) colorScheme.surfaceContainer else colorScheme.background
+            CardStyle.CRT -> colorScheme.background
             CardStyle.FLAT -> colorScheme.surfaceContainerLow
             CardStyle.SOFT -> colorScheme.surfaceContainer
             CardStyle.BEVEL -> colorScheme.surfaceContainer
@@ -1096,12 +1169,14 @@ object LookResolver {
         }
         val sectionSurface = when (look.card) {
             CardStyle.BOX -> if (layout.cornerSmall == 0.dp) colorScheme.surfaceContainer else colorScheme.background
+            CardStyle.CRT -> colorScheme.background
             CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED -> colorScheme.surfaceContainerLow
             else -> colorScheme.surfaceContainerLow
         }
         val panelSurface = when (look.card) {
             CardStyle.CAP -> Color.Black.copy(alpha = 0.94f)
             CardStyle.BOX -> if (layout.cornerSmall == 0.dp) colorScheme.surfaceContainer.copy(alpha = 0.97f) else colorScheme.background.copy(alpha = 0.95f)
+            CardStyle.CRT -> colorScheme.background.copy(alpha = 0.95f)
             CardStyle.FLAT -> colorScheme.surface.copy(alpha = 0.97f)
             CardStyle.CHAMFER -> colorScheme.surfaceContainerLow.copy(alpha = 0.95f)
             CardStyle.SOFT -> colorScheme.surfaceContainerHigh.copy(alpha = 0.90f)
@@ -1118,7 +1193,7 @@ object LookResolver {
         )
 
         val borderWidth = layout.borderWidth.coerceAtLeast(
-            if (look.card in setOf(CardStyle.BOX, CardStyle.CHAMFER, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED)) {
+            if (look.card in setOf(CardStyle.BOX, CardStyle.CRT, CardStyle.CHAMFER, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED)) {
                 1.dp
             } else {
                 0.dp
@@ -1126,7 +1201,7 @@ object LookResolver {
         )
         val rawBorderColor = when (look.card) {
             CardStyle.CHAMFER -> colorScheme.primary
-            CardStyle.BOX -> if (layout.uppercaseHeaders) colorScheme.primary else colorScheme.outlineVariant
+            CardStyle.BOX, CardStyle.CRT -> if (layout.uppercaseHeaders) colorScheme.primary else colorScheme.outlineVariant
             else -> colorScheme.outlineVariant
         }
         val safeBorderColor = ColorContrast.ensureMinContrast(
@@ -1137,7 +1212,7 @@ object LookResolver {
         val cardBorder = when (look.card) {
             CardStyle.FLAT, CardStyle.CAP, CardStyle.TONAL, CardStyle.RULE, CardStyle.QUIET -> null
 
-            CardStyle.BOX, CardStyle.CHAMFER, CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED ->
+            CardStyle.BOX, CardStyle.CRT, CardStyle.CHAMFER, CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS, CardStyle.FROSTED ->
                 if (borderWidth > 0.dp) BorderStroke(borderWidth, safeBorderColor) else null
         }
         val panelBorder = when (look.card) {
@@ -1164,14 +1239,18 @@ object LookResolver {
         val cardElevation = when (look.card) {
             CardStyle.FROSTED -> 6.dp
             CardStyle.GLOSS, CardStyle.SOFT, CardStyle.TONAL -> 4.dp
-            CardStyle.BEVEL -> 2.dp
+            CardStyle.BEVEL -> if (isSharpBevel(layout)) 0.dp else 2.dp
             else -> 0.dp
         }
         val surfaceTreatment = surfaceTreatmentFor(layout)
 
         val (headerFg, headerBg) = headerColorsFor(layout, colorScheme.primary, colorScheme, extra)
         val headerDividerColor = ColorContrast.ensureMinContrast(
-            if (look.card == CardStyle.BOX || look.card == CardStyle.CHAMFER) colorScheme.primary else colorScheme.outlineVariant,
+            if (look.card == CardStyle.BOX || look.card == CardStyle.CRT || look.card == CardStyle.CHAMFER) {
+                colorScheme.primary
+            } else {
+                colorScheme.outlineVariant
+            },
             cardContrastSurface,
             ColorContrast.WCAG_AA_CHROME,
         )
@@ -1202,7 +1281,7 @@ object LookResolver {
         val chipActiveFg = ColorContrast.bestOnColor(chipActiveBg, colorScheme.onPrimary, colorScheme.onSurface, ColorContrast.WCAG_AA_TEXT)
         val chipInactiveBg = when (look.card) {
             CardStyle.CAP -> colorScheme.surfaceContainerHigh
-            CardStyle.BOX -> colorScheme.background
+            CardStyle.BOX, CardStyle.CRT -> colorScheme.background
             else -> colorScheme.surfaceContainerHigh
         }
         val chipInactiveFg = ColorContrast.ensureMinContrast(
@@ -1242,7 +1321,7 @@ object LookResolver {
         // Input field tokens
         val inputContainer = when (look.card) {
             CardStyle.CAP -> colorScheme.surfaceContainerLow
-            CardStyle.BOX -> colorScheme.background
+            CardStyle.BOX, CardStyle.CRT -> colorScheme.background
             else -> colorScheme.surfaceContainerLowest
         }
         val inputFocusedBorder = ColorContrast.ensureMinContrast(
@@ -1294,6 +1373,8 @@ object LookResolver {
             headerBackground = headerBg,
         )
 
+        val densityTokens = densityTokensFor(layout)
+
         return ResolvedLook(
             look = look,
             layoutKey = layout.key,
@@ -1303,6 +1384,7 @@ object LookResolver {
             panelShape = panelShape,
             feedShape = feedShape,
             cardSurface = cardSurface,
+            cardContrastSurface = cardContrastSurface,
             tileSurface = tileSurface,
             sectionSurface = sectionSurface,
             panelSurface = panelSurface,
@@ -1367,8 +1449,8 @@ object LookResolver {
             loginHeaderStyle = loginHeaderStyleFor(layout),
             previewCardChrome = previewCardChromeFor(layout),
             spacingUnit = layout.spacingUnit,
-            listSpacing = listSpacingFor(layout),
-            densityTokens = densityTokensFor(layout),
+            listSpacing = densityTokens.listSpacing,
+            densityTokens = densityTokens,
             chipsEnabled = look.chips,
             cornerProfile = layout.cornerProfile,
             densityProfile = layout.densityProfile,

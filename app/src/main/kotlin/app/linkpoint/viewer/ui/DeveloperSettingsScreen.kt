@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -51,10 +51,13 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.diagnostics.BugReportExporter
 import app.linkpoint.viewer.diagnostics.BugReportSaveResult
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.theme.family
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.ui.components.ResponsiveLazyColumn
 import app.linkpoint.viewer.ui.components.SliderValueUnit
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
@@ -90,7 +93,7 @@ internal fun DeveloperSettingsScreen(
     val buttonShape = SettingsThemeStyle.buttonShape(layout)
 
     val diagnosticHudEnabled by host.developerModeEnabled.collectAsState()
-    val hideSelfMouselook by host.hideSelfInMouselook.collectAsState()
+    val mouselookSelfVisibility by host.mouselookSelfVisibility.collectAsState()
     val renderDebugFilter by host.renderDebugFilter.collectAsState()
     val perfMonitorEnabled by host.performanceMonitorEnabled.collectAsState()
     val fileLogExportEnabled by host.bugReporter.autoSaveToDownloadsEnabled.collectAsState()
@@ -111,11 +114,11 @@ internal fun DeveloperSettingsScreen(
     fun handleSaveResult(res: BugReportSaveResult) {
         when (res) {
             is BugReportSaveResult.Saved -> {
-                exportFeedback = "Saved to ${res.locationLabel}"
+                exportFeedback = ctx.getString(R.string.settings_dev_export_saved, res.locationLabel)
             }
 
             is BugReportSaveResult.Failed -> {
-                exportFeedback = "Export failed: ${res.reason}"
+                exportFeedback = ctx.getString(R.string.settings_dev_export_failed, res.reason)
             }
         }
     }
@@ -130,17 +133,14 @@ internal fun DeveloperSettingsScreen(
             .testTag("developer_settings_screen"),
         contentAlignment = Alignment.TopCenter,
     ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 760.dp),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(SettingsThemeStyle.listSpacing(layout)),
+        ResponsiveLazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            maxWidth = 760.dp,
         ) {
             item(key = "dev_settings_overview_panel") {
                 ThemedToolPanel(
-                    title = "Developer Overlays & Logging",
-                    subtitle = "Activate 3D scene diagnostics, file log export, and live performance telemetry",
+                    title = stringResource(R.string.shell_dev_overlays_logging_title),
+                    subtitle = stringResource(R.string.shell_dev_overlays_logging_subtitle),
                     accentColor = diagAccent,
                     modifier = Modifier.testTag("developer_settings_overview_panel"),
                 ) {
@@ -173,45 +173,39 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Open MCP Agent Server control center" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_open_mcp_cd) }
                             .testTag("dev_settings_open_mcp_agent_button"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) {
                         Icon(Icons.Filled.SmartToy, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(text = "MCP Agent Server")
+                        Text(text = stringResource(R.string.more_mcp_agent_label))
                     }
                 }
             }
 
             item(key = "dev_settings_3d_hud_panel") {
                 ThemedToolPanel(
-                    title = "3D Diagnostic HUD",
-                    subtitle = if (diagnosticHudEnabled) "Floating Inspect 3D overlay active on World view" else "Hidden on World view",
+                    title = stringResource(R.string.shell_dev_3d_hud_title),
+                    subtitle = stringResource(
+                        if (diagnosticHudEnabled) R.string.shell_dev_3d_hud_active_subtitle else R.string.shell_dev_3d_hud_hidden_subtitle,
+                    ),
                     accentColor = diagAccent,
                     modifier = Modifier.testTag("dev_settings_3d_hud_panel"),
                 ) {
                     ThemedSwitchRow(
-                        title = "Activate 3D Diagnostic HUD",
-                        summary = if (diagnosticHudEnabled) {
-                            "Enabled — shows the floating Inspect 3D HUD button for Tap-to-Inspect, layer isolation, mesh integrity checks, and Self-Diagnostic Sweep."
-                        } else {
-                            "Disabled — hides the 3D object inspector, layer isolation filters, and Self-Diagnostic HUD from the World view."
-                        },
+                        title = stringResource(R.string.settings_dev_activate_3d_hud),
+                        summary = stringResource(
+                            if (diagnosticHudEnabled) R.string.shell_dev_3d_hud_enabled_summary else R.string.shell_dev_3d_hud_disabled_summary,
+                        ),
                         checked = diagnosticHudEnabled,
                         onCheckedChange = { host.setDeveloperModeEnabled(it) },
                         modifier = Modifier.testTag("dev_settings_3d_hud_toggle"),
                     )
-                    ThemedSwitchRow(
-                        title = "Hide Self in Mouselook",
-                        summary = if (hideSelfMouselook) {
-                            "Enabled — hides your avatar body and attachments while in first-person Mouselook."
-                        } else {
-                            "Disabled — renders your own avatar and attachments during Mouselook."
-                        },
-                        checked = hideSelfMouselook,
-                        onCheckedChange = { host.setHideSelfInMouselook(it) },
-                        modifier = Modifier.testTag("dev_settings_mouselook_hide_toggle"),
+                    MouselookVisibilitySelector(
+                        selected = mouselookSelfVisibility,
+                        onSelect = host::setMouselookSelfVisibility,
+                        testTagPrefix = "dev_settings_mouselook_visibility",
                     )
                 }
             }
@@ -285,18 +279,18 @@ internal fun DeveloperSettingsScreen(
 
             item(key = "dev_settings_perf_panel") {
                 ThemedToolPanel(
-                    title = "Performance Monitor Overlay",
-                    subtitle = if (perfMonitorEnabled) "Live renderer & memory HUD enabled on World view" else "Uses World Tools Stats toggle (hidden by default)",
+                    title = stringResource(R.string.shell_dev_perf_overlay_title),
+                    subtitle = stringResource(
+                        if (perfMonitorEnabled) R.string.shell_dev_perf_overlay_enabled_subtitle else R.string.shell_dev_perf_overlay_disabled_subtitle,
+                    ),
                     accentColor = perfAccent,
                     modifier = Modifier.testTag("dev_settings_perf_panel"),
                 ) {
                     ThemedSwitchRow(
-                        title = "Activate Performance Monitor Overlay",
-                        summary = if (perfMonitorEnabled) {
-                            "Enabled — overlays real-time FPS, frame time (ms), drawn/culled object counts, VRAM budget usage, GPU skinning, and mipmap preloading on World view."
-                        } else {
-                            "Disabled — compact stats remain hidden unless turned on via World Tools → Stats."
-                        },
+                        title = stringResource(R.string.settings_dev_activate_perf_overlay),
+                        summary = stringResource(
+                            if (perfMonitorEnabled) R.string.shell_dev_perf_overlay_enabled_summary else R.string.shell_dev_perf_overlay_disabled_summary,
+                        ),
                         checked = perfMonitorEnabled,
                         onCheckedChange = { host.setPerformanceMonitorEnabled(it) },
                         modifier = Modifier.testTag("dev_settings_perf_monitor_toggle"),
@@ -323,8 +317,17 @@ internal fun DeveloperSettingsScreen(
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = cs.onSurfaceVariant,
                             )
+                            val onLabel = stringResource(R.string.world_always_run_state_on)
+                            val offLabel = stringResource(R.string.settings_cellular_data_saver_mode_off)
                             Text(
-                                text = stringResource(R.string.settings_developer_settings_dynres_eco_preload_queued_ready, if (dynamicResolution) "On" else "Off", if (batterySaver) "On" else "Off", preloadStats.totalMipsQueued, preloadStats.totalMipsDecoded, preloadStats.totalMipsUpgraded),
+                                text = stringResource(
+                                    R.string.settings_developer_settings_dynres_eco_preload_queued_ready,
+                                    if (dynamicResolution) onLabel else offLabel,
+                                    if (batterySaver) onLabel else offLabel,
+                                    preloadStats.totalMipsQueued,
+                                    preloadStats.totalMipsDecoded,
+                                    preloadStats.totalMipsUpgraded,
+                                ),
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = cs.onSurfaceVariant,
                             )
@@ -334,30 +337,31 @@ internal fun DeveloperSettingsScreen(
             }
 
             item(key = "dev_settings_file_log_panel") {
+                val exportModeLabel = stringResource(
+                    if (fileLogExportEnabled) R.string.shell_dev_auto_export_on else R.string.shell_dev_manual_export,
+                )
                 ThemedToolPanel(
-                    title = "File Log Export",
-                    subtitle = "${reports.size} stored report(s) · ${if (fileLogExportEnabled) "Auto-export ON" else "Manual export"}",
+                    title = stringResource(R.string.shell_dev_file_log_export_title),
+                    subtitle = pluralStringResource(R.plurals.shell_dev_file_log_export_subtitle, reports.size, reports.size, exportModeLabel),
                     accentColor = exportAccent,
                     modifier = Modifier.testTag("dev_settings_file_log_panel"),
                 ) {
                     ThemedSwitchRow(
-                        title = "Activate File Log Export to Downloads",
+                        title = stringResource(R.string.settings_dev_activate_file_log_export),
                         summary = if (fileLogExportEnabled) {
-                            "Enabled — automatically writes sanitized Markdown logs & crash reports to Downloads/${BugReportExporter.DOWNLOADS_SUBFOLDER} (zero storage permissions needed)."
+                            stringResource(R.string.shell_dev_file_log_enabled_summary, BugReportExporter.DOWNLOADS_SUBFOLDER)
                         } else {
-                            "Disabled — logs stay in app-private storage unless you export them manually below."
+                            stringResource(R.string.shell_dev_file_log_disabled_summary)
                         },
                         checked = fileLogExportEnabled,
                         onCheckedChange = { host.bugReporter.setAutoSaveToDownloadsEnabled(it) },
                         modifier = Modifier.testTag("dev_settings_file_log_export_toggle"),
                     )
                     ThemedSwitchRow(
-                        title = "Automatic Crash & Error Capture",
-                        summary = if (autoCaptureEnabled) {
-                            "Enabled — records fatal crashes, native exits/ANRs, coroutine failures, and shader compile errors."
-                        } else {
-                            "Disabled — only manual exports and feedback reports are recorded."
-                        },
+                        title = stringResource(R.string.settings_dev_auto_crash_capture),
+                        summary = stringResource(
+                            if (autoCaptureEnabled) R.string.shell_dev_auto_capture_enabled_summary else R.string.shell_dev_auto_capture_disabled_summary,
+                        ),
                         checked = autoCaptureEnabled,
                         onCheckedChange = { host.bugReporter.setAutoCaptureEnabled(it) },
                         modifier = Modifier.testTag("dev_settings_auto_capture_toggle"),
@@ -365,7 +369,7 @@ internal fun DeveloperSettingsScreen(
                     ThemedButton(
                         onClick = {
                             val extraLines = listOf(
-                                "3D Diagnostic HUD=$diagnosticHudEnabled, Performance Overlay=$perfMonitorEnabled, Hide Self in Mouselook=$hideSelfMouselook",
+                                "3D Diagnostic HUD=$diagnosticHudEnabled, Performance Overlay=$perfMonitorEnabled, Mouselook Self Visibility=${mouselookSelfVisibility.name}",
                                 "DrawDistance=${drawDistanceMeters.toInt()}m, MaxDrawn=$maxDrawnObjects, VSync=${vsyncMode.label}, DynRes=$dynamicResolution, BatterySaver=$batterySaver",
                                 "VRAMBudget=${vramBudgetMb}MB, Preload(queued=${preloadStats.totalMipsQueued}, ready=${preloadStats.totalMipsDecoded}, upgraded=${preloadStats.totalMipsUpgraded})",
                             )
@@ -380,7 +384,7 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Export current session and telemetry log file to Downloads" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_export_session_log_cd) }
                             .testTag("dev_settings_export_session_log_button"),
                         variant = ThemedButtonVariant.TONAL,
                     ) {
@@ -398,7 +402,7 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Export all captured bug reports to Downloads" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_export_bug_reports_cd) }
                             .testTag("dev_settings_export_all_reports_button"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) {
@@ -413,7 +417,7 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Open full Bug Reports and shader diagnostics view" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_open_bug_reports_cd) }
                             .testTag("dev_settings_open_bug_reports_button"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) {
@@ -428,7 +432,7 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Open Offline Grid sandbox host controls" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_open_offline_grid_cd) }
                             .testTag("dev_open_offline_grid_button"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) {
@@ -443,7 +447,7 @@ internal fun DeveloperSettingsScreen(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { contentDescription = "Open live Grid Telemetry Console" }
+                            .semantics { contentDescription = ctx.getString(R.string.settings_dev_open_telemetry_console_cd) }
                             .testTag("dev_open_grid_console_button"),
                         variant = ThemedButtonVariant.OUTLINED,
                     ) {
@@ -454,9 +458,10 @@ internal fun DeveloperSettingsScreen(
 
                     val statusMsg = exportFeedback ?: lastExport
                     if (!statusMsg.isNullOrBlank()) {
+                        val statusColors = cs.opaqueContainerColors(ContainerTone.SECONDARY)
                         Surface(
-                            color = cs.secondaryContainer.copy(alpha = 0.55f),
-                            contentColor = cs.onSecondaryContainer,
+                            color = statusColors.container,
+                            contentColor = statusColors.content,
                             shape = MaterialTheme.shapes.small,
                             modifier = Modifier
                                 .fillMaxWidth()

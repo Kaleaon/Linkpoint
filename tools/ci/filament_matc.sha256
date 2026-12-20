@@ -5,3 +5,4 @@
 # SHA-256 digest for `filament-v<version>-linux.tgz` below and recompile
 # app/src/main/assets/materials/*.filamat with ./tools/compile_materials.sh.
 1ef1d493f43a992d7d3540dbc1974f50df8d17359850f12393e96d1ad4cefc1e  filament-v1.81.1-linux.tgz
+3812b82ed832a151c4011e3d18c5368e1572633a745fee1e06caea3ff08e1230  filament-v1.82.0-linux.tgz

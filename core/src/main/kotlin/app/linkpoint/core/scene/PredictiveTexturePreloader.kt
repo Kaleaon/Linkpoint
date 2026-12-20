@@ -440,7 +440,8 @@ class PredictiveTexturePreloader(
                 texId == FaceAppearance.NULL_ID ||
                 texId == FaceAppearance.BLANK_ID ||
                 AvatarTextureSlots.isInvisibleTexture(texId) ||
-                texId == AvatarTextureSlots.IMG_DEFAULT_AVATAR
+                texId == AvatarTextureSlots.IMG_DEFAULT_AVATAR ||
+                AvatarTextureSlots.isBomSentinel(texId)
             ) {
                 return
             }
@@ -611,6 +612,7 @@ class PredictiveTexturePreloader(
             for (att in attachments) {
                 collectObjectTextures(
                     obj = att,
+                    overrides = scene.overridesFor(att.localId),
                     ownerAppearance = appearance,
                     ownerTextures = avatar.textures,
                     peekMaterial = peekMaterial,
@@ -632,7 +634,8 @@ class PredictiveTexturePreloader(
             obj: SimObject,
             guaranteedInOuterOrLookAhead: Boolean,
         ) {
-            if (obj.textures == null && obj.materialIds.isEmpty()) return
+            val overrides = scene.overridesFor(obj.localId)
+            if (obj.textures == null && obj.materialIds.isEmpty() && overrides.isNullOrEmpty()) return
             val pos = if (obj.parentId == 0L) obj.position else (scene.worldTransform(obj)?.first ?: return)
             val dx = pos.x - pose.eye.x
             val dy = pos.y - pose.eye.y
@@ -674,6 +677,7 @@ class PredictiveTexturePreloader(
 
             collectObjectTextures(
                 obj = obj,
+                overrides = overrides,
                 ownerAppearance = null,
                 ownerTextures = null,
                 peekMaterial = peekMaterial,
@@ -720,6 +724,7 @@ class PredictiveTexturePreloader(
 
     private fun collectObjectTextures(
         obj: SimObject,
+        overrides: Map<Int, MaterialOverride>?,
         ownerAppearance: AvatarAppearanceState?,
         ownerTextures: TextureEntry?,
         peekMaterial: (UUID) -> GltfMaterial?,
@@ -728,24 +733,12 @@ class PredictiveTexturePreloader(
         val te = obj.textures
         if (te != null) {
             if (te.default.hasTexture) {
-                val hint =
-                    if (te.default.fullbright) {
-                        PredictiveTextureUsageHint.LINEAR_COLOR
-                    } else {
-                        PredictiveTextureUsageHint.SRGB_COLOR
-                    }
-                resolveAndEmit(te.default.textureId, hint, ownerAppearance, ownerTextures, emit)
+                resolveAndEmit(te.default.textureId, PredictiveTextureUsageHint.SRGB_COLOR, ownerAppearance, ownerTextures, emit)
             }
             for (faceIdx in te.explicitFaces) {
                 val f = te.face(faceIdx)
                 if (f.hasTexture) {
-                    val hint =
-                        if (f.fullbright) {
-                            PredictiveTextureUsageHint.LINEAR_COLOR
-                        } else {
-                            PredictiveTextureUsageHint.SRGB_COLOR
-                        }
-                    resolveAndEmit(f.textureId, hint, ownerAppearance, ownerTextures, emit)
+                    resolveAndEmit(f.textureId, PredictiveTextureUsageHint.SRGB_COLOR, ownerAppearance, ownerTextures, emit)
                 }
             }
         }
@@ -762,11 +755,32 @@ class PredictiveTexturePreloader(
                 }
             }
         }
+        if (!overrides.isNullOrEmpty()) {
+            for (override in overrides.values) {
+                val overrideTextures = override.textures
+                if (overrideTextures.isEmpty()) continue
+                // Prioritize baseColor first, then secondary PBR channels.
+                overrideTextures.getOrNull(TextureSlot.BASE_COLOR.ordinal)?.let { baseColorId ->
+                    resolveAndEmit(
+                        baseColorId,
+                        usageHintForSlot(TextureSlot.BASE_COLOR),
+                        ownerAppearance,
+                        ownerTextures,
+                        emit,
+                    )
+                }
+                overrideTextures.forEachIndexed { index, rawId ->
+                    if (rawId == null || index == TextureSlot.BASE_COLOR.ordinal) return@forEachIndexed
+                    val slot = TextureSlot.entries.getOrNull(index) ?: return@forEachIndexed
+                    resolveAndEmit(rawId, usageHintForSlot(slot), ownerAppearance, ownerTextures, emit)
+                }
+            }
+        }
     }
 
     private fun usageHintForSlot(slot: TextureSlot): PredictiveTextureUsageHint = when (slot) {
         TextureSlot.BASE_COLOR, TextureSlot.EMISSIVE -> PredictiveTextureUsageHint.SRGB_COLOR
-        TextureSlot.NORMAL, TextureSlot.METALLIC_ROUGHNESS -> PredictiveTextureUsageHint.LINEAR_DATA
+        TextureSlot.NORMAL, TextureSlot.METALLIC_ROUGHNESS, TextureSlot.OCCLUSION -> PredictiveTextureUsageHint.LINEAR_DATA
     }
 
     private fun resolveAndEmit(
@@ -776,13 +790,9 @@ class PredictiveTexturePreloader(
         ownerTextures: TextureEntry?,
         emit: (UUID, PredictiveTextureUsageHint) -> Unit,
     ) {
-        if (ownerAppearance != null || ownerTextures != null) {
-            val resolved = AvatarAppearanceResolver.resolveTexture(rawId, ownerAppearance, ownerTextures)
-            if (!resolved.isInvisible && resolved.textureId != null) {
-                emit(resolved.textureId, usageHint)
-            }
-        } else {
-            emit(rawId, usageHint)
+        val resolved = AvatarAppearanceResolver.resolveTexture(rawId, ownerAppearance, ownerTextures)
+        if (!resolved.isInvisible && resolved.textureId != null) {
+            emit(resolved.textureId, usageHint)
         }
     }
 
@@ -856,7 +866,7 @@ class PredictiveTexturePreloader(
 
         internal fun usageForSlot(slot: TextureSlot): PredictiveTextureUsage = when (slot) {
             TextureSlot.BASE_COLOR, TextureSlot.EMISSIVE -> PredictiveTextureUsage.SRGB_COLOR
-            TextureSlot.NORMAL, TextureSlot.METALLIC_ROUGHNESS -> PredictiveTextureUsage.LINEAR_DATA
+            TextureSlot.NORMAL, TextureSlot.METALLIC_ROUGHNESS, TextureSlot.OCCLUSION -> PredictiveTextureUsage.LINEAR_DATA
         }
 
         private fun boundingRadius(o: SimObject): Float {

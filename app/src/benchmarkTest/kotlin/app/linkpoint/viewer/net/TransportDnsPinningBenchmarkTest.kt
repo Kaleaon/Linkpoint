@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.net
 
+import app.linkpoint.core.benchmark.BenchmarkReporter
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.EndpointPolicy
@@ -152,50 +153,57 @@ class TransportDnsPinningBenchmarkTest {
             val beforeTotalNs = System.nanoTime() - beforeStart
             val beforeStats = computeStats(beforeLookups.get(), beforeTotalNs, beforeSamples)
 
-            // AFTER implementation: pinned OkHttpViewerHttp + deduplicated Caps.fetchWithFeatures
-            val afterLookups = AtomicInteger(0)
-            val afterPolicy = EndpointPolicy.withResolver(allowsLocal = true) { host ->
-                afterLookups.incrementAndGet()
-                Thread.sleep(resolverDelayMs)
-                listOf(InetAddress.getByAddress(host, byteArrayOf(127, 0, 0, 1)))
+            // AFTER implementation: pinned OkHttpViewerHttp + deduplicated Caps.fetchWithFeatures across 5 rounds
+            val totalRounds = 5
+            val afterSamples = ArrayList<Long>(totalRounds * (pooledRequestCount + 1))
+            val afterTotalSamplesNs = LongArray(totalRounds)
+            var lastAfterCalls = 0
+            for (round in 0 until totalRounds) {
+                val afterLookups = AtomicInteger(0)
+                val afterPolicy = EndpointPolicy.withResolver(allowsLocal = true) { host ->
+                    afterLookups.incrementAndGet()
+                    Thread.sleep(resolverDelayMs)
+                    listOf(InetAddress.getByAddress(host, byteArrayOf(127, 0, 0, 1)))
+                }
+                val afterHttp = OkHttpViewerHttp(endpointPolicy = afterPolicy)
+                val afterStart = System.nanoTime()
+                repeat(pooledRequestCount) {
+                    val t0 = System.nanoTime()
+                    val resp = afterHttp.get(assetUrl)
+                    assertEquals(200, resp.status)
+                    afterSamples.add(System.nanoTime() - t0)
+                }
+                val afterCapsStart = System.nanoTime()
+                val seedResult = Caps.fetchWithFeatures(
+                    http = seedHttp,
+                    seedUrl = seedUrl,
+                    endpointPolicy = afterPolicy,
+                )
+                assertEquals(capMap.size, seedResult.caps.size)
+                afterSamples.add(System.nanoTime() - afterCapsStart)
+                afterTotalSamplesNs[round] = System.nanoTime() - afterStart
+                lastAfterCalls = afterLookups.get()
+                assertEquals("Expected 3 total DNS lookups after optimization (1 HTTP + 2 Caps)", 3, lastAfterCalls)
             }
-            val afterHttp = OkHttpViewerHttp(endpointPolicy = afterPolicy)
-            val afterSamples = ArrayList<Long>(pooledRequestCount + 1)
-            val afterStart = System.nanoTime()
-            repeat(pooledRequestCount) {
-                val t0 = System.nanoTime()
-                val resp = afterHttp.get(assetUrl)
-                assertEquals(200, resp.status)
-                afterSamples.add(System.nanoTime() - t0)
-            }
-            val afterCapsStart = System.nanoTime()
-            val seedResult = Caps.fetchWithFeatures(
-                http = seedHttp,
-                seedUrl = seedUrl,
-                endpointPolicy = afterPolicy,
-            )
-            assertEquals(capMap.size, seedResult.caps.size)
-            afterSamples.add(System.nanoTime() - afterCapsStart)
-            val afterTotalNs = System.nanoTime() - afterStart
-            val afterStats = computeStats(afterLookups.get(), afterTotalNs, afterSamples)
+            val medianAfterTotalNs = afterTotalSamplesNs.sorted()[totalRounds / 2]
+            val afterStats = computeStats(lastAfterCalls, medianAfterTotalNs, afterSamples)
 
             val callReductionPct = (1.0 - afterStats.calls.toDouble() / beforeStats.calls.toDouble()) * 100.0
             val timeReductionPct = (1.0 - afterStats.totalMs / beforeStats.totalMs) * 100.0
 
-            println(
-                "DNS_BENCHMARK BEFORE: calls=${beforeStats.calls} totalMs=%.2f medianMs=%.2f p95Ms=%.2f"
-                    .format(beforeStats.totalMs, beforeStats.medianMs, beforeStats.p95Ms),
+            BenchmarkReporter.recordNanos(
+                suite = "TransportDnsPinningBenchmarkTest",
+                metric = "pooled_http_and_caps_request_latency",
+                samplesNanos = afterSamples,
+                unit = "ms",
             )
-            println(
-                "DNS_BENCHMARK AFTER:  calls=${afterStats.calls} totalMs=%.2f medianMs=%.2f p95Ms=%.2f"
-                    .format(afterStats.totalMs, afterStats.medianMs, afterStats.p95Ms),
-            )
-            println(
-                "DNS_BENCHMARK REDUCTION: calls=%.1f%% elapsed=%.1f%%"
-                    .format(callReductionPct, timeReductionPct),
+            BenchmarkReporter.recordNanos(
+                suite = "TransportDnsPinningBenchmarkTest",
+                metric = "pooled_http_and_caps_total_latency",
+                samplesNanos = afterTotalSamplesNs,
+                unit = "ms",
             )
 
-            assertEquals("Expected 3 total DNS lookups after optimization (1 HTTP + 2 Caps)", 3, afterStats.calls)
             assertTrue("Expected >= 80%% DNS call reduction, got %.1f%%".format(callReductionPct), callReductionPct >= 80.0)
             assertTrue("Expected >= 80%% elapsed time reduction, got %.1f%%".format(timeReductionPct), timeReductionPct >= 80.0)
         } finally {

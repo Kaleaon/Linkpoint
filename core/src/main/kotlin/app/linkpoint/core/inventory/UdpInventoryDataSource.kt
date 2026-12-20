@@ -2,6 +2,7 @@ package app.linkpoint.core.inventory
 
 import app.linkpoint.core.model.InventoryItem
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Low-level sender that transmits real Second Life / OpenSim UDP inventory packets over an active circuit.
@@ -61,7 +62,7 @@ open class UdpInventoryDataSource(
     private val packetSender: UdpInventoryPacketSender? = null,
     private val folderIdGenerator: () -> UUID = { UUID.randomUUID() },
 ) {
-    val operationLog = mutableListOf<String>()
+    val operationLog: MutableList<String> = CopyOnWriteArrayList()
 
     fun copyFolder(
         folderId: String,

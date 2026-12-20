@@ -20,8 +20,11 @@ import app.linkpoint.core.tools.AoLocomotionState
 import app.linkpoint.core.tools.AoProfile
 import app.linkpoint.core.tools.AoRuntimeState
 import app.linkpoint.core.tools.AoSet
+import app.linkpoint.core.tools.AoSitOverrideMode
 import app.linkpoint.core.tools.AoSlot
+import app.linkpoint.core.tools.AoSlotConfig
 import app.linkpoint.core.voice.VoiceSessionState
+import app.linkpoint.viewer.runAoSlotCycleScheduler
 import app.linkpoint.viewer.runAoStandCycleScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -293,6 +296,94 @@ class SoundControllerPowerProfileTest {
         advanceTimeBy(300_000L)
         runCurrent()
         assertEquals("Re-entering HUD yield must immediately suppress all wakeups", 1, wakeups.get())
+
+        job.cancel()
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun aoSlotCycleSchedulerWakesForEnabledNonStandSlotsAndSuppressesMouselookAndDisabledCycle(): Unit = runTest {
+        val stand1 = AoAnimEntry(UUID.randomUUID(), UUID.randomUUID(), "Stand 1")
+        val stand2 = AoAnimEntry(UUID.randomUUID(), UUID.randomUUID(), "Stand 2")
+        val sit1 = AoAnimEntry(UUID.randomUUID(), UUID.randomUUID(), "Sit 1")
+        val sit2 = AoAnimEntry(UUID.randomUUID(), UUID.randomUUID(), "Sit 2")
+        val baseSet = AoSet(
+            id = "s1",
+            name = "Casual",
+            slots = mapOf(
+                AoSlot.STAND to listOf(stand1, stand2),
+                AoSlot.SIT to listOf(sit1, sit2),
+            ),
+            mouselookStandDisable = true,
+            sitOverrideMode = AoSitOverrideMode.SMART,
+        ).withSlotConfig(AoSlot.SIT, AoSlotConfig(cycleEnabled = true, randomize = false, cycleSeconds = 20))
+
+        val connectionState = MutableStateFlow(ConnectionState.CONNECTED)
+        val powerProfile = MutableStateFlow(BackgroundPowerProfile.FOREGROUND)
+        val aoProfile = MutableStateFlow(AoProfile(enabled = true, activeSetId = "s1", sets = listOf(baseSet)))
+        val locomotion = MutableStateFlow(AoLocomotionState(isSeated = true))
+        val aoRuntime = MutableStateFlow(AoRuntimeState(enabled = true, detectedSlot = AoSlot.SIT))
+        val mouselookActive = MutableStateFlow(false)
+        val wakeups = AtomicInteger(0)
+
+        val job = launch {
+            runAoSlotCycleScheduler(
+                connectionState = connectionState,
+                powerProfile = powerProfile,
+                aoProfile = aoProfile,
+                locomotion = locomotion,
+                aoRuntime = aoRuntime,
+                mouselookActive = mouselookActive,
+            ) {
+                wakeups.incrementAndGet()
+            }
+        }
+        runCurrent()
+
+        // 1. Seated with SIT cycling enabled (20s) -> wakes at 20s
+        advanceTimeBy(19_999L)
+        runCurrent()
+        assertEquals(0, wakeups.get())
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals("SIT slot with cycleEnabled=true must wake at 20s", 1, wakeups.get())
+
+        // 2. Smart Sit yielded to furniture -> zero wakeups
+        aoRuntime.value = aoRuntime.value.copy(yieldedToFurnitureSit = true)
+        runCurrent()
+        advanceTimeBy(120_000L)
+        runCurrent()
+        assertEquals("Smart Sit yielded must perform zero wakeups", 1, wakeups.get())
+
+        // 3. Standing in Mouselook (via host mouselookActive flow) with mouselookStandDisable=true -> zero wakeups
+        aoRuntime.value = AoRuntimeState(enabled = true, detectedSlot = AoSlot.STAND, mouselookSuppressed = true)
+        locomotion.value = AoLocomotionState(isMouselook = false)
+        mouselookActive.value = true
+        runCurrent()
+        advanceTimeBy(120_000L)
+        runCurrent()
+        assertEquals("Mouselook-suppressed Stand must perform zero wakeups", 1, wakeups.get())
+
+        // 3b. Leaving Mouselook resumes STAND cycling (default 30s)
+        aoRuntime.value = AoRuntimeState(enabled = true, detectedSlot = AoSlot.STAND, mouselookSuppressed = false)
+        mouselookActive.value = false
+        runCurrent()
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals("Leaving Mouselook must resume STAND cycling", 2, wakeups.get())
+
+        // 4. Disabling cycling on SIT -> zero wakeups even when seated and not yielded
+        aoProfile.value = AoProfile(
+            enabled = true,
+            activeSetId = "s1",
+            sets = listOf(baseSet.withSlotConfig(AoSlot.SIT, AoSlotConfig(cycleEnabled = false, randomize = false, cycleSeconds = 20))),
+        )
+        aoRuntime.value = AoRuntimeState(enabled = true, detectedSlot = AoSlot.SIT, yieldedToFurnitureSit = false)
+        locomotion.value = AoLocomotionState(isSeated = true)
+        runCurrent()
+        advanceTimeBy(120_000L)
+        runCurrent()
+        assertEquals("Slot with cycleEnabled=false must perform zero wakeups", 2, wakeups.get())
 
         job.cancel()
     }

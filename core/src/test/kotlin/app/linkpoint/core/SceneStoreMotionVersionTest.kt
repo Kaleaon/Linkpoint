@@ -5,6 +5,7 @@ import app.linkpoint.core.mock.ObjectSpec
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Received
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.MediaEntry
 import app.linkpoint.core.scene.PCode
@@ -381,5 +382,214 @@ class SceneStoreMotionVersionTest {
         assertEquals(0, store.trackedParentCountForTest())
         // Descendants (11, 12) must have been removed from the spatial index during parent removal.
         assertEquals(0, store.spatialIndexSize())
+    }
+
+    @Test
+    fun terseAttachmentStateTransitionsUpdateStoreStructuralVersionWaterAndLifecycleEvents() {
+        fun encodeState(pointId: Int): Int = ((pointId and 0x0F) shl 4) or ((pointId and 0xF0) shr 4)
+
+        val store = SceneStore()
+        val avatarLocalId = 42L
+        val attachLocalId = 1001L
+        val attachFullId = UUID(30, attachLocalId)
+        val attachItemId = UUID(31, attachLocalId)
+
+        store.putForTest(
+            SimObject(
+                localId = avatarLocalId,
+                fullId = UUID(30, avatarLocalId),
+                pcode = PCode.AVATAR,
+                position = Vec3(128f, 128f, 25f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 1f),
+            ),
+        )
+        store.putForTest(
+            SimObject(
+                localId = attachLocalId,
+                fullId = attachFullId,
+                parentId = avatarLocalId,
+                attachmentPoint = 1, // Chest
+                attachItemId = attachItemId,
+                pcode = PCode.PRIM,
+                position = Vec3.ZERO,
+                rotation = Quat.IDENTITY,
+                scale = Vec3(0.5f, 0.5f, 0.5f),
+            ),
+        )
+        val _ = store.drainDirtyWaterObjects()
+        val _ = store.drainAttachmentLifecycleEvents(avatarLocalId)
+
+        // Pure motion with unchanged attachmentPoint keeps structuralVersion constant and emits no lifecycle events.
+        val structBeforeUnchanged = store.structuralVersion
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = attachLocalId,
+                        pos = Vec3(0.1f, 0f, 0f),
+                        state = encodeState(1),
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        assertEquals(1, store.get(attachLocalId)?.attachmentPoint)
+        assertEquals(structBeforeUnchanged, store.structuralVersion)
+        assertTrue(store.drainDirtyWaterObjects().isEmpty())
+        assertTrue(store.drainAttachmentLifecycleEvents(avatarLocalId).isEmpty())
+
+        // Changing attachmentPoint via terse State byte updates attachmentPoint, bumps structuralVersion,
+        // marks water dirty, and emits Attached for the new point.
+        val structBeforeMove = store.structuralVersion
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = attachLocalId,
+                        pos = Vec3(0.2f, 0f, 0f),
+                        state = encodeState(AttachmentPoint.HUD_CENTER),
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        assertEquals(AttachmentPoint.HUD_CENTER, store.get(attachLocalId)?.attachmentPoint)
+        assertTrue(store.structuralVersion > structBeforeMove)
+        assertEquals(listOf(attachLocalId), store.drainDirtyWaterObjects().map { it.localId })
+        val movedEvents = store.drainAttachmentLifecycleEvents(avatarLocalId)
+        assertEquals(1, movedEvents.size)
+        val movedAttached = movedEvents.single() as SceneStore.AttachmentLifecycleEvent.Attached
+        assertEquals(attachLocalId, movedAttached.localId)
+        assertEquals(attachFullId, movedAttached.fullId)
+        assertEquals(avatarLocalId, movedAttached.parentId)
+        assertEquals(AttachmentPoint.HUD_CENTER, movedAttached.attachmentPoint)
+        assertEquals(attachItemId, movedAttached.attachItemId)
+        assertFalse(movedAttached.isTemporary)
+
+        // Transitioning attachmentPoint to 0 via terse State byte bumps structuralVersion,
+        // marks water dirty, and emits Detached.
+        val structBeforeDetach = store.structuralVersion
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = attachLocalId,
+                        pos = Vec3(0.3f, 0f, 0f),
+                        state = 0,
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        assertEquals(0, store.get(attachLocalId)?.attachmentPoint)
+        assertTrue(store.structuralVersion > structBeforeDetach)
+        assertEquals(listOf(attachLocalId), store.drainDirtyWaterObjects().map { it.localId })
+        val detachEvents = store.drainAttachmentLifecycleEvents(avatarLocalId)
+        assertEquals(1, detachEvents.size)
+        val detached = detachEvents.single() as SceneStore.AttachmentLifecycleEvent.Detached
+        assertEquals(attachLocalId, detached.localId)
+        assertEquals(attachFullId, detached.fullId)
+        assertEquals(avatarLocalId, detached.parentId)
+        assertEquals(AttachmentPoint.HUD_CENTER, detached.attachmentPoint)
+        assertEquals(attachItemId, detached.attachItemId)
+        assertFalse(detached.isTemporary)
+
+        // Temporary attachment (no attachItemId, FLAGS_TEMPORARY_ON_REZ set) also emits Attached/Detached on terse State changes.
+        val tempLocalId = 1002L
+        val tempFullId = UUID(30, tempLocalId)
+        store.putForTest(
+            SimObject(
+                localId = tempLocalId,
+                fullId = tempFullId,
+                parentId = avatarLocalId,
+                attachmentPoint = 0,
+                attachItemId = null,
+                pcode = PCode.PRIM,
+                updateFlags = SimObject.FLAGS_TEMPORARY_ON_REZ,
+            ),
+        )
+        val _ = store.drainAttachmentLifecycleEvents(avatarLocalId)
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = tempLocalId,
+                        pos = Vec3.ZERO,
+                        state = encodeState(5),
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        val tempAttached = store.drainAttachmentLifecycleEvents(avatarLocalId).single() as SceneStore.AttachmentLifecycleEvent.Attached
+        assertTrue(tempAttached.isTemporary)
+        assertEquals(5, tempAttached.attachmentPoint)
+
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = tempLocalId,
+                        pos = Vec3.ZERO,
+                        state = 0,
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        val tempDetached = store.drainAttachmentLifecycleEvents(avatarLocalId).single() as SceneStore.AttachmentLifecycleEvent.Detached
+        assertTrue(tempDetached.isTemporary)
+        assertEquals(5, tempDetached.attachmentPoint)
+    }
+
+    @Test
+    fun avatarTerseStateBytesDoNotMutateAttachmentPointOrBumpStructuralVersion() {
+        val store = SceneStore()
+        val avatarLocalId = 42L
+        store.putForTest(
+            SimObject(
+                localId = avatarLocalId,
+                fullId = UUID(32, avatarLocalId),
+                pcode = PCode.AVATAR,
+                attachmentPoint = 0,
+                position = Vec3(128f, 128f, 25f),
+                rotation = Quat.IDENTITY,
+                scale = Vec3(1f, 1f, 1f),
+            ),
+        )
+        val _ = store.drainDirtyWaterObjects()
+        val structBefore = store.structuralVersion
+
+        // Avatar terse updates carry agent state flags (e.g. typing/editing) in byte 4, not attachment points.
+        assertTrue(
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(
+                        localId = avatarLocalId,
+                        pos = Vec3(129f, 128f, 25f),
+                        avatar = true,
+                        state = 0x32,
+                    ),
+                ),
+            ).isEmpty(),
+        )
+        assertEquals(0, store.get(avatarLocalId)?.attachmentPoint)
+        assertEquals(structBefore, store.structuralVersion)
+        assertTrue(store.drainDirtyWaterObjects().isEmpty())
+        assertTrue(store.drainAttachmentLifecycleEvents(avatarLocalId).isEmpty())
+
+        // Terse updates for unknown localIds with non-zero State still request a full update.
+        val unknownId = 9999L
+        assertEquals(
+            listOf(unknownId),
+            store.process(
+                Received(
+                    Msg.ImprovedTerseObjectUpdate,
+                    ObjectPackets.terse(localId = unknownId, pos = Vec3(10f, 10f, 25f), state = 0x32),
+                ),
+            ),
+        )
     }
 }

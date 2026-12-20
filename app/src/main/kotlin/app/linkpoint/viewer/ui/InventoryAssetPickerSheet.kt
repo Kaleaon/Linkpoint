@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -47,10 +47,14 @@ import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointHeading
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -71,6 +75,7 @@ internal fun InventoryAssetPickerSheet(
     val session = host.session
     val cs = MaterialTheme.colorScheme
     val inv by session.inventory.collectAsState()
+    val crawlProgress by session.inventoryCrawlProgress.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var useLibrary by remember(assetType) { mutableStateOf(false) }
@@ -83,10 +88,13 @@ internal fun InventoryAssetPickerSheet(
     var searchQuery by remember(assetType) { mutableStateOf("") }
     var loadingFolder by remember { mutableStateOf(false) }
     var refreshNonce by remember { mutableIntStateOf(0) }
+    var handledRefreshNonce by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(currentFolderId, refreshNonce) {
         val folderId = currentFolderId ?: return@LaunchedEffect
-        val shouldFetch = refreshNonce > 0 || folderId !in inv.loaded
+        val isManualRefresh = refreshNonce != handledRefreshNonce
+        handledRefreshNonce = refreshNonce
+        val shouldFetch = isManualRefresh || folderId !in inv.loaded
         if (!shouldFetch) return@LaunchedEffect
         loadingFolder = true
         try {
@@ -101,12 +109,57 @@ internal fun InventoryAssetPickerSheet(
     }
 
     val activeFolderId = currentFolderId ?: activeRootId
-    val visible = remember(inv, activeFolderId, assetType, searchQuery) {
-        if (activeFolderId == null) {
+    val isBlankQuery = searchQuery.isBlank()
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    val browseVisible = remember(inv, activeFolderId, assetType, isBlankQuery, activeLocaleTags, defaultLocale) {
+        if (!isBlankQuery || activeFolderId == null) {
             InventoryVisibleEntries(isGlobalSearch = false, folders = emptyList(), items = emptyList())
         } else {
-            BuildStudioTextureLogic.filterPickerEntries(inv, activeFolderId, assetType, searchQuery)
+            BuildStudioTextureLogic.filterPickerEntries(
+                state = inv,
+                currentFolderId = activeFolderId,
+                assetType = assetType,
+                query = "",
+                locale = defaultLocale,
+            )
         }
+    }
+    var asyncVisible by remember(assetType) { mutableStateOf<InventoryVisibleEntries?>(null) }
+    var lastAsyncQuery by remember(assetType) { mutableStateOf(searchQuery) }
+    LaunchedEffect(inv, activeFolderId, assetType, searchQuery, activeLocaleTags, defaultLocale) {
+        if (searchQuery.isBlank() || activeFolderId == null) {
+            asyncVisible = null
+            lastAsyncQuery = searchQuery
+            return@LaunchedEffect
+        }
+        val queryChanged = searchQuery != lastAsyncQuery
+        lastAsyncQuery = searchQuery
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = queryChanged,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = asyncVisible != null,
+        )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        asyncVisible = BuildStudioTextureLogic.filterPickerEntriesOffMainThread(
+            state = inv,
+            currentFolderId = activeFolderId,
+            assetType = assetType,
+            query = searchQuery,
+            dispatcher = Dispatchers.Default,
+            locale = defaultLocale,
+        )
+    }
+    val visible = if (isBlankQuery) {
+        browseVisible
+    } else {
+        asyncVisible ?: InventoryVisibleEntries(
+            isGlobalSearch = true,
+            folders = emptyList(),
+            items = emptyList(),
+        )
     }
     val breadcrumbs = remember(inv, activeFolderId) {
         if (activeFolderId == null) emptyList() else BuildStudioTextureLogic.breadcrumbPath(inv, activeFolderId)
@@ -294,7 +347,7 @@ internal fun InventoryAssetPickerSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
-                                .clickable(role = Role.Button) { currentFolderId = folder.id }
+                                .audioClickable(role = Role.Button) { currentFolderId = folder.id }
                                 .testTag("inventory_picker_folder_${folder.id}"),
                         ) {
                             Row(
@@ -332,7 +385,7 @@ internal fun InventoryAssetPickerSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 48.dp)
-                                    .clickable(role = Role.Button) {
+                                    .audioClickable(role = Role.Button) {
                                         onSelect(resolvedAssetId, displayName)
                                         onDismiss()
                                     }

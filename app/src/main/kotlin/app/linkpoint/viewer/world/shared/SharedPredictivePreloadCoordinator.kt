@@ -117,8 +117,8 @@ class SharedPredictivePreloadCoordinator(
         recordPrefetchUsageHint: ((UUID, PredictiveTextureUsageHint) -> Unit)? = null,
         warmPreviewMipWithUsageHint: ((UUID, PredictiveTextureUsageHint) -> Boolean)? = null,
     ): Int {
-        if (!enabled) {
-            bgPrepWorker.clearQueuedPreloadIds()
+        if (!allowed || !enabled) {
+            clearAll()
             return 0
         }
         scheduleAsync(

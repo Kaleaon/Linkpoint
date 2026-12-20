@@ -190,6 +190,16 @@ class Heightmap {
         return heights.copyOf() to have.copyOf()
     }
 
+    /** Take a thread-safe immutable snapshot of loaded heights and patch flags for background workers. */
+    @Synchronized fun snapshotImmutable(): HeightmapSnapshot? {
+        if (have.none { it }) return null
+        return HeightmapSnapshot(
+            version = version,
+            heights = heights.copyOf(),
+            have = have.copyOf(),
+        )
+    }
+
     /**
      * Thread-safe pure-Kotlin 2D DDA grid traversal ray-terrain intersection.
      *
@@ -388,5 +398,26 @@ class Heightmap {
         private const val CELL_Z_EPS = 1e-3f
         private const val TRI_DET_EPS = 1e-7f
         private const val TRI_BARY_EPS = 1e-5f
+    }
+}
+
+/**
+ * Immutable snapshot of region terrain heights and loaded patch flags for off-thread consumers
+ * (e.g., background grass foliage tessellation).
+ */
+class HeightmapSnapshot(
+    val version: Int,
+    private val heights: FloatArray,
+    private val have: BooleanArray,
+) {
+    /** Height at a region position, or null if that patch was not loaded when snapshotted. */
+    fun at(x: Float, y: Float): Float? {
+        val ix = x.toInt().coerceIn(0, Heightmap.SIZE - 1)
+        val iy = y.toInt().coerceIn(0, Heightmap.SIZE - 1)
+        return if (have[(iy / 16) * Heightmap.PATCHES_PER_EDGE + ix / 16]) {
+            heights[iy * Heightmap.SIZE + ix]
+        } else {
+            null
+        }
     }
 }

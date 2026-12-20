@@ -2,16 +2,19 @@ package app.linkpoint.viewer
 
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.viewer.data.SavedAccountProfile
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
 import java.util.UUID
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -723,6 +726,198 @@ class InboundShareAndShortcutsTest {
         assertFalse("Deleted batch directory must no longer exist", activeBatch.exists())
     }
 
+    @Test
+    fun stageBatchStreamsEnforcesCumulativeBatchByteCap() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_cap")
+        val payload = ByteArray(1024) { 0x2A }
+        val sources = (0 until 4).map { idx ->
+            InboundShareStager.BatchStageSource(
+                resolveDisplayName = { "photo_$idx.png" },
+                openStream = { ByteArrayInputStream(payload) },
+            )
+        }
+
+        val result = InboundShareStager.stageBatchStreams(
+            cacheDir = cacheDir,
+            sources = sources,
+            maxBytes = 2048L,
+            maxTotalBatchBytes = 2500L,
+            minFreeSpaceBytes = 0L,
+        )
+
+        assertEquals(2, result.readyItems.size)
+        assertEquals(2048L, result.totalStagedBytes)
+        assertEquals(2, result.oversizedCount)
+        assertEquals(0, result.errorCount)
+        assertTrue("Batch directory with ready items must exist", result.batchDir.isDirectory)
+        assertEquals(2, result.batchDir.listFiles().orEmpty().size)
+    }
+
+    @Test
+    fun stageBatchStreamsRejectsWhenFreeSpaceFallsBelowThreshold() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_low_space")
+        val payload = ByteArray(512) { 0x33 }
+        val sources = (0 until 2).map { idx ->
+            InboundShareStager.BatchStageSource(
+                resolveDisplayName = { "img_$idx.jpg" },
+                openStream = { ByteArrayInputStream(payload) },
+            )
+        }
+
+        val allLowSpace = InboundShareStager.stageBatchStreams(
+            cacheDir = cacheDir,
+            sources = sources,
+            maxBytes = 2048L,
+            maxTotalBatchBytes = 4096L,
+            minFreeSpaceBytes = 1024L,
+            usableSpaceProvider = { 512L },
+        )
+        assertTrue(allLowSpace.readyItems.isEmpty())
+        assertEquals(2, allLowSpace.skippedDueToLowSpaceCount)
+        assertEquals(2, allLowSpace.errorCount)
+        assertFalse("Empty batch directory must be deleted on low space", allLowSpace.batchDir.exists())
+
+        var calls = 0
+        val dropMidBatch = InboundShareStager.stageBatchStreams(
+            cacheDir = cacheDir,
+            sources = sources,
+            maxBytes = 2048L,
+            maxTotalBatchBytes = 4096L,
+            minFreeSpaceBytes = 1024L,
+            usableSpaceProvider = {
+                calls++
+                if (calls == 1) 4096L else 256L
+            },
+        )
+        assertEquals(1, dropMidBatch.readyItems.size)
+        assertEquals(512L, dropMidBatch.totalStagedBytes)
+        assertEquals(1, dropMidBatch.skippedDueToLowSpaceCount)
+        assertEquals(1, dropMidBatch.errorCount)
+        assertTrue(dropMidBatch.batchDir.isDirectory)
+    }
+
+    @Test
+    fun stageBatchStreamsPreCleansStaleBatchesWhileKeepingActiveUpload() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_preclean")
+        val stagingRoot = File(cacheDir, "inbound_shares").apply { val _ = mkdirs() }
+        val staleBatch = File(stagingRoot, "batch_stale").apply { val _ = mkdirs() }
+        val staleBatchFile = File(staleBatch, "item_0.jpg").apply { writeBytes(ByteArray(64) { 1 }) }
+        val staleSingle = File(stagingRoot, "shared_stale.png").apply { writeBytes(ByteArray(32) { 2 }) }
+        val activeBatch = File(stagingRoot, "batch_active").apply { val _ = mkdirs() }
+        val activeBatchFile = File(activeBatch, "item_0.png").apply { writeBytes(ByteArray(128) { 3 }) }
+
+        val staged = InboundShareStager.stageBatchStreams(
+            cacheDir = cacheDir,
+            sources = listOf(
+                InboundShareStager.BatchStageSource(
+                    resolveDisplayName = { "fresh.png" },
+                    openStream = { ByteArrayInputStream(ByteArray(256) { 4 }) },
+                ),
+            ),
+            maxBytes = 2048L,
+            maxTotalBatchBytes = 4096L,
+            minFreeSpaceBytes = 0L,
+            keepDirPath = activeBatch.absolutePath,
+        )
+
+        assertEquals(1, staged.readyItems.size)
+        assertFalse("Stale batch file must be removed before staging", staleBatchFile.exists())
+        assertFalse("Stale batch dir must be removed before staging", staleBatch.exists())
+        assertFalse("Stale loose file must be removed before staging", staleSingle.exists())
+        assertTrue("Active batch dir must be preserved during pre-cleanup", activeBatch.exists())
+        assertTrue("Active batch file must be preserved during pre-cleanup", activeBatchFile.exists())
+        assertTrue("New batch dir must exist", staged.batchDir.isDirectory)
+    }
+
+    @Test
+    fun stageBatchStreamsDeletesPartialBatchDirectoryOnCancellation() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_cancel")
+        val stagingRoot = File(cacheDir, "inbound_shares")
+        var streamOpens = 0
+        val sources = (0 until 3).map { idx ->
+            InboundShareStager.BatchStageSource(
+                resolveDisplayName = { "cancel_$idx.png" },
+                openStream = {
+                    streamOpens++
+                    if (streamOpens == 2) {
+                        object : InputStream() {
+                            private var sent = false
+                            override fun read(): Int {
+                                if (!sent) {
+                                    sent = true
+                                    return 0x42
+                                }
+                                throw CancellationException("Coroutine cancelled mid-copy")
+                            }
+                        }
+                    } else {
+                        ByteArrayInputStream(ByteArray(256) { 0x55 })
+                    }
+                },
+            )
+        }
+
+        try {
+            val _ = InboundShareStager.stageBatchStreams(
+                cacheDir = cacheDir,
+                sources = sources,
+                maxBytes = 2048L,
+                maxTotalBatchBytes = 4096L,
+                minFreeSpaceBytes = 0L,
+            )
+            fail("Expected CancellationException to be rethrown")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        val remainingEntries = stagingRoot.listFiles().orEmpty()
+        assertTrue(
+            "Partial batch directory must be deleted on cancellation, found: ${remainingEntries.map { it.name }}",
+            remainingEntries.isEmpty(),
+        )
+    }
+
+    @Test
+    fun trimMemorySweepRemovesOrphansWithoutDeletingInFlightOrActiveBatch() {
+        val cacheDir = tempFolder.newFolder("inbound_batch_trim_sweep")
+        val stagingRoot = File(cacheDir, "inbound_shares").apply { val _ = mkdirs() }
+        val orphanedBatch = File(stagingRoot, "batch_orphan").apply { val _ = mkdirs() }
+        val orphanedFile = File(orphanedBatch, "item_0.jpg").apply { writeBytes(ByteArray(64) { 7 }) }
+        val activeSingle = File(stagingRoot, "shared_active.png").apply { writeBytes(ByteArray(96) { 8 }) }
+
+        var trimDeleted = -1
+        val staged = InboundShareStager.stageBatchStreams(
+            cacheDir = cacheDir,
+            sources = listOf(
+                InboundShareStager.BatchStageSource(
+                    resolveDisplayName = { "inflight.png" },
+                    openStream = {
+                        // Simulate a concurrent trimMemory sweep firing while staging is in progress.
+                        val laterOrphan = File(stagingRoot, "batch_mid_orphan").apply { val _ = mkdirs() }
+                        File(laterOrphan, "item_0.png").writeBytes(ByteArray(32) { 9 })
+                        trimDeleted = InboundShareStager.cleanupStaleFiles(
+                            cacheDir = cacheDir,
+                            keepFilePath = activeSingle.absolutePath,
+                        )
+                        ByteArrayInputStream(ByteArray(256) { 10 })
+                    },
+                ),
+            ),
+            maxBytes = 2048L,
+            maxTotalBatchBytes = 4096L,
+            minFreeSpaceBytes = 0L,
+            keepFilePath = activeSingle.absolutePath,
+        )
+
+        assertFalse("Pre-existing orphaned batch file must be deleted", orphanedFile.exists())
+        assertFalse("Pre-existing orphaned batch dir must be deleted", orphanedBatch.exists())
+        assertEquals("Concurrent trim sweep should delete mid-orphan only", 1, trimDeleted)
+        assertTrue("Active pending single share must be preserved", activeSingle.exists())
+        assertEquals(1, staged.readyItems.size)
+        assertTrue("In-flight batch dir must survive concurrent trimMemory sweep", staged.batchDir.isDirectory)
+        assertTrue("In-flight staged file must exist", staged.readyItems.single().file.exists())
+    }
+
     // ---- LauncherShortcutPublisher: non-destructive updates preserve conversation shortcuts ----
 
     @Test
@@ -759,5 +954,44 @@ class InboundShareAndShortcutsTest {
         )
 
         assertEquals(initialConvIds, dynamicStore.keys)
+    }
+
+    @Test
+    fun plansAndParsesPinnedRoutineShortcutAndRejectsInvalidRoutineIds() {
+        val routine = app.linkpoint.core.mcp.BuiltInRoutines.PHOTO_STUDIO
+        val spec = LauncherShortcutPlanner.planPinnedRoutineShortcut(routine)
+        assertNotNull(spec)
+        assertEquals("pinned_routine_photo_studio", spec!!.id)
+        assertEquals(LauncherShortcutActions.ACTION_RUN_ROUTINE, spec.action)
+        assertEquals(ShortcutIconKind.ROUTINE, spec.iconKind)
+        assertEquals("photo_studio", spec.extras[LauncherShortcutActions.EXTRA_ROUTINE_ID])
+        assertEquals(routine.name, spec.extras[LauncherShortcutActions.EXTRA_ROUTINE_NAME])
+
+        val parsed = LauncherShortcutPlanner.parseShortcutAction(
+            action = LauncherShortcutActions.ACTION_RUN_ROUTINE,
+            routineId = "photo_studio",
+            routineName = "Photo Studio",
+        )
+        assertEquals(
+            LauncherShortcutAction.RunRoutine(routineId = "photo_studio", routineName = "Photo Studio"),
+            parsed,
+        )
+
+        // Invalid routine IDs must be rejected by both planner and parser.
+        val badRoutine = routine.copy(id = "../evil/path")
+        assertNull(LauncherShortcutPlanner.planPinnedRoutineShortcut(badRoutine))
+        assertNull(
+            LauncherShortcutPlanner.parseShortcutAction(
+                action = LauncherShortcutActions.ACTION_RUN_ROUTINE,
+                routineId = "bad?id=1",
+                routineName = "Bad",
+            ),
+        )
+        assertNull(
+            LauncherShortcutPlanner.parseShortcutAction(
+                action = LauncherShortcutActions.ACTION_RUN_ROUTINE,
+                routineId = "",
+            ),
+        )
     }
 }

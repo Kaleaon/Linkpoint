@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
@@ -46,6 +47,7 @@ import app.linkpoint.core.mcp.McpApprovalChoice
 import app.linkpoint.core.mcp.McpPendingApproval
 import app.linkpoint.core.mcp.McpRelayProtocol
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.NonModalPanelFocusEffect
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
@@ -60,41 +62,78 @@ import kotlinx.coroutines.delay
  * Pure, JVM-testable announcement formatting helpers for MCP HUD overlays and approval cards
  * (WCAG 2.2 SC 4.1.3).
  */
+data class McpHudAnnouncementLabels(
+    val approvalRequest: String =
+        "Agent action request: %1\$s wants to run %2\$s (%3\$s). Expires in %4\$d seconds.",
+    val expiryWarning: String = "%1\$d seconds remaining to approve or deny %2\$s.",
+    val approvalExtended: String = "Extended timer for %1\$s. %2\$d seconds remaining.",
+    val killSwitchAlert: String = "MCP emergency kill switch engaged. All agent actions halted.",
+    val pendingNone: String = "No pending MCP approvals.",
+    val pendingOne: String = "1 pending MCP approval.",
+    val pendingMany: String = "%1\$d pending MCP approvals.",
+)
+
+private fun String.mcpHudFormat(vararg args: Any): String = LocaleFormatters.format(this, *args)
+
 object McpHudAnnouncementDefaults {
     const val EXPIRY_WARNING_THRESHOLD_SEC: Long = 20L
 
     fun formatApprovalRequestAnnouncement(
         pending: McpPendingApproval,
         initialRemainingSec: Long,
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
     ): String {
         val sec = initialRemainingSec.coerceAtLeast(0L)
-        return "Agent action request: ${pending.clientName} wants to run ${pending.toolTitle} (${pending.category.label}). Expires in $sec seconds."
+        return labels.approvalRequest.mcpHudFormat(
+            pending.clientName,
+            pending.toolTitle,
+            pending.category.label,
+            sec,
+        )
     }
 
     fun formatExpiryWarningAnnouncement(
         toolTitle: String,
         remainingSec: Long,
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
     ): String {
         val sec = remainingSec.coerceAtLeast(1L)
-        return "$sec seconds remaining to approve or deny $toolTitle."
+        return labels.expiryWarning.mcpHudFormat(sec, toolTitle)
     }
 
     fun formatApprovalExtendedAnnouncement(
         toolTitle: String,
         newRemainingSec: Long,
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
     ): String {
         val sec = newRemainingSec.coerceAtLeast(1L)
-        return "Extended timer for $toolTitle. $sec seconds remaining."
+        return labels.approvalExtended.mcpHudFormat(toolTitle, sec)
     }
 
-    fun formatKillSwitchAlert(): String = "MCP emergency kill switch engaged. All agent actions halted."
+    fun formatKillSwitchAlert(
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
+    ): String = labels.killSwitchAlert
 
-    fun formatPendingCountStatus(pendingCount: Int): String = when (pendingCount) {
-        0 -> "No pending MCP approvals."
-        1 -> "1 pending MCP approval."
-        else -> "$pendingCount pending MCP approvals."
+    fun formatPendingCountStatus(
+        pendingCount: Int,
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
+    ): String = when (pendingCount) {
+        0 -> labels.pendingNone
+        1 -> labels.pendingOne
+        else -> labels.pendingMany.mcpHudFormat(pendingCount)
     }
 }
+
+@Composable
+private fun rememberMcpHudAnnouncementLabels(): McpHudAnnouncementLabels = McpHudAnnouncementLabels(
+    approvalRequest = stringResource(R.string.settings_mcp_hud_announce_approval_request),
+    expiryWarning = stringResource(R.string.settings_mcp_hud_announce_expiry_warning),
+    approvalExtended = stringResource(R.string.settings_mcp_hud_announce_approval_extended),
+    killSwitchAlert = stringResource(R.string.settings_mcp_hud_announce_kill_switch),
+    pendingNone = stringResource(R.string.settings_mcp_hud_announce_pending_none),
+    pendingOne = stringResource(R.string.settings_mcp_hud_announce_pending_one),
+    pendingMany = stringResource(R.string.settings_mcp_hud_announce_pending_many),
+)
 
 /**
  * Pure state machine that emits at most one assertive expiry warning per deadline window when
@@ -124,12 +163,16 @@ class McpApprovalExpiryTracker {
         return false
     }
 
-    fun onTick(remainingSec: Long, toolTitle: String): String? {
+    fun onTick(
+        remainingSec: Long,
+        toolTitle: String,
+        labels: McpHudAnnouncementLabels = McpHudAnnouncementLabels(),
+    ): String? {
         if (warned || remainingSec <= 0L || remainingSec > McpHudAnnouncementDefaults.EXPIRY_WARNING_THRESHOLD_SEC) {
             return null
         }
         warned = true
-        return McpHudAnnouncementDefaults.formatExpiryWarningAnnouncement(toolTitle, remainingSec)
+        return McpHudAnnouncementDefaults.formatExpiryWarningAnnouncement(toolTitle, remainingSec, labels)
     }
 }
 
@@ -146,31 +189,37 @@ fun McpHudKillSwitchChip(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val labels = rememberMcpHudAnnouncementLabels()
     var killSwitchAlert by remember { mutableStateOf("") }
     var pendingStatus by remember { mutableStateOf("") }
     var prevPendingCount by remember { mutableIntStateOf(pendingCount) }
 
-    LaunchedEffect(killSwitchEngaged) {
+    LaunchedEffect(killSwitchEngaged, labels) {
         killSwitchAlert = if (killSwitchEngaged) {
-            McpHudAnnouncementDefaults.formatKillSwitchAlert()
+            McpHudAnnouncementDefaults.formatKillSwitchAlert(labels)
         } else {
             ""
         }
     }
 
-    LaunchedEffect(pendingCount, killSwitchEngaged) {
+    LaunchedEffect(pendingCount, killSwitchEngaged, labels) {
         if (!killSwitchEngaged && (pendingCount != prevPendingCount || pendingCount > 0)) {
-            pendingStatus = McpHudAnnouncementDefaults.formatPendingCountStatus(pendingCount)
+            pendingStatus = McpHudAnnouncementDefaults.formatPendingCountStatus(pendingCount, labels)
         }
         prevPendingCount = pendingCount
     }
 
+    val haltedLabel = stringResource(R.string.settings_mcp_hud_chip_halted)
     val label = when {
-        killSwitchEngaged -> "MCP Halted"
-        pendingCount > 0 -> "Kill MCP ($pendingCount)"
-        else -> "Kill MCP"
+        killSwitchEngaged -> haltedLabel
+        pendingCount > 0 -> stringResource(R.string.settings_mcp_hud_chip_kill_count, pendingCount)
+        else -> stringResource(R.string.settings_mcp_hud_chip_kill)
     }
-    val contentDesc = if (killSwitchEngaged) "MCP Halted" else "MCP Emergency Kill Switch"
+    val contentDesc = if (killSwitchEngaged) {
+        haltedLabel
+    } else {
+        stringResource(R.string.settings_mcp_hud_chip_kill_description)
+    }
     Box(modifier = modifier) {
         if (killSwitchAlert.isNotBlank()) {
             Box(
@@ -192,7 +241,11 @@ fun McpHudKillSwitchChip(
             label = label,
             icon = Icons.Filled.Dangerous,
             active = !killSwitchEngaged,
-            stateDescription = if (killSwitchEngaged) "Halted" else "Active",
+            stateDescription = if (killSwitchEngaged) {
+                stringResource(R.string.shell_mcp_state_halted)
+            } else {
+                stringResource(R.string.my_environments_active_badge)
+            },
             accent = cs.error,
             onClick = if (killSwitchEngaged) onOpenCenter else onKillSwitch,
             modifier = Modifier
@@ -227,8 +280,9 @@ fun McpApprovalOverlayCard(
     var remainingSec by remember(pending.id) {
         mutableLongStateOf(initialRemainingSec)
     }
-    val requestAnnouncement = remember(pending.id) {
-        McpHudAnnouncementDefaults.formatApprovalRequestAnnouncement(pending, initialRemainingSec)
+    val labels = rememberMcpHudAnnouncementLabels()
+    val requestAnnouncement = remember(pending.id, labels) {
+        McpHudAnnouncementDefaults.formatApprovalRequestAnnouncement(pending, initialRemainingSec, labels)
     }
     val expiryTracker = remember(pending.id) { McpApprovalExpiryTracker() }
     var expiryWarning by remember(pending.id) { mutableStateOf("") }
@@ -240,7 +294,7 @@ fun McpApprovalOverlayCard(
         focusKey = pending.id,
     )
 
-    LaunchedEffect(pending.id, pending.expiresAtMs) {
+    LaunchedEffect(pending.id, pending.expiresAtMs, labels) {
         val updatedRemaining = ((pending.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
         remainingSec = updatedRemaining
         if (expiryTracker.onDeadlineChanged(pending.expiresAtMs)) {
@@ -248,13 +302,14 @@ fun McpApprovalOverlayCard(
             extensionStatus = McpHudAnnouncementDefaults.formatApprovalExtendedAnnouncement(
                 toolTitle = pending.toolTitle,
                 newRemainingSec = updatedRemaining,
+                labels = labels,
             )
         }
-        expiryTracker.onTick(remainingSec, pending.toolTitle)?.let { expiryWarning = it }
+        expiryTracker.onTick(remainingSec, pending.toolTitle, labels)?.let { expiryWarning = it }
         while (remainingSec > 0L) {
             delay(500L)
             remainingSec = ((pending.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-            expiryTracker.onTick(remainingSec, pending.toolTitle)?.let { expiryWarning = it }
+            expiryTracker.onTick(remainingSec, pending.toolTitle, labels)?.let { expiryWarning = it }
         }
     }
 
@@ -262,8 +317,8 @@ fun McpApprovalOverlayCard(
 
     ThemedHudSurface(
         modifier = modifier
-            .fillMaxWidth()
             .widthIn(max = 460.dp)
+            .fillMaxWidth()
             .semantics { paneTitle = cardTitle }
             .testTag("mcp_approval_card"),
         accentColor = if (isWarningPhase) cs.error else cs.primary,
@@ -314,7 +369,11 @@ fun McpApprovalOverlayCard(
                     )
                 }
                 Text(
-                    text = if (queueCount > 1) "${remainingSec}s · +${queueCount - 1} queued" else "${remainingSec}s",
+                    text = if (queueCount > 1) {
+                        pluralStringResource(R.plurals.shell_mcp_hud_queued_countdown, queueCount - 1, remainingSec, queueCount - 1)
+                    } else {
+                        "${remainingSec}s"
+                    },
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     color = if (isWarningPhase) cs.error else cs.tertiary,
                 )

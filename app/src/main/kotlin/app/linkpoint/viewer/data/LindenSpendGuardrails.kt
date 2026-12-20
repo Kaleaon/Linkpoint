@@ -3,7 +3,9 @@ package app.linkpoint.viewer.data
 import app.linkpoint.core.model.PaymentDirection
 import app.linkpoint.core.model.PaymentNotice
 import app.linkpoint.core.model.PaymentStatus
-import org.json.JSONObject
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -42,32 +44,50 @@ data class LindenSpendGuardrailConfig(
         duplicateWindowSeconds = duplicateWindowSeconds.coerceIn(0, MAX_DUPLICATE_WINDOW_SECONDS),
     )
 
-    fun toJson(): String = JSONObject().apply {
-        val _ = put(KEY_DAILY_CAP, dailyCapLinden.coerceIn(0, MAX_LINDEN_LIMIT))
-        val _ = put(KEY_SINGLE_THRESHOLD, singlePaymentThresholdLinden.coerceIn(0, MAX_LINDEN_LIMIT))
-        val _ = put(KEY_MODE, mode.name)
-        val _ = put(KEY_DUPLICATE_WINDOW_SEC, duplicateWindowSeconds.coerceIn(0, MAX_DUPLICATE_WINDOW_SECONDS))
-    }.toString()
+    fun toJson(): String {
+        val safe = clamped()
+        return guardrailJson.encodeToString(
+            LindenSpendGuardrailDto.serializer(),
+            LindenSpendGuardrailDto(
+                dailyCapLinden = safe.dailyCapLinden,
+                singlePaymentThresholdLinden = safe.singlePaymentThresholdLinden,
+                mode = safe.mode.name,
+                duplicateWindowSeconds = safe.duplicateWindowSeconds,
+            ),
+        )
+    }
 
     companion object {
         const val DEFAULT_DUPLICATE_WINDOW_SECONDS = 60
         const val MAX_DUPLICATE_WINDOW_SECONDS = 3_600
         const val MAX_LINDEN_LIMIT = 10_000_000
 
-        private const val KEY_DAILY_CAP = "daily_cap_linden"
-        private const val KEY_SINGLE_THRESHOLD = "single_payment_threshold_linden"
-        private const val KEY_MODE = "mode"
-        private const val KEY_DUPLICATE_WINDOW_SEC = "duplicate_window_seconds"
+        private val guardrailJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        @Serializable
+        private data class LindenSpendGuardrailDto(
+            @SerialName("daily_cap_linden")
+            val dailyCapLinden: Int = 0,
+            @SerialName("single_payment_threshold_linden")
+            val singlePaymentThresholdLinden: Int = 0,
+            @SerialName("mode")
+            val mode: String = SpendGuardrailMode.SOFT_WARNING.name,
+            @SerialName("duplicate_window_seconds")
+            val duplicateWindowSeconds: Int = DEFAULT_DUPLICATE_WINDOW_SECONDS,
+        )
 
         fun fromJson(raw: String?): LindenSpendGuardrailConfig {
             if (raw.isNullOrBlank()) return LindenSpendGuardrailConfig()
             return runCatching {
-                val obj = JSONObject(raw)
+                val dto = guardrailJson.decodeFromString(LindenSpendGuardrailDto.serializer(), raw)
                 LindenSpendGuardrailConfig(
-                    dailyCapLinden = obj.optInt(KEY_DAILY_CAP, 0),
-                    singlePaymentThresholdLinden = obj.optInt(KEY_SINGLE_THRESHOLD, 0),
-                    mode = SpendGuardrailMode.fromWireName(obj.optString(KEY_MODE, SpendGuardrailMode.SOFT_WARNING.name)),
-                    duplicateWindowSeconds = obj.optInt(KEY_DUPLICATE_WINDOW_SEC, DEFAULT_DUPLICATE_WINDOW_SECONDS),
+                    dailyCapLinden = dto.dailyCapLinden,
+                    singlePaymentThresholdLinden = dto.singlePaymentThresholdLinden,
+                    mode = SpendGuardrailMode.fromWireName(dto.mode),
+                    duplicateWindowSeconds = dto.duplicateWindowSeconds,
                 ).clamped()
             }.getOrElse { LindenSpendGuardrailConfig() }
         }

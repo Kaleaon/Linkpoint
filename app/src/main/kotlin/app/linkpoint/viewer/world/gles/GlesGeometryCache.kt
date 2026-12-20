@@ -55,6 +55,9 @@ internal object GlesGeometryBuilder {
         maxTotalRetainedBytes = 4L * 1024L * 1024L,
     )
 
+    internal val scratchPoolPooledBytes: Long
+        get() = defaultScratchPool.pooledBytes
+
     fun releaseScratchBuffers() {
         defaultScratchPool.clear()
     }

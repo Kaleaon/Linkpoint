@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -108,20 +109,17 @@ class WaterRefractionMaterialTest {
         )
     }
 
-    @Test fun refractionSampleUsesScreenUv() {
-        // The sample coordinate is the fragment's own screen position —
-        // the refraction texture holds the scene from this camera.
+    @Test fun refractionSampleUsesScreenUvAndWaterDepth() {
         assertTrue(
-            "screen UV from getNormalizedViewportCoord",
-            src.contains("vec2 refractUv = getNormalizedViewportCoord().xy;"),
+            "screen UV and depth from getNormalizedViewportCoord",
+            src.contains("highp vec3 viewportCoord = getNormalizedViewportCoord();"),
         )
     }
 
-    @Test fun simpleModeOffsetsByWaveNormal() {
-        // SIMPLE mode: the offset direction is the post-wake wave normal.
+    @Test fun simpleModeProjectsWaveNormalPerturbationIntoViewSpace() {
         assertTrue(
-            "offset direction defaults to the wave normal",
-            src.contains("vec2 offsetDir = normal.xy;"),
+            "offset direction transforms worldOffset into camera view space",
+            src.contains("vec2 offsetDir = (mat3(getViewFromWorldMatrix()) * worldOffset).xy;"),
         )
         assertTrue(
             "green channel sampled at the clamped base offset",
@@ -130,22 +128,18 @@ class WaterRefractionMaterialTest {
         )
     }
 
-    @Test fun iorModeRefractsViewRay() {
-        // IOR mode: Snell's law on the view ray; the zero vector on total
-        // internal reflection falls back to the wave normal.
+    @Test fun iorModeRefractsViewRayDeltaIntoViewSpace() {
         assertTrue(
             "IOR path refracts the view ray",
             src.contains("vec3 refr = refract(-viewDir, normal, materialParams.uRefractionEta);"),
         )
         assertTrue(
-            "zero refracted ray falls back to the wave normal",
-            src.contains("if (dot(refr, refr) > 0.0001) offsetDir = refr.xy;"),
+            "non-zero refracted ray uses Snell bending delta refr - (-viewDir)",
+            src.contains("if (dot(refr, refr) > 0.0001) worldOffset = refr - (-viewDir);"),
         )
     }
 
     @Test fun dispersionSpreadsChannels() {
-        // Per-channel spread (1 + P, 1, 1 - P) — the resolver's
-        // channelScales, applied at the sample.
         assertTrue(
             "red channel sampled at clamped (1 + P) the offset",
             src.contains("vec2 uvR = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 + refractDisp), vec2(0.002), vec2(0.998)));") &&
@@ -159,11 +153,9 @@ class WaterRefractionMaterialTest {
     }
 
     @Test fun depthFogsSampleTowardAnalyticTint() {
-        // The sample is fogged toward the analytic tint by the refracted
-        // ray's path through the water column (resolved depth D).
         assertTrue(
-            "fog factor from density and depth",
-            src.contains("float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * max(materialParams.uRefractionDepth, 0.01));"),
+            "fog factor from density and linearized/fallback columnDepth",
+            src.contains("float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * columnDepth);"),
         )
         assertTrue(
             "sample mixed toward the analytic tint by the fog factor",
@@ -187,19 +179,19 @@ class WaterRefractionMaterialTest {
 
     @Test fun useRefractionReadInExactlyOnePlace() {
         // One gate — the block's if — and no other consumer in water.mat.
-        val uses = Regex("materialParams\\.uUseRefraction").findAll(src).count()
+        val uses = Regex("materialParams\\.uUseRefraction\\b").findAll(src).count()
         assertTrue("uUseRefraction read exactly once (the block gate), found $uses", uses == 1)
     }
 
     @Test fun sharedDriverBindsAndResolvesRefraction() {
         val d = renderer("WaterMaterialDriver.kt")
         assertTrue(
-            "shared driver binds the refraction texture",
-            d.contains("fun bindRefractionMap(texture: Texture?)"),
+            "shared driver binds the refraction color and depth textures",
+            d.contains("fun bindRefractionMap(texture: Texture?, depthTexture: Texture? = null)"),
         )
         assertTrue(
-            "shared driver gates refraction bind with resolveEnvironmentMapBind",
-            d.contains("resolveEnvironmentMapBind(texture, appliedRefractionMap)"),
+            "shared driver gates refraction bind with resolveRefractionTextureBind",
+            d.contains("resolveRefractionTextureBind("),
         )
         assertTrue(
             "shared driver resolves the plan per sync",
@@ -226,12 +218,12 @@ class WaterRefractionMaterialTest {
     @Test fun primRendererBindsAndResolvesRefraction() {
         val r = renderer("WaterPrimRenderer.kt")
         assertTrue(
-            "prim renderer binds the refraction texture",
-            r.contains("fun bindRefractionMap(texture: Texture?)"),
+            "prim renderer binds the refraction color and depth textures",
+            r.contains("fun bindRefractionMap(texture: Texture?, depthTexture: Texture? = null)"),
         )
         assertTrue(
             "prim renderer delegates refraction binds to WaterMaterialDriver",
-            r.contains("pw.water.bindRefractionMap(texture)"),
+            r.contains("pw.water.bindRefractionMap(bind.colorTexture, bind.depthTexture)"),
         )
         assertTrue(
             "prim renderer delegates refraction uniforms to WaterMaterialDriver",
@@ -246,12 +238,12 @@ class WaterRefractionMaterialTest {
     @Test fun regionRendererBindsAndResolvesRefraction() {
         val r = renderer("EnvironmentRenderer.kt")
         assertTrue(
-            "region renderer binds the refraction texture",
-            r.contains("fun bindRefractionMap(texture: Texture?)"),
+            "region renderer binds the refraction color and depth textures",
+            r.contains("fun bindRefractionMap(texture: Texture?, depthTexture: Texture? = null)"),
         )
         assertTrue(
             "region renderer delegates refraction binds to WaterMaterialDriver",
-            r.contains("waterDriver.bindRefractionMap(texture)"),
+            r.contains("waterDriver.bindRefractionMap(texture, depthTexture)"),
         )
         assertTrue(
             "region renderer delegates refraction scales to WaterMaterialDriver",
@@ -275,8 +267,8 @@ class WaterRefractionMaterialTest {
             r.contains("view.isPostProcessingEnabled = false"),
         )
         assertTrue(
-            "RefractionPass delegates offscreen 2D target lifecycle to OffscreenRenderTarget2D",
-            "OffscreenRenderTarget2D(engine, view, textureDestroyer)" in r,
+            "RefractionPass delegates offscreen 2D target lifecycle to OffscreenRenderTarget2D with sampleable depth",
+            "OffscreenRenderTarget2D(engine, view, textureDestroyer, sampleableDepth = true)" in r,
         )
         assertTrue(
             "OffscreenRenderTarget2D checks color renderability via isTextureFormatMipmappable before choosing R11F_G11F_B10F with RGBA8 fallback",
@@ -298,19 +290,19 @@ class WaterRefractionMaterialTest {
         val r = renderer("WorldRenderer.kt")
         assertTrue(
             "syncEnvironment dispatches mono refraction via bindWaterRefractionMap",
-            r.contains("bindWaterRefractionMap(activeMonoRefraction)"),
+            r.contains("bindWaterRefractionMap(activeMonoRefraction, activeMonoRefractionDepth)"),
         )
         assertTrue(
             "bindWaterRefractionMap forwards to EnvironmentRenderer",
-            r.contains("environmentRenderer.bindRefractionMap(texture)"),
+            r.contains("environmentRenderer.bindRefractionMap(texture, depthTexture)"),
         )
         assertTrue(
             "bindWaterRefractionMap forwards to WaterPrimRenderer",
-            r.contains("waterPrimRenderer.bindRefractionMap(texture)"),
+            r.contains("waterPrimRenderer.bindRefractionMap(texture, depthTexture)"),
         )
         assertTrue(
             "mono refraction target bound after rendering refraction pass",
-            r.contains("bindWaterRefractionMap(refractionPass.texture)"),
+            r.contains("bindWaterRefractionMap(refractionPass.texture, refractionPass.depthTexture)"),
         )
     }
 
@@ -326,13 +318,13 @@ class WaterRefractionMaterialTest {
         val env = renderer("EnvironmentRenderer.kt")
         val prim = renderer("WaterPrimRenderer.kt")
         assertTrue(
-            "WaterMaterialDriver binds uRefractionMap with clampLinearSampler",
-            driver.contains("waterMi.setParameter(\"uRefractionMap\", bind.texture, materials.clampLinearSampler)") &&
-                driver.contains("waterMi.setParameter(\"uRefractionMap\", materials.white, materials.clampLinearSampler)"),
+            "WaterMaterialDriver binds uRefractionMap with clampLinearSampler and uRefractionDepthMap with shadowMapSampler",
+            driver.contains("waterMi.setParameter(\"uRefractionMap\", bind.colorTexture, materials.clampLinearSampler)") &&
+                driver.contains("waterMi.setParameter(\"uRefractionDepthMap\", bind.depthTexture, materials.shadowMapSampler)"),
         )
         assertTrue(
             "WaterMaterialDriver never binds uRefractionMap with repeating mipmap sampler",
-            !driver.contains("setParameter(\"uRefractionMap\", bind.texture, materials.sampler)") &&
+            !driver.contains("setParameter(\"uRefractionMap\", bind.colorTexture, materials.sampler)") &&
                 !driver.contains("setParameter(\"uRefractionMap\", materials.white, materials.sampler)"),
         )
         assertTrue(
@@ -358,7 +350,8 @@ class WaterRefractionMaterialTest {
         assertTrue("defers stereo target resize until stereo mode is active", stereoResetAt > resizeAt)
         assertTrue(
             "rebinds mono refraction target in doFrame after live pass render",
-            r.contains("refractionPass.render(renderer)") && r.contains("bindWaterRefractionMap(refractionPass.texture)"),
+            r.contains("refractionPass.render(renderer)") &&
+                r.contains("bindWaterRefractionMap(refractionPass.texture, refractionPass.depthTexture)"),
         )
     }
 
@@ -389,9 +382,9 @@ class WaterRefractionMaterialTest {
             r.contains("AdaptiveFrameGovernor.BudgetTier.CONSERVE"),
         )
         assertTrue(
-            "WorldRenderer binds null refraction map when culled or in battery saver and restores refractionPass.texture when visible",
+            "WorldRenderer binds null refraction map when culled or in battery saver and restores refractionPass textures when visible",
             r.contains("bindWaterRefractionMap(null)") &&
-                r.contains("bindWaterRefractionMap(refractionPass.texture)"),
+                r.contains("bindWaterRefractionMap(refractionPass.texture, refractionPass.depthTexture)"),
         )
     }
 
@@ -445,7 +438,13 @@ class WaterRefractionMaterialTest {
         )
         assertTrue(
             "WorldRenderer checks shouldReleaseRefractionTarget when refraction is inactive",
-            worldSrc.contains("FilamentRenderPolicy.shouldReleaseRefractionTarget(shadowDetail, powerPolicy)"),
+            worldSrc.contains("FilamentRenderPolicy.shouldReleaseRefractionTarget(effectiveShadowDetail, powerPolicy, deviceTier)"),
+        )
+        assertTrue(
+            "drainPendingDeviceTier() releases refraction targets when the next tier disallows water refraction",
+            Regex(
+                """internal fun drainPendingDeviceTier\(\) \{[\s\S]*?FilamentRenderPolicy\.shouldReleaseRefractionTarget\(effectiveShadowDetail, powerPolicy, nextTier\)\) \{\s*releaseRefractionTargets\(\)\s*\}[\s\S]*?\n    \}""",
+            ).containsMatchIn(worldSrc),
         )
     }
 
@@ -458,6 +457,146 @@ class WaterRefractionMaterialTest {
             "water.mat outputs alpha = 1.0 when refraction is active and preserves analytic opacity/reflectance fallback",
             src.contains("float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);") &&
                 src.contains("float alpha = refractionActive ? 1.0 : clamp(max(opacity, reflectance), 0.0, 1.0);"),
+        )
+    }
+
+    @Test fun panoramaPassUnbindsWaterRefractionBeforeRendering() {
+        val events = mutableListOf<String>()
+        WaterRefractionPassScope.renderPanoramaPass(
+            unbindRefraction = { events += "unbindRefraction" },
+            renderPanoramaView = { events += "renderPanoramaView" },
+        )
+        assertEquals(
+            listOf("unbindRefraction", "renderPanoramaView"),
+            events,
+        )
+    }
+
+    @Test fun monoPassesKeepWaterRefractionUnboundDuringProbeAndMirrorAndBindBeforeMainView() {
+        val events = mutableListOf<String>()
+        WaterRefractionPassScope.renderMonoPasses(
+            runRefraction = true,
+            unbindRefraction = { events += "unbindRefraction" },
+            renderRefractionPass = { events += "renderRefractionPass" },
+            renderLocalProbePass = { events += "renderLocalProbePass" },
+            renderPlanarMirrorPass = { events += "renderPlanarMirrorPass" },
+            bindMonoRefraction = { events += "bindMonoRefraction" },
+            renderMainView = { events += "renderMainView" },
+        )
+        assertEquals(
+            listOf(
+                "unbindRefraction",
+                "renderRefractionPass",
+                "renderLocalProbePass",
+                "renderPlanarMirrorPass",
+                "bindMonoRefraction",
+                "renderMainView",
+            ),
+            events,
+        )
+    }
+
+    @Test fun monoPassesLeaveWaterRefractionUnboundWhenRefractionDisabled() {
+        val events = mutableListOf<String>()
+        WaterRefractionPassScope.renderMonoPasses(
+            runRefraction = false,
+            unbindRefraction = { events += "unbindRefraction" },
+            renderRefractionPass = { events += "renderRefractionPass" },
+            renderLocalProbePass = { events += "renderLocalProbePass" },
+            renderPlanarMirrorPass = { events += "renderPlanarMirrorPass" },
+            bindMonoRefraction = { events += "bindMonoRefraction" },
+            renderMainView = { events += "renderMainView" },
+        )
+        assertEquals(
+            listOf(
+                "unbindRefraction",
+                "renderRefractionPass",
+                "renderLocalProbePass",
+                "renderPlanarMirrorPass",
+                "renderMainView",
+            ),
+            events,
+        )
+    }
+
+    @Test fun stereoEyePassUnbindsWaterRefractionBeforeRedrawAndBindsBeforeEyeView() {
+        val events = mutableListOf<String>()
+        WaterRefractionPassScope.renderStereoEyePass(
+            runRefraction = true,
+            redrawRefraction = true,
+            unbindRefraction = { events += "unbindRefraction" },
+            renderRefractionPass = { events += "renderRefractionPass" },
+            bindEyeRefraction = { events += "bindEyeRefraction" },
+            renderEyeView = { events += "renderEyeView" },
+        )
+        assertEquals(
+            listOf(
+                "unbindRefraction",
+                "renderRefractionPass",
+                "bindEyeRefraction",
+                "renderEyeView",
+            ),
+            events,
+        )
+    }
+
+    @Test fun stereoEyePassReusesCachedTargetWithoutUnbindingOrRedrawing() {
+        val events = mutableListOf<String>()
+        WaterRefractionPassScope.renderStereoEyePass(
+            runRefraction = true,
+            redrawRefraction = false,
+            unbindRefraction = { events += "unbindRefraction" },
+            renderRefractionPass = { events += "renderRefractionPass" },
+            bindEyeRefraction = { events += "bindEyeRefraction" },
+            renderEyeView = { events += "renderEyeView" },
+        )
+        assertEquals(
+            listOf(
+                "bindEyeRefraction",
+                "renderEyeView",
+            ),
+            events,
+        )
+    }
+
+    @Test fun stereoEyePassUnbindsWaterRefractionWhenDisabled() {
+        for (redrawRefraction in listOf(false, true)) {
+            val events = mutableListOf<String>()
+            WaterRefractionPassScope.renderStereoEyePass(
+                runRefraction = false,
+                redrawRefraction = redrawRefraction,
+                unbindRefraction = { events += "unbindRefraction" },
+                renderRefractionPass = { events += "renderRefractionPass" },
+                bindEyeRefraction = { events += "bindEyeRefraction" },
+                renderEyeView = { events += "renderEyeView" },
+            )
+            assertEquals(
+                listOf(
+                    "unbindRefraction",
+                    "renderEyeView",
+                ),
+                events,
+            )
+        }
+    }
+
+    @Test fun worldRendererRoutesStereoEyePassesThroughWaterRefractionPassScope() {
+        val worldSrc = renderer("WorldRenderer.kt")
+        val stereoCalls = worldSrc.split("WaterRefractionPassScope.renderStereoEyePass(").size - 1
+        assertEquals(
+            "WorldRenderer routes both stereo eyes through WaterRefractionPassScope.renderStereoEyePass",
+            2,
+            stereoCalls,
+        )
+        assertTrue(
+            "left stereo eye unbinds, redraws, and binds its refraction target via WaterRefractionPassScope",
+            "leftPass.render(renderer)" in worldSrc &&
+                "bindWaterRefractionMap(leftPass.texture, leftPass.depthTexture)" in worldSrc,
+        )
+        assertTrue(
+            "right stereo eye unbinds, redraws, and binds its refraction target via WaterRefractionPassScope",
+            "rightPass.render(renderer)" in worldSrc &&
+                "bindWaterRefractionMap(rightPass.texture, rightPass.depthTexture)" in worldSrc,
         )
     }
 }

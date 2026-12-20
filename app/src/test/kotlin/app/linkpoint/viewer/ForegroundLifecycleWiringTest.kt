@@ -8,7 +8,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,7 +39,7 @@ class ForegroundLifecycleWiringTest {
     }
 
     @Test
-    fun bindForegroundLifecyclePropagatesAppInForegroundToViewerSession() = runBlocking {
+    fun bindForegroundLifecyclePropagatesAppInForegroundToViewerSession() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val appInForeground = MutableStateFlow(true)
         val session = ViewerSession(stubHttp, scope)

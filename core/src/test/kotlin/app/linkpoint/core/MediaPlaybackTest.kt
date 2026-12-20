@@ -1,9 +1,18 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.net.Http
+import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.scene.MediaEntry
 import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaPlaybackState
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaPlugin
+import app.linkpoint.core.scene.RenderTierPolicy
+import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.Vec3
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -233,5 +242,153 @@ class MediaPlaybackTest {
         assertFalse(ObjectMediaPlayback.MediaFrame(512, 256, 500, 0, 64, 32, ByteArray(64 * 32 * 4)).isValid)
         assertFalse(ObjectMediaPlayback.MediaFrame(512, 256, 0, 0, 64, 32, ByteArray(64 * 32 * 3)).isValid)
         assertFalse(ObjectMediaPlayback.MediaFrame(0, 256, 0, 0, 64, 32, ByteArray(64 * 32 * 4)).isValid)
+    }
+
+    @Test fun renderTierPolicyDefinesMediaTextureDimensionCeilings() {
+        assertEquals(256, RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).maxMediaTextureDimension)
+        assertEquals(1024, RenderTierPolicy.forTier(DeviceTier.STANDARD).maxMediaTextureDimension)
+        assertEquals(2048, RenderTierPolicy.forTier(DeviceTier.HIGH_END).maxMediaTextureDimension)
+        assertEquals(RenderTierPolicy.CONSTRAINED.maxMediaTextureDimension, DeviceTierDefaults.CONSTRAINED.maxMediaTextureDimension)
+        assertEquals(RenderTierPolicy.STANDARD.maxMediaTextureDimension, DeviceTierDefaults.STANDARD.maxMediaTextureDimension)
+        assertEquals(RenderTierPolicy.HIGH_END.maxMediaTextureDimension, DeviceTierDefaults.HIGH_END.maxMediaTextureDimension)
+    }
+
+    @Test fun resolveTextureSizeRespectsDeviceTierCeilings() {
+        val constrainedCap = RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).maxMediaTextureDimension
+        val standardCap = RenderTierPolicy.forTier(DeviceTier.STANDARD).maxMediaTextureDimension
+        val highEndCap = RenderTierPolicy.forTier(DeviceTier.HIGH_END).maxMediaTextureDimension
+
+        // Unset dimensions default to min(DEFAULT_TEXTURE_SIZE, tierCap).
+        assertEquals(256 to 256, ObjectMediaPlayback.resolveTextureSize(0, 0, 0, 0, lowPriority = false, maxTextureDimension = constrainedCap))
+        assertEquals(1024 to 1024, ObjectMediaPlayback.resolveTextureSize(0, 0, 0, 0, lowPriority = false, maxTextureDimension = standardCap))
+        assertEquals(1024 to 1024, ObjectMediaPlayback.resolveTextureSize(0, 0, 0, 0, lowPriority = false, maxTextureDimension = highEndCap))
+
+        // Large requested dimensions clamp to each tier's ceiling.
+        assertEquals(256 to 256, ObjectMediaPlayback.resolveTextureSize(2048, 2048, 0, 0, lowPriority = false, maxTextureDimension = constrainedCap))
+        assertEquals(256 to 128, ObjectMediaPlayback.resolveTextureSize(1024, 128, 0, 0, lowPriority = false, maxTextureDimension = constrainedCap))
+        assertEquals(128 to 64, ObjectMediaPlayback.resolveTextureSize(128, 64, 0, 0, lowPriority = false, maxTextureDimension = constrainedCap))
+        assertEquals(1024 to 1024, ObjectMediaPlayback.resolveTextureSize(2048, 2048, 0, 0, lowPriority = false, maxTextureDimension = standardCap))
+        assertEquals(2048 to 2048, ObjectMediaPlayback.resolveTextureSize(2048, 2048, 0, 0, lowPriority = false, maxTextureDimension = highEndCap))
+        assertEquals(2048 to 1024, ObjectMediaPlayback.resolveTextureSize(2048, 1000, 0, 0, lowPriority = false, maxTextureDimension = highEndCap))
+    }
+
+    @Test fun newImplAndOnEntryArrivedClampToTierCeiling() {
+        val constrainedCap = RenderTierPolicy.forTier(DeviceTier.CONSTRAINED).maxMediaTextureDimension
+        val standardCap = RenderTierPolicy.forTier(DeviceTier.STANDARD).maxMediaTextureDimension
+        val highEndCap = RenderTierPolicy.forTier(DeviceTier.HIGH_END).maxMediaTextureDimension
+
+        val bigEntry = entry.copy(widthPx = 2048, heightPx = 1024)
+        val constrainedImpl = ObjectMediaPlayback.newImpl(objectId, 0, textureId, bigEntry, maxTextureDimension = constrainedCap)
+        assertEquals(256, constrainedImpl.textureWidth)
+        assertEquals(256, constrainedImpl.textureHeight)
+
+        val standardImpl = ObjectMediaPlayback.newImpl(objectId, 0, textureId, bigEntry, maxTextureDimension = standardCap)
+        assertEquals(1024, standardImpl.textureWidth)
+        assertEquals(1024, standardImpl.textureHeight)
+
+        val highEndImpl = ObjectMediaPlayback.newImpl(objectId, 0, textureId, bigEntry, maxTextureDimension = highEndCap)
+        assertEquals(2048, highEndImpl.textureWidth)
+        assertEquals(1024, highEndImpl.textureHeight)
+
+        val updated = ObjectMediaPlayback.onEntryArrived(
+            state = constrainedImpl,
+            entry = entry.copy(widthPx = 0, heightPx = 0),
+            wasLoaded = true,
+            updateFromSelf = false,
+            parcelMediaAutoPlayEnabled = true,
+            tentativeAutoPlay = true,
+            maxTextureDimension = constrainedCap,
+        )
+        assertNotNull(updated)
+        assertEquals(256, updated!!.textureWidth)
+        assertEquals(256, updated.textureHeight)
+    }
+
+    @Test fun focusAndUnfocusHelpersToggleFocusedFlag() {
+        val initial = impl()
+        assertFalse(initial.focused)
+
+        val focused = ObjectMediaPlayback.focus(initial)
+        assertTrue(focused.focused)
+        assertEquals(focused, ObjectMediaPlayback.focus(focused))
+
+        val unfocused = ObjectMediaPlayback.unfocus(focused)
+        assertFalse(unfocused.focused)
+        assertEquals(unfocused, ObjectMediaPlayback.unfocus(unfocused))
+    }
+
+    @Test fun viewerSessionFocusObjectMediaMaintainsSingleFocusAndCreatesMissingImpl() {
+        val dummyHttp = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = HttpResponse(404, ByteArray(0))
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val session = createTestViewerSession(http = dummyHttp, scope = scope)
+            val objAId = UUID.randomUUID()
+            val objBId = UUID.randomUUID()
+            val entryA0 = MediaEntry(homeUrl = "https://example.invalid/a0", firstClickInteract = false)
+            val entryA1 = MediaEntry(homeUrl = "https://example.invalid/a1", firstClickInteract = false)
+            val entryB0 = MediaEntry(homeUrl = "https://example.invalid/b0", firstClickInteract = false)
+
+            session.scene.putForTest(
+                SimObject(
+                    localId = 101L,
+                    fullId = objAId,
+                    position = Vec3.ZERO,
+                    mediaEntries = listOf(entryA0, entryA1),
+                ),
+            )
+            session.scene.putForTest(
+                SimObject(
+                    localId = 102L,
+                    fullId = objBId,
+                    position = Vec3.ZERO,
+                    mediaTextureIds = listOf(UUID.randomUUID()),
+                    mediaEntries = listOf(entryB0),
+                ),
+            )
+
+            // Focusing a face with a MediaEntry but no MediaImplState creates and focuses it.
+            assertNull(session.mediaImplFor(objAId, 0))
+            session.focusObjectMedia(objAId, 0)
+            assertTrue(session.mediaImplFor(objAId, 0)?.focused == true)
+
+            // Focusing another face on the same object clears focus on the previous face.
+            session.focusObjectMedia(objAId, 1)
+            assertFalse(session.mediaImplFor(objAId, 0)?.focused == true)
+            assertTrue(session.mediaImplFor(objAId, 1)?.focused == true)
+
+            // Focusing a face on a different object clears focus on the first object.
+            session.focusObjectMedia(objBId, 0)
+            assertFalse(session.mediaImplFor(objAId, 1)?.focused == true)
+            assertTrue(session.mediaImplFor(objBId, 0)?.focused == true)
+
+            // Focusing a face with no MediaEntry clears prior focus without creating a bogus impl.
+            session.focusObjectMedia(objBId, 2)
+            assertFalse(session.mediaImplFor(objBId, 0)?.focused == true)
+            assertNull(session.mediaImplFor(objBId, 2))
+
+            // Refocusing and clearing clears all active focus.
+            session.focusObjectMedia(objBId, 0)
+            assertTrue(session.mediaImplFor(objBId, 0)?.focused == true)
+            session.clearObjectMediaFocus()
+            assertFalse(session.mediaImplFor(objBId, 0)?.focused == true)
+        } finally {
+            scope.cancel()
+        }
     }
 }

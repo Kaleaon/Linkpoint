@@ -82,7 +82,10 @@ class WorldChatBarTest {
         assertTrue("WorldChatBar must suppress 3D WASD keys while focused", chatBar.contains(".worldTextInputFocus(host.worldInput)"))
         assertTrue("WorldChatBar must support keyboard Send", chatBar.contains("ImeAction.Send"))
         assertTrue("WorldChatBar must dispatch local chat via host.session.sendChat", chatBar.contains("host.session.sendChat("))
-        assertTrue("WorldScreen must restore viewport focus on chat dismissal", worldScreen.contains("onDismissed = {"))
+        assertTrue(
+            "WorldScreen must restore viewport focus on chat dismissal",
+            worldScreen.contains("shouldRestoreViewportFocusAfterChatDismissal("),
+        )
         assertTrue("WorldScreen must restore viewport focus after HUD touch clicks", worldScreen.contains("shouldRestoreViewportFocusAfterHudTouch("))
         assertTrue("WorldScreen must guard SIT_OR_STAND against disconnected sessions", worldScreen.contains("host.session.state.value == ConnectionState.CONNECTED"))
     }
@@ -345,6 +348,18 @@ class WorldChatBarTest {
     }
 
     @Test
+    fun computeChatBarInputWidthDpMatchesCompactAndWideChromeBudgets() {
+        // Compact (< 420dp): 360 - 16 outer - (8 row + 3*2 gaps + 48 history + 48 range+ch + 48 trailing + 4 inner) = 182dp
+        assertEquals(182f, computeChatBarInputWidthDp(360f), 0.01f)
+        assertEquals(142f, computeChatBarInputWidthDp(320f), 0.01f)
+
+        // Wide (>= 420dp) with SpeechRecognizer: 500 - 16 - (8 + 5*2 + 48 + 62 + 46 + 6 + 48 + 48 + 48 + 8) = 152dp
+        assertEquals(152f, computeChatBarInputWidthDp(500f, speechRecognitionAvailable = true), 0.01f)
+        // Wide (>= 420dp) without SpeechRecognizer: saves 48dp dictate button + 2dp gap = +50dp
+        assertEquals(202f, computeChatBarInputWidthDp(500f, speechRecognitionAvailable = false), 0.01f)
+    }
+
+    @Test
     fun mergeDictatedTextPreservesChannelPrefixesEmotesAndExistingText() {
         assertEquals("hello everyone", mergeDictatedText("", "  hello everyone  "))
         assertEquals("hello everyone", mergeDictatedText("   ", "hello everyone"))
@@ -501,6 +516,44 @@ class WorldChatBarTest {
         // Subsequent new message after closing feed queues normally.
         val m3 = testChatEntry(id = 3L, text = "After close")
         assertEquals(listOf(3L), queue.ingest(listOf(m1, m2, m3), nowMs = 4_000L, suppress = false).map { it.entry.id })
+    }
+
+    @Test
+    fun nearbyChatToastQueueHonorsScaledTimeoutAndUpdatesWithoutReplayingScrollback() {
+        val queue = NearbyChatToastQueue(timeoutMs = 20_000L)
+        val scrollback = listOf(testChatEntry(id = 10L, text = "Scrollback"))
+        assertTrue(queue.ingest(scrollback, nowMs = 1_000L).isEmpty())
+
+        val first = testChatEntry(id = 11L, text = "Hello with 20s timeout")
+        val afterFirst = queue.ingest(scrollback + first, nowMs = 2_000L)
+        assertEquals(listOf(11L), afterFirst.map { it.entry.id })
+        assertEquals(22_000L, afterFirst.single().expiresAtMs)
+        assertEquals(listOf(11L), queue.pruneExpired(nowMs = 21_999L).map { it.entry.id })
+
+        // Updating timeout must NOT reset lastSeenId or replay scrollback/first.
+        queue.updateTimeoutMs(30_000L)
+        val second = testChatEntry(id = 12L, text = "Hello with 30s timeout")
+        val afterSecond = queue.ingest(scrollback + first + second, nowMs = 22_000L)
+        assertEquals(listOf(12L), afterSecond.map { it.entry.id })
+        assertEquals(52_000L, afterSecond.single().expiresAtMs)
+        assertEquals(30_000L, queue.nextExpiryDelayMs(nowMs = 22_000L))
+    }
+
+    @Test
+    fun nearbyChatToastQueueHandlesLongMaxValueWithoutOverflowOrAutoExpiry() {
+        val queue = NearbyChatToastQueue(timeoutMs = Long.MAX_VALUE)
+        assertTrue(queue.ingest(emptyList(), nowMs = 100_000L).isEmpty())
+
+        val msg = testChatEntry(id = 1L, text = "Persistent accessible toast")
+        val queued = queue.ingest(listOf(msg), nowMs = 100_000L)
+        assertEquals(listOf(1L), queued.map { it.entry.id })
+        assertEquals(Long.MAX_VALUE, queued.single().expiresAtMs)
+        assertNull(queue.nextExpiryDelayMs(nowMs = 100_000L))
+        assertEquals(listOf(1L), queue.pruneExpired(nowMs = Long.MAX_VALUE - 1L).map { it.entry.id })
+
+        // Opening the mini-feed still clears persistent toasts immediately.
+        assertTrue(queue.clear().isEmpty())
+        assertTrue(queue.activeItems().isEmpty())
     }
 
     @Test
@@ -774,6 +827,7 @@ class WorldChatBarTest {
                 assertEquals(SlashCommandDispatchResult.Status("Teleporting to 128, 128, 30"), gtpOk)
 
                 // flr: error when heightmap not loaded, status when heightmap patch present
+                session.heightmap.clear()
                 val flrMissing = dispatchChatOrSlashCommandResult(session, "flr", onSendChat = sendRecorder)
                 assertTrue(flrMissing is SlashCommandDispatchResult.Error)
                 assertFalse(flrMissing.clearInput)

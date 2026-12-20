@@ -7,6 +7,7 @@ import app.linkpoint.core.scene.GltfMaterial
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SculptKind
 import app.linkpoint.core.scene.SimObject
+import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.core.scene.Vec3
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -287,7 +288,13 @@ class BackgroundAssetCacheEngine(
 
         fun warmTexture(id: UUID?) {
             if (id == null || id == FaceAppearance.NULL_ID || id == FaceAppearance.BLANK_ID) return
-            if (AvatarTextureSlots.isInvisibleTexture(id) || id == AvatarTextureSlots.IMG_DEFAULT_AVATAR) return
+            if (
+                AvatarTextureSlots.isInvisibleTexture(id) ||
+                id == AvatarTextureSlots.IMG_DEFAULT_AVATAR ||
+                AvatarTextureSlots.isBomSentinel(id)
+            ) {
+                return
+            }
             if (seenTextures.add(id)) hooks.requestTexture(id)
         }
 
@@ -329,7 +336,24 @@ class BackgroundAssetCacheEngine(
                     }
                     hooks.peekMaterial(matId)?.let { mat ->
                         for (texId in mat.textures.values) {
-                            warmTexture(texId)
+                            val resolved = AvatarAppearanceResolver.resolveTexture(texId, appearance, avatar.textures)
+                            if (!resolved.isInvisible) {
+                                warmTexture(resolved.textureId)
+                            }
+                        }
+                    }
+                }
+
+                // Warm glTF 2.0 0x4175 per-face material override textures.
+                val overrides = scene.overridesFor(att.localId)
+                if (overrides != null) {
+                    for (override in overrides.values) {
+                        override.textures.forEachIndexed { idx, rawId ->
+                            if (rawId == null || TextureSlot.entries.getOrNull(idx) == null) return@forEachIndexed
+                            val resolved = AvatarAppearanceResolver.resolveTexture(rawId, appearance, avatar.textures)
+                            if (!resolved.isInvisible) {
+                                warmTexture(resolved.textureId)
+                            }
                         }
                     }
                 }
@@ -599,7 +623,7 @@ class BackgroundAssetCacheEngine(
             for (b in digest) {
                 val i = b.toInt() and 0xFF
                 if (i < 16) sb.append('0')
-                sb.append(Integer.toHexString(i))
+                sb.append(i.toString(16))
             }
             return sb.toString()
         }

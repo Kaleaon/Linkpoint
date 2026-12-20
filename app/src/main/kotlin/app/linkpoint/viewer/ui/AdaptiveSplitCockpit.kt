@@ -3,7 +3,6 @@ package app.linkpoint.viewer.ui
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +71,10 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.UiInteractionSound
+import app.linkpoint.viewer.ui.components.accessibleOverlayPane
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.audioSelectable
+import app.linkpoint.viewer.ui.components.linkpointExpandableState
 import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 
 internal val SPLIT_COCKPIT_MIN_WIDTH_DP: Dp = 840.dp
@@ -196,7 +201,7 @@ internal fun resolveSplitCockpitSubViewKey(
     SplitCockpitPane.PEOPLE -> when (activePeopleHubTab) {
         PeopleHubTab.NEARBY.name -> ScreenSubViewRegistry.SCREEN_RADAR
         PeopleHubTab.GROUPS.name -> ScreenSubViewRegistry.SCREEN_GROUPS
-        PeopleHubTab.CONTACTS.name -> null
+        PeopleHubTab.RECENT.name, PeopleHubTab.CONTACTS.name -> null
         else -> ScreenSubViewRegistry.SCREEN_PEOPLE
     }
 
@@ -276,16 +281,20 @@ fun AdaptiveSplitCockpitPane(
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .minimumInteractiveComponentSize()
                         .clip(look.chipShape)
-                        .clickable(
+                        .audioClickable(
                             role = Role.Button,
                             onClick = {
-                                performUiAudio(UiInteractionSound.BUTTON_TAP)
                                 toolsMenuExpanded = true
                             },
                         )
                         .semantics(mergeDescendants = true) {
                             contentDescription = toolsCd
                         }
+                        .linkpointExpandableState(
+                            expanded = toolsMenuExpanded,
+                            expandedStateLabel = stringResource(R.string.a11y_state_expanded),
+                            collapsedStateLabel = stringResource(R.string.a11y_state_collapsed),
+                        )
                         .testTag("split_cockpit_tools_menu_trigger"),
                 ) {
                     Row(
@@ -329,12 +338,14 @@ fun AdaptiveSplitCockpitPane(
                             shadowElevation = 8.dp,
                             modifier = Modifier
                                 .widthIn(min = 188.dp, max = 240.dp)
+                                .accessibleOverlayPane(toolsCd)
                                 .testTag("split_cockpit_tools_menu"),
                         ) {
                             Column(
                                 modifier = Modifier
                                     .width(IntrinsicSize.Max)
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = 4.dp)
+                                    .selectableGroup(),
                             ) {
                                 for (pane in COCKPIT_ONLY_TOOLS) {
                                     val isSelected = selected == pane
@@ -356,13 +367,12 @@ fun AdaptiveSplitCockpitPane(
                                                     Color.Transparent
                                                 },
                                             )
-                                            .clickable(
-                                                role = Role.Button,
+                                            .audioSelectable(
+                                                selected = isSelected,
+                                                role = Role.Tab,
+                                                sound = UiInteractionSound.TAB_SWITCH,
                                                 onClick = {
                                                     toolsMenuExpanded = false
-                                                    if (!isSelected) {
-                                                        performUiAudio(UiInteractionSound.TAB_SWITCH)
-                                                    }
                                                     onSelect(pane)
                                                 },
                                             )
@@ -447,17 +457,19 @@ fun AdaptiveSplitCockpitPane(
             HorizontalDivider(color = cs.outlineVariant)
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            when (selected) {
-                SplitCockpitPane.CHAT -> ChatScreen(host)
-                SplitCockpitPane.PEOPLE -> PeopleHubScreen(host)
-                SplitCockpitPane.INVENTORY -> InventoryScreen(host)
-                SplitCockpitPane.MAP -> MapScreen(host)
-                SplitCockpitPane.SEARCH -> GridSearchScreen(host)
-                SplitCockpitPane.OUTFITS -> OutfitsAppearanceScreen(host)
-                SplitCockpitPane.VOICE -> Box(Modifier.fillMaxSize().padding(10.dp)) { VoiceControlsSheet(host = host) }
-                SplitCockpitPane.OBJECTS -> Box(Modifier.fillMaxSize().padding(10.dp)) { AreaSearchPanel(host = host) }
-                SplitCockpitPane.PARCEL -> ParcelAdminScreen(host)
-                SplitCockpitPane.SOUND -> SoundScreen(host)
+            CompositionLocalProvider(LocalCockpitDragEnabled provides true) {
+                when (selected) {
+                    SplitCockpitPane.CHAT -> ChatScreen(host)
+                    SplitCockpitPane.PEOPLE -> PeopleHubScreen(host)
+                    SplitCockpitPane.INVENTORY -> InventoryScreen(host)
+                    SplitCockpitPane.MAP -> MapScreen(host)
+                    SplitCockpitPane.SEARCH -> GridSearchScreen(host)
+                    SplitCockpitPane.OUTFITS -> OutfitsAppearanceScreen(host)
+                    SplitCockpitPane.VOICE -> Box(Modifier.fillMaxSize().padding(10.dp)) { VoiceControlsSheet(host = host) }
+                    SplitCockpitPane.OBJECTS -> Box(Modifier.fillMaxSize().padding(10.dp)) { AreaSearchPanel(host = host) }
+                    SplitCockpitPane.PARCEL -> ParcelAdminScreen(host)
+                    SplitCockpitPane.SOUND -> SoundScreen(host)
+                }
             }
         }
     }

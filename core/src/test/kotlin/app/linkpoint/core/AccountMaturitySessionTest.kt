@@ -142,9 +142,8 @@ class AccountMaturitySessionTest {
         val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
         try {
             session.connect(loginResultFor(sim, MaturityRating.GENERAL, MaturityRating.ADULT))
-            val _ = session.capabilities.awaitState(what = "UpdateAgentInformation capability") {
-                it["UpdateAgentInformation"] != null
-            }
+            val _ = session.capabilitiesSettled.awaitState(what = "UpdateAgentInformation capabilities settled") { it }
+            assertNotNull(session.capabilities.value["UpdateAgentInformation"])
 
             assertEquals(MaturityRating.GENERAL, session.accountMaturity.value.current)
             assertEquals(MaturityRating.ADULT, session.accountMaturity.value.maxAllowed)
@@ -220,9 +219,8 @@ class AccountMaturitySessionTest {
         val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
         try {
             session.connect(loginResultFor(sim, MaturityRating.GENERAL, MaturityRating.MODERATE))
-            val _ = session.capabilities.awaitState(what = "AgentPreferences capability") {
-                it["AgentPreferences"] != null
-            }
+            val _ = session.capabilitiesSettled.awaitState(what = "AgentPreferences capabilities settled") { it }
+            assertNotNull(session.capabilities.value["AgentPreferences"])
 
             // Never submits above agent_access_max.
             val disallowed = session.updateAccountMaturity(MaturityRating.ADULT)
@@ -280,9 +278,8 @@ class AccountMaturitySessionTest {
         val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
         try {
             session.connect(loginResultFor(sim, null, null))
-            val _ = session.capabilities.awaitState(what = "EventQueueGet capability") {
-                it["EventQueueGet"] != null
-            }
+            val _ = session.capabilitiesSettled.awaitState(what = "EventQueueGet capabilities settled") { it }
+            assertNotNull(session.capabilities.value["EventQueueGet"])
             assertNull(session.accountMaturity.value.current)
             assertNull(session.accountMaturity.value.maxAllowed)
             assertFalse(session.accountMaturity.value.canUpdate)

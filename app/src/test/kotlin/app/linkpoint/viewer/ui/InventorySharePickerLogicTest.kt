@@ -4,13 +4,18 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.net.Messages
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 
 class InventorySharePickerLogicTest {
 
@@ -120,23 +125,23 @@ class InventorySharePickerLogicTest {
 
         val noTransEval = InventorySharePickerLogic.evaluateItem(state, noTransferItem)
         assertFalse(noTransEval.canShare)
-        assertNotNull(noTransEval.blockedReason)
+        assertEquals(InventoryShareBlockedReason.NON_TRANSFERABLE_ITEM, noTransEval.blockedReason)
 
         val linkEval = InventorySharePickerLogic.evaluateItem(state, linkItem)
         assertFalse(linkEval.canShare)
-        assertTrue(linkEval.blockedReason.orEmpty().contains("link", ignoreCase = true))
+        assertEquals(InventoryShareBlockedReason.LINK_ITEM, linkEval.blockedReason)
 
         val trashEval = InventorySharePickerLogic.evaluateItem(state, trashItem)
         assertFalse(trashEval.canShare)
-        assertTrue(trashEval.blockedReason.orEmpty().contains("Trash", ignoreCase = true))
+        assertEquals(InventoryShareBlockedReason.TRASH_ITEM, trashEval.blockedReason)
 
         val cofEval = InventorySharePickerLogic.evaluateItem(state, cofItem)
         assertFalse(cofEval.canShare)
-        assertTrue(cofEval.blockedReason.orEmpty().contains("Current Outfit", ignoreCase = true))
+        assertEquals(InventoryShareBlockedReason.CURRENT_OUTFIT_ITEM, cofEval.blockedReason)
 
         val libEval = InventorySharePickerLogic.evaluateItem(state, libraryItem)
         assertFalse(libEval.canShare)
-        assertTrue(libEval.blockedReason.orEmpty().contains("Library", ignoreCase = true))
+        assertEquals(InventoryShareBlockedReason.LIBRARY_ITEM, libEval.blockedReason)
     }
 
     @Test
@@ -193,11 +198,72 @@ class InventorySharePickerLogicTest {
 
         val restrictedEval = InventorySharePickerLogic.evaluateFolder(state, restrictedFolder)
         assertFalse(restrictedEval.canShare)
-        assertTrue(restrictedEval.blockedReason.orEmpty().contains("non-transferable", ignoreCase = true))
+        assertEquals(
+            InventoryShareBlockedReason.FOLDER_CONTAINS_NON_TRANSFERABLE,
+            restrictedEval.blockedReason,
+        )
 
-        assertFalse(InventorySharePickerLogic.evaluateFolder(state, libRoot).canShare)
-        assertFalse(InventorySharePickerLogic.evaluateFolder(state, trash).canShare)
-        assertFalse(InventorySharePickerLogic.evaluateFolder(state, cof).canShare)
+        val libEval = InventorySharePickerLogic.evaluateFolder(state, libRoot)
+        assertFalse(libEval.canShare)
+        assertEquals(InventoryShareBlockedReason.LIBRARY_FOLDER, libEval.blockedReason)
+
+        val trashEval = InventorySharePickerLogic.evaluateFolder(state, trash)
+        assertFalse(trashEval.canShare)
+        assertEquals(InventoryShareBlockedReason.SYSTEM_FOLDER, trashEval.blockedReason)
+
+        val cofEval = InventorySharePickerLogic.evaluateFolder(state, cof)
+        assertFalse(cofEval.canShare)
+        assertEquals(InventoryShareBlockedReason.SYSTEM_FOLDER, cofEval.blockedReason)
+    }
+
+    @Test
+    fun allShareBlockedReasonsMapToDistinctStringResources() {
+        val ids = InventoryShareBlockedReason.entries.map { it.messageResId }
+        assertEquals(InventoryShareBlockedReason.entries.size, ids.toSet().size)
+        assertTrue(ids.all { it != 0 })
+    }
+
+    @Test
+    fun canOpenForRecipientAndEvaluationsBlockWhenRlvaDisallowsShare() {
+        val selfId = UUID.randomUUID()
+        val recipientId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val folderId = UUID.randomUUID()
+
+        assertTrue(
+            InventorySharePickerLogic.canOpenForRecipient(
+                isConnected = true,
+                selfId = selfId,
+                recipientId = recipientId,
+                rlvaAllowsShare = true,
+            ),
+        )
+        assertFalse(
+            InventorySharePickerLogic.canOpenForRecipient(
+                isConnected = true,
+                selfId = selfId,
+                recipientId = recipientId,
+                rlvaAllowsShare = false,
+            ),
+        )
+
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        val userFolder = testFolder(id = folderId, parentId = rootId, name = "Gifts", typeDefault = -1)
+        val item = testItem("Gift Box", folderId)
+        val state = InventoryState(
+            rootId = rootId,
+            folders = mapOf(rootId to root, folderId to userFolder),
+            items = mapOf(folderId to listOf(item)),
+            loaded = setOf(rootId, folderId),
+        )
+
+        val blockedItem = InventorySharePickerLogic.evaluateItem(state, item, rlvaAllowsShare = false)
+        assertFalse(blockedItem.canShare)
+        assertEquals(InventoryShareBlockedReason.RLVA_RESTRICTED, blockedItem.blockedReason)
+
+        val blockedFolder = InventorySharePickerLogic.evaluateFolder(state, userFolder, rlvaAllowsShare = false)
+        assertFalse(blockedFolder.canShare)
+        assertEquals(InventoryShareBlockedReason.RLVA_RESTRICTED, blockedFolder.blockedReason)
     }
 
     @Test
@@ -353,5 +419,237 @@ class InventorySharePickerLogicTest {
         assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, libRootId))
         assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, libSubId))
         assertEquals(rootId, InventorySharePickerLogic.resolveActiveFolderId(state, missingId))
+    }
+
+    @Test
+    fun evaluateGroupNoticeAttachmentRequiresCopyAndTransferAndRejectsLinksLibraryTrashAndCurrentOutfit() {
+        val rootId = UUID.randomUUID()
+        val userFolderId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        val userFolder = testFolder(id = userFolderId, parentId = rootId, name = "Events", typeDefault = -1)
+        val trash = testFolder(id = trashId, parentId = rootId, name = "Trash", typeDefault = 14)
+        val cof = testFolder(id = cofId, parentId = rootId, name = "Current Outfit", typeDefault = 46)
+        val libRoot = testFolder(id = libRootId, parentId = null, name = "Library", typeDefault = 8)
+
+        val copyTransferItem = testItem(
+            "Sunset Beach",
+            userFolderId,
+            ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_TRANSFER,
+        )
+        val noCopyTransferItem = testItem(
+            "Rare Sculpture",
+            userFolderId,
+            ownerMask = InventoryItem.PERM_TRANSFER,
+        )
+        val copyNoTransferItem = testItem(
+            "Personal HUD",
+            userFolderId,
+            ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_MODIFY,
+        )
+        val linkItem = testItem(
+            "Outfit Link",
+            userFolderId,
+            assetType = InventoryActionLogic.ASSET_LINK,
+        )
+        val trashItem = testItem("Old Notecard", trashId)
+        val cofItem = testItem("Worn Jacket", cofId)
+        val libraryItem = testItem("Library Landmark", libRootId)
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            folders = mapOf(
+                rootId to root,
+                userFolderId to userFolder,
+                trashId to trash,
+                cofId to cof,
+                libRootId to libRoot,
+            ),
+            items = mapOf(
+                userFolderId to listOf(copyTransferItem, noCopyTransferItem, copyNoTransferItem, linkItem),
+                trashId to listOf(trashItem),
+                cofId to listOf(cofItem),
+                libRootId to listOf(libraryItem),
+            ),
+            loaded = setOf(rootId, userFolderId, trashId, cofId, libRootId),
+        )
+
+        val okEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, copyTransferItem)
+        assertTrue(okEval.canAttach)
+        assertNull(okEval.blockedReason)
+
+        val noCopyEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, noCopyTransferItem)
+        assertFalse(noCopyEval.canAttach)
+        assertTrue(noCopyEval.blockedReason.orEmpty().contains("Copy and Transfer", ignoreCase = true))
+
+        val noTransferEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, copyNoTransferItem)
+        assertFalse(noTransferEval.canAttach)
+        assertTrue(noTransferEval.blockedReason.orEmpty().contains("Copy and Transfer", ignoreCase = true))
+
+        val linkEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, linkItem)
+        assertFalse(linkEval.canAttach)
+        assertTrue(linkEval.blockedReason.orEmpty().contains("link", ignoreCase = true))
+
+        val trashEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, trashItem)
+        assertFalse(trashEval.canAttach)
+        assertTrue(trashEval.blockedReason.orEmpty().contains("Trash", ignoreCase = true))
+
+        val cofEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, cofItem)
+        assertFalse(cofEval.canAttach)
+        assertTrue(cofEval.blockedReason.orEmpty().contains("Current Outfit", ignoreCase = true))
+
+        val libEval = InventorySharePickerLogic.evaluateGroupNoticeAttachment(state, libraryItem)
+        assertFalse(libEval.canAttach)
+        assertTrue(libEval.blockedReason.orEmpty().contains("Library", ignoreCase = true))
+    }
+
+    @Test
+    fun filterEntriesOffMainThreadFindsItemsBeyond100CapAt50kItemsAndRunsOffCallerThread() = runBlocking {
+        val rootId = UUID(1L, 0L)
+        val folders = LinkedHashMap<UUID, InventoryFolder>(502)
+        val items = LinkedHashMap<UUID, List<InventoryItem>>(500)
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        folders[rootId] = root
+
+        var seq = 0L
+        var targetItem: InventoryItem? = null
+        for (f in 0 until 500) {
+            val folderId = UUID(10L, f.toLong())
+            folders[folderId] = testFolder(id = folderId, parentId = rootId, name = "Folder $f")
+            val folderItems = ArrayList<InventoryItem>(100)
+            for (i in 0 until 100) {
+                val item = if (f == 499 && i == 99) {
+                    testItem(
+                        name = "Zebra Sunset Beach",
+                        parentId = folderId,
+                        description = "Special group event landmark",
+                    ).also { targetItem = it }
+                } else {
+                    testItem(
+                        name = "Alpha Item ${seq.toString().padStart(5, '0')}",
+                        parentId = folderId,
+                    )
+                }
+                val _ = folderItems.add(item)
+                seq++
+            }
+            items[folderId] = folderItems
+        }
+        assertEquals(50_000L, seq)
+        val expectedTarget = requireNotNull(targetItem)
+
+        val state = InventoryState(
+            rootId = rootId,
+            folders = folders,
+            items = items,
+            loaded = folders.keys,
+        )
+
+        val callerThread = Thread.currentThread().name
+        var workerThread: String? = null
+        val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "picker-search-worker") }
+        try {
+            val dispatcher = executor.asCoroutineDispatcher()
+            val byName = InventorySharePickerLogic.filterEntriesOffMainThread(
+                state = state,
+                currentFolderId = rootId,
+                query = "sunset",
+                dispatcher = dispatcher,
+            )
+            val byDescription = InventorySharePickerLogic.filterEntriesOffMainThread(
+                state = state,
+                currentFolderId = rootId,
+                query = "event landmark",
+                dispatcher = dispatcher,
+            )
+            kotlinx.coroutines.withContext(dispatcher) {
+                workerThread = Thread.currentThread().name
+            }
+
+            assertTrue(byName.isGlobalSearch)
+            assertEquals(listOf(expectedTarget), byName.items)
+            assertEquals(listOf(expectedTarget), byDescription.items)
+            assertTrue(
+                "Expected picker-search-worker thread, got $workerThread",
+                workerThread.orEmpty().startsWith("picker-search-worker"),
+            )
+            assertTrue(workerThread != callerThread)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun filterEntriesOffMainThreadMatchesSyncAndRunsOffCallerThread() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val giftsId = UUID.randomUUID()
+        val artId = UUID.randomUUID()
+        val trashId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+
+        val root = testFolder(id = rootId, parentId = null, name = "My Inventory", typeDefault = 8)
+        val gifts = testFolder(id = giftsId, parentId = rootId, name = "zeta Sunset", typeDefault = -1)
+        val art = testFolder(id = artId, parentId = rootId, name = "Alpha Sunset", typeDefault = -1)
+        val trash = testFolder(id = trashId, parentId = rootId, name = "Trash Sunset", typeDefault = 14)
+        val cof = testFolder(id = cofId, parentId = rootId, name = "Current Outfit", typeDefault = 46)
+        val libRoot = testFolder(id = libRootId, parentId = null, name = "Library Sunset", typeDefault = 8)
+
+        val itemZ = testItem(name = "Zebra Sunset", parentId = giftsId, description = "Warm sky")
+        val itemA = testItem(name = "amber Card", parentId = artId, description = "Sunset print")
+        val trashItem = testItem(name = "Deleted Sunset", parentId = trashId)
+        val cofItem = testItem(name = "Worn Sunset", parentId = cofId)
+        val libItem = testItem(name = "Library Sunset", parentId = libRootId)
+
+        val state = InventoryState(
+            rootId = rootId,
+            libraryRootId = libRootId,
+            folders = mapOf(
+                rootId to root,
+                giftsId to gifts,
+                artId to art,
+                trashId to trash,
+                cofId to cof,
+                libRootId to libRoot,
+            ),
+            items = mapOf(
+                giftsId to listOf(itemZ),
+                artId to listOf(itemA),
+                trashId to listOf(trashItem),
+                cofId to listOf(cofItem),
+                libRootId to listOf(libItem),
+            ),
+            loaded = setOf(rootId, giftsId, artId, trashId, cofId, libRootId),
+        )
+
+        val callerThread = Thread.currentThread().name
+        val workerThread = AtomicReference<String?>(null)
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread {
+                workerThread.set(Thread.currentThread().name)
+                runnable.run()
+            }.apply { name = "share-picker-offload-worker" }
+        }
+        try {
+            val dispatcher = executor.asCoroutineDispatcher()
+            val syncResult = InventorySharePickerLogic.filterEntries(state, rootId, "SUNSET")
+            val asyncResult = InventorySharePickerLogic.filterEntriesOffMainThread(
+                state = state,
+                currentFolderId = rootId,
+                query = "SUNSET",
+                dispatcher = dispatcher,
+            )
+            assertEquals(syncResult, asyncResult)
+            assertTrue(asyncResult.isGlobalSearch)
+            assertEquals(listOf(art, gifts), asyncResult.folders)
+            assertEquals(listOf(itemA, itemZ), asyncResult.items)
+            assertNotEquals(callerThread, workerThread.get())
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

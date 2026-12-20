@@ -8,7 +8,7 @@ material {
     depthCulling : true,
     flipUV : false,
     vertexDomain : world,
-    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
     requires : [
         uv0
     ],
@@ -31,6 +31,13 @@ vertex {
 }
 
 fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 safeC = max(c, vec3(0.0));
+        vec3 low = safeC / vec3(12.92);
+        vec3 high = pow((safeC + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(safeC, vec3(0.04045)));
+    }
+
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
         if (materialParams.uRayStrength <= 0.005) {
@@ -54,6 +61,7 @@ fragment {
         if (intensity <= 0.002) {
             discard;
         }
-        material.baseColor = vec4(materialParams.uRayColor * getExposure() * intensity, intensity);
+        vec3 rayCol = srgbToLinear(materialParams.uRayColor);
+        material.baseColor = vec4(rayCol * getExposure() * intensity, intensity);
     }
 }

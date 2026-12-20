@@ -5,6 +5,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Pluggable native JPEG 2000 decoder backend (backed by OpenJPEG `liblinkpoint_j2k.so` on Android).
@@ -89,8 +90,8 @@ object J2kDecoder {
     ): J2kImage = Codestream(bytes, maxSourcePixels.coerceAtLeast(1L)).decode(discardLevels.coerceAtLeast(0))
 }
 
-private fun ceilDiv(a: Int, b: Int): Int = Math.floorDiv(a + b - 1, b)
-private fun floorDiv(a: Int, b: Int): Int = Math.floorDiv(a, b)
+private fun ceilDiv(a: Int, b: Int): Int = (a + b - 1).floorDiv(b)
+private fun floorDiv(a: Int, b: Int): Int = a.floorDiv(b)
 private fun ceilDivPow2(a: Int, p: Int): Int = (a + (1 shl p) - 1) shr p
 
 private class Siz(
@@ -712,7 +713,7 @@ private class Codestream(
                     val n = nl - r + 1 // decomposition level of these subbands
                     val xo = if (orient == 1 || orient == 3) 1 else 0
                     val yo = if (orient == 2 || orient == 3) 1 else 0
-                    fun f(v: Int, o: Int) = Math.floorDiv(v - (1 shl (n - 1)) * o + (1 shl n) - 1, 1 shl n)
+                    fun f(v: Int, o: Int) = (v - (1 shl (n - 1)) * o + (1 shl n) - 1).floorDiv(1 shl n)
                     Band(orient, f(tc.x0, xo), f(tc.y0, yo), f(tc.x1, xo), f(tc.y1, yo))
                 }
                 // Quantisation parameters for this subband.
@@ -920,7 +921,7 @@ private class Codestream(
         return b.bits(7) + 37
     }
 
-    private fun floorLog2(n: Int): Int = 31 - Integer.numberOfLeadingZeros(n)
+    private fun floorLog2(n: Int): Int = 31 - n.countLeadingZeroBits()
 
     private fun newSegment(cod: Cod, index: Int, previous: Segment?): Segment {
         if (cod.termAll) return Segment(1)
@@ -1044,7 +1045,7 @@ private class Codestream(
                 for (i in 0 until chunks.size) {
                     val ch = chunks[i]
                     val clen = ch[1] - ch[0]
-                    System.arraycopy(body, ch[0], segBuf, o, clen)
+                    body.copyInto(segBuf, destinationOffset = o, startIndex = ch[0], endIndex = ch[0] + clen)
                     o += clen
                 }
                 if (isRaw) dec.initRaw(segBuf, 0, len) else dec.initMq(segBuf, 0, len)
@@ -1114,7 +1115,7 @@ private class Codestream(
             var o = 0
             for (p in tile.parts) {
                 val partLen = p[1] - p[0]
-                System.arraycopy(data, p[0], body, o, partLen)
+                data.copyInto(body, destinationOffset = o, startIndex = p[0], endIndex = p[0] + partLen)
                 o += partLen
             }
             try {
@@ -1203,7 +1204,7 @@ private class Codestream(
     private fun mirror(i: Int, n: Int): Int {
         if (n == 1) return 0
         val period = 2 * (n - 1)
-        var m = Math.floorMod(i, period)
+        var m = i.mod(period)
         if (m >= n) m = period - m
         return m
     }
@@ -1218,9 +1219,9 @@ private class Codestream(
         val rowBuf = ensureDwtBuf(w + 16)
         for (y in 0 until h) {
             val rowOff = y * w
-            System.arraycopy(a, rowOff, rowBuf, 8, w)
+            a.copyInto(rowBuf, destinationOffset = 8, startIndex = rowOff, endIndex = rowOff + w)
             filter1d(rowBuf, 8, w, u0, reversible)
-            System.arraycopy(rowBuf, 8, a, rowOff, w)
+            rowBuf.copyInto(a, destinationOffset = rowOff, startIndex = 8, endIndex = 8 + w)
         }
         val strip = 16
         val colStride = h + 16
@@ -1366,7 +1367,7 @@ private class Codestream(
                     if (oxx < 0 || oxx >= outW) continue
                     var v = (pl.v[y * pl.w + x] + (if (siz.signed[c]) 0f else shift)) * scale * up
                     if (siz.signed[c]) v += 128f
-                    val iv = Math.round(v).coerceIn(0, 255)
+                    val iv = (if (v.isNaN()) 0 else v.roundToInt()).coerceIn(0, 255)
                     out[(oyy * outW + oxx) * csiz + c] = iv.toByte()
                 }
             }

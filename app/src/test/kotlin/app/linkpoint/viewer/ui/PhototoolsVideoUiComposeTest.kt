@@ -10,15 +10,18 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.world.SavedVideoClip
+import app.linkpoint.viewer.world.VideoAudioMode
 import app.linkpoint.viewer.world.VideoRecordingSnapshot
 import app.linkpoint.viewer.world.VideoRecordingState
 import app.linkpoint.viewer.world.VideoResolution
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,7 +29,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class PhototoolsVideoUiComposeTest {
 
     @get:Rule
@@ -129,9 +132,125 @@ class PhototoolsVideoUiComposeTest {
             }
         }
 
-        composeRule.onNodeWithTag("phototools_video_unsupported").assertIsDisplayed()
+        composeRule.onNodeWithTag("phototools_video_unsupported").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("phototools_video_record_toggle").assertIsNotEnabled()
         composeRule.onNodeWithTag("phototools_video_res_720p").assertIsNotEnabled()
         composeRule.onNodeWithTag("phototools_video_res_1080p").assertIsNotEnabled()
+        composeRule.onNodeWithTag("phototools_video_audio_world").assertIsNotEnabled()
+        composeRule.onNodeWithTag("phototools_video_audio_mute").assertIsNotEnabled()
+    }
+
+    @Test
+    fun worldAudioAndMuteToggleUpdatesSelectionCaptionAndDisablesWhileRecording() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        var audioMode by mutableStateOf(VideoAudioMode.WORLD_AUDIO)
+        var videoState by mutableStateOf(VideoRecordingSnapshot())
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                PhototoolsDrawer(
+                    host = host,
+                    cameraRig = null,
+                    captureMode = PhototoolsCaptureMode.VIDEO,
+                    videoRecordingSupported = true,
+                    videoRecordingState = videoState,
+                    selectedVideoAudioMode = audioMode,
+                    onSelectVideoAudioMode = { audioMode = it },
+                )
+            }
+        }
+
+        // Default is World Audio with World Audio caption
+        composeRule.onNodeWithTag("phototools_video_audio_world").assertIsDisplayed()
+        composeRule.onNodeWithTag("phototools_video_audio_mute").assertIsDisplayed()
+        composeRule.onNodeWithTag("phototools_video_caption")
+            .assertTextEquals("HUD-free H.264 MP4 · 30 fps max · World Audio")
+
+        // Tap Mute -> mode and caption update
+        composeRule.onNodeWithTag("phototools_video_audio_mute").performClick()
+        composeRule.waitForIdle()
+        assertEquals(VideoAudioMode.MUTE, audioMode)
+        composeRule.onNodeWithTag("phototools_video_caption")
+            .assertTextEquals("HUD-free H.264 MP4 · 30 fps max · Muted")
+
+        // Tap World Audio -> switches back
+        composeRule.onNodeWithTag("phototools_video_audio_world").performClick()
+        composeRule.waitForIdle()
+        assertEquals(VideoAudioMode.WORLD_AUDIO, audioMode)
+        assertTrue(audioMode == VideoAudioMode.WORLD_AUDIO)
+        composeRule.onNodeWithTag("phototools_video_caption")
+            .assertTextEquals("HUD-free H.264 MP4 · 30 fps max · World Audio")
+
+        // While recording, audio toggle chips are disabled
+        videoState = videoState.copy(state = VideoRecordingState.RECORDING)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("phototools_video_audio_world").assertIsNotEnabled()
+        composeRule.onNodeWithTag("phototools_video_audio_mute").assertIsNotEnabled()
+    }
+
+    @Test
+    fun instantReplayControlsToggleArmingSaveReplayAndSelectWindow() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        var videoState by mutableStateOf(VideoRecordingSnapshot())
+        var replayWindowSeconds by mutableStateOf(15)
+        var armClicks = 0
+        var disarmClicks = 0
+        var saveReplayClicks = 0
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                PhototoolsDrawer(
+                    host = host,
+                    cameraRig = null,
+                    captureMode = PhototoolsCaptureMode.VIDEO,
+                    videoRecordingSupported = true,
+                    videoRecordingState = videoState,
+                    selectedReplayWindowSeconds = replayWindowSeconds,
+                    onSelectReplayWindowSeconds = { replayWindowSeconds = it },
+                    onArmReplayBuffer = {
+                        armClicks++
+                        videoState = videoState.copy(
+                            state = VideoRecordingState.ARMED_REPLAY,
+                            replayWindowSeconds = replayWindowSeconds,
+                            replayBufferedMs = 8_000L,
+                            replayBufferedBytes = 1_024_000L,
+                        )
+                    },
+                    onDisarmReplayBuffer = {
+                        disarmClicks++
+                        videoState = videoState.copy(
+                            state = VideoRecordingState.IDLE,
+                            replayBufferedMs = 0L,
+                            replayBufferedBytes = 0L,
+                        )
+                    },
+                    onSaveReplayClip = { saveReplayClicks++ },
+                )
+            }
+        }
+
+        // Select 30s replay window
+        composeRule.onNodeWithTag("phototools_video_replay_window_30s").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(30, replayWindowSeconds)
+
+        // Arm instant replay
+        composeRule.onNodeWithTag("phototools_video_replay_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, armClicks)
+        composeRule.onNodeWithTag("phototools_video_replay_status").performScrollTo().assertIsDisplayed()
+
+        // Save replay clip while armed
+        composeRule.onNodeWithTag("phototools_video_replay_save").assertIsDisplayed()
+        composeRule.onNodeWithTag("phototools_video_replay_save").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, saveReplayClicks)
+
+        // Disarm instant replay
+        composeRule.onNodeWithTag("phototools_video_replay_toggle").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, disarmClicks)
     }
 }

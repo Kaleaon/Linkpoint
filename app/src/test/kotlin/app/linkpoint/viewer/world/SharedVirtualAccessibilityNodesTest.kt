@@ -410,4 +410,75 @@ class SharedVirtualAccessibilityNodesTest {
         assertEquals(leftEyeNodes[0].label, rightEyeNodes[0].label)
         assertEquals(sqrt(100f), -leftEyeNodes[0].hitPriority, 1e-4f)
     }
+
+    @Test
+    fun `resolveVirtualAccessibilityTarget formats distance and TalkBack templates per locale`() = withSession { session ->
+        val avatar = SimObject(
+            localId = 101L,
+            pcode = PCode.AVATAR,
+            position = Vec3(4.5f, 0f, 0f),
+        )
+        val prim = SimObject(
+            localId = 102L,
+            pcode = PCode.PRIM,
+            position = Vec3(12.5f, 0f, 0f),
+            updateFlags = 0x00000080L,
+        )
+
+        val enAvatar = SharedSceneDiagnostics.resolveVirtualAccessibilityTarget(
+            session = session,
+            obj = avatar,
+            worldPos = avatar.position,
+            worldRot = Quat.IDENTITY,
+            distMeters = 4.5f,
+            strings = app.linkpoint.viewer.world.shared.VirtualAccessibilityStrings.DEFAULT,
+            locale = java.util.Locale.US,
+        ).first
+        assertEquals("Resident", enAvatar.roleDescription)
+        assertEquals("Resident #101, Resident, 4.5 meters", enAvatar.label)
+
+        val deStrings = app.linkpoint.viewer.world.shared.VirtualAccessibilityStrings(
+            residentRole = "Bewohner",
+            interactiveObjectRole = "Interaktives Objekt",
+            objectRole = "Objekt",
+            residentFallbackTemplate = "Bewohner #%1\$d",
+            objectFallbackTemplate = "Objekt #%1\$d",
+            targetLabelTemplate = "%1\$s, %2\$s, %3\$s",
+            distanceMetersTemplate = "%1\$s Meter",
+        )
+        val dePrim = SharedSceneDiagnostics.resolveVirtualAccessibilityTarget(
+            session = session,
+            obj = prim,
+            worldPos = prim.position,
+            worldRot = Quat.IDENTITY,
+            distMeters = 12.5f,
+            strings = deStrings,
+            locale = java.util.Locale.GERMANY,
+        ).first
+        assertEquals("Interaktives Objekt", dePrim.roleDescription)
+        assertEquals("Objekt #102, Interaktives Objekt, 12,5 Meter", dePrim.label)
+
+        val arStrings = app.linkpoint.viewer.world.shared.VirtualAccessibilityStrings(
+            residentRole = "مقيم",
+            interactiveObjectRole = "كائن تفاعلي",
+            objectRole = "كائن",
+            residentFallbackTemplate = "مقيم #%1\$d",
+            objectFallbackTemplate = "كائن #%1\$d",
+            targetLabelTemplate = "%1\$s، %2\$s، %3\$s",
+            distanceMetersTemplate = "%1\$s متر",
+        )
+        val arLocale = java.util.Locale.forLanguageTag("ar-EG")
+        val arAvatar = SharedSceneDiagnostics.resolveVirtualAccessibilityTarget(
+            session = session,
+            obj = avatar,
+            worldPos = avatar.position,
+            worldRot = Quat.IDENTITY,
+            distMeters = 4.5f,
+            strings = arStrings,
+            locale = arLocale,
+        ).first
+        assertEquals("مقيم", arAvatar.roleDescription)
+        assertTrue(arAvatar.label.contains("مقيم"))
+        assertTrue(arAvatar.label.contains("متر"))
+    }
 }

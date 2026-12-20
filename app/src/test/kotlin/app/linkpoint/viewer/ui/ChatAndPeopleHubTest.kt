@@ -421,7 +421,7 @@ class ChatAndPeopleHubTest {
         assertFalse("ChatScreen must not render permanent group_sender_profile_ buttons", chatSrc.contains("group_sender_profile_"))
 
         // Message action sheet & tap/long-press interaction
-        assertTrue("ChatScreen must wire combinedClickable on chat messages", chatSrc.contains("combinedClickable("))
+        assertTrue("ChatScreen must wire audioCombinedClickable on chat messages", chatSrc.contains("audioCombinedClickable("))
         assertTrue("ChatScreen must render ChatMessageActionSheet", chatSrc.contains("ChatMessageActionSheet("))
         assertTrue(
             "ChatMessageActionSheet must expose Open Profile, Copy, and Block actions",

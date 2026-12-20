@@ -160,6 +160,8 @@ open class LocalGridService : Service() {
 
     @Volatile private var idleWatchdogFuture: ScheduledFuture<*>? = null
 
+    private val nsdAdvertiser by lazy { LocalGridNsdAdvertiser(this) }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -228,6 +230,15 @@ open class LocalGridService : Service() {
                     return@launch
                 }
                 if (isActive && !isDestroyed && startupGeneration.get() == generation) {
+                    if (shareable) {
+                        registerNsdAdvertisement(
+                            serviceName = LocalGridServer.REGION_NAME,
+                            port = grid.endpoint.httpPort,
+                            regionName = LocalGridServer.REGION_NAME,
+                        )
+                    } else {
+                        unregisterNsdAdvertisement()
+                    }
                     updateNotification(
                         if (shareable) {
                             localizedString(R.string.local_grid_status_lan_visitors, loginUrl)
@@ -333,6 +344,7 @@ open class LocalGridService : Service() {
 
     private fun cancelStartupAndStopServer() {
         cancelIdleWatchdog()
+        unregisterNsdAdvertisement()
         val _ = startupGeneration.incrementAndGet()
         startupJob?.cancel()
         startupJob = null
@@ -457,6 +469,22 @@ open class LocalGridService : Service() {
         return octets[0] == 10 ||
             (octets[0] == 172 && octets[1] in 16..31) ||
             (octets[0] == 192 && octets[1] == 168)
+    }
+
+    internal open fun registerNsdAdvertisement(
+        serviceName: String,
+        port: Int,
+        regionName: String,
+    ) {
+        nsdAdvertiser.register(
+            serviceName = serviceName,
+            port = port,
+            regionName = regionName,
+        )
+    }
+
+    internal open fun unregisterNsdAdvertisement() {
+        nsdAdvertiser.unregisterAll()
     }
 
     internal open fun startForegroundNow(text: String) {

@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.ui.components
 
+import android.webkit.WebSettings
+import android.webkit.WebView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -22,26 +24,26 @@ import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.CardStyle
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.HeadStyle
@@ -55,6 +57,7 @@ import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.theme.ResolvedLook
 import app.linkpoint.viewer.theme.SyncDialogWindowSystemBars
 import app.linkpoint.viewer.ui.safeAreaChromePadding
+import kotlinx.coroutines.CancellationException
 
 /**
  * Pure, JVM-testable WCAG 2.2 AA verified modal chrome tokens shared by [ThemedDialog] and
@@ -106,13 +109,12 @@ internal fun modalChromeTokens(
     val opaqueSurfaceRef = when (pack.navChrome) {
         NavChrome.BOTTOM_TERMINAL, NavChrome.PIP_BOY -> colorScheme.background
         NavChrome.LIQUID_GLASS -> colorScheme.surfaceContainerHigh
-        else -> style.containerColor.copy(alpha = 1f)
+        else -> resolved.panelSurface.copy(alpha = 1f)
     }
-    val surfaceColor = if (pack.navChrome == NavChrome.LIQUID_GLASS) {
-        Color.Transparent
-    } else {
-        opaqueSurfaceRef
-    }
+    val surfaceColor = resolveChromeSurfaceContainerColor(
+        pack = pack,
+        fallbackContainerColor = opaqueSurfaceRef,
+    )
     val contentColor = ColorContrast.bestOnColor(
         container = opaqueSurfaceRef,
         preferred = colorScheme.onSurface,
@@ -133,7 +135,7 @@ internal fun modalChromeTokens(
 
     val isBeveled = pack.navChrome == NavChrome.WINAMP_CLASSIC || pack.navChrome == NavChrome.WIN95_CLASSIC
     val rawBorderColor = when (pack.look.card) {
-        CardStyle.CHAMFER, CardStyle.CAP -> accentColor
+        CardStyle.CHAMFER, CardStyle.CAP, CardStyle.CRT -> accentColor
 
         CardStyle.BOX -> if (pack.uppercaseHeaders) accentColor else colorScheme.outlineVariant
 
@@ -149,14 +151,14 @@ internal fun modalChromeTokens(
     val borderWidth = when (pack.look.card) {
         CardStyle.CHAMFER -> 1.25.dp
 
-        CardStyle.BOX, CardStyle.FLAT, CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS,
+        CardStyle.BOX, CardStyle.CRT, CardStyle.FLAT, CardStyle.SOFT, CardStyle.BEVEL, CardStyle.GLOSS,
         CardStyle.FROSTED, CardStyle.RULE, CardStyle.QUIET, CardStyle.CAP, CardStyle.TONAL,
         -> pack.borderWidth.coerceAtLeast(1.dp)
     }
     val border: BorderStroke? = if (isBeveled) null else BorderStroke(borderWidth, borderColor)
 
     val rawDragHandleColor = when (pack.look.card) {
-        CardStyle.CAP, CardStyle.CHAMFER -> accentColor
+        CardStyle.CAP, CardStyle.CHAMFER, CardStyle.CRT -> accentColor
 
         CardStyle.BOX -> if (pack.uppercaseHeaders) accentColor else colorScheme.outline
 
@@ -216,13 +218,6 @@ internal fun modalChromeTokens(
 }
 
 /**
- * Indicates that an enclosing modal host (such as [ThemedModalDialog]) is already emitting
- * [UiInteractionSound.DRAWER_OPEN] / [UiInteractionSound.DRAWER_CLOSE] transition audio, so
- * nested [ThemedToolPanel] close buttons suppress their default [UiInteractionSound.BUTTON_TAP].
- */
-val LocalModalTransitionAudioActive = staticCompositionLocalOf { false }
-
-/**
  * Lightweight audio-aware modal wrapper around [Dialog] for custom modal surfaces and
  * [ThemedToolPanel]-backed dialogs that preserve their own layout geometry, insets, and
  * [DialogProperties].
@@ -235,7 +230,7 @@ val LocalModalTransitionAudioActive = staticCompositionLocalOf { false }
 @Composable
 fun ThemedModalDialog(
     onDismissRequest: () -> Unit,
-    properties: DialogProperties = DialogProperties(),
+    properties: DialogProperties = DialogProperties(decorFitsSystemWindows = false),
     playTransitionSound: Boolean = true,
     canDismiss: Boolean = true,
     onDismissBlocked: (() -> Unit)? = null,
@@ -244,21 +239,13 @@ fun ThemedModalDialog(
     val currentOnDismiss by rememberUpdatedState(onDismissRequest)
     val currentCanDismiss by rememberUpdatedState(canDismiss)
     val currentOnDismissBlocked by rememberUpdatedState(onDismissBlocked)
-    val performUiAudio = rememberUiAudioPerformer()
-    var openCueEmitted by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (playTransitionSound && !openCueEmitted) {
-            openCueEmitted = true
-            performUiAudio(UiInteractionSound.DRAWER_OPEN)
-        }
-    }
-    var closeCueEmitted by remember { mutableStateOf(false) }
+    val transitionAudio = rememberModalTransitionAudioController(
+        playTransitionSound = playTransitionSound,
+        canDismiss = canDismiss,
+    )
     val handleDismiss: () -> Unit = {
         if (currentCanDismiss) {
-            if (playTransitionSound && !closeCueEmitted) {
-                closeCueEmitted = true
-                performUiAudio(UiInteractionSound.DRAWER_CLOSE)
-            }
+            transitionAudio.emitCloseOnce()
             currentOnDismiss()
         } else {
             currentOnDismissBlocked?.invoke()
@@ -270,7 +257,7 @@ fun ThemedModalDialog(
         properties = properties,
     ) {
         SyncDialogWindowSystemBars()
-        CompositionLocalProvider(LocalModalTransitionAudioActive provides playTransitionSound) {
+        ProvideModalTransitionAudioScope(transitionAudio) {
             content(handleDismiss)
         }
     }
@@ -302,7 +289,93 @@ fun ThemedDialog(
     widthFraction: Float = 0.92f,
     fillMaxHeight: Boolean = false,
     paneTitleText: String = title,
-    properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false),
+    properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    playTransitionSound: Boolean = true,
+    canDismiss: Boolean = true,
+    onDismissBlocked: (() -> Unit)? = null,
+    headerFocusRequester: FocusRequester = remember { FocusRequester() },
+    restoreFocusRequester: FocusRequester? = null,
+    focusKey: Any? = Unit,
+    topAccentBarHeight: Dp? = null,
+    topAccentBarTestTag: String? = null,
+    leadingHeaderContent: (@Composable () -> Unit)? = null,
+    dismissButton: (@Composable RowScope.() -> Unit)? = null,
+    confirmButton: (@Composable RowScope.() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val resolvedCloseCd = closeContentDescription ?: stringResource(R.string.shell_chrome_close_named_cd, title)
+    ThemedDialog(
+        onDismissRequest = onDismissRequest,
+        headerContent = { style, focusRequester, handleDismiss ->
+            PanelChromeHeader(
+                title = title,
+                style = style,
+                accentColor = accentColor,
+                titleModifier = Modifier.linkpointFocusableHeader(focusRequester),
+                subtitle = subtitle,
+                onClose = if (showCloseButton) handleDismiss else null,
+                closeTestTag = closeTestTag,
+                closeContentDescription = resolvedCloseCd,
+                playCloseSound = !playTransitionSound,
+                showDividerAndBelowSubtitle = true,
+                headerActions = headerActions,
+                topStripHeightOverride = topAccentBarHeight,
+                topStripTestTag = topAccentBarTestTag,
+                leadingHeaderContent = leadingHeaderContent,
+            )
+        },
+        modifier = modifier,
+        accentColor = accentColor,
+        scrollableBody = scrollableBody,
+        equalWidthButtons = equalWidthButtons,
+        maxWidth = maxWidth,
+        maxHeight = maxHeight,
+        widthFraction = widthFraction,
+        fillMaxHeight = fillMaxHeight,
+        paneTitleText = paneTitleText,
+        properties = properties,
+        playTransitionSound = playTransitionSound,
+        canDismiss = canDismiss,
+        onDismissBlocked = onDismissBlocked,
+        headerFocusRequester = headerFocusRequester,
+        restoreFocusRequester = restoreFocusRequester,
+        focusKey = focusKey,
+        dismissButton = dismissButton,
+        confirmButton = confirmButton,
+        content = content,
+    )
+}
+
+/**
+ * Shared internal modal shell backing both [ThemedDialog] and [ThemedAlertDialog].
+ * Applies layout-pack chrome (`modalChromeTokens`, `themedChromeSurfaceDecoration`,
+ * `PanelSpineContainer`), focus lifecycle (`NonModalPanelFocusEffect`), TalkBack pane semantics
+ * (`accessibleOverlayPane`), Escape key handling (`shouldDismissOverlayOnKeyEvent`),
+ * `safeAreaChromePadding()`, `imePadding()`, optional vertical body scrolling, wrapping footer
+ * actions, and single-emission transition audio cues.
+ */
+@Composable
+internal fun ThemedDialog(
+    onDismissRequest: () -> Unit,
+    headerContent: @Composable (
+        style: PanelChromeStyle,
+        headerFocusRequester: FocusRequester,
+        handleDismiss: () -> Unit,
+    ) -> Unit,
+    modifier: Modifier = Modifier,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
+    shape: Shape? = null,
+    containerColor: Color = Color.Unspecified,
+    contentColor: Color = Color.Unspecified,
+    tonalElevation: Dp = Dp.Unspecified,
+    scrollableBody: Boolean = true,
+    equalWidthButtons: Boolean = false,
+    maxWidth: Dp = 460.dp,
+    maxHeight: Dp = 680.dp,
+    widthFraction: Float = 0.92f,
+    fillMaxHeight: Boolean = false,
+    paneTitleText: String = "",
+    properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     playTransitionSound: Boolean = true,
     canDismiss: Boolean = true,
     onDismissBlocked: (() -> Unit)? = null,
@@ -311,7 +384,7 @@ fun ThemedDialog(
     focusKey: Any? = Unit,
     dismissButton: (@Composable RowScope.() -> Unit)? = null,
     confirmButton: (@Composable RowScope.() -> Unit)? = null,
-    content: @Composable ColumnScope.() -> Unit,
+    content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val pack = LocalLinkpointLayout.current
     val cs = MaterialTheme.colorScheme
@@ -321,21 +394,13 @@ fun ThemedDialog(
     val currentCanDismiss by rememberUpdatedState(canDismiss)
     val currentOnDismissBlocked by rememberUpdatedState(onDismissBlocked)
     val currentDismissOnBackPress by rememberUpdatedState(properties.dismissOnBackPress)
-    val performUiAudio = rememberUiAudioPerformer()
-    var openCueEmitted by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (playTransitionSound && !openCueEmitted) {
-            openCueEmitted = true
-            performUiAudio(UiInteractionSound.DRAWER_OPEN)
-        }
-    }
-    var closeCueEmitted by remember { mutableStateOf(false) }
+    val transitionAudio = rememberModalTransitionAudioController(
+        playTransitionSound = playTransitionSound,
+        canDismiss = canDismiss,
+    )
     val handleDismiss: () -> Unit = {
         if (currentCanDismiss) {
-            if (playTransitionSound && !closeCueEmitted) {
-                closeCueEmitted = true
-                performUiAudio(UiInteractionSound.DRAWER_CLOSE)
-            }
+            transitionAudio.emitCloseOnce()
             currentOnDismiss()
         } else {
             currentOnDismissBlocked?.invoke()
@@ -350,14 +415,16 @@ fun ThemedDialog(
         resolvedLook = resolvedLook,
     )
     val style = tokens.panelStyle
-    val resolvedCloseCd = closeContentDescription ?: "Close $title"
+    val resolvedShape = shape ?: tokens.dialogShape
+    val resolvedSurfaceColor = if (containerColor != Color.Unspecified) containerColor else tokens.surfaceColor
+    val resolvedContentColor = if (contentColor != Color.Unspecified) contentColor else tokens.contentColor
 
     Dialog(
         onDismissRequest = handleDismiss,
         properties = properties,
     ) {
         SyncDialogWindowSystemBars()
-        CompositionLocalProvider(LocalModalTransitionAudioActive provides playTransitionSound) {
+        ProvideModalTransitionAudioScope(transitionAudio) {
             NonModalPanelFocusEffect(
                 panelFocusRequester = headerFocusRequester,
                 restoreFocusRequester = restoreFocusRequester,
@@ -371,9 +438,9 @@ fun ThemedDialog(
             }
             val dialogPad = pack.spacingUnit.coerceIn(12.dp, 20.dp)
             val baseModifier = modifier
-                .then(if (!properties.decorFitsSystemWindows) Modifier.safeAreaChromePadding() else Modifier)
-                .fillMaxWidth(widthFraction)
+                .safeAreaChromePadding()
                 .then(if (dialogMaxWidth != Dp.Unspecified) Modifier.widthIn(max = dialogMaxWidth) else Modifier)
+                .fillMaxWidth(widthFraction)
                 .then(
                     when {
                         fillMaxHeight -> Modifier.fillMaxHeight()
@@ -384,7 +451,14 @@ fun ThemedDialog(
                 .imePadding()
                 .accessibleOverlayPane(paneTitleText)
                 .onPreviewKeyEvent { keyEvent ->
-                    if (shouldDismissOverlayOnKeyEvent(keyEvent.key, keyEvent.type, currentDismissOnBackPress)) {
+                    if (
+                        shouldRouteOverlayEscapeToDismissHandler(
+                            keyEvent.key,
+                            keyEvent.type,
+                            currentDismissOnBackPress,
+                            currentCanDismiss,
+                        )
+                    ) {
                         handleDismiss()
                         true
                     } else {
@@ -405,37 +479,27 @@ fun ThemedDialog(
                         if (style.outerPadding > 0.dp) Modifier.padding(style.outerPadding) else Modifier,
                     ),
                 ) {
-                    PanelChromeHeader(
-                        title = title,
-                        style = style,
-                        accentColor = accentColor,
-                        titleModifier = Modifier.linkpointFocusableHeader(headerFocusRequester),
-                        subtitle = subtitle,
-                        onClose = if (showCloseButton) handleDismiss else null,
-                        closeTestTag = closeTestTag,
-                        closeContentDescription = resolvedCloseCd,
-                        playCloseSound = !playTransitionSound,
-                        showDividerAndBelowSubtitle = true,
-                        headerActions = headerActions,
-                    )
+                    headerContent(style, headerFocusRequester, handleDismiss)
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = fillMaxHeight)
-                            .then(if (scrollableBody) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-                            .padding(
-                                horizontal = dialogPad,
-                                vertical = if (pack.look.head == HeadStyle.SWEEP) {
-                                    (dialogPad + 2.dp).coerceAtMost(18.dp)
-                                } else {
-                                    dialogPad
-                                },
-                            ),
-                        verticalArrangement = Arrangement.spacedBy(style.bodySpacing),
-                    ) {
-                        CompositionLocalProvider(LocalPanelHeaderFocusRequester provides null) {
-                            content()
+                    if (content != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = fillMaxHeight)
+                                .then(if (scrollableBody) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                                .padding(
+                                    horizontal = dialogPad,
+                                    vertical = if (pack.look.head == HeadStyle.SWEEP) {
+                                        (dialogPad + 2.dp).coerceAtMost(18.dp)
+                                    } else {
+                                        dialogPad
+                                    },
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(style.bodySpacing),
+                        ) {
+                            CompositionLocalProvider(LocalPanelHeaderFocusRequester provides null) {
+                                content()
+                            }
                         }
                     }
 
@@ -468,14 +532,20 @@ fun ThemedDialog(
                 shadowPolicy = style.shadowPolicy,
                 elevatedShadow = 12.dp,
                 bevelShadow = 3.dp,
+                isTransparentSurface = resolvedSurfaceColor == Color.Transparent,
             )
+            val resolvedTonalElevation = if (tonalElevation != Dp.Unspecified) {
+                tonalElevation
+            } else {
+                elevation.tonal
+            }
             Surface(
                 modifier = decoratedModifier,
-                shape = tokens.dialogShape,
-                color = tokens.surfaceColor,
-                contentColor = tokens.contentColor,
+                shape = resolvedShape,
+                color = resolvedSurfaceColor,
+                contentColor = resolvedContentColor,
                 border = tokens.border,
-                tonalElevation = elevation.tonal,
+                tonalElevation = resolvedTonalElevation,
                 shadowElevation = elevation.shadow,
             ) {
                 PanelSpineContainer(
@@ -485,5 +555,42 @@ fun ThemedDialog(
                 )
             }
         }
+    }
+}
+
+/**
+ * Synchronizes an embedded [WebView] canvas with the active theme surface so initial
+ * page loads, reloads, and runtime theme switches paint with [surfaceColor] instead of
+ * flashing pure white. When the runtime WebView supports [WebViewFeature.ALGORITHMIC_DARKENING],
+ * toggles algorithmic darkening to match [isDark].
+ */
+fun applyThemedWebViewSurface(
+    webView: WebView,
+    surfaceColor: Color,
+    isDark: Boolean,
+) = applyThemedWebViewSurfaceInternal(
+    webView = webView,
+    surfaceColor = surfaceColor,
+    isDark = isDark,
+)
+
+internal fun applyThemedWebViewSurfaceInternal(
+    webView: WebView,
+    surfaceColor: Color,
+    isDark: Boolean,
+    isAlgorithmicDarkeningSupported: () -> Boolean = {
+        WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+    },
+    setAlgorithmicDarkeningAllowed: (WebSettings, Boolean) -> Unit = { settings, allowed ->
+        WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, allowed)
+    },
+) {
+    webView.setBackgroundColor(surfaceColor.toArgb())
+    val _ = runCatching {
+        if (isAlgorithmicDarkeningSupported()) {
+            setAlgorithmicDarkeningAllowed(webView.settings, isDark)
+        }
+    }.onFailure { throwable ->
+        if (throwable is CancellationException) throw throwable
     }
 }

@@ -2,6 +2,7 @@ package app.linkpoint.viewer.net
 
 import app.linkpoint.core.net.EndpointPolicy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.ConnectionPool
@@ -58,7 +59,9 @@ class OkHttpViewerHttpDeadlineTest {
                         // Trickle 1 byte every 80ms (~2000ms total): readTimeout alone would keep
                         // resetting, while callTimeout terminates the call at timeoutMs.
                         repeat(25) {
-                            Thread.sleep(80L)
+                            // Cancellable: serverJob.cancel() in finally stops the trickle
+                            // immediately instead of leaving an IO thread asleep.
+                            delay(80L)
                             out.write('b'.code)
                             out.flush()
                             val _ = bytesWritten.incrementAndGet()
@@ -324,7 +327,9 @@ class OkHttpViewerHttpDeadlineTest {
                 try {
                     serverReady.countDown()
                     listener.accept().use {
-                        Thread.sleep(10_000L)
+                        // Cancellable hold: identical 10s stall, but serverJob.cancel()
+                        // in finally releases it (and the socket) immediately.
+                        delay(10_000L)
                     }
                 } catch (_: Throwable) {
                 }

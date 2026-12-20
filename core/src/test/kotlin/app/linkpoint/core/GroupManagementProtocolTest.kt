@@ -1,5 +1,7 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.GroupMember
 import app.linkpoint.core.model.GroupPowers
@@ -26,6 +28,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.DatagramPacket
@@ -598,7 +601,7 @@ class GroupManagementProtocolTest {
                     .selected,
             )
 
-            // 3. Post group notice with attachment
+            // 3. Post group notice with attachment (LLSD XML bucket) and without attachment (empty bucket)
             val landmark =
                 InventoryItem(
                     id = UUID.randomUUID(),
@@ -615,17 +618,61 @@ class GroupManagementProtocolTest {
                     sim.imsReceived.firstOrNull { it.dialog == ImDialog.GROUP_NOTICE }
                 }
             assertEquals(groupId, sentNotice.toAgentId)
-            val parsed =
-                Messages.parseGroupNoticePayload(
-                    sentNotice.fromAgentId,
-                    sentNotice.message,
-                    sentNotice.binaryBucket,
+            assertEquals("Build Night|Join us at 6 PM SLT!", sentNotice.message)
+            assertTrue("Outbound LLSD bucket must stay well below 1024-byte wire limit", sentNotice.binaryBucket.size < 1024)
+            val sentBucketMap = Llsd.parseXml(sentNotice.binaryBucket).asLlsdMap()
+            assertNotNull("Outbound attachment bucket must parse as LLSD XML map", sentBucketMap)
+            assertEquals(landmark.id, sentBucketMap!!["item_id"])
+            assertEquals(sim.agent, sentBucketMap["owner_id"])
+
+            // Explicit non-null ownerId on attachment is preserved verbatim in LLSD XML
+            val explicitOwnerId = UUID.randomUUID()
+            val notecard =
+                InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = UUID.randomUUID(),
+                    name = "Event Rules",
+                    assetType = 7,
+                    invType = 7,
+                    assetId = UUID.randomUUID(),
+                    description = "Rules notecard",
+                    ownerId = explicitOwnerId,
                 )
-            assertEquals("Build Night", parsed.subject)
-            assertEquals("Join us at 6 PM SLT!", parsed.body)
-            assertTrue(parsed.hasAttachment)
-            assertEquals(3, parsed.attachmentAssetType)
-            assertEquals("Brewery Sandbox", parsed.attachmentName)
+            session.sendGroupNotice(groupId, "Rules Update", "Please read the attached notecard.", notecard)
+            val sentExplicitOwnerNotice =
+                sim.activitySignal.awaitValue(what = "explicit owner GROUP_NOTICE IM") {
+                    sim.imsReceived.filter { it.dialog == ImDialog.GROUP_NOTICE }.getOrNull(1)
+                }
+            val explicitOwnerMap = Llsd.parseXml(sentExplicitOwnerNotice.binaryBucket).asLlsdMap()
+            assertNotNull(explicitOwnerMap)
+            assertEquals(notecard.id, explicitOwnerMap!!["item_id"])
+            assertEquals(explicitOwnerId, explicitOwnerMap["owner_id"])
+
+            // Plain-text group notice without attachment emits an empty binaryBucket
+            session.sendGroupNotice(groupId, "Text Only", "No attachment this time.")
+            val sentPlainNotice =
+                sim.activitySignal.awaitValue(what = "plain GROUP_NOTICE IM") {
+                    sim.imsReceived.filter { it.dialog == ImDialog.GROUP_NOTICE }.getOrNull(2)
+                }
+            assertEquals(groupId, sentPlainNotice.toAgentId)
+            assertEquals("Text Only|No attachment this time.", sentPlainNotice.message)
+            assertTrue("Plain-text group notice must emit an empty binaryBucket", sentPlainNotice.binaryBucket.isEmpty())
+
+            // Ineligible attachments (links, no-copy, no-transfer) are rejected before sending
+            val noticesBeforeRejected = sim.imsReceived.count { it.dialog == ImDialog.GROUP_NOTICE }
+            val linkItem = landmark.copy(id = UUID.randomUUID(), assetType = 24)
+            val noCopyItem = landmark.copy(id = UUID.randomUUID(), ownerMask = InventoryItem.PERM_TRANSFER)
+            val noTransferItem = landmark.copy(id = UUID.randomUUID(), ownerMask = InventoryItem.PERM_COPY)
+            val _ = assertThrows(IllegalArgumentException::class.java) {
+                session.sendGroupNotice(groupId, "Bad Link", "Should fail", linkItem)
+            }
+            val _ = assertThrows(IllegalArgumentException::class.java) {
+                session.sendGroupNotice(groupId, "No Copy", "Should fail", noCopyItem)
+            }
+            val _ = assertThrows(IllegalArgumentException::class.java) {
+                session.sendGroupNotice(groupId, "No Transfer", "Should fail", noTransferItem)
+            }
+            assertEquals(noticesBeforeRejected, sim.imsReceived.count { it.dialog == ImDialog.GROUP_NOTICE })
 
             // 4. Multi-packet GroupMembersReply assembly by RequestID (plus stale RequestID ignored)
             sim.onMembersRequest = { gid, reqId ->
@@ -765,6 +812,52 @@ class GroupManagementProtocolTest {
             val _ = runCatching { session.logout() }
             scope.cancel()
             sim.close()
+        }
+    }
+
+    @Test
+    fun `encodeOutboundGroupNoticeBucket encodes LLSD XML or empty bytes and disconnected sendGroupNotice throws`() {
+        val emptyBucket = Messages.encodeOutboundGroupNoticeBucket()
+        assertTrue(emptyBucket.isEmpty())
+
+        val itemId = UUID.randomUUID()
+        val ownerId = UUID.randomUUID()
+        val bucket = Messages.encodeOutboundGroupNoticeBucket(itemId = itemId, ownerId = ownerId)
+        assertTrue(bucket.isNotEmpty())
+        assertTrue("Encoded LLSD XML bucket must stay well below 1024 bytes", bucket.size < 1024)
+        val parsed = Llsd.parseXml(bucket).asLlsdMap()
+        assertNotNull(parsed)
+        assertEquals(itemId, parsed!!["item_id"])
+        assertEquals(ownerId, parsed["owner_id"])
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val dummyHttp =
+                object : Http {
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ) = HttpResponse(200, ByteArray(0))
+
+                    override suspend fun get(
+                        url: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ) = HttpResponse(200, ByteArray(0))
+                }
+            val disconnectedSession = ViewerSession(dummyHttp, scope)
+            val err =
+                assertThrows(IllegalStateException::class.java) {
+                    disconnectedSession.sendGroupNotice(UUID.randomUUID(), "Offline", "Should fail")
+                }
+            assertTrue(err.message.orEmpty().contains("Not connected", ignoreCase = true))
+        } finally {
+            scope.cancel()
         }
     }
 }

@@ -132,7 +132,7 @@ class ViewerHostRetainedGridRobolectricTest {
         host.prefs.gridKey = Grid.KITELY.key
         setRetainedGrid(host, Grid.OSGRID)
         host.loginUi.value = LoginUi.Working
-        host.refreshActiveGrid()
+        val _ = host.syncActiveGridStateInMemory()
         assertEquals(Grid.OSGRID, host.activeGrid.value)
 
         host.logout()
@@ -152,7 +152,7 @@ class ViewerHostRetainedGridRobolectricTest {
         val host = app.host
         setRetainedGrid(host, Grid.OSGRID)
         host.loginUi.value = LoginUi.Working
-        host.refreshActiveGrid()
+        val _ = host.syncActiveGridStateInMemory()
         assertEquals(Grid.OSGRID, host.activeGrid.value)
 
         host.enterWorld(Grid.MY_WORLD, displayName = "Explorer")
@@ -173,7 +173,7 @@ class ViewerHostRetainedGridRobolectricTest {
         val host = app.host
         host.prefs.gridKey = Grid.AGNI.key
         setRetainedGrid(host, Grid.KITELY)
-        host.refreshActiveGrid()
+        val _ = host.syncActiveGridStateInMemory()
 
         val handled = host.uriRouter.route("hop://login.osgrid.org/Plaza/128/128/25")
         shadowOf(app.mainLooper).idle()
@@ -191,7 +191,7 @@ class ViewerHostRetainedGridRobolectricTest {
         host.prefs.gridKey = Grid.AGNI.key
         setRetainedGrid(host, Grid.OSGRID)
         host.loginUi.value = LoginUi.Working
-        host.refreshActiveGrid()
+        val _ = host.syncActiveGridStateInMemory()
         assertEquals(Grid.OSGRID, host.activeGrid.value)
 
         val profile = SavedAccountProfile(
@@ -258,7 +258,7 @@ class ViewerHostRetainedGridRobolectricTest {
             val customProfileName = "grid_$customCacheKey"
             val _ = backend.profiles.add(customProfileName)
             setRetainedGrid(host, customGridA)
-            host.refreshActiveGrid()
+            val _ = host.syncActiveGridStateInMemory()
 
             host.deleteCustomGrid(customGridA.key)
             awaitGridCacheIdleBlocking(host)
@@ -301,7 +301,7 @@ class ViewerHostRetainedGridRobolectricTest {
                     val _ = host.autoReconnectState.first { it.isActive }
                 }
             }
-            host.refreshActiveGrid()
+            val _ = host.syncActiveGridStateInMemory()
             assertTrue("canAutoReconnect must remain true while retainedGrid is kept", canAutoReconnect(host))
             assertNotNull("retainedGrid must be preserved during auto-reconnect", getRetainedGrid(host))
             assertEquals(
@@ -318,7 +318,7 @@ class ViewerHostRetainedGridRobolectricTest {
             }
         }
 
-        host.refreshActiveGrid()
+        val _ = host.syncActiveGridStateInMemory()
         assertEquals(
             "Once auto-reconnect is cancelled, activeGrid must resolve from prefs.gridKey",
             Grid.AGNI,

@@ -95,8 +95,9 @@ class HeadingSemanticsContractTest {
             dialogFn.contains("defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)"),
         )
         assertTrue(
-            "ThemedAlertDialog must delegate to Material 3 AlertDialog with explicit shape",
-            dialogFn.contains("AlertDialog(") && dialogFn.contains("shape = resolvedShape"),
+            "ThemedAlertDialog must delegate to ThemedDialog rather than raw Material 3 AlertDialog",
+            dialogFn.contains("ThemedDialog(") &&
+                !Regex("""(?<!Themed)\bAlertDialog\s*\(""").containsMatchIn(dialogFn),
         )
 
         val confirmDestructive = readAppSource(
@@ -113,7 +114,7 @@ class HeadingSemanticsContractTest {
     }
 
     @Test
-    fun zeroRawAlertDialogCallsOutsideComponents() {
+    fun zeroRawAlertDialogCallsAnywhereInViewer() {
         val viewerRoot = resolveViewerRoot()
         val ktFiles = viewerRoot
             .walkTopDown()
@@ -126,7 +127,6 @@ class HeadingSemanticsContractTest {
 
         for (file in ktFiles) {
             val relPath = file.relativeTo(viewerRoot).path.replace('\\', '/')
-            if (relPath.startsWith("ui/components/")) continue
 
             file.readLines().forEachIndexed { idx, line ->
                 val trimmed = line.trim()
@@ -138,8 +138,8 @@ class HeadingSemanticsContractTest {
         }
 
         assertEquals(
-            "Expected 0 raw Material 3 AlertDialog( calls outside ui/components/ " +
-                "(use ThemedAlertDialog or ConfirmDestructiveDialog instead):\n" +
+            "Expected 0 raw Material 3 AlertDialog( calls anywhere in app/src/main/kotlin/app/linkpoint/viewer/ " +
+                "(use ThemedDialog, ThemedAlertDialog, or ConfirmDestructiveDialog instead):\n" +
                 violations.joinToString("\n"),
             emptyList<String>(),
             violations,
@@ -154,7 +154,7 @@ class HeadingSemanticsContractTest {
             .substringBefore("private fun RegionRestartSheetContent(")
         assertTrue(
             "SystemDialogSheetContainer must attach linkpointHeading() to categoryLabel",
-            containerFn.contains("categoryLabel.uppercase(Locale.ROOT)") &&
+            containerFn.contains("categoryLabel.uppercase(Locale.getDefault())") &&
                 containerFn.contains(".linkpointHeading()"),
         )
         val regionRestartFn = systemDialogSource

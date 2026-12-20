@@ -267,4 +267,293 @@ class AnimeshBindPoseTest {
             constrained.jointPosition("mWristLeft"),
         )
     }
+
+    private fun handConstraint(
+        targetVolume: String = "CHEST",
+        targetOffset: Vec3 = Vec3(0.02f, 0f, 0.04f),
+    ): KeyframeAnim.AnimConstraint = KeyframeAnim.AnimConstraint(
+        chainLength = 2,
+        constraintType = AnimConstraints.CONSTRAINT_TYPE_POINT,
+        sourceVolume = "L_HAND",
+        sourceOffset = Vec3(0.01f, 0.05f, 0f),
+        targetVolume = targetVolume,
+        targetOffset = targetOffset,
+        targetDir = Vec3.ZERO,
+        easeInStart = 0f,
+        easeInStop = 0f,
+        easeOutStart = 9f,
+        easeOutStop = 10f,
+    )
+
+    private fun assertVec3Equals(expected: Vec3, actual: Vec3, label: String, eps: Float = 1e-4f) {
+        assertEquals("$label.x", expected.x, actual.x, eps)
+        assertEquals("$label.y", expected.y, actual.y, eps)
+        assertEquals("$label.z", expected.z, actual.z, eps)
+    }
+
+    private fun dist(a: Vec3, b: Vec3): Float = (a - b).length()
+
+    @Test
+    fun workspaceAnimPriorityThreeConstraintAppliesOverSamePriorityKeyframes() {
+        val joints = listOf(
+            KeyframeAnim.JointTrack(
+                name = "mShoulderLeft",
+                priority = 3,
+                rotations = listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)),
+                positions = emptyList(),
+            ),
+            KeyframeAnim.JointTrack(
+                name = "mElbowLeft",
+                priority = 3,
+                rotations = listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)),
+                positions = emptyList(),
+            ),
+            KeyframeAnim.JointTrack(
+                name = "mWristLeft",
+                priority = 3,
+                rotations = listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)),
+                positions = emptyList(),
+            ),
+        )
+        val constraint = handConstraint()
+        val constrainedClip = testAnim(
+            basePriority = 3,
+            duration = 10f,
+            joints = joints,
+            constraints = listOf(constraint),
+        )
+        val unconstrainedClip = testAnim(
+            basePriority = 3,
+            duration = 10f,
+            joints = joints,
+            constraints = emptyList(),
+        )
+
+        val constrainedId = UUID.randomUUID()
+        val unconstrainedId = UUID.randomUUID()
+
+        val unconstrainedPlayer = AnimationPlayer()
+        val unconstrainedWs = AvatarPoseWorkspace()
+        unconstrainedPlayer.syncActive(listOf(unconstrainedId), nowSec = 0f)
+        AvatarRig.resetWorkspaceLocalRotationsToIdentity(unconstrainedWs)
+        assertTrue(unconstrainedPlayer.evaluateInto(1f, unconstrainedWs) { if (it == unconstrainedId) unconstrainedClip else null })
+        val unconstrainedPose = AvatarRig.computeAnimeshPoseInto(
+            workspace = unconstrainedWs,
+            useWorkspaceAnim = true,
+        )
+
+        val constrainedPlayer = AnimationPlayer()
+        val constrainedWs = AvatarPoseWorkspace()
+        constrainedPlayer.syncActive(listOf(constrainedId), nowSec = 0f)
+        AvatarRig.resetWorkspaceLocalRotationsToIdentity(constrainedWs)
+        assertTrue(constrainedPlayer.evaluateInto(1f, constrainedWs) { if (it == constrainedId) constrainedClip else null })
+        val constrainedPose = AvatarRig.computeAnimeshPoseInto(
+            workspace = constrainedWs,
+            useWorkspaceAnim = true,
+        )
+
+        val chest = unconstrainedPose.jointPosition("CHEST")
+        val beforeDist = dist(unconstrainedPose.jointPosition("L_HAND"), chest)
+        val afterDist = dist(constrainedPose.jointPosition("L_HAND"), chest)
+        assertTrue(
+            "Priority-3 Animesh constraint must move L_HAND closer to CHEST: $beforeDist -> $afterDist",
+            afterDist < beforeDist - 0.05f,
+        )
+        assertNotEquals(
+            "Priority-3 Animesh constraint must move mWristLeft",
+            unconstrainedPose.jointPosition("mWristLeft"),
+            constrainedPose.jointPosition("mWristLeft"),
+        )
+    }
+
+    @Test
+    fun workspaceAnimConstraintsRespectPriorityAndSequenceIdTieBreaking() {
+        val idChest = UUID.randomUUID()
+        val idPelvis = UUID.randomUUID()
+
+        val chestConstraint = handConstraint(
+            targetVolume = "CHEST",
+            targetOffset = Vec3(0.05f, 0.05f, 0.10f),
+        )
+        val pelvisConstraint = handConstraint(
+            targetVolume = "PELVIS",
+            targetOffset = Vec3(0.05f, 0.15f, -0.05f),
+        )
+
+        val diffPriorityAnims = mapOf(
+            idChest to testAnim(basePriority = 4, duration = 10f, joints = emptyList(), constraints = listOf(chestConstraint)),
+            idPelvis to testAnim(basePriority = 2, duration = 10f, joints = emptyList(), constraints = listOf(pelvisConstraint)),
+        )
+        fun evalDiffPriority(order: List<UUID>): Vec3 {
+            val player = AnimationPlayer()
+            val ws = AvatarPoseWorkspace()
+            player.syncActive(order, nowSec = 0f)
+            AvatarRig.resetWorkspaceLocalRotationsToIdentity(ws)
+            val _ = player.evaluateInto(1f, ws) { diffPriorityAnims[it] }
+            assertTrue("Expected workspace constraints to be populated", ws.animConstraints.isNotEmpty())
+            return AvatarRig.computeAnimeshPoseInto(workspace = ws, useWorkspaceAnim = true).jointPosition("L_HAND")
+        }
+
+        val priOrderAB = evalDiffPriority(listOf(idChest, idPelvis))
+        val priOrderBA = evalDiffPriority(listOf(idPelvis, idChest))
+        val priWinnerOnly = evalDiffPriority(listOf(idChest))
+        assertVec3Equals(priOrderAB, priOrderBA, "Animesh priority order invariance")
+        assertVec3Equals(priWinnerOnly, priOrderAB, "Animesh higher-priority constraint wins")
+
+        val equalPriorityAnims = mapOf(
+            idChest to testAnim(basePriority = 3, duration = 10f, joints = emptyList(), constraints = listOf(chestConstraint)),
+            idPelvis to testAnim(basePriority = 3, duration = 10f, joints = emptyList(), constraints = listOf(pelvisConstraint)),
+        )
+        fun evalSequenced(order: List<Pair<UUID, Int>>): Vec3 {
+            val player = AnimationPlayer()
+            val ws = AvatarPoseWorkspace()
+            player.syncActiveSequenced(order, nowSec = 0f)
+            AvatarRig.resetWorkspaceLocalRotationsToIdentity(ws)
+            val _ = player.evaluateInto(1f, ws) { equalPriorityAnims[it] }
+            assertTrue("Expected workspace constraints to be populated", ws.animConstraints.isNotEmpty())
+            return AvatarRig.computeAnimeshPoseInto(workspace = ws, useWorkspaceAnim = true).jointPosition("L_HAND")
+        }
+
+        val seqOrderAB = evalSequenced(listOf(idChest to 20, idPelvis to 10))
+        val seqOrderBA = evalSequenced(listOf(idPelvis to 10, idChest to 20))
+        val seqWinnerOnly = evalSequenced(listOf(idChest to 20))
+        assertVec3Equals(seqOrderAB, seqOrderBA, "Animesh sequenceId order invariance")
+        assertVec3Equals(seqWinnerOnly, seqOrderAB, "Animesh newer sequenceId constraint wins")
+    }
+
+    @Test
+    fun workspaceAnimConstraintScalesWithTrackEaseInWeight() {
+        val animId = UUID.randomUUID()
+        val constraint = handConstraint()
+        val easedClip = testAnim(
+            basePriority = 3,
+            duration = 10f,
+            easeIn = 1.0f,
+            joints = emptyList(),
+            constraints = listOf(constraint),
+        )
+        val restPose = AvatarRig.computeAnimeshPose()
+        val restHand = restPose.jointPosition("L_HAND")
+        val targetPos = restPose.jointPosition("CHEST") + constraint.targetOffset
+        val restDistToTarget = dist(restHand, targetPos)
+
+        val player = AnimationPlayer()
+        val ws = AvatarPoseWorkspace()
+        player.syncActive(listOf(animId), nowSec = 0f)
+
+        val sampleTimes = listOf(0.0f, 0.25f, 0.5f, 0.75f, 1.0f)
+        val distsToTarget = sampleTimes.map { t ->
+            AvatarRig.resetWorkspaceLocalRotationsToIdentity(ws)
+            val _ = player.evaluateInto(t, ws) { if (it == animId) easedClip else null }
+            val pose = AvatarRig.computeAnimeshPoseInto(workspace = ws, useWorkspaceAnim = true)
+            dist(pose.jointPosition("L_HAND"), targetPos)
+        }
+
+        assertEquals("At ease-in start (t=0, trackWeight=0), L_HAND stays at bind pose", restDistToTarget, distsToTarget.first(), 1e-4f)
+        for (i in 1 until distsToTarget.size) {
+            assertTrue(
+                "Expected monotonic decrease in distance to target at step $i: ${distsToTarget[i - 1]} -> ${distsToTarget[i]} (all=$distsToTarget)",
+                distsToTarget[i] < distsToTarget[i - 1],
+            )
+        }
+        assertTrue(
+            "At full ease-in (t=1), constraint must pull L_HAND noticeably closer to target: $restDistToTarget -> ${distsToTarget.last()}",
+            distsToTarget.last() < restDistToTarget - 0.1f,
+        )
+    }
+
+    @Test
+    fun blendedPoseFallbackResetsStaleWorkspacePrioritiesAndClampsNonFiniteWeights() {
+        val constraint = handConstraint()
+        val restHand = AvatarRig.computeAnimeshPose().jointPosition("L_HAND")
+        val chest = AvatarRig.computeAnimeshPose().jointPosition("CHEST")
+        val restDist = dist(restHand, chest)
+
+        val workspace = AvatarPoseWorkspace()
+        // Dirty workspace with a priority-5 animation on the left arm chain.
+        val highAnimId = UUID.randomUUID()
+        val highAnim = testAnim(
+            basePriority = 5,
+            duration = 10f,
+            joints = listOf(
+                KeyframeAnim.JointTrack("mShoulderLeft", 5, listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)), emptyList()),
+                KeyframeAnim.JointTrack("mElbowLeft", 5, listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)), emptyList()),
+                KeyframeAnim.JointTrack("mWristLeft", 5, listOf(KeyframeAnim.RotKey(0f, Quat.IDENTITY)), emptyList()),
+            ),
+        )
+        val player = AnimationPlayer()
+        player.syncActive(listOf(highAnimId), nowSec = 0f)
+        AvatarRig.resetWorkspaceLocalRotationsToIdentity(workspace)
+        assertTrue(player.evaluateInto(1f, workspace) { if (it == highAnimId) highAnim else null })
+        val _ = AvatarRig.computeAnimeshPoseInto(workspace = workspace, useWorkspaceAnim = true)
+
+        // Reuse the same workspace on the BlendedPose fallback path with a priority-2 constraint and no jointPriorities.
+        val fallbackConstrained = AvatarRig.computeAnimeshPoseInto(
+            workspace = workspace,
+            blendedPose = BlendedPose(
+                constraints = listOf(
+                    AnimConstraints.ConstraintApplication(constraint, sampleTimeSec = 1f, priority = 2),
+                ),
+            ),
+            useWorkspaceAnim = false,
+        )
+        val fallbackDist = dist(fallbackConstrained.jointPosition("L_HAND"), chest)
+        assertTrue(
+            "Reused workspace must clear stale priority-5 joint ownership before BlendedPose constraints: $restDist -> $fallbackDist",
+            fallbackDist < restDist - 0.05f,
+        )
+
+        // BlendedPose with explicit higher-priority full-weight joints must suppress the priority-2 constraint.
+        val suppressed = AvatarRig.computeAnimeshPoseInto(
+            workspace = workspace,
+            blendedPose = BlendedPose(
+                jointPriorities = mapOf(
+                    "mShoulderLeft" to 4,
+                    "mElbowLeft" to 4,
+                    "mWristLeft" to 4,
+                ),
+                jointWeights = mapOf(
+                    "mShoulderLeft" to 1f,
+                    "mElbowLeft" to 1f,
+                    "mWristLeft" to 1f,
+                ),
+                constraints = listOf(
+                    AnimConstraints.ConstraintApplication(constraint, sampleTimeSec = 1f, priority = 2),
+                ),
+            ),
+            useWorkspaceAnim = false,
+        )
+        assertVec3Equals(restHand, suppressed.jointPosition("L_HAND"), "higher-priority BlendedPose suppresses lower-priority constraint")
+
+        // Non-finite joint weights in BlendedPose must clamp to 0f instead of corrupting or blocking the constraint.
+        val nonFiniteWeights = AvatarRig.computeAnimeshPoseInto(
+            workspace = workspace,
+            blendedPose = BlendedPose(
+                jointPriorities = mapOf(
+                    "mShoulderLeft" to 4,
+                    "mElbowLeft" to 4,
+                    "mWristLeft" to 4,
+                ),
+                jointWeights = mapOf(
+                    "mShoulderLeft" to Float.NaN,
+                    "mElbowLeft" to Float.POSITIVE_INFINITY,
+                    "mWristLeft" to Float.NEGATIVE_INFINITY,
+                ),
+                constraints = listOf(
+                    AnimConstraints.ConstraintApplication(constraint, sampleTimeSec = 1f, priority = 2),
+                ),
+            ),
+            useWorkspaceAnim = false,
+        )
+        val nonFiniteHand = nonFiniteWeights.jointPosition("L_HAND")
+        assertTrue("Non-finite joint weights must produce finite hand coordinates", nonFiniteHand.x.isFinite() && nonFiniteHand.y.isFinite() && nonFiniteHand.z.isFinite())
+        assertTrue(
+            "Clamped non-finite weights (0f) must allow the priority-2 constraint to apply",
+            dist(nonFiniteHand, chest) < restDist - 0.05f,
+        )
+
+        // Subsequent call with no constraints must reset constraintStateCount to 0.
+        val _ = AvatarRig.computeAnimeshPoseInto(workspace = workspace)
+        assertEquals(0, workspace.constraintStateCount)
+    }
 }

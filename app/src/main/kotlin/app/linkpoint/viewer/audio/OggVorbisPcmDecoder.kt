@@ -8,13 +8,14 @@ import android.media.MediaFormat
 import android.util.Log
 import app.linkpoint.core.audio.BinauralHrtfMixer
 import java.io.File
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
 
 /**
- * Decodes cached Second Life Ogg Vorbis (`.ogg`) sound assets into mono 44.1 kHz floating-point
- * PCM buffers (`[-1f, 1f]`) for [BinauralHrtfMixer], using Android's platform [MediaExtractor] and
- * [MediaCodec] decoders.
+ * Decodes cached Second Life Ogg Vorbis (`.ogg`) sound assets into mono floating-point PCM buffers
+ * (`[-1f, 1f]`) at a configurable sample rate (defaulting to [BinauralHrtfMixer.SAMPLE_RATE_HZ])
+ * using Android's platform [MediaExtractor] and [MediaCodec] decoders.
  *
  * Accepts either in-memory bytes (via [MediaDataSource], avoiding disk reads on cache hit) or a
  * staged `.ogg` [File] on disk (after `SoundFetcher.trimMemory()`).
@@ -25,9 +26,26 @@ internal object OggVorbisPcmDecoder {
     private const val TIMEOUT_US = 10_000L
 
     /** Second Life caps sounds at 30 s; allow a 35 s safety ceiling to guard against corrupt files. */
-    private const val MAX_DECODED_MONO_SAMPLES = BinauralHrtfMixer.SAMPLE_RATE_HZ * 35
+    internal const val MAX_DECODED_SECONDS = 35
 
-    fun decode(bytes: ByteArray?, stagedFile: File?): FloatArray? {
+    internal fun maxDecodedSamplesForRate(sampleRateHz: Int): Int {
+        require(sampleRateHz > 0) { "sampleRateHz must be positive, was $sampleRateHz" }
+        return (sampleRateHz.toLong() * MAX_DECODED_SECONDS)
+            .coerceIn(1L, Int.MAX_VALUE.toLong())
+            .toInt()
+    }
+
+    internal fun isSupportedPcmEncoding(pcmEncoding: Int): Boolean = pcmEncoding == AudioFormat.ENCODING_PCM_16BIT || pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT
+
+    fun decode(
+        bytes: ByteArray?,
+        stagedFile: File?,
+        targetSampleRateHz: Int = BinauralHrtfMixer.SAMPLE_RATE_HZ,
+    ): FloatArray? {
+        if (targetSampleRateHz <= 0) {
+            Log.w(TAG, "Invalid target sample rate for Ogg decode: $targetSampleRateHz")
+            return null
+        }
         if (bytes == null && (stagedFile == null || !stagedFile.isFile || stagedFile.length() <= 0L)) {
             return null
         }
@@ -68,7 +86,8 @@ internal object OggVorbisPcmDecoder {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val monoAccumulator = FloatAccumulator(initialCapacity = 16_384, maxCapacity = MAX_DECODED_MONO_SAMPLES)
+            val maxDecodedSamples = maxDecodedSamplesForRate(targetSampleRateHz)
+            val monoAccumulator = FloatAccumulator(initialCapacity = 16_384, maxCapacity = maxDecodedSamples)
 
             while (!outputDone) {
                 if (!inputDone) {
@@ -107,6 +126,10 @@ internal object OggVorbisPcmDecoder {
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                             pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            if (!isSupportedPcmEncoding(pcmEncoding)) {
+                                Log.w(TAG, "Unsupported MediaCodec PCM encoding: $pcmEncoding")
+                                return null
+                            }
                         }
                     }
 
@@ -116,7 +139,11 @@ internal object OggVorbisPcmDecoder {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
                             val slice = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
-                            appendDownmixedMono(slice, channelCount, pcmEncoding, monoAccumulator)
+                            if (!appendDownmixedMono(slice, channelCount, pcmEncoding, monoAccumulator)) {
+                                Log.w(TAG, "Unsupported MediaCodec PCM encoding: $pcmEncoding")
+                                decoder.releaseOutputBuffer(outIdx, false)
+                                return null
+                            }
                         }
                         val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         decoder.releaseOutputBuffer(outIdx, false)
@@ -129,10 +156,10 @@ internal object OggVorbisPcmDecoder {
 
             val rawMono = monoAccumulator.toFloatArray()
             if (rawMono.isEmpty()) return null
-            return if (sampleRate == BinauralHrtfMixer.SAMPLE_RATE_HZ) {
+            return if (sampleRate == targetSampleRateHz) {
                 rawMono
             } else {
-                resampleLinear(rawMono, sampleRate, BinauralHrtfMixer.SAMPLE_RATE_HZ)
+                resampleLinear(rawMono, sampleRate, targetSampleRateHz)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to decode Ogg sound to PCM: ${e.message}")
@@ -155,42 +182,70 @@ internal object OggVorbisPcmDecoder {
         return -1
     }
 
-    private fun appendDownmixedMono(
-        buffer: java.nio.ByteBuffer,
+    internal fun decodePcmBufferToMono(
+        buffer: ByteBuffer,
+        channelCount: Int,
+        pcmEncoding: Int,
+        maxSamples: Int = maxDecodedSamplesForRate(BinauralHrtfMixer.SAMPLE_RATE_HZ),
+    ): FloatArray? {
+        if (channelCount <= 0 || maxSamples <= 0 || !isSupportedPcmEncoding(pcmEncoding)) {
+            return null
+        }
+        val accumulator = FloatAccumulator(initialCapacity = 1_024, maxCapacity = maxSamples)
+        val slice = buffer.slice().order(ByteOrder.LITTLE_ENDIAN)
+        if (!appendDownmixedMono(slice, channelCount, pcmEncoding, accumulator)) {
+            return null
+        }
+        return accumulator.toFloatArray()
+    }
+
+    internal fun appendDownmixedMono(
+        buffer: ByteBuffer,
         channelCount: Int,
         pcmEncoding: Int,
         out: FloatAccumulator,
-    ) {
+    ): Boolean {
+        if (channelCount <= 0) return false
         val invChannels = 1f / channelCount.toFloat()
-        if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-            val floatBuf = buffer.asFloatBuffer()
-            val frameCount = floatBuf.remaining() / channelCount
-            for (f in 0 until frameCount) {
-                var sum = 0f
-                for (c in 0 until channelCount) {
-                    sum += floatBuf.get()
+        return when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val floatBuf = buffer.asFloatBuffer()
+                val frameCount = floatBuf.remaining() / channelCount
+                for (f in 0 until frameCount) {
+                    var sum = 0f
+                    for (c in 0 until channelCount) {
+                        val sample = floatBuf.get()
+                        sum += if (sample.isFinite()) sample else 0f
+                    }
+                    if (!out.add((sum * invChannels).coerceIn(-1f, 1f))) return true
                 }
-                if (!out.add((sum * invChannels).coerceIn(-1f, 1f))) return
+                true
             }
-        } else {
-            val shortBuf = buffer.asShortBuffer()
-            val frameCount = shortBuf.remaining() / channelCount
-            val scale = invChannels / 32768f
-            for (f in 0 until frameCount) {
-                var sum = 0f
-                for (c in 0 until channelCount) {
-                    sum += shortBuf.get().toFloat()
+
+            AudioFormat.ENCODING_PCM_16BIT -> {
+                val shortBuf = buffer.asShortBuffer()
+                val frameCount = shortBuf.remaining() / channelCount
+                val scale = invChannels / 32768f
+                for (f in 0 until frameCount) {
+                    var sum = 0f
+                    for (c in 0 until channelCount) {
+                        sum += shortBuf.get().toFloat()
+                    }
+                    if (!out.add((sum * scale).coerceIn(-1f, 1f))) return true
                 }
-                if (!out.add((sum * scale).coerceIn(-1f, 1f))) return
+                true
             }
+
+            else -> false
         }
     }
 
     internal fun resampleLinear(input: FloatArray, srcRateHz: Int, dstRateHz: Int): FloatArray {
         if (input.isEmpty() || srcRateHz <= 0 || dstRateHz <= 0 || srcRateHz == dstRateHz) return input
+        val maxSamples = maxDecodedSamplesForRate(dstRateHz)
         val outLen = ((input.size.toLong() * dstRateHz) / srcRateHz)
+            .coerceIn(1L, maxSamples.toLong())
             .toInt()
-            .coerceIn(1, MAX_DECODED_MONO_SAMPLES)
         val out = FloatArray(outLen)
         val ratio = srcRateHz.toDouble() / dstRateHz.toDouble()
         val lastIdx = input.size - 1
@@ -204,7 +259,7 @@ internal object OggVorbisPcmDecoder {
         return out
     }
 
-    private class FloatAccumulator(initialCapacity: Int, private val maxCapacity: Int) {
+    internal class FloatAccumulator(initialCapacity: Int, private val maxCapacity: Int) {
         private var data = FloatArray(initialCapacity.coerceAtMost(maxCapacity))
         private var size = 0
 
@@ -226,8 +281,9 @@ internal object OggVorbisPcmDecoder {
     private class ByteArrayMediaDataSource(private val bytes: ByteArray) : MediaDataSource() {
         override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
             if (position >= bytes.size) return -1
-            val available = (bytes.size - position.toInt()).coerceAtMost(size)
-            System.arraycopy(bytes, position.toInt(), buffer, offset, available)
+            val start = position.toInt()
+            val available = (bytes.size - start).coerceAtMost(size)
+            bytes.copyInto(buffer, destinationOffset = offset, startIndex = start, endIndex = start + available)
             return available
         }
 

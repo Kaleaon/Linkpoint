@@ -1,6 +1,7 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.SessionNoticeReason
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.tools.RlvaEngine
@@ -28,7 +29,10 @@ internal class AttachmentRlvaGate(
 ) {
     sealed class Decision {
         data object Allowed : Decision()
-        data class Blocked(val reason: String) : Decision()
+        data class Blocked(
+            val reason: String,
+            val typedReason: SessionNoticeReason,
+        ) : Decision()
 
         val isAllowed: Boolean get() = this is Allowed
     }
@@ -37,17 +41,25 @@ internal class AttachmentRlvaGate(
      * Evaluate whether attaching (or replacing when [add] is `false`) an object at [attachmentPt]
      * is permitted by RLVa (`@addattach`, `@attach:<point>`, `@defaultwear`, `@remattach`,
      * `@detach:<point>`, and per-object `@detach=n` self-locks on displaced attachments).
+     *
+     * When [ignoreGlobalAddAttach] is `true`, global manual `@addattach=n` and `@defaultwear=n`
+     * locks are bypassed while per-point `@addattach:<point>=n` and `@attach:<point>=n` locks
+     * remain enforced.
      */
     fun canAttach(
         attachmentPt: Int,
         add: Boolean,
         excludeItemIds: Set<UUID> = emptySet(),
         ignoreGlobalRemAttach: Boolean = false,
+        ignoreGlobalAddAttach: Boolean = false,
     ): Decision {
         if (!rlva.enabled) return Decision.Allowed
         val basePt = attachmentPt and ATTACHMENT_POINT_MASK
-        if (basePt == 0 && !rlva.canDefaultWear()) {
-            return Decision.Blocked("Attaching to default point is restricted by RLVa")
+        if (basePt == 0 && !ignoreGlobalAddAttach && !rlva.canDefaultWear()) {
+            return Decision.Blocked(
+                reason = "Attaching to default point is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaAttachDefaultPointRestricted,
+            )
         }
         val canonicalPoint = if (basePt > 0) WornAttachmentTracker.canonicalNameForPointId(basePt).orEmpty() else ""
         val candidates = if (basePt > 0) {
@@ -55,22 +67,34 @@ internal class AttachmentRlvaGate(
         } else {
             emptyList()
         }
-        if (!rlva.canAddAttach()) {
-            return Decision.Blocked("Attaching objects is restricted by RLVa")
+        if (!ignoreGlobalAddAttach && !rlva.canAddAttach()) {
+            return Decision.Blocked(
+                reason = "Attaching objects is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaAttachObjectsRestricted,
+            )
         }
-        if (candidates.any { !rlva.canAddAttach(it) }) {
+        if (candidates.any { !rlva.canAddAttachPoint(it) }) {
             val label = canonicalPoint.ifEmpty { "attachment point #$basePt" }
-            return Decision.Blocked("Attaching to $label is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Attaching to $label is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaAttachPointRestricted(label),
+            )
         }
         if (!add) {
             if (!ignoreGlobalRemAttach && !rlva.canRemoveAttach()) {
-                return Decision.Blocked("Replacing attachments is restricted by RLVa")
+                return Decision.Blocked(
+                    reason = "Replacing attachments is restricted by RLVa",
+                    typedReason = SessionNoticeReason.RlvaReplaceAttachmentsRestricted,
+                )
             }
             val expandedExclude = expandAttachmentItemIds(excludeItemIds)
             if (basePt > 0) {
                 if (candidates.any { !rlva.canDetachPoint(it) }) {
                     val label = canonicalPoint.ifEmpty { "attachment point #$basePt" }
-                    return Decision.Blocked("Replacing attachment on $label is restricted by RLVa")
+                    return Decision.Blocked(
+                        reason = "Replacing attachment on $label is restricted by RLVa",
+                        typedReason = SessionNoticeReason.RlvaReplaceAttachmentOnPointRestricted(label),
+                    )
                 }
                 val displacedIds = wornAttachmentTracker.itemIdsAtPoint(basePt, scene, selfIdProvider())
                 for (displacedId in displacedIds) {
@@ -78,7 +102,10 @@ internal class AttachmentRlvaGate(
                     val objectIds = collectObjectIdsForItem(displacedId, displacedId, includeNameFallback = false)
                     if (rlva.isAnyObjectDetachLocked(objectIds)) {
                         val label = canonicalPoint.ifEmpty { "attachment point #$basePt" }
-                        return Decision.Blocked("Replacing locked attachment on $label is restricted by RLVa")
+                        return Decision.Blocked(
+                            reason = "Replacing locked attachment on $label is restricted by RLVa",
+                            typedReason = SessionNoticeReason.RlvaReplaceLockedAttachmentOnPointRestricted(label),
+                        )
                     }
                 }
                 val selfLocalId = selfIdProvider()?.let { scene.findByFullId(it)?.localId }
@@ -90,7 +117,10 @@ internal class AttachmentRlvaGate(
                         if (rootIds.any { it in expandedExclude }) continue
                         if (rlva.isAnyObjectDetachLocked(rootIds)) {
                             val label = canonicalPoint.ifEmpty { "attachment point #$basePt" }
-                            return Decision.Blocked("Replacing locked attachment on $label is restricted by RLVa")
+                            return Decision.Blocked(
+                                reason = "Replacing locked attachment on $label is restricted by RLVa",
+                                typedReason = SessionNoticeReason.RlvaReplaceLockedAttachmentOnPointRestricted(label),
+                            )
                         }
                     }
                 }
@@ -98,11 +128,89 @@ internal class AttachmentRlvaGate(
                 // Default-point (0) replace: target point cannot be resolved locally.
                 // Block if any worn attachment holds a self-lock or point lock that could be displaced.
                 if (hasUnresolvableReplaceLock(expandedExclude)) {
-                    return Decision.Blocked("Replacing at default point is restricted by RLVa")
+                    return Decision.Blocked(
+                        reason = "Replacing at default point is restricted by RLVa",
+                        typedReason = SessionNoticeReason.RlvaReplaceDefaultPointRestricted,
+                    )
                 }
             }
         }
         return Decision.Allowed
+    }
+
+    /**
+     * Evaluate whether attaching (or replacing when [add] is `false`) an inventory attachment item
+     * identified by [itemId] / [targetId] at [attachmentPt] is permitted by RLVa.
+     *
+     * When the requested [attachmentPt] masks to `0`, resolves any known attachment point from
+     * [WornAttachmentTracker] and live [SceneStore] roots before evaluating `@defaultwear=n`,
+     * per-point `@addattach:<point>=n` / `@attach:<point>=n`, per-point `@detach:<point>=n`,
+     * and displaced-item locks. Excludes the target item's own identity aliases from displaced-item
+     * replace checks.
+     */
+    fun canAttachInventoryItem(
+        itemId: UUID,
+        targetId: UUID,
+        attachmentPt: Int = 0,
+        add: Boolean,
+        excludeItemIds: Set<UUID> = emptySet(),
+        ignoreGlobalRemAttach: Boolean = false,
+    ): Decision {
+        if (!rlva.enabled) return Decision.Allowed
+        val seedIds = listOf(targetId, itemId)
+        val itemAliases = collectObjectIdsForItems(seedIds, includeNameFallback = false)
+        val effectiveExclude = if (excludeItemIds.isEmpty()) itemAliases else itemAliases + excludeItemIds
+        val basePt = attachmentPt and ATTACHMENT_POINT_MASK
+        val resolvedPt = if (basePt > 0) {
+            basePt
+        } else {
+            resolveKnownPointIdForItems(seedIds, itemAliases) ?: 0
+        }
+        return canAttach(
+            attachmentPt = resolvedPt,
+            add = add,
+            excludeItemIds = effectiveExclude,
+            ignoreGlobalRemAttach = ignoreGlobalRemAttach,
+        )
+    }
+
+    /**
+     * Evaluate whether attaching (or replacing when [add] is `false`) a rezzed world object
+     * identified by [localId] / [worldObj] at [attachmentPt] is permitted by RLVa.
+     *
+     * When the requested [attachmentPt] masks to `0`, resolves any known attachment point from
+     * [SimObject.attachmentPoint], [WornAttachmentTracker], and live [SceneStore] roots before
+     * evaluating locks. Excludes the object's own identity aliases from displaced-item replace checks.
+     */
+    fun canAttachWorldObject(
+        localId: Long,
+        worldObj: SimObject? = null,
+        attachmentPt: Int = 0,
+        add: Boolean,
+        ignoreGlobalRemAttach: Boolean = false,
+    ): Decision {
+        if (!rlva.enabled) return Decision.Allowed
+        val obj = worldObj ?: scene.get(localId)
+        val root = obj?.let { scene.attachmentRoot(it) } ?: obj
+        val objectIds = collectObjectIdsForSceneObject(obj, root)
+        val basePt = attachmentPt and ATTACHMENT_POINT_MASK
+        val resolvedPt = if (basePt > 0) {
+            basePt
+        } else {
+            val selfId = selfIdProvider()
+            root?.attachmentPoint?.takeIf { it > 0 }
+                ?: obj?.attachmentPoint?.takeIf { it > 0 }
+                ?: root?.attachItemId?.let { wornAttachmentTracker.resolvePointId(it, scene, selfId) }?.takeIf { it > 0 }
+                ?: obj?.attachItemId?.let { wornAttachmentTracker.resolvePointId(it, scene, selfId) }?.takeIf { it > 0 }
+                ?: resolveKnownPointIdForItems(emptyList(), objectIds)
+                ?: 0
+        }
+        return canAttach(
+            attachmentPt = resolvedPt,
+            add = add,
+            excludeItemIds = objectIds,
+            ignoreGlobalRemAttach = ignoreGlobalRemAttach,
+        )
     }
 
     /**
@@ -118,11 +226,17 @@ internal class AttachmentRlvaGate(
     ): Decision {
         if (!rlva.enabled) return Decision.Allowed
         if (!ignoreGlobalRemAttach && !rlva.canRemoveAttach()) {
-            return Decision.Blocked("Detaching is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Detaching is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachRestricted,
+            )
         }
         val objectIds = collectObjectIdsForItem(itemId, targetId, includeNameFallback = false)
         if (rlva.isAnyObjectDetachLocked(objectIds)) {
-            return Decision.Blocked("Detaching this locked attachment is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Detaching this locked attachment is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachLockedAttachmentRestricted,
+            )
         }
         val selfId = selfIdProvider()
         val resolvedPointId =
@@ -135,12 +249,17 @@ internal class AttachmentRlvaGate(
         val candidates = WornAttachmentTracker.rlvaCandidateNames(effectivePointName, resolvedPointId)
         if (candidates.any { !rlva.canDetachPoint(it) }) {
             val normalizedPoint = WornAttachmentTracker.normalizePointName(effectivePointName)
-            val detail = if (normalizedPoint.isNotEmpty()) {
-                "Detaching from $normalizedPoint is restricted by RLVa"
+            return if (normalizedPoint.isNotEmpty()) {
+                Decision.Blocked(
+                    reason = "Detaching from $normalizedPoint is restricted by RLVa",
+                    typedReason = SessionNoticeReason.RlvaDetachPointRestricted(normalizedPoint),
+                )
             } else {
-                "Detaching is restricted by RLVa"
+                Decision.Blocked(
+                    reason = "Detaching is restricted by RLVa",
+                    typedReason = SessionNoticeReason.RlvaDetachRestricted,
+                )
             }
-            return Decision.Blocked(detail)
         }
         return Decision.Allowed
     }
@@ -156,13 +275,19 @@ internal class AttachmentRlvaGate(
     ): Decision {
         if (!rlva.enabled) return Decision.Allowed
         if (!rlva.canRemoveAttach()) {
-            return Decision.Blocked("Detaching is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Detaching is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachRestricted,
+            )
         }
         val obj = scene.get(localId)
         val root = obj?.let { scene.attachmentRoot(it) } ?: obj
         val objectIds = collectObjectIdsForSceneObject(obj, root)
         if (rlva.isAnyObjectDetachLocked(objectIds)) {
-            return Decision.Blocked("Detaching this locked attachment is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Detaching this locked attachment is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachLockedAttachmentRestricted,
+            )
         }
         val selfId = selfIdProvider()
         val resolvedPointId =
@@ -176,12 +301,17 @@ internal class AttachmentRlvaGate(
         val candidates = WornAttachmentTracker.rlvaCandidateNames(effectivePointName, resolvedPointId)
         if (candidates.any { !rlva.canDetachPoint(it) }) {
             val normalizedPoint = WornAttachmentTracker.normalizePointName(effectivePointName)
-            val detail = if (normalizedPoint.isNotEmpty()) {
-                "Detaching from $normalizedPoint is restricted by RLVa"
+            return if (normalizedPoint.isNotEmpty()) {
+                Decision.Blocked(
+                    reason = "Detaching from $normalizedPoint is restricted by RLVa",
+                    typedReason = SessionNoticeReason.RlvaDetachPointRestricted(normalizedPoint),
+                )
             } else {
-                "Detaching is restricted by RLVa"
+                Decision.Blocked(
+                    reason = "Detaching is restricted by RLVa",
+                    typedReason = SessionNoticeReason.RlvaDetachRestricted,
+                )
             }
-            return Decision.Blocked(detail)
         }
         return Decision.Allowed
     }
@@ -195,27 +325,40 @@ internal class AttachmentRlvaGate(
         return if (rlva.canRemoveAttach()) {
             Decision.Allowed
         } else {
-            Decision.Blocked("Detaching is restricted by RLVa")
+            Decision.Blocked(
+                reason = "Detaching is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachRestricted,
+            )
         }
     }
 
     /**
-     * Evaluate whether `#RLV` forced attach of an attachment item in [folderPath] is permitted.
-     * Enforces folder locks, `@addattach` / `@defaultwear`, and item/point locks on replace while
-     * allowing scripted `#RLV` actions under global manual `@remattach=n`.
+     * Evaluate whether `#RLV` forced attach of an attachment item in [folderPath] identified by
+     * [itemIds] is permitted. Resolves any known attachment point internally before enforcing
+     * folder locks, per-point `@addattach:<point>` / `@attach:<point>`, and item/point locks on
+     * replace while allowing scripted `#RLV` actions under global manual `@addattach=n`,
+     * `@defaultwear=n`, and `@remattach=n`.
      */
     fun canAttachSharedItem(
         folderPath: String,
+        itemIds: Collection<UUID>,
         replaceExisting: Boolean,
     ): Decision {
         if (!rlva.enabled) return Decision.Allowed
         if (!rlva.canAttachSharedFolder(folderPath)) {
-            return Decision.Blocked("Attaching from #RLV/$folderPath is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Attaching from #RLV/$folderPath is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaAttachSharedFolderRestricted(folderPath),
+            )
         }
+        val objectIds = collectObjectIdsForItems(itemIds, includeNameFallback = false)
+        val resolvedPt = resolveKnownPointIdForItems(itemIds, objectIds) ?: 0
         return canAttach(
-            attachmentPt = 0,
+            attachmentPt = resolvedPt,
             add = !replaceExisting,
+            excludeItemIds = objectIds,
             ignoreGlobalRemAttach = true,
+            ignoreGlobalAddAttach = true,
         )
     }
 
@@ -232,7 +375,10 @@ internal class AttachmentRlvaGate(
     ): Decision {
         if (!rlva.enabled) return Decision.Allowed
         if (!rlva.canDetachSharedFolder(folderPath)) {
-            return Decision.Blocked("Detaching from #RLV/$folderPath is restricted by RLVa")
+            return Decision.Blocked(
+                reason = "Detaching from #RLV/$folderPath is restricted by RLVa",
+                typedReason = SessionNoticeReason.RlvaDetachSharedFolderRestricted(folderPath),
+            )
         }
         return canDetachInventoryItem(
             itemId = itemId,
@@ -251,11 +397,18 @@ internal class AttachmentRlvaGate(
         itemId: UUID,
         targetId: UUID,
         includeNameFallback: Boolean = false,
+    ): Set<UUID> = collectObjectIdsForItems(listOf(targetId, itemId), includeNameFallback = includeNameFallback)
+
+    private fun collectObjectIdsForItems(
+        itemIds: Collection<UUID>,
+        includeNameFallback: Boolean = false,
     ): Set<UUID> {
+        val seedIds = LinkedHashSet<UUID>()
+        seedIds.addAll(itemIds)
+        if (seedIds.isEmpty()) return emptySet()
         val out = LinkedHashSet<UUID>()
-        out += itemId
-        out += targetId
-        out.addAll(expandAttachmentItemIds(setOf(itemId, targetId)))
+        out.addAll(seedIds)
+        out.addAll(expandAttachmentItemIds(seedIds))
 
         val selfLocalId = selfIdProvider()?.let { scene.findByFullId(it)?.localId }
         val matchedRoots = LinkedHashSet<Long>()
@@ -269,23 +422,26 @@ internal class AttachmentRlvaGate(
             matchedRoots += root.localId
         }
 
-        scene.findByAttachItemId(targetId, ownerLocalId = selfLocalId)?.let(::addSceneObject)
-        if (itemId != targetId) scene.findByAttachItemId(itemId, ownerLocalId = selfLocalId)?.let(::addSceneObject)
-        scene.findByFullId(targetId)?.let(::addSceneObject)
-        if (itemId != targetId) scene.findByFullId(itemId)?.let(::addSceneObject)
+        for (id in seedIds) {
+            scene.findByAttachItemId(id, ownerLocalId = selfLocalId)?.let(::addSceneObject)
+            scene.findByFullId(id)?.let(::addSceneObject)
+        }
 
         if (selfLocalId != null) {
             val inv = if (includeNameFallback) inventoryProvider() else null
-            val itemName = inv?.findItem(targetId)?.name?.takeIf { it.isNotBlank() }
-                ?: inv?.findItem(itemId)?.name?.takeIf { it.isNotBlank() }
+            val itemName = if (inv != null) {
+                seedIds.firstNotNullOfOrNull { id -> inv.findItem(id)?.name?.takeIf { it.isNotBlank() } }
+            } else {
+                null
+            }
             val attachedObjs = scene.bodyAttachmentsOf(selfLocalId) + scene.wornHudCandidates(selfLocalId).flatMap(scene::members)
             for (obj in attachedObjs) {
                 val fullId = obj.fullId
                 val attachItemId = obj.attachItemId
                 val rootLocalId = (scene.attachmentRoot(obj) ?: obj).localId
                 val idMatches =
-                    (attachItemId != null && (attachItemId == targetId || attachItemId == itemId || attachItemId in out)) ||
-                        (fullId != null && (fullId == targetId || fullId == itemId || fullId in out)) ||
+                    (attachItemId != null && attachItemId in out) ||
+                        (fullId != null && fullId in out) ||
                         rootLocalId in matchedRoots
                 val nameMatches =
                     includeNameFallback &&
@@ -308,6 +464,21 @@ internal class AttachmentRlvaGate(
             }
         }
         return out
+    }
+
+    private fun resolveKnownPointIdForItems(
+        itemIds: Collection<UUID>,
+        objectIds: Set<UUID>,
+    ): Int? {
+        val selfId = selfIdProvider()
+        for (id in itemIds) {
+            wornAttachmentTracker.resolvePointId(id, scene, selfId)?.takeIf { it > 0 }?.let { return it }
+        }
+        for (id in objectIds) {
+            if (id in itemIds) continue
+            wornAttachmentTracker.resolvePointId(id, scene, selfId)?.takeIf { it > 0 }?.let { return it }
+        }
+        return findLiveAttachmentPointId(objectIds)
     }
 
     /** Collect all object identity aliases for a scene object and its attachment linkset. */

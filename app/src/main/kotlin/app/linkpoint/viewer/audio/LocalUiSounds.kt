@@ -175,11 +175,17 @@ class LocalUiSounds internal constructor(
     private data class PlayDispatch(
         val pool: UiSoundPoolHandle,
         val effect: UiSoundEffect,
+        val cooldownBucket: UiSoundCooldownBucket,
         val sampleId: Int,
         val volume: Float,
         val userInitiated: Boolean,
         val nowMs: Long,
         val backgroundGeneration: Long,
+    )
+
+    private data class PendingEffectPlay(
+        val userInitiated: Boolean,
+        val cooldownBucket: UiSoundCooldownBucket,
     )
 
     private data class CueCacheKey(
@@ -224,10 +230,10 @@ class LocalUiSounds internal constructor(
     private val failedLoadSamples = HashSet<Int>()
     private val pendingUnloadSamples = HashSet<Int>()
     private val loadingEffects = EnumSet.noneOf(UiSoundEffect::class.java)
-    private val pendingEffects = EnumMap<UiSoundEffect, Boolean>(UiSoundEffect::class.java)
+    private val pendingEffects = EnumMap<UiSoundEffect, PendingEffectPlay>(UiSoundEffect::class.java)
     private val loadingInteractions = HashSet<CueCacheKey>()
     private val pendingInteractions = HashMap<CueCacheKey, Boolean>()
-    private val lastPlayedMs = EnumMap<UiSoundEffect, Long>(UiSoundEffect::class.java)
+    private val lastPlayedMs = EnumMap<UiSoundCooldownBucket, Long>(UiSoundCooldownBucket::class.java)
     private val activeStreams = ArrayList<ActiveStream>(MAX_UI_STREAMS)
     private val focusReleaseJobs = HashSet<Job>()
     private val cueCache = ConcurrentHashMap<CueCacheKey, ShortArray>()
@@ -241,6 +247,7 @@ class LocalUiSounds internal constructor(
         effect: UiSoundEffect,
         userInitiated: Boolean = false,
         channel: BackgroundNotificationChannel? = null,
+        cooldownBucket: UiSoundCooldownBucket = UiSoundCooldownBucket.defaultFor(effect),
     ): Boolean {
         val effectiveChannel = channel ?: notificationChannelFor(effect)
         val normalizedTone = effectiveChannel?.let {
@@ -261,6 +268,7 @@ class LocalUiSounds internal constructor(
             return dispatchCustomTone(
                 uri = normalizedTone,
                 effect = effect,
+                cooldownBucket = cooldownBucket,
                 volume = vol,
                 userInitiated = userInitiated,
             )
@@ -268,6 +276,7 @@ class LocalUiSounds internal constructor(
 
         return playProcedural(
             effect = effect,
+            cooldownBucket = cooldownBucket,
             volume = vol,
             userInitiated = userInitiated,
             bypassCooldown = false,
@@ -276,6 +285,7 @@ class LocalUiSounds internal constructor(
 
     private fun playProcedural(
         effect: UiSoundEffect,
+        cooldownBucket: UiSoundCooldownBucket,
         volume: Float,
         userInitiated: Boolean,
         bypassCooldown: Boolean,
@@ -287,7 +297,7 @@ class LocalUiSounds internal constructor(
         synchronized(lock) {
             if (released) return false
             if (!bypassCooldown) {
-                val prev = lastPlayedMs[effect]
+                val prev = lastPlayedMs[cooldownBucket]
                 if (prev != null && nowMs - prev < cooldownMsFor(effect)) return false
             }
 
@@ -300,6 +310,7 @@ class LocalUiSounds internal constructor(
                 playDispatch = PlayDispatch(
                     pool = activePool,
                     effect = effect,
+                    cooldownBucket = cooldownBucket,
                     sampleId = existingSample,
                     volume = volume,
                     userInitiated = userInitiated,
@@ -307,7 +318,11 @@ class LocalUiSounds internal constructor(
                     backgroundGeneration = backgroundGeneration,
                 )
             } else {
-                pendingEffects[effect] = (pendingEffects[effect] == true) || userInitiated
+                val prevPending = pendingEffects[effect]
+                pendingEffects[effect] = PendingEffectPlay(
+                    userInitiated = (prevPending?.userInitiated == true) || userInitiated,
+                    cooldownBucket = cooldownBucket,
+                )
                 if (existingSample == null && loadingEffects.add(effect)) {
                     shouldStage = true
                 }
@@ -327,6 +342,7 @@ class LocalUiSounds internal constructor(
     private fun dispatchCustomTone(
         uri: String,
         effect: UiSoundEffect,
+        cooldownBucket: UiSoundCooldownBucket,
         volume: Float,
         userInitiated: Boolean,
     ): Boolean {
@@ -337,9 +353,9 @@ class LocalUiSounds internal constructor(
         val priorLoadJob: Job?
         synchronized(lock) {
             if (released) return false
-            val prev = lastPlayedMs[effect]
+            val prev = lastPlayedMs[cooldownBucket]
             if (prev != null && nowMs - prev < cooldownMsFor(effect)) return false
-            lastPlayedMs[effect] = nowMs
+            lastPlayedMs[cooldownBucket] = nowMs
             customToneSeq++
             toneId = customToneSeq
             bgGen = backgroundGeneration
@@ -357,6 +373,7 @@ class LocalUiSounds internal constructor(
                 toneId = toneId,
                 uri = uri,
                 effect = effect,
+                cooldownBucket = cooldownBucket,
                 volume = volume,
                 userInitiated = userInitiated,
                 expectedBgGen = bgGen,
@@ -392,6 +409,7 @@ class LocalUiSounds internal constructor(
         toneId: Long,
         uri: String,
         effect: UiSoundEffect,
+        cooldownBucket: UiSoundCooldownBucket,
         volume: Float,
         userInitiated: Boolean,
         expectedBgGen: Long,
@@ -412,7 +430,7 @@ class LocalUiSounds internal constructor(
         val player = runCatching { customTonePlayerFactory?.invoke() }.getOrNull()
         if (player == null) {
             lease?.let { policyCoordinator?.releaseFocusLease(it) }
-            fallbackToProceduralAfterCustomFailure(toneId, effect, userInitiated, expectedBgGen)
+            fallbackToProceduralAfterCustomFailure(toneId, effect, cooldownBucket, userInitiated, expectedBgGen)
             return
         }
 
@@ -435,7 +453,7 @@ class LocalUiSounds internal constructor(
                     val stopped = stopAndReleaseActiveCustomTone(expectedId = toneId)
                     releaseCustomToneUnlocked(active)
                     if (stopped || isCustomToneCurrent(toneId, expectedBgGen)) {
-                        fallbackToProceduralAfterCustomFailure(toneId, effect, userInitiated, expectedBgGen)
+                        fallbackToProceduralAfterCustomFailure(toneId, effect, cooldownBucket, userInitiated, expectedBgGen)
                     }
                 }
                 true
@@ -467,7 +485,7 @@ class LocalUiSounds internal constructor(
             val _ = stopAndReleaseActiveCustomTone(expectedId = toneId)
             releaseCustomToneUnlocked(active)
             if (finished.compareAndSet(false, true)) {
-                fallbackToProceduralAfterCustomFailure(toneId, effect, userInitiated, expectedBgGen)
+                fallbackToProceduralAfterCustomFailure(toneId, effect, cooldownBucket, userInitiated, expectedBgGen)
             }
             return
         }
@@ -492,6 +510,7 @@ class LocalUiSounds internal constructor(
     private fun fallbackToProceduralAfterCustomFailure(
         toneId: Long,
         effect: UiSoundEffect,
+        cooldownBucket: UiSoundCooldownBucket,
         userInitiated: Boolean,
         expectedBgGen: Long,
     ) {
@@ -500,10 +519,11 @@ class LocalUiSounds internal constructor(
         if (!isAllowedByPolicy(effect, vol, userInitiated)) return
         synchronized(lock) {
             if (released || backgroundGeneration != expectedBgGen) return
-            val _ = lastPlayedMs.remove(effect)
+            val _ = lastPlayedMs.remove(cooldownBucket)
         }
         val _ = playProcedural(
             effect = effect,
+            cooldownBucket = cooldownBucket,
             volume = vol,
             userInitiated = userInitiated,
             bypassCooldown = true,
@@ -656,10 +676,22 @@ class LocalUiSounds internal constructor(
     internal fun interactionCueCacheSize(): Int = cueCache.size
 
     /**
+     * Stops active UI chimes and custom tones, cancels pending loads and focus-release timers,
+     * and clears active chime focus leases without invalidating cached OS audio policy state.
+     */
+    fun stop() {
+        stopInternal(invalidatePolicyCache = false)
+    }
+
+    /**
      * Stops active UI chimes, cancels pending playbacks and focus-release timers, and abandons
      * transient audio focus immediately when the app transitions to the background.
      */
     fun onAppBackgrounded() {
+        stopInternal(invalidatePolicyCache = true)
+    }
+
+    private fun stopInternal(invalidatePolicyCache: Boolean) {
         val activePool: UiSoundPoolHandle?
         val streamsToStop: List<Int>
         val jobsToCancel: List<Job>
@@ -683,9 +715,7 @@ class LocalUiSounds internal constructor(
 
         customLoadToCancel?.cancel()
         customToneToStop?.let { tone ->
-            tone.timeoutJob?.cancel()
-            val _ = runCatching { tone.player.stop() }
-            val _ = runCatching { tone.player.release() }
+            releaseCustomToneUnlocked(tone)
         }
         for (job in jobsToCancel) {
             job.cancel()
@@ -695,7 +725,11 @@ class LocalUiSounds internal constructor(
                 val _ = runCatching { activePool.stop(streamId) }
             }
         }
-        policyCoordinator?.abandonFocusOnBackground()
+        if (invalidatePolicyCache) {
+            policyCoordinator?.abandonFocusOnBackground()
+        } else {
+            policyCoordinator?.abandonFocus()
+        }
     }
 
     /**
@@ -741,9 +775,7 @@ class LocalUiSounds internal constructor(
 
         customLoadToCancel?.cancel()
         customToneToStop?.let { tone ->
-            tone.timeoutJob?.cancel()
-            val _ = runCatching { tone.player.stop() }
-            val _ = runCatching { tone.player.release() }
+            releaseCustomToneUnlocked(tone)
         }
         for (job in jobsToCancel) {
             job.cancel()
@@ -806,13 +838,14 @@ class LocalUiSounds internal constructor(
                     sampleIds[effect] = sampleId
                     sampleToEffect[sampleId] = effect
                     if (sampleId in readySamples) {
-                        val pendingUserInitiated = pendingEffects.remove(effect)
-                        if (pendingUserInitiated != null) {
+                        val pending = pendingEffects.remove(effect)
+                        if (pending != null) {
                             playDispatch = preparePendingPlayLocked(
                                 activePool = activePool,
                                 effect = effect,
+                                cooldownBucket = pending.cooldownBucket,
                                 sampleId = sampleId,
-                                userInitiated = pendingUserInitiated,
+                                userInitiated = pending.userInitiated,
                             )
                         }
                     }
@@ -863,7 +896,7 @@ class LocalUiSounds internal constructor(
                 }
             }
         }
-        duplicateToRelease?.let { unused ->
+        duplicateToRelease?.takeIf { it !== chosen }?.let { unused ->
             val _ = runCatching { unused.release() }
         }
         return chosen
@@ -984,13 +1017,14 @@ class LocalUiSounds internal constructor(
             val activePool = pool ?: return
             val effect = sampleToEffect[sampleId]
             if (effect != null) {
-                val pendingUserInitiated = pendingEffects.remove(effect)
-                if (pendingUserInitiated != null) {
+                val pending = pendingEffects.remove(effect)
+                if (pending != null) {
                     playDispatch = preparePendingPlayLocked(
                         activePool = activePool,
                         effect = effect,
+                        cooldownBucket = pending.cooldownBucket,
                         sampleId = sampleId,
-                        userInitiated = pendingUserInitiated,
+                        userInitiated = pending.userInitiated,
                     )
                 }
                 return@synchronized
@@ -1020,13 +1054,14 @@ class LocalUiSounds internal constructor(
     private fun preparePendingPlayLocked(
         activePool: UiSoundPoolHandle,
         effect: UiSoundEffect,
+        cooldownBucket: UiSoundCooldownBucket,
         sampleId: Int,
         userInitiated: Boolean,
     ): PlayDispatch? {
         val vol = resolveEffectVolume(effect, userInitiated)
         if (vol <= MIN_AUDIBLE_VOLUME) return null
         val nowMs = clockMs()
-        val prev = lastPlayedMs[effect]
+        val prev = lastPlayedMs[cooldownBucket]
         if (prev != null && nowMs - prev < cooldownMsFor(effect)) return null
         pruneExpiredStreamsLocked(nowMs)
         if (activeStreams.size + inFlightPlays >= MAX_UI_STREAMS) return null
@@ -1034,6 +1069,7 @@ class LocalUiSounds internal constructor(
         return PlayDispatch(
             pool = activePool,
             effect = effect,
+            cooldownBucket = cooldownBucket,
             sampleId = sampleId,
             volume = vol,
             userInitiated = userInitiated,
@@ -1098,7 +1134,7 @@ class LocalUiSounds internal constructor(
                 releaseLeaseNow = lease != null
             } else {
                 accepted = true
-                lastPlayedMs[dispatch.effect] = dispatch.nowMs
+                lastPlayedMs[dispatch.cooldownBucket] = dispatch.nowMs
                 val _ = activeStreams.add(
                     ActiveStream(
                         streamId = streamId,
@@ -1225,10 +1261,14 @@ class LocalUiSounds internal constructor(
         if (isValidMonoWavFile(existing)) {
             return existing
         }
-        return writeWavFile(
-            fileName = fileName,
-            pcm = synthesizer(effect),
-        )
+        val pcm = synthesizer(effect)
+        return synchronized(cacheIoLock) {
+            pruneCacheOnce()
+            writeWavFile(
+                fileName = fileName,
+                pcm = pcm,
+            )
+        }
     }
 
     private fun writeInteractionWav(key: CueCacheKey): File {
@@ -1238,10 +1278,14 @@ class LocalUiSounds internal constructor(
         if (isValidMonoWavFile(existing)) {
             return existing
         }
-        return writeWavFile(
-            fileName = fileName,
-            pcm = synthesizeInteractionPcm(key.sound, key.profile),
-        )
+        val pcm = synthesizeInteractionPcm(key.sound, key.profile)
+        return synchronized(cacheIoLock) {
+            pruneCacheOnce()
+            writeWavFile(
+                fileName = fileName,
+                pcm = pcm,
+            )
+        }
     }
 
     private fun writeWavFile(fileName: String, pcm: ShortArray): File {

@@ -140,6 +140,51 @@ fun sunShadowsEnabled(shadowDetail: Int): Boolean = shadowDetail >= SUN_SHADOW_D
  */
 fun sunSplitCount(shadowSplits: Int): Int = (shadowSplits + 1).coerceIn(1, SUN_CASCADES)
 
+/** Lower clamp for directional sun shadow far distance (`pipeline.cpp:10102–10108`). */
+const val SUN_SHADOW_FAR_MIN = 16.0f
+
+/** Upper clamp for directional sun shadow far distance (`pipeline.cpp:10102–10108`). */
+const val SUN_SHADOW_FAR_MAX = 512.0f
+
+/** Default active shadow-caster horizon (avatars, prims, and terrain chunks stop casting at 96m). */
+const val SUN_SHADOW_CASTER_DISTANCE_DEFAULT = 96.0f
+
+/**
+ * Hysteresis threshold (meters) for re-applying `LightManager.ShadowOptions` when effective
+ * sun `shadowFar` changes so small draw-distance fluctuations do not churn Filament shadow maps.
+ */
+const val SUN_SHADOW_FAR_APPLY_EPSILON = 1.0f
+
+/**
+ * Resolve the effective Filament directional sun `shadowFar` distance from [drawDistanceMeters],
+ * the active [casterCeilingMeters] (`96m`), and [cameraFar].
+ *
+ * Clamping to `min(drawDistanceMeters, casterCeilingMeters)` (bounded to `[16f, 512f]` and
+ * `cameraFar`) keeps every active CSM cascade inside the distance range that contains shadow
+ * casters instead of wasting the outermost cascade on empty space.
+ */
+fun resolveSunShadowFar(
+    drawDistanceMeters: Float,
+    casterCeilingMeters: Float = SUN_SHADOW_CASTER_DISTANCE_DEFAULT,
+    cameraFar: Float = SUN_SHADOW_FAR_MAX,
+): Float {
+    val safeCaster = if (casterCeilingMeters.isFinite()) casterCeilingMeters else SUN_SHADOW_CASTER_DISTANCE_DEFAULT
+    val safeDraw = if (drawDistanceMeters.isFinite()) drawDistanceMeters else safeCaster
+    val safeCameraFar = if (cameraFar.isFinite()) cameraFar else SUN_SHADOW_FAR_MAX
+    val ceiling = min(safeDraw, safeCaster).coerceIn(SUN_SHADOW_FAR_MIN, SUN_SHADOW_FAR_MAX)
+    return min(ceiling, safeCameraFar.coerceAtLeast(SUN_SHADOW_FAR_MIN))
+}
+
+/**
+ * Return `true` when [nextShadowFar] differs from [appliedShadowFar] by more than [epsilon]
+ * (or when no `shadowFar` has been applied yet).
+ */
+fun shouldUpdateSunShadowFar(
+    appliedShadowFar: Float,
+    nextShadowFar: Float,
+    epsilon: Float = SUN_SHADOW_FAR_APPLY_EPSILON,
+): Boolean = !appliedShadowFar.isFinite() || abs(appliedShadowFar - nextShadowFar) > epsilon
+
 /**
  * Apply hysteresis for the sun shadow options (a trunk tuning choice, not
  * a viewer value): the viewer recomputes its splits every frame because its

@@ -618,8 +618,16 @@ class RetainedGlesDrawCacheLifecycleTest {
             rendererSrc.contains("env.onBeforeDestroyTexture(oldGlId, replacementGlId)"),
         )
         assertTrue(
-            "GlesWorldRenderer forwards replacementFlipY to retainedDrawCache.onBeforeDestroyTexture",
-            rendererSrc.contains("retainedDrawCache.onBeforeDestroyTexture(oldGlId, replacementGlId, texCache.whiteTextureId, replacementFlipY)"),
+            "GlesWorldRenderer forwards replacementFlipY and replacementIsSrgb to retainedDrawCache.onBeforeDestroyTexture",
+            rendererSrc.contains(
+                "retainedDrawCache.onBeforeDestroyTexture(\n" +
+                    "                oldGlId = oldGlId,\n" +
+                    "                replacementGlId = replacementGlId,\n" +
+                    "                whiteTextureId = texCache.whiteTextureId,\n" +
+                    "                replacementFlipY = replacementFlipY,\n" +
+                    "                replacementIsSrgb = replacementIsSrgb,\n" +
+                    "            )",
+            ),
         )
         assertTrue(
             "GlesWorldRenderer cleans scratchDrawItems and propagates replacementFlipY on mid-build texture destruction",

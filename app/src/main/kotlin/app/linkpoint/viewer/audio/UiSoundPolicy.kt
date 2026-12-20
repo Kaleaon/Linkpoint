@@ -5,8 +5,9 @@ import java.util.UUID
 
 /**
  * Isolated debounce bucket for [UiSoundPolicy] so high-priority alerts (`KEYWORD_ALERT`,
- * `DEBIT_ALERT`, `ALERT`, `PRIVATE_IM`) never share cooldown windows with lower-priority traffic
- * while preserving the five user-facing [UiSoundCategory] settings.
+ * `DEBIT_ALERT`, `ALERT`, `PRIVATE_IM`, `MCP_APPROVAL`) never share cooldown windows with
+ * lower-priority traffic (`LOCAL_CHAT`, `IM_AND_GROUPS`, `RADAR_ALERT`) while preserving the five
+ * user-facing [UiSoundCategory] settings.
  */
 enum class UiSoundCooldownBucket(val category: UiSoundCategory) {
     LOCAL_CHAT(UiSoundCategory.CHAT),
@@ -14,10 +15,12 @@ enum class UiSoundCooldownBucket(val category: UiSoundCategory) {
     IM_AND_GROUPS(UiSoundCategory.IM_AND_GROUPS),
     INVENTORY_AND_COMMERCE(UiSoundCategory.INVENTORY_AND_COMMERCE),
     WORLD_EVENTS(UiSoundCategory.WORLD_EVENTS),
+    RADAR_ALERT(UiSoundCategory.WORLD_EVENTS),
     ALERT(UiSoundCategory.WORLD_EVENTS),
     DEBIT_ALERT(UiSoundCategory.WORLD_EVENTS),
     KEYWORD_ALERT(UiSoundCategory.WORLD_EVENTS),
     MCP_APPROVAL(UiSoundCategory.WORLD_EVENTS),
+    EVENT_REMINDER(UiSoundCategory.WORLD_EVENTS),
     CAMERA_AND_UI(UiSoundCategory.CAMERA_AND_UI),
     ;
 

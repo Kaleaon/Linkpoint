@@ -74,6 +74,18 @@ sealed class WorldHapticEvent {
     data object FlightLanding : WorldHapticEvent() {
         override val bucket: WorldHapticBucket = WorldHapticBucket.FLIGHT_LANDING
     }
+
+    /** User grabbed or selected a 3D viewport gizmo axis handle or avatar joint pin. */
+    data object GizmoAxisSelect : WorldHapticEvent() {
+        override val bucket: WorldHapticBucket = WorldHapticBucket.GIZMO_AXIS_SELECT
+    }
+
+    /** User crossed a snap increment or zero-degree detent while dragging a 3D gizmo handle. */
+    data class GizmoSnapDetent(
+        val isZeroCrossing: Boolean = false,
+    ) : WorldHapticEvent() {
+        override val bucket: WorldHapticBucket = WorldHapticBucket.GIZMO_SNAP_DETENT
+    }
 }
 
 /** Cooldown bucket for per-event throttling in [WorldHapticEngine]. */
@@ -85,6 +97,8 @@ enum class WorldHapticBucket(val defaultCooldownMs: Long) {
     PAYMENT_CONFIRMED(200L),
     SIT_TRANSITION(180L),
     FLIGHT_LANDING(220L),
+    GIZMO_AXIS_SELECT(60L),
+    GIZMO_SNAP_DETENT(35L),
 }
 
 /**
@@ -628,6 +642,57 @@ class WorldHapticEngine(
                             lightMotor = WaveformPattern(
                                 timingsMs = longArrayOf(0L, 35L),
                                 amplitudes = intArrayOf(0, toAmplitude(s * 0.55f)),
+                            ),
+                        ),
+                    )
+                }
+
+                WorldHapticEvent.GizmoAxisSelect -> {
+                    val s = (0.65f * gain).coerceIn(0.08f, 1f)
+                    SynthesizedWorldPattern(
+                        primitives = listOf(
+                            PrimitiveStep(HapticPrimitive.CLICK, scale = s, delayMs = 0),
+                        ),
+                        waveform = WaveformPattern(
+                            timingsMs = longArrayOf(0L, 14L),
+                            amplitudes = intArrayOf(0, toAmplitude(s)),
+                        ),
+                        oneShot = OneShotPulse(durationMs = 14L, amplitude = toAmplitude(s)),
+                        gamepadRumble = GamepadRumblePattern(
+                            heavyMotor = WaveformPattern(
+                                timingsMs = longArrayOf(0L, 14L),
+                                amplitudes = intArrayOf(0, toAmplitude(s * 0.25f)),
+                            ),
+                            lightMotor = WaveformPattern(
+                                timingsMs = longArrayOf(0L, 18L),
+                                amplitudes = intArrayOf(0, toAmplitude(s * 0.7f)),
+                            ),
+                        ),
+                    )
+                }
+
+                is WorldHapticEvent.GizmoSnapDetent -> {
+                    val base = if (event.isZeroCrossing) 0.72f else 0.45f
+                    val s = (base * gain).coerceIn(0.08f, 1f)
+                    val primitive = if (event.isZeroCrossing) HapticPrimitive.CLICK else HapticPrimitive.TICK
+                    val pulseMs = if (event.isZeroCrossing) 14L else 9L
+                    SynthesizedWorldPattern(
+                        primitives = listOf(
+                            PrimitiveStep(primitive, scale = s, delayMs = 0),
+                        ),
+                        waveform = WaveformPattern(
+                            timingsMs = longArrayOf(0L, pulseMs),
+                            amplitudes = intArrayOf(0, toAmplitude(s)),
+                        ),
+                        oneShot = OneShotPulse(durationMs = pulseMs, amplitude = toAmplitude(s)),
+                        gamepadRumble = GamepadRumblePattern(
+                            heavyMotor = WaveformPattern(
+                                timingsMs = longArrayOf(0L, pulseMs),
+                                amplitudes = intArrayOf(0, toAmplitude(s * 0.2f)),
+                            ),
+                            lightMotor = WaveformPattern(
+                                timingsMs = longArrayOf(0L, pulseMs + 4L),
+                                amplitudes = intArrayOf(0, toAmplitude(s * 0.6f)),
                             ),
                         ),
                     )

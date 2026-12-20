@@ -3,7 +3,6 @@ package app.linkpoint.viewer.voice
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
 import app.linkpoint.core.voice.IceServerConfig
 import app.linkpoint.core.voice.VoiceCandidate
 import app.linkpoint.core.voice.VoiceDataChannel
@@ -111,6 +110,40 @@ class AndroidWebRtcVoiceEngine(
     /** Refreshes the list of available audio output routes for UI display. */
     fun refreshAudioRoutes() {
         audioLeaseManager.controller.refreshAvailableRoutes()
+    }
+
+    /** Marks whether Android Telecom currently owns communication audio focus and device routing. */
+    fun setTelecomManaged(managed: Boolean) {
+        audioLeaseManager.controller.setTelecomManaged(managed)
+    }
+
+    /** Registers the Telecom endpoint-selection delegate used while Telecom owns call routing. */
+    fun setTelecomRouteSelector(selector: ((Int) -> Boolean)?) {
+        audioLeaseManager.controller.setTelecomRouteSelector(selector)
+    }
+
+    /** Registers the Telecom call-resume delegate used while Telecom owns call audio. */
+    fun setTelecomResumeRequester(requester: (() -> Boolean)?) {
+        audioLeaseManager.controller.setTelecomResumeRequester(requester)
+    }
+
+    /** Projects Telecom endpoint state into [audioRoutingState] while Telecom owns call routing. */
+    fun updateTelecomRoutingState(
+        availableRoutes: List<VoiceAudioRoute>,
+        activeRoute: VoiceAudioRoute?,
+    ) {
+        audioLeaseManager.controller.updateTelecomRoutingState(
+            availableRoutes = availableRoutes,
+            activeRoute = activeRoute,
+        )
+    }
+
+    /**
+     * Applies Telecom hold (`onSetInactive`) and resume (`onSetActive`) transitions so active
+     * peers cleanly detach/reattach microphone capture and mute/unmute speaker output.
+     */
+    fun onTelecomHoldChanged(held: Boolean) {
+        audioLeaseManager.controller.onTelecomHoldChanged(held)
     }
 
     internal fun setSpeakerMute(muted: Boolean) {
@@ -495,8 +528,7 @@ private class AndroidPeerConnection(
 
     private fun effectiveMicrophoneEnabled(): Boolean = userMicrophoneEnabled && !focusSuspended
 
-    private fun hasRecordAudioPermission(): Boolean = ContextCompat.checkSelfPermission(
-        appContext,
+    private fun hasRecordAudioPermission(): Boolean = appContext.checkSelfPermission(
         Manifest.permission.RECORD_AUDIO,
     ) == PackageManager.PERMISSION_GRANTED
 
@@ -847,6 +879,23 @@ private class AndroidPeerConnection(
                 audioTrack?.setEnabled(effectiveMicrophoneEnabled())
             }
         }
+    }
+
+    override fun resumeAudioFocus(): Boolean {
+        if (closed.get()) return false
+        if (!focusSuspended && audioLease.isAcquired && !audioLease.isFocusMuted) {
+            return true
+        }
+        val granted = audioLease.reacquire()
+        if (granted) {
+            setFocusSuspended(false)
+            return true
+        }
+        setFocusSuspended(true)
+        if (!closed.get()) {
+            listener?.onAudioFocusSuspendedChanged(true)
+        }
+        return false
     }
 
     override fun restartIce() {

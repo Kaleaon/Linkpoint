@@ -13,7 +13,8 @@
             float kd = materialParams.uWaterFogDensity;
             float ks = materialParams.uWaterFogKS;
             float t1 = -kd * pow(0.98, ks * e0);
-            float t2 = max(kd + ks * es, 1e-4);
+            float t2 = kd + ks * es;
             float t3 = pow(0.98, t2 * l) - 1.0;
-            float L = pow(clamp(t1 / t2 * t3, 0.0, 1.0), 1.0 / 1.7);
+            float inscatter = abs(t2) < 1e-4 ? t1 * l * log(0.98) : t1 / t2 * t3;
+            float L = pow(clamp(inscatter, 0.0, 1.0), 1.0 / 1.7);
             float D = pow(0.98, l * kd);

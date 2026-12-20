@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
@@ -57,9 +58,11 @@ class KickUserDisconnectOrderingTest {
                 val session = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
                 session.connect(login(sim.socket.localPort, sim.agent))
                 val _ = session.state.awaitState(what = "CONNECTED") { it == ConnectionState.CONNECTED }
+                assertFalse("Fresh connection must clear lastDisconnectWasKick", session.lastDisconnectWasKick)
 
                 val eventOrder = CopyOnWriteArrayList<String>()
                 val eventOrderSignal = TestSignal()
+                var kickFlagObservedAtDisconnect = false
                 val noticeJob = sc.launch(Dispatchers.Unconfined) {
                     session.notices.collect { notice ->
                         if (notice is ViewerNotice.Disconnected && notice.kicked) {
@@ -71,6 +74,7 @@ class KickUserDisconnectOrderingTest {
                 val stateJob = sc.launch(Dispatchers.Unconfined) {
                     session.state.collect { state ->
                         if (state == ConnectionState.DISCONNECTED) {
+                            kickFlagObservedAtDisconnect = session.lastDisconnectWasKick
                             eventOrder += "STATE_DISCONNECTED"
                             eventOrderSignal.signal()
                         }
@@ -100,10 +104,21 @@ class KickUserDisconnectOrderingTest {
                     "Expected KICK_NOTICE before STATE_DISCONNECTED, observed=$eventOrder",
                     kickIdx in 0 until disconnectedIdx,
                 )
+                assertTrue(
+                    "Expected session.lastDisconnectWasKick to be true when DISCONNECTED was observed",
+                    kickFlagObservedAtDisconnect,
+                )
+                assertTrue("session.lastDisconnectWasKick must remain true while disconnected", session.lastDisconnectWasKick)
                 assertEquals("KICK_NOTICE:Kicked by estate manager", eventOrder[kickIdx])
 
                 noticeJob.cancel()
                 stateJob.cancel()
+
+                // Subsequent manual connect() must clear lastDisconnectWasKick.
+                session.connect(login(sim.socket.localPort, sim.agent))
+                val _ = session.state.awaitState(what = "RECONNECTED") { it == ConnectionState.CONNECTED }
+                assertFalse("connect() must reset lastDisconnectWasKick to false", session.lastDisconnectWasKick)
+                session.logout()
             } finally {
                 sc.cancel()
             }

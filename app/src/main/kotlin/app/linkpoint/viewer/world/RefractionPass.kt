@@ -28,25 +28,34 @@ import com.google.android.filament.View
  * owns three instances of this class: one mono pass, and one per eye for
  * the stereoscopic preview (each rendering from its eye's pose — the pass
  * reads whatever pose the shared camera holds when it renders). The 360°
- * cubemap capture has no pass and samples the mono texture.
+ * cubemap capture unbinds the refraction map and uses the analytic water
+ * path (as do offscreen local reflection probe and planar mirror passes).
  */
 class RefractionPass(
     private val engine: Engine,
     scene: Scene,
     camera: Camera,
     textureDestroyer: FilamentTextureDestroyer? = null,
+    guardBandEnabled: Boolean = false,
 ) {
     private val view: View = engine.createView()
-    private val target = OffscreenRenderTarget2D(engine, view, textureDestroyer)
+    private val target = OffscreenRenderTarget2D(engine, view, textureDestroyer, sampleableDepth = true)
+    private var appliedGuardBandEnabled: Boolean = false
 
     /** The colour texture the pass renders into, or null before the first permitted [render]. */
     val texture: Texture? get() = target.texture
+
+    /** The sampleable `DEPTH24` texture paired with [texture], or null when unavailable. */
+    val depthTexture: Texture? get() = target.depthTexture
 
     /** True once an offscreen target is currently allocated (after the first permitted [render]). */
     val isReady: Boolean get() = target.isReady
 
     /** True once [resize] has recorded a valid positive viewport dimension. */
     val hasViewportSize: Boolean get() = target.hasViewportSize
+
+    /** Whether Filament guard bands are currently enabled on this pass's [View]. */
+    val isGuardBandEnabled: Boolean get() = appliedGuardBandEnabled
 
     init {
         view.scene = scene
@@ -59,6 +68,7 @@ class RefractionPass(
         // layer changes.
         view.setLayerEnabled(WaterRenderLayers.WATER_LAYER, false)
         view.setLayerEnabled(WaterRenderLayers.NON_CASTER_LAYER, true)
+        view.setLayerEnabled(WaterRenderLayers.SCREEN_OVERLAY_LAYER, false)
         // Post-processing OFF (linear scene-referred offscreen HDR contract):
         // this View renders linear scene-referred radiance directly into a
         // half-res R11F_G11F_B10F target (falling back to RGBA8 on unsupported
@@ -67,10 +77,30 @@ class RefractionPass(
         // with linear fog, sky reflections, and GGX specular before the main
         // View applies ColorGrading, tone mapping, and OETF once per frame.
         view.isPostProcessingEnabled = false
+        // Filament screen-space refraction inside this pass would schedule its
+        // final blit (blitLow), which aborts on software OpenGL ES renderers
+        // (Publish #646); the other offscreen passes disable it the same way.
+        view.isScreenSpaceRefractionEnabled = false
+        view.antiAliasing = View.AntiAliasing.NONE
         // Shadows OFF: the half-res refraction target only supplies behind-water
         // colour samples for water.mat; leaving shadowing enabled re-runs Filament's
         // full directional CSM shadow-map passes on every frame for zero visual benefit.
         view.isShadowingEnabled = false
+        if (guardBandEnabled) {
+            setGuardBandEnabled(true)
+        }
+    }
+
+    /**
+     * Synchronize Filament [View.GuardBandOptions] with the main scene [View] so High/Ultra
+     * presets keep screen-space refraction framing aligned with `getNormalizedViewportCoord()`.
+     */
+    fun setGuardBandEnabled(enabled: Boolean) {
+        if (appliedGuardBandEnabled == enabled) return
+        appliedGuardBandEnabled = enabled
+        val guardBand = View.GuardBandOptions()
+        guardBand.enabled = enabled
+        view.guardBandOptions = guardBand
     }
 
     /**
@@ -118,5 +148,111 @@ class RefractionPass(
     fun destroy() {
         target.destroyTarget()
         engine.destroyView(view)
+    }
+}
+
+/**
+ * Scopes water refraction texture binding to main camera passes so secondary
+ * offscreen renders (local reflection probes, planar mirrors) and 360° panorama
+ * cubemap captures use the view-independent analytic water path instead of
+ * sampling the main viewport refraction map.
+ */
+internal object WaterRefractionPassScope {
+    inline fun renderPanoramaPass(
+        unbindRefraction: () -> Unit,
+        renderPanoramaView: () -> Unit,
+    ) {
+        unbindRefraction()
+        renderPanoramaView()
+    }
+
+    inline fun renderMonoPasses(
+        runRefraction: Boolean,
+        unbindRefraction: () -> Unit,
+        renderRefractionPass: () -> Unit,
+        renderLocalProbePass: () -> Unit,
+        renderPlanarMirrorPass: () -> Unit,
+        bindMonoRefraction: () -> Unit,
+        renderMainView: () -> Unit,
+    ) {
+        unbindRefraction()
+        renderRefractionPass()
+        renderLocalProbePass()
+        renderPlanarMirrorPass()
+        if (runRefraction) {
+            bindMonoRefraction()
+        }
+        renderMainView()
+    }
+
+    inline fun renderStereoEyePass(
+        runRefraction: Boolean,
+        redrawRefraction: Boolean,
+        unbindRefraction: () -> Unit,
+        renderRefractionPass: () -> Unit,
+        bindEyeRefraction: () -> Unit,
+        renderEyeView: () -> Unit,
+    ) {
+        if (runRefraction) {
+            if (redrawRefraction) {
+                unbindRefraction()
+                renderRefractionPass()
+            }
+            bindEyeRefraction()
+        } else {
+            unbindRefraction()
+        }
+        renderEyeView()
+    }
+}
+
+/**
+ * Tracks the active main-view guard-band state so mono and lazily created stereoscopic
+ * [RefractionPass] instances stay synchronized with `view.guardBandOptions`, and notifies
+ * callers to invalidate cached offscreen targets whenever the setting toggles.
+ */
+internal class RefractionGuardBandSync {
+    var enabled: Boolean = false
+        private set
+
+    /** Updates [enabled] and returns `true` when the guard-band state changed. */
+    fun update(guardBandEnabled: Boolean): Boolean {
+        val changed = enabled != guardBandEnabled
+        enabled = guardBandEnabled
+        return changed
+    }
+}
+
+/**
+ * Tracks the active presentation viewport dimensions applied to mono offscreen passes
+ * ([RefractionPass] and [PlanarMirrorPass]) so entering, resizing, or exiting
+ * external-display-only mode unbinds and resizes offscreen targets before rendering.
+ */
+internal class MonoOffscreenTargetSizeCoordinator {
+    var width: Int = 0
+        private set
+    var height: Int = 0
+        private set
+
+    fun recordSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        this.width = width
+        this.height = height
+    }
+
+    fun syncIfNeeded(
+        targetWidth: Int,
+        targetHeight: Int,
+        targetsHaveViewportSize: Boolean,
+        onResize: (width: Int, height: Int) -> Unit,
+    ): Boolean {
+        if (targetWidth <= 0 || targetHeight <= 0) return false
+        if (width == targetWidth && height == targetHeight && targetsHaveViewportSize) {
+            return false
+        }
+        onResize(targetWidth, targetHeight)
+        width = targetWidth
+        height = targetHeight
+        return true
     }
 }

@@ -46,6 +46,7 @@ internal class ReflectionsManager(
     workerExecutor: ExecutorService? = null,
     private val textureDestroyer: FilamentTextureDestroyer? = null,
     private val gpuPrefilterPass: CubemapGgxPrefilterPass? = null,
+    private val allowGpuPrefilter: Boolean = true,
 ) {
     /** Environment snapshot paired with a newly installed cubemap for atomic IndirectLight sync. */
     data class InstalledReflections(
@@ -70,7 +71,12 @@ internal class ReflectionsManager(
     private var formatMipmappable = false
     private var gpuPrefilterFailed = false
 
-    private fun canUseGpuPrefilter(): Boolean = !gpuPrefilterFailed && formatMipmappable && gpuPrefilterPass?.isAvailable == true
+    private fun canUseGpuPrefilter(): Boolean = shouldUseGpuPrefilter(
+        allowGpuPrefilter = allowGpuPrefilter,
+        gpuPrefilterFailed = gpuPrefilterFailed,
+        formatMipmappable = formatMipmappable,
+        passAvailable = gpuPrefilterPass?.isAvailable == true,
+    )
 
     /** The live world skybox currently owned by this manager (flat-colour or cubemap), or null after [destroy]. */
     val activeSkybox: Skybox? get() = skybox
@@ -128,6 +134,17 @@ internal class ReflectionsManager(
         return pollAndInstall(engine, scene, attachToScene = attachToScene) != null
     }
 
+    private class PendingSkyPrefilter(
+        val fingerprint: Long,
+        val sample: EnvSample,
+        val ambient: FloatArray,
+        val sourceTexture: Texture,
+        val session: CubemapGgxPrefilterPass.PrefilterSession,
+        var nextLevel: Int = 0,
+    )
+
+    private var pendingPrefilter: PendingSkyPrefilter? = null
+
     /**
      * Polls for a completed background cubemap matching the latest requested generation and
      * installs it atomically on the Filament render thread. Returns [InstalledReflections]
@@ -138,8 +155,9 @@ internal class ReflectionsManager(
      *
      * When [renderer] is non-null (called inside `renderer.beginFrame` / `renderer.endFrame`),
      * level-0-only worker results are uploaded into a temporary `GEN_MIPMAPPABLE` source cubemap
-     * and GPU GGX-prefiltered via [CubemapGgxPrefilterPass]; when [renderer] is null, level-0-only
-     * results remain queued until the render-frame pass runs.
+     * and GPU GGX-prefiltered incrementally (1 mip level / 6 faces per frame) via
+     * [CubemapGgxPrefilterPass] so sky rebuilds never saturate a single GPU command buffer; when
+     * [renderer] is null, level-0-only results remain queued until the render-frame pass runs.
      */
     fun pollAndInstall(
         engine: Engine,
@@ -147,20 +165,83 @@ internal class ReflectionsManager(
         attachToScene: Boolean = true,
         renderer: Renderer? = null,
     ): InstalledReflections? {
-        val ready = scheduler.takeReady(allowLevel0Only = renderer != null) ?: return null
-        val newTexture = buildTexture(engine, ready, renderer)
-        if (newTexture == null) {
-            scheduler.clearRequestedOnFailure(ready.fingerprint)
-            if (ready.level0Only) {
+        val ready = scheduler.takeReady(allowLevel0Only = renderer != null)
+        val installedFingerprint: Long
+        val installedSample: EnvSample
+        val installedAmbient: FloatArray
+        val newTexture: Texture
+        if (ready != null && !ready.level0Only) {
+            abortPendingPrefilter(engine)
+            newTexture = buildTexture(engine, ready, renderer) ?: run {
+                scheduler.clearRequestedOnFailure(ready.fingerprint)
+                return null
+            }
+            installedFingerprint = ready.fingerprint
+            installedSample = ready.sample
+            installedAmbient = ready.ambient
+        } else {
+            if (ready != null && ready.level0Only) {
+                abortPendingPrefilter(engine)
+                val started = startGpuPrefilterSession(engine, ready, renderer)
+                if (started == null) {
+                    scheduler.clearRequestedOnFailure(ready.fingerprint)
+                    val _ = scheduler.request(
+                        ready.fingerprint,
+                        ready.sample,
+                        ready.ambient,
+                        allowRebuild = true,
+                        level0Only = false,
+                    )
+                    return null
+                }
+                pendingPrefilter = started
+            }
+            val activePrefilter = pendingPrefilter ?: return null
+            if (renderer == null) return null
+            val prefilterPass = gpuPrefilterPass
+            if (!allowGpuPrefilter || prefilterPass == null || !prefilterPass.isAvailable || gpuPrefilterFailed) {
+                abortPendingPrefilter(engine)
+                scheduler.clearRequestedOnFailure(activePrefilter.fingerprint)
                 val _ = scheduler.request(
-                    ready.fingerprint,
-                    ready.sample,
-                    ready.ambient,
+                    activePrefilter.fingerprint,
+                    activePrefilter.sample,
+                    activePrefilter.ambient,
                     allowRebuild = true,
                     level0Only = false,
                 )
+                return null
             }
-            return null
+            val rendered = prefilterPass.renderMipLevel(
+                renderer = renderer,
+                session = activePrefilter.session,
+                level = activePrefilter.nextLevel,
+            )
+            if (!rendered) {
+                abortPendingPrefilter(engine)
+                gpuPrefilterFailed = true
+                scheduler.clearRequestedOnFailure(activePrefilter.fingerprint)
+                val _ = scheduler.request(
+                    activePrefilter.fingerprint,
+                    activePrefilter.sample,
+                    activePrefilter.ambient,
+                    allowRebuild = true,
+                    level0Only = false,
+                )
+                return null
+            }
+            activePrefilter.nextLevel++
+            if (activePrefilter.nextLevel < activePrefilter.session.levels) {
+                return null
+            }
+            pendingPrefilter = null
+            prefilterPass.finishSession(activePrefilter.session)
+            // Always defer-retire the temporary source cubemap because uploadImage / generateMipmaps /
+            // prefilter draws have queued GPU work referencing it on recent frames.
+            retireTexture(engine, activePrefilter.sourceTexture)
+            newTexture = activePrefilter.session.destCubemap
+            installedFingerprint = activePrefilter.fingerprint
+            installedSample = activePrefilter.sample
+            installedAmbient = activePrefilter.ambient
         }
         val newSkybox = try {
             Skybox.Builder().environment(newTexture).showSun(false).build(engine)
@@ -170,7 +251,7 @@ internal class ReflectionsManager(
             } else {
                 engine.destroyTexture(newTexture)
             }
-            scheduler.clearRequestedOnFailure(ready.fingerprint)
+            scheduler.clearRequestedOnFailure(installedFingerprint)
             return null
         }
         // Install: point the scene at the new skybox first (when not overridden by
@@ -194,10 +275,22 @@ internal class ReflectionsManager(
         }
         retiredSkybox = oldSkybox
         retiredTexture = oldTexture
-        lastFingerprint = ready.fingerprint
-        scheduler.markInstalled(ready.fingerprint)
+        lastFingerprint = installedFingerprint
+        scheduler.markInstalled(installedFingerprint)
         rebuilds++
-        return InstalledReflections(ready.sample, ready.ambient)
+        return InstalledReflections(installedSample, installedAmbient)
+    }
+
+    private fun abortPendingPrefilter(engine: Engine) {
+        val active = pendingPrefilter ?: return
+        pendingPrefilter = null
+        gpuPrefilterPass?.finishSession(active.session)
+        retireTexture(engine, active.sourceTexture)
+        if (active.session.renderSubmitted) {
+            retireTexture(engine, active.session.destCubemap)
+        } else {
+            destroyTextureImmediately(engine, active.session.destCubemap)
+        }
     }
 
     /** Destroys a replaced reflections skybox + cubemap once all consumers have rebound. */
@@ -227,6 +320,7 @@ internal class ReflectionsManager(
      */
     fun uninstall(engine: Engine, scene: Scene, sky: FloatArray, attachToScene: Boolean = true) {
         scheduler.invalidate()
+        abortPendingPrefilter(engine)
         val flat = Skybox.Builder().color(sky[0], sky[1], sky[2], 1f).build(engine)
         val oldSkybox = skybox
         val oldTexture = texture
@@ -290,13 +384,76 @@ internal class ReflectionsManager(
         return texture
     }
 
+    private fun startGpuPrefilterSession(
+        engine: Engine,
+        ready: AsyncCubemapScheduler.ReadyCubemap,
+        renderer: Renderer?,
+    ): PendingSkyPrefilter? {
+        val prefilterPass = gpuPrefilterPass
+        if (!allowGpuPrefilter || renderer == null || prefilterPass == null || !prefilterPass.isAvailable || gpuPrefilterFailed) {
+            ready.releaseBuffers(stagingPool)
+            return null
+        }
+        val targetLevels = DynamicCubemap.levelsFor(ready.size)
+        val sourceTexture = try {
+            Texture.Builder()
+                .width(ready.size).height(ready.size).levels(targetLevels)
+                .sampler(Texture.Sampler.SAMPLER_CUBEMAP)
+                .format(Texture.InternalFormat.R11F_G11F_B10F)
+                .usage(Texture.Usage.DEFAULT or Texture.Usage.GEN_MIPMAPPABLE)
+                .build(engine)
+        } catch (_: Exception) {
+            ready.releaseBuffers(stagingPool)
+            gpuPrefilterFailed = true
+            return null
+        }
+        try {
+            uploadCubemapLevels(ready.size, 1, ready.levelBuffers, stagingPool) { level, levelSize, buf, onComplete ->
+                sourceTexture.uploadImage(
+                    engine, level, 0, 0, 0, levelSize, levelSize, DynamicCubemap.FACE_COUNT,
+                    buf,
+                    Texture.Format.RGB, Texture.Type.UINT_10F_11F_11F_REV,
+                    callbackExecutor = DIRECT_CALLBACK_EXECUTOR,
+                    callback = onComplete,
+                )
+            }
+        } catch (_: Exception) {
+            destroyTextureImmediately(engine, sourceTexture)
+            gpuPrefilterFailed = true
+            return null
+        }
+        val session = try {
+            sourceTexture.generateMipmaps(engine)
+            prefilterPass.beginSession(
+                sourceCubemap = sourceTexture,
+                size = ready.size,
+                levels = targetLevels,
+                format = Texture.InternalFormat.R11F_G11F_B10F,
+            )
+        } catch (_: Exception) {
+            null
+        }
+        if (session == null) {
+            retireTexture(engine, sourceTexture)
+            gpuPrefilterFailed = true
+            return null
+        }
+        return PendingSkyPrefilter(
+            fingerprint = ready.fingerprint,
+            sample = ready.sample,
+            ambient = ready.ambient,
+            sourceTexture = sourceTexture,
+            session = session,
+        )
+    }
+
     private fun buildGpuPrefilteredTexture(
         engine: Engine,
         ready: AsyncCubemapScheduler.ReadyCubemap,
         renderer: Renderer?,
     ): Texture? {
         val prefilterPass = gpuPrefilterPass
-        if (renderer == null || prefilterPass == null || !prefilterPass.isAvailable || gpuPrefilterFailed) {
+        if (!allowGpuPrefilter || renderer == null || prefilterPass == null || !prefilterPass.isAvailable || gpuPrefilterFailed) {
             ready.releaseBuffers(stagingPool)
             return null
         }
@@ -368,6 +525,7 @@ internal class ReflectionsManager(
 
     fun destroy(engine: Engine, scene: Scene) {
         scheduler.shutdown()
+        abortPendingPrefilter(engine)
         scene.skybox = null
         skybox?.let { engine.destroySkybox(it) }
         skybox = null
@@ -392,9 +550,38 @@ internal class ReflectionsManager(
         lastFingerprint = null
     }
 
+    /**
+     * Emergency teardown used when Filament's backend thread is wedged (`flushAndWait` timed out):
+     * stops the background cubemap worker thread and clears Kotlin references without enqueuing
+     * native `Engine.destroy*` commands onto the stalled Filament command stream.
+     */
+    fun shutdownWorkerOnly() {
+        scheduler.shutdown()
+        pendingPrefilter = null
+        skybox = null
+        texture = null
+        retiredSkybox = null
+        retiredTexture = null
+        lastFingerprint = null
+    }
+
     companion object {
         internal const val DEFAULT_MAX_RETAINED_SLAB_BYTES = 128 * 1024
         private val DIRECT_CALLBACK_EXECUTOR = Executor { runnable -> runnable.run() }
+
+        /**
+         * Pure-Kotlin gate for whether [ReflectionsManager] may run GPU-side
+         * `Texture.generateMipmaps` + [CubemapGgxPrefilterPass.prefilter] on the active backend.
+         * Software OpenGL ES renderers pass [allowGpuPrefilter] = `false` so sky reflections fall
+         * back to the async CPU `DynamicCubemap.generate` worker instead of executing 42
+         * floating-point cubemap prefilter passes in one frame on SwiftShader.
+         */
+        internal fun shouldUseGpuPrefilter(
+            allowGpuPrefilter: Boolean,
+            gpuPrefilterFailed: Boolean,
+            formatMipmappable: Boolean,
+            passAvailable: Boolean,
+        ): Boolean = allowGpuPrefilter && !gpuPrefilterFailed && formatMipmappable && passAvailable
 
         /**
          * Submits pre-packed per-level contiguous 6-face slabs to [uploadLevel], releasing each

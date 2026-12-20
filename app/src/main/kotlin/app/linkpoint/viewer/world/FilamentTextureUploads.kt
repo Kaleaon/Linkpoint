@@ -1,6 +1,8 @@
 package app.linkpoint.viewer.world
 
 import com.google.android.filament.Engine
+import com.google.android.filament.RenderTarget
+import com.google.android.filament.Renderer
 import com.google.android.filament.Texture
 import java.nio.Buffer
 import java.nio.ByteBuffer
@@ -123,5 +125,32 @@ internal fun Texture.uploadImage(
         height,
         depth,
         pixelBufferDescriptor(buffer, format, type, callbackExecutor, callback),
+    )
+}
+
+/**
+ * Asynchronously read pixels from [renderTarget] into [buffer] on the Filament driver thread.
+ * Invokes [onComplete] on [callbackExecutor] once the GPU readback finishes without stalling
+ * the render thread.
+ */
+internal fun Renderer.readRenderTargetPixels(
+    renderTarget: RenderTarget,
+    xOffset: Int,
+    yOffset: Int,
+    width: Int,
+    height: Int,
+    buffer: ByteBuffer,
+    format: Texture.Format,
+    type: Texture.Type,
+    callbackExecutor: Executor,
+    onComplete: Runnable,
+) {
+    readPixels(
+        renderTarget,
+        xOffset,
+        yOffset,
+        width,
+        height,
+        pixelBufferDescriptor(buffer, format, type, callbackExecutor, onComplete),
     )
 }

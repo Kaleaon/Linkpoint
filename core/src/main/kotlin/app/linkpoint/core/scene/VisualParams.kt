@@ -3,6 +3,7 @@ package app.linkpoint.core.scene
 import app.linkpoint.core.model.WearableType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.Collections
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -24,6 +25,8 @@ data class AvatarShapeMorph(
     val heightScale: Float = 1f,
     /** True when decoded from a non-empty `AvatarAppearance.visualParams` payload that drives height. */
     val hasVisualParams: Boolean = false,
+    /** Decoded wearable Shape Hover offset in meters from `IDX_HOVER` (`id = 11001`, range `-2.0f..+2.0f`). */
+    val shapeHoverZ: Float = 0f,
 ) {
     fun scaleFor(jointName: String): Vec3 = jointScales[jointName] ?: ONE
     fun offsetFor(jointName: String): Vec3 = jointOffsets[jointName] ?: Vec3.ZERO
@@ -88,6 +91,12 @@ data class ShapeSliderSpec(
     val valueMin: Float = 0f,
     /** Maximum float value in `avatar_lad.xml` for `LLWearable` serialization. */
     val valueMax: Float = 1f,
+    /**
+     * True when changing this slider visibly affects the local 3D avatar preview (via skeleton
+     * morphs, volume morphs, driven parameters, or [VisualParams.PARAM_ID_HOVER]). Classic-morph-only
+     * shape sliders set this to false while still persisting in `LLWearable` and wire params.
+     */
+    val hasLocalVisualEffect: Boolean = true,
 )
 
 /** Editable texture entry slot exposed for a wearable type in the Appearance editor. */
@@ -222,6 +231,8 @@ private class CompiledShapeTable(
     val transmittedParamIds: IntArray,
     val wireIndexById: Map<Int, Int>,
     val wireParamById: Map<Int, WireParamJson>,
+    val wireParamsByWearable: Map<WearableType, List<WireParamJson>>,
+    val wireIndicesByWearable: Map<WearableType, Set<Int>>,
     val maleParam: WireParamJson?,
     val activeParams: Array<CompiledActiveParam>,
     val skeletonByParamId: Map<Int, CompiledSkeletonMorph>,
@@ -450,6 +461,34 @@ object VisualParams {
     fun sliderFor(wearableType: WearableType, paramId: Int): ShapeSliderSpec? = SLIDERS_BY_WEARABLE_AND_ID[wearableType]?.get(paramId)
 
     /**
+     * Return all canonical `group="0"` wire byte indices owned by [wearableType] from
+     * `shape_params.json` (all 83 for [WearableType.SHAPE], all 165 across the 13 non-shape
+     * wearable types including 4 for [WearableType.SOCKS], and an empty set for BoM slots
+     * and unowned parameters).
+     */
+    fun wireIndicesFor(wearableType: WearableType): Set<Int> = table.wireIndicesByWearable[wearableType].orEmpty()
+
+    /**
+     * Inverse of [projectWireParam]: decode all `group="0"` wire parameters owned by [wearableType]
+     * from [visualParams] into their official `avatar_lad.xml` float values keyed by parameter ID.
+     * Parameters whose wire index is out of bounds of [visualParams] are omitted.
+     */
+    fun extractWireParams(
+        wearableType: WearableType,
+        visualParams: ByteArray,
+    ): Map<Int, Float> {
+        val owned = table.wireParamsByWearable[wearableType] ?: return emptyMap()
+        if (visualParams.isEmpty() || owned.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Int, Float>(owned.size)
+        for (wp in owned) {
+            if (wp.wireIndex in visualParams.indices) {
+                result[wp.id] = wireWeight(visualParams, wp)
+            }
+        }
+        return result
+    }
+
+    /**
      * Resolve a verified `group="0"` wire parameter owned by [wearableType] to its
      * `(wireIndex, normalized)` pair using `shape_params.json` `min`/`max` bounds,
      * or `null` if [paramId] is absent from `wireParams` or owned by another wearable type.
@@ -546,13 +585,32 @@ object VisualParams {
     }
 
     /**
-     * Resolve the live preview `hoverHeight` vector after a slider edit or reset.
+     * Combine Grid Hover (`AvatarAppearance.hoverHeight.z`) and wearable Shape Hover
+     * (`visualParams[IDX_HOVER]`), treating non-finite inputs as `0f` and clamping the
+     * resulting sum to `-2.0f..+2.0f`.
+     */
+    fun effectiveHoverHeightZ(gridHoverZ: Float, shapeHoverZ: Float): Float {
+        val safeGrid = if (gridHoverZ.isFinite()) gridHoverZ else 0f
+        val safeShape = if (shapeHoverZ.isFinite()) shapeHoverZ else 0f
+        return (safeGrid + safeShape).coerceIn(-2.0f, 2.0f)
+    }
+
+    /**
+     * Combine Grid Hover (`appearance.hoverHeight.z`) and wearable Shape Hover
+     * (`appearance.visualParams[IDX_HOVER]`), returning `0f` when [appearance] is `null`.
+     */
+    fun effectiveHoverHeightZ(appearance: AvatarAppearanceState?): Float {
+        if (appearance == null) return 0f
+        return effectiveHoverHeightZ(appearance.hoverHeight.z, hoverHeightZ(appearance.visualParams))
+    }
+
+    /**
+     * Resolve the live preview Grid Hover (`SceneStore.hoverHeight`) vector after a slider edit or reset.
      *
-     * When [editedSpec] is the `Hover` slider ([IDX_HOVER] / [PARAM_ID_HOVER]), recomputes Z from
-     * [visualParams]. When another slider is edited, preserves [previousHoverHeight] so unrelated
-     * edits do not clobber hover height. When [editedSpec] is `null` (e.g. Discard / Revert /
-     * Reset Neutral / Undo), preserves any active non-zero [activeGridHoverZ] (`AgentPreferences`
-     * Grid Hover Offset) instead of overwriting it with neutral shape bytes.
+     * Wearable Shape Hover (`IDX_HOVER` / `PARAM_ID_HOVER`) is rendered directly from
+     * `visualParams[IDX_HOVER]` via [decode] and [effectiveHoverHeightZ], so live shape preview
+     * must always preserve Grid Hover ([activeGridHoverZ] when finite and non-zero, otherwise
+     * [previousHoverHeight]) without writing Shape Hover into `SceneStore.hoverHeight`.
      */
     fun resolvePreviewHoverHeight(
         editedSpec: ShapeSliderSpec?,
@@ -560,20 +618,13 @@ object VisualParams {
         previousHoverHeight: Vec3 = Vec3.ZERO,
         activeGridHoverZ: Float? = null,
     ): Vec3 {
-        if (editedSpec != null) {
-            return if (editedSpec.paramIndex == IDX_HOVER || editedSpec.id == PARAM_ID_HOVER) {
-                Vec3(previousHoverHeight.x, previousHoverHeight.y, hoverHeightZ(visualParams))
-            } else {
-                previousHoverHeight
-            }
-        }
         val activeGridHover = activeGridHoverZ
-            ?.takeIf { it.isFinite() && kotlin.math.abs(it) > 0.005f }
+            ?.takeIf { it.isFinite() && abs(it) > 0.005f }
             ?.coerceIn(-2.0f, 2.0f)
         if (activeGridHover != null) {
             return Vec3(previousHoverHeight.x, previousHoverHeight.y, activeGridHover)
         }
-        return Vec3(previousHoverHeight.x, previousHoverHeight.y, hoverHeightZ(visualParams))
+        return previousHoverHeight
     }
 
     /** Decode a [visualParams] byte array of any length into an [AvatarShapeMorph]. */
@@ -710,6 +761,7 @@ object VisualParams {
             jointOffsets = offsets,
             heightScale = heightScale,
             hasVisualParams = true,
+            shapeHoverZ = hoverHeightZ(visualParams),
         )
     }
 
@@ -828,19 +880,21 @@ object VisualParams {
         }
 
         val wireById = parsed.wireParams.associateBy { it.id }
-        val sliders = parsed.sliders.map { s ->
-            val wp = wireById[s.id]
-            ShapeSliderSpec(
-                id = s.id,
-                paramIndex = s.wireIndex,
-                label = s.label,
-                category = s.category,
-                defaultNormalized = s.defaultNormalized,
-                sex = s.sex,
-                wearableParamId = s.id,
-                valueMin = wp?.min ?: 0f,
-                valueMax = wp?.max ?: 1f,
-            )
+        val wearableByRlvaName = WearableType.entries.associateBy { it.rlvaName }
+        val wireParamsByWearable = HashMap<WearableType, MutableList<WireParamJson>>()
+        for (wp in parsed.wireParams) {
+            val wearableType = wp.wearable?.let(wearableByRlvaName::get) ?: continue
+            wireParamsByWearable.getOrPut(wearableType) { ArrayList() }.add(wp)
+        }
+        val immutableWireParamsByWearable = wireParamsByWearable.mapValues { (_, list) -> list.toList() }
+        val wireIndicesByWearable = immutableWireParamsByWearable.mapValues { (_, list) ->
+            val indices = LinkedHashSet<Int>(list.size)
+            for (wp in list) {
+                if (wp.wireIndex >= 0) {
+                    indices.add(wp.wireIndex)
+                }
+            }
+            Collections.unmodifiableSet(indices)
         }
 
         val skelMap = HashMap<Int, CompiledSkeletonMorph>(parsed.skeletonMorphs.size)
@@ -899,6 +953,23 @@ object VisualParams {
             }
         }
 
+        val activeParamIds = activeList.mapTo(HashSet(activeList.size)) { it.wire.id }
+        val sliders = parsed.sliders.map { s ->
+            val wp = wireById[s.id]
+            ShapeSliderSpec(
+                id = s.id,
+                paramIndex = s.wireIndex,
+                label = s.label,
+                category = s.category,
+                defaultNormalized = s.defaultNormalized,
+                sex = s.sex,
+                wearableParamId = s.id,
+                valueMin = wp?.min ?: 0f,
+                valueMax = wp?.max ?: 1f,
+                hasLocalVisualEffect = s.id in activeParamIds || s.id == PARAM_ID_HOVER,
+            )
+        }
+
         return CompiledShapeTable(
             categories = parsed.categories,
             sliders = sliders,
@@ -906,6 +977,8 @@ object VisualParams {
             transmittedParamIds = transmittedParamIds,
             wireIndexById = wireIndexById,
             wireParamById = wireById,
+            wireParamsByWearable = immutableWireParamsByWearable,
+            wireIndicesByWearable = wireIndicesByWearable,
             maleParam = maleParam,
             activeParams = activeList.toTypedArray(),
             skeletonByParamId = skelMap,

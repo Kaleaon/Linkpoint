@@ -6,16 +6,19 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LinkpointTheme
 import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,7 +31,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class InventoryLibraryUiTest {
 
     @get:Rule
@@ -169,8 +172,9 @@ class InventoryLibraryUiTest {
         }
         composeRule.waitForIdle()
 
-        // Write controls, folder actions overflow menu, and multi-select must be hidden in Library,
+        // Write controls, create menu, folder actions overflow menu, and multi-select must be hidden in Library,
         // while Refresh and Filters remain directly accessible.
+        composeRule.onNodeWithTag("inventory_create_menu").assertDoesNotExist()
         composeRule.onNodeWithTag("inventory_new_folder").assertDoesNotExist()
         composeRule.onNodeWithTag("inventory_upload_asset").assertDoesNotExist()
         composeRule.onNodeWithTag("inventory_new_notecard").assertDoesNotExist()
@@ -186,8 +190,8 @@ class InventoryLibraryUiTest {
         // Open Library subfolder -> item appears with breadcrumbs and folder Replace/Add outfit chips.
         composeRule.onNodeWithText("Starter Outfits").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("inventory_breadcrumb_$libRootId").assertIsDisplayed()
-        composeRule.onNodeWithTag("inventory_breadcrumb_$libClothingId").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_breadcrumb_$libRootId").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_breadcrumb_$libClothingId").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("inventory_wear_current_folder").assertIsDisplayed()
         composeRule.onNodeWithTag("inventory_add_current_folder").assertIsDisplayed()
         composeRule.onNodeWithText("Starter Outfit Jacket").assertIsDisplayed()
@@ -219,12 +223,13 @@ class InventoryLibraryUiTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("This grid did not provide a Library.").assertIsDisplayed()
-        composeRule.onNodeWithTag("inventory_new_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_create_menu").assertDoesNotExist()
 
         // Switching back to personal inventory restores the folder actions overflow menu with creation actions and refresh.
         host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
         composeRule.waitForIdle()
         composeRule.onNodeWithText("My Builds").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_create_menu").assertIsDisplayed()
         composeRule.onNodeWithTag("inventory_folder_actions_menu").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("inventory_new_folder").assertIsDisplayed()
@@ -271,5 +276,137 @@ class InventoryLibraryUiTest {
                 .isEmpty()
         }
         composeRule.onNodeWithTag("inventory_unloaded_refresh").assertDoesNotExist()
+    }
+
+    @Test
+    fun linkedLibraryFolderActionSheetShowsOutfitActions() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val baseState = sampleState(withLibrary = true)
+        val libraryFolderLink = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000001"),
+            parentId = objectsId,
+            name = "Starter Outfits Link",
+            assetType = InventoryActionLogic.ASSET_LINK_FOLDER,
+            invType = 8,
+            description = "",
+            assetId = libClothingId,
+        )
+        val state = baseState.copy(
+            items = baseState.items + (objectsId to (baseState.items[objectsId].orEmpty() + libraryFolderLink)),
+        )
+        setSessionInventory(host.session, state)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("My Builds").performClick()
+        composeRule.waitForIdle()
+
+        val actionLabel = AccessibleControlsDefaults.formatEntityActionLabel(
+            app.getString(R.string.social_info_item_actions),
+            libraryFolderLink.name,
+        )
+        composeRule.onNodeWithContentDescription(actionLabel).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_sheet_wear_folder").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_sheet_add_folder").assertIsDisplayed()
+        composeRule.onNodeWithTag("inventory_sheet_remove_folder").assertIsDisplayed()
+    }
+
+    @Test
+    fun linkedFolderActionSheetHidesOutfitActionsWhenTargetingCurrentOutfit() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val baseState = sampleState(withLibrary = true)
+        val cofId = UUID.fromString("00000000-0000-4000-8000-000000000046")
+        val cofLink = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000003"),
+            parentId = objectsId,
+            name = "Current Outfit Link",
+            assetType = InventoryActionLogic.ASSET_LINK_FOLDER,
+            invType = 8,
+            description = "",
+            assetId = cofId,
+        )
+        val state = baseState.copy(
+            folders = baseState.folders + (cofId to InventoryFolder(cofId, rootId, "Current Outfit", 46, 1)),
+            items = baseState.items + (objectsId to (baseState.items[objectsId].orEmpty() + cofLink)),
+            loaded = baseState.loaded + cofId,
+        )
+        setSessionInventory(host.session, state)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("My Builds").performClick()
+        composeRule.waitForIdle()
+
+        val cofActionLabel = AccessibleControlsDefaults.formatEntityActionLabel(
+            app.getString(R.string.social_info_item_actions),
+            cofLink.name,
+        )
+        composeRule.onNodeWithContentDescription(cofActionLabel).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_sheet_wear_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_sheet_add_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_sheet_remove_folder").assertDoesNotExist()
+    }
+
+    @Test
+    fun linkedLibraryFolderActionSheetHidesOutfitActionsWhenLinkIsInTrash() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val baseState = sampleState(withLibrary = true)
+        val trashId = UUID.fromString("00000000-0000-4000-8000-00000000000e")
+        val trashedLibraryLink = InventoryItem(
+            id = UUID.fromString("30000000-0000-4000-8000-000000000002"),
+            parentId = trashId,
+            name = "Trashed Starter Outfits Link",
+            assetType = InventoryActionLogic.ASSET_LINK_FOLDER,
+            invType = 8,
+            description = "",
+            assetId = libClothingId,
+        )
+        val state = baseState.copy(
+            folders = baseState.folders + (trashId to InventoryFolder(trashId, rootId, "Trash", InventoryActionLogic.FOLDER_TYPE_TRASH, 1)),
+            items = baseState.items + (trashId to listOf(trashedLibraryLink)),
+            loaded = baseState.loaded + trashId,
+        )
+        setSessionInventory(host.session, state)
+        host.subViews.select(ScreenSubViewRegistry.SCREEN_INVENTORY, "all")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                InventoryScreen(host = host)
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("Trash").performClick()
+        composeRule.waitForIdle()
+
+        val trashedActionLabel = AccessibleControlsDefaults.formatEntityActionLabel(
+            app.getString(R.string.social_info_item_actions),
+            trashedLibraryLink.name,
+        )
+        composeRule.onNodeWithContentDescription(trashedActionLabel).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("inventory_sheet_wear_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_sheet_add_folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("inventory_sheet_remove_folder").assertDoesNotExist()
     }
 }

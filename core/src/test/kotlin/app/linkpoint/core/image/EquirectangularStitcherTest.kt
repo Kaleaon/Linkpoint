@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 class EquirectangularStitcherTest {
 
@@ -66,5 +67,27 @@ class EquirectangularStitcherTest {
         assertTrue(xmp.contains("<GPano:FullPanoHeightPixels>512</GPano:FullPanoHeightPixels>"))
         assertTrue(xmp.contains("<GPano:CroppedAreaImageWidthPixels>1024</GPano:CroppedAreaImageWidthPixels>"))
         assertTrue(xmp.contains("<GPano:CroppedAreaImageHeightPixels>512</GPano:CroppedAreaImageHeightPixels>"))
+    }
+
+    @Test
+    fun buildGpanoXmpFormatsPoseHeadingDegreesWithAsciiDotUnderNonEnglishLocales() {
+        val locales = listOf(
+            Locale.GERMANY,
+            Locale.forLanguageTag("ar"),
+            Locale.forLanguageTag("ar-EG"),
+        )
+        val previous = Locale.getDefault()
+        try {
+            for (locale in locales) {
+                Locale.setDefault(locale)
+                val xmp = EquirectangularStitcher.buildGpanoXmp(width = 1024, height = 512, headingDegrees = 90.5f)
+                assertTrue(
+                    "Expected ASCII dot decimal for locale ${locale.toLanguageTag()}, got:\n$xmp",
+                    xmp.contains("<GPano:PoseHeadingDegrees>90.5</GPano:PoseHeadingDegrees>"),
+                )
+            }
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 }

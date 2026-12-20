@@ -416,7 +416,7 @@ object AppLocaleController {
         val normalized = normalizeStoredTag(languageTag)
         val appContext = context.applicationContext ?: context
         val app = appContext as? LinkpointApp
-        val host = app?.let { runCatching { it.host }.getOrNull() }
+        val host = app?.hostOrNull
         if (host != null) {
             host.setAppLanguage(normalized)
             return

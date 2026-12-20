@@ -91,6 +91,15 @@ interface VoicePeerConnection {
     /** Enable/disable microphone capture (mute). */
     fun setMicrophoneEnabled(enabled: Boolean)
 
+    /**
+     * Re-acquire platform audio focus and unmute remote voice playback without changing
+     * local microphone mute, listen-only, or moderator-mute state.
+     *
+     * @return `true` if audio focus is active (or was successfully reacquired), `false` if
+     *   the platform denied the focus request.
+     */
+    fun resumeAudioFocus(): Boolean = true
+
     /** Trigger an ICE restart on the underlying peer connection (e.g. after a network handover). */
     fun restartIce() {}
 
@@ -105,7 +114,7 @@ interface VoicePeerListener {
     fun onIceConnectionConnected() {}
     fun onIceConnectionFailed()
 
-    /** Called when platform audio focus suspends or restores local microphone capture. */
+    /** Called when platform audio focus suspends or restores local microphone capture and remote voice audio. */
     fun onAudioFocusSuspendedChanged(suspended: Boolean) {}
 }
 

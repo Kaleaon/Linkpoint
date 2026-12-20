@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,16 +29,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import app.linkpoint.core.image.TextureData
+import app.linkpoint.core.image.TexturePixelFormat
 import app.linkpoint.core.net.Messages
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Standard Second Life / OpenSim profile and classified bitflags. */
 object ProfileFlagBits {
@@ -50,16 +58,16 @@ object ProfileFlagBits {
 }
 
 /** Standard Second Life / OpenSim classified directory categories (1..9). */
-enum class ClassifiedCategory(val id: Int, val label: String) {
-    SHOPPING(1, "Shopping"),
-    LAND_RENTAL(2, "Land Rental"),
-    PROPERTY_RENTAL(3, "Property Rental"),
-    SPECIAL_ATTRACTION(4, "Special Attraction"),
-    NEW_PRODUCTS(5, "New Products"),
-    EMPLOYMENT(6, "Employment"),
-    WANTED(7, "Wanted"),
-    SERVICE(8, "Service"),
-    PERSONAL(9, "Personal"),
+enum class ClassifiedCategory(val id: Int, val label: String, @param:StringRes val labelRes: Int) {
+    SHOPPING(1, "Shopping", labelRes = R.string.enum_classified_category_shopping),
+    LAND_RENTAL(2, "Land Rental", labelRes = R.string.enum_classified_category_land_rental),
+    PROPERTY_RENTAL(3, "Property Rental", labelRes = R.string.enum_classified_category_property_rental),
+    SPECIAL_ATTRACTION(4, "Special Attraction", labelRes = R.string.enum_classified_category_special_attraction),
+    NEW_PRODUCTS(5, "New Products", labelRes = R.string.enum_classified_category_new_products),
+    EMPLOYMENT(6, "Employment", labelRes = R.string.enum_classified_category_employment),
+    WANTED(7, "Wanted", labelRes = R.string.enum_classified_category_wanted),
+    SERVICE(8, "Service", labelRes = R.string.enum_classified_category_service),
+    PERSONAL(9, "Personal", labelRes = R.string.enum_classified_category_personal),
     ;
 
     companion object {
@@ -109,7 +117,7 @@ internal fun formatGlobalLocation(simName: String, posGlobalX: Double, posGlobal
 }
 
 internal fun copyTextToClipboard(context: Context, label: String, text: String): Boolean = runCatching {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+    val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
     true
 }.getOrDefault(false)
@@ -126,17 +134,19 @@ internal fun ProfileTexturePreview(
     contentDescription: String,
     modifier: Modifier = Modifier,
     isAvatarPortrait: Boolean = false,
+    previewSize: Dp = 88.dp,
 ) {
     val cs = MaterialTheme.colorScheme
     val validId = textureId?.takeUnless { it == Messages.NULL_UUID }
-    var imageBitmap by remember(validId) { mutableStateOf<ImageBitmap?>(null) }
+    val maxDimensionPx = with(LocalDensity.current) { previewSize.roundToPx().coerceAtLeast(1) }
+    var imageBitmap by remember(validId, maxDimensionPx) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(validId) {
+    LaunchedEffect(validId, maxDimensionPx) {
         imageBitmap = null
         if (validId == null) return@LaunchedEffect
         val decoded = host.textures.awaitTexture(validId) ?: return@LaunchedEffect
         imageBitmap = withContext(Dispatchers.Default) {
-            decoded.toUiBitmap()?.asImageBitmap()
+            decoded.toUiBitmap(maxDimensionPx)?.asImageBitmap()
         }
     }
 
@@ -172,19 +182,63 @@ internal fun ProfileTexturePreview(
     }
 }
 
-private fun TextureData.toUiBitmap(): Bitmap? {
-    val raw = levels.firstOrNull() ?: return null
-    if (width <= 0 || height <= 0) return null
-    val rowBytes = width * 4
-    if (raw.size < rowBytes * height) return null
-    val flipped = ByteArray(rowBytes * height)
-    for (y in 0 until height) {
-        val srcOffset = (height - 1 - y) * rowBytes
-        System.arraycopy(raw, srcOffset, flipped, y * rowBytes, rowBytes)
+internal const val DEFAULT_PROFILE_PREVIEW_MAX_PX = 256
+
+internal fun TextureData.toUiBitmap(
+    maxDimensionPx: Int = DEFAULT_PROFILE_PREVIEW_MAX_PX,
+): Bitmap? {
+    if (pixelFormat != TexturePixelFormat.RGBA8) return null
+    if (levels.isEmpty() || width <= 0 || height <= 0) return null
+    val targetPx = maxDimensionPx.coerceAtLeast(1)
+
+    var firstValidLevel = -1
+    var coveringLevel = -1
+    var validLevelCount = 0
+    for (levelIndex in levels.indices) {
+        val raw = levels[levelIndex]
+        val lw = levelWidth(levelIndex)
+        val lh = levelHeight(levelIndex)
+        val requiredBytes = lw.toLong() * lh.toLong() * 4L
+        if (raw.isEmpty() || requiredBytes <= 0L || raw.size.toLong() < requiredBytes) continue
+        if (firstValidLevel < 0) firstValidLevel = levelIndex
+        validLevelCount += 1
+        if (lw >= targetPx && lh >= targetPx) {
+            coveringLevel = levelIndex
+        }
     }
+    val selectedLevel = if (coveringLevel >= 0) coveringLevel else firstValidLevel
+    if (selectedLevel < 0) return null
+
+    val raw = levels[selectedLevel]
+    val lw = levelWidth(selectedLevel)
+    val lh = levelHeight(selectedLevel)
+    val rowBytes = lw * 4
+    val totalBytes = rowBytes * lh
+    val pixelBytes = if (isTopDown) {
+        if (raw.size == totalBytes) raw else raw.copyOf(totalBytes)
+    } else {
+        ByteArray(totalBytes).also { flipped ->
+            for (y in 0 until lh) {
+                val srcOffset = (lh - 1 - y) * rowBytes
+                raw.copyInto(flipped, destinationOffset = y * rowBytes, startIndex = srcOffset, endIndex = srcOffset + rowBytes)
+            }
+        }
+    }
+
     return runCatching {
-        val bmp = createBitmap(width, height)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(flipped))
-        bmp
+        val bmp = createBitmap(lw, lh)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixelBytes))
+        if (validLevelCount == 1 && max(lw, lh) > targetPx) {
+            val scale = targetPx.toFloat() / max(lw, lh).toFloat()
+            val dstW = (lw * scale).roundToInt().coerceIn(1, targetPx)
+            val dstH = (lh * scale).roundToInt().coerceIn(1, targetPx)
+            val scaled = bmp.scale(dstW, dstH)
+            if (scaled !== bmp && !bmp.isRecycled) {
+                bmp.recycle()
+            }
+            scaled
+        } else {
+            bmp
+        }
     }.getOrNull()
 }

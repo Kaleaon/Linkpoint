@@ -34,6 +34,9 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
     var windowSwapChain: T? = null
         private set
 
+    var externalSwapChain: T? = null
+        private set
+
     var headlessSwapChain: T? = null
         private set
 
@@ -45,6 +48,12 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
 
     val hasPendingDestroy: Boolean
         get() = pendingDestroy.isNotEmpty()
+
+    val hasAnySwapChain: Boolean
+        get() = windowSwapChain != null ||
+            externalSwapChain != null ||
+            headlessSwapChain != null ||
+            pendingDestroy.isNotEmpty()
 
     /**
      * Handles `SurfaceHolder.Callback.surfaceCreated`. Retires any active headless (or stale
@@ -77,11 +86,43 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
     }
 
     /**
-     * Lazily ensures a 1x1 headless SwapChain for background warmup when no window SwapChain
-     * is attached. Returns `null` if a window SwapChain is active or creation fails.
+     * Handles secondary external `Presentation` `SurfaceHolder.Callback.surfaceCreated`.
+     * Retires any active headless (or stale external) SwapChain with bounded flush waits,
+     * opportunistically drains pending destructions, and creates the new [externalSwapChain].
+     */
+    fun onExternalSurfaceCreated(createExternalSwapChain: () -> T): T {
+        retireHeadlessSwapChain()
+        externalSwapChain?.let { previous ->
+            externalSwapChain = null
+            retireSwapChain(previous, surfaceDestroyFlushTimeoutNanos)
+        }
+        if (pendingDestroy.isNotEmpty()) {
+            drainPending(probeFlushTimeoutNanos)
+        }
+        return createExternalSwapChain().also { externalSwapChain = it }
+    }
+
+    /**
+     * Handles secondary external `Presentation` `SurfaceHolder.Callback.surfaceDestroyed` or
+     * external display hot-unplug teardown.
+     *
+     * Clears [externalSwapChain] immediately so no future frame can target it. Returns `true` if
+     * the SwapChain was destroyed synchronously (or none was active), or `false` if destruction
+     * was deferred because the backend thread did not drain within [surfaceDestroyFlushTimeoutNanos].
+     */
+    fun onExternalSurfaceDestroyed(): Boolean {
+        val current = externalSwapChain ?: return true
+        externalSwapChain = null
+        return retireSwapChain(current, surfaceDestroyFlushTimeoutNanos)
+    }
+
+    /**
+     * Lazily ensures a 1x1 headless SwapChain for background warmup when no window or external
+     * SwapChain is attached. Returns `null` if a window or external SwapChain is active or
+     * creation fails.
      */
     fun ensureHeadlessSwapChain(createHeadlessSwapChain: () -> T?): T? {
-        if (windowSwapChain != null) return null
+        if (windowSwapChain != null || externalSwapChain != null) return null
         headlessSwapChain?.let { return it }
         return createHeadlessSwapChain().also { headlessSwapChain = it }
     }
@@ -121,7 +162,7 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
     }
 
     /**
-     * Final teardown called from `WorldRenderer.destroy()` after `engine.flushAndWait()`.
+     * Final teardown called from `WorldRenderer.destroy()` after a bounded `engine.flushAndWait(timeoutNanos)`.
      * Destroys all active and deferred SwapChains synchronously before `engine.destroy()`.
      */
     fun destroyAll() {
@@ -129,11 +170,28 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
         drainScheduled = false
         headlessSwapChain?.let { destroySwapChain(it) }
         headlessSwapChain = null
+        externalSwapChain?.let { destroySwapChain(it) }
+        externalSwapChain = null
         windowSwapChain?.let { destroySwapChain(it) }
         windowSwapChain = null
         while (pendingDestroy.isNotEmpty()) {
             destroySwapChain(pendingDestroy.removeFirst())
         }
+    }
+
+    /**
+     * Emergency teardown called from `WorldRenderer.destroy()` when `engine.flushAndWait` timed
+     * out because Filament's backend thread is wedged. Cancels deferred drains and clears all
+     * SwapChain references without calling `destroySwapChain`, which would synchronously block the
+     * main thread forever in native `Engine.nDestroySwapChain` -> `FSwapChain::terminate()`.
+     */
+    fun abandonAll() {
+        cancelDeferredDrain()
+        drainScheduled = false
+        headlessSwapChain = null
+        externalSwapChain = null
+        windowSwapChain = null
+        pendingDestroy.clear()
     }
 
     private fun retireSwapChain(sc: T, flushTimeoutNanos: Long): Boolean {
@@ -166,5 +224,38 @@ internal class SwapChainLifecycleCoordinator<T : Any>(
 
         /** Retry cadence on the main Handler while waiting for a stalled backend thread to drain. */
         const val DEFAULT_RETRY_DELAY_MS: Long = 50L
+    }
+}
+
+/**
+ * Tracks the single Filament `SwapChain` that currently holds the one-shot first-frame completion
+ * callback so teardown paths clear the callback strictly before `Engine.destroySwapChain` runs and
+ * only when the SwapChain being destroyed matches the registered one.
+ */
+internal class FirstFrameSwapChainCallbackTracker<T : Any>(
+    private val attachCallback: (T) -> Unit,
+    private val detachCallback: (T) -> Unit,
+    private val cancelPendingRunnable: () -> Unit = {},
+) {
+    var activeSwapChain: T? = null
+        private set
+
+    fun attachIfNeeded(swapChain: T) {
+        if (activeSwapChain === swapChain) return
+        clear()
+        attachCallback(swapChain)
+        activeSwapChain = swapChain
+    }
+
+    fun clear() {
+        cancelPendingRunnable()
+        activeSwapChain?.let(detachCallback)
+        activeSwapChain = null
+    }
+
+    fun clearIfMatches(swapChain: T): Boolean {
+        if (activeSwapChain !== swapChain) return false
+        clear()
+        return true
     }
 }

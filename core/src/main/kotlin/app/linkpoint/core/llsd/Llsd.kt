@@ -7,9 +7,9 @@ import org.xml.sax.SAXException
 import org.xml.sax.ext.DefaultHandler2
 import java.io.ByteArrayInputStream
 import java.io.StringReader
-import java.util.Base64
 import java.util.UUID
 import javax.xml.parsers.SAXParserFactory
+import kotlin.io.encoding.Base64
 
 /**
  * LLSD (Linden Lab Structured Data) in its XML form, as used by capabilities and the event queue.
@@ -154,7 +154,7 @@ object Llsd {
                     "uri" -> text
                     "uuid" -> text.trim().let { if (it.isEmpty()) NIL_UUID else UUID.fromString(it) }
                     "date" -> LlsdDate(text.trim())
-                    "binary" -> Base64.getMimeDecoder().decode(text.trim())
+                    "binary" -> Base64.Mime.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(text.trim())
                     else -> throw IllegalArgumentException("Unknown LLSD element <$leaf>")
                 }
                 deliver(value)
@@ -214,7 +214,7 @@ object Llsd {
 
             is LlsdDate -> sb.append("<date>").append(XmlSupport.escapeXml(v.iso)).append("</date>")
 
-            is ByteArray -> sb.append("<binary encoding=\"base64\">").append(Base64.getEncoder().encodeToString(v)).append("</binary>")
+            is ByteArray -> sb.append("<binary encoding=\"base64\">").append(Base64.Default.encode(v)).append("</binary>")
 
             is Map<*, *> -> {
                 sb.append("<map>")

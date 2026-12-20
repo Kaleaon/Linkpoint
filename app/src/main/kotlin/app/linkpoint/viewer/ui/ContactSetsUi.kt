@@ -1,9 +1,9 @@
 package app.linkpoint.viewer.ui
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -66,25 +68,67 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.Friend
+import app.linkpoint.core.scene.MiniMapMarkColor
 import app.linkpoint.core.tools.ContactSet
 import app.linkpoint.core.tools.ContactSets
 import app.linkpoint.core.tools.ResolvedContactSetInfo
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import app.linkpoint.viewer.ui.components.LinkpointInlineStatusBanner
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
+import app.linkpoint.viewer.ui.components.ThemedSurface
+import app.linkpoint.viewer.ui.components.ThemedSurfaceRole
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.UiInteractionSound
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.audioToggleable
+import java.util.Locale
 import java.util.UUID
+
+/**
+ * Pure-JVM contrast-safe color resolver for a [ContactSet] ARGB swatch on [surface].
+ *
+ * Sanitizes [colorArgb] via [ContactSets.sanitizeColorArgb] and adjusts lightness via
+ * [ColorContrast.ensureMinContrast] so the hue stays recognizable while meeting [minRatio]
+ * (defaults to WCAG AA 4.5:1 for text labels; pass [ColorContrast.WCAG_AA_CHROME] for
+ * non-text graphical markers such as radar diamonds).
+ */
+internal fun contrastSafeContactColor(
+    colorArgb: Long,
+    surface: Color,
+    minRatio: Double = ColorContrast.WCAG_AA_TEXT,
+): Color = ColorContrast.ensureMinContrast(
+    fg = Color(ContactSets.sanitizeColorArgb(colorArgb)),
+    bg = surface,
+    minRatio = minRatio,
+)
+
+/**
+ * Composable memoized wrapper around [contrastSafeContactColor] for Contact Set sender labels
+ * and markers across light, dark, and custom Linkpoint palettes.
+ */
+@Composable
+internal fun rememberContrastSafeContactColor(
+    colorArgb: Long,
+    surface: Color,
+    minRatio: Double = ColorContrast.WCAG_AA_TEXT,
+): Color = remember(colorArgb, surface, minRatio) {
+    contrastSafeContactColor(colorArgb = colorArgb, surface = surface, minRatio = minRatio)
+}
 
 /**
  * Compact color-coded badge pill for a [ContactSet].
@@ -175,7 +219,10 @@ internal fun ContactSetFilterBar(
                     .defaultMinSize(minHeight = 48.dp)
                     .clip(LocalLinkpointLook.current.badgeShape)
                     .semantics { this.selected = selected }
-                    .clickable(role = Role.Button) {
+                    .audioClickable(
+                        role = Role.Button,
+                        sound = UiInteractionSound.SELECTION_TICK,
+                    ) {
                         onSelectSet(if (selected) null else set.id)
                     }
                     .testTag("contact_sets_filter_${set.id}"),
@@ -254,6 +301,7 @@ internal fun ContactSetBatchActionBar(
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, swatch.copy(alpha = 0.55f)),
             containerColor = swatch.copy(alpha = 0.08f),
+            contentPadding = PaddingValues(0.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -384,6 +432,225 @@ internal fun BatchTeleportConfirmDialog(
     }
 }
 
+internal enum class TeleportMessageMode(val defaultMessage: String) {
+    OFFER("Join me"),
+    REQUEST("Could you send me a teleport?"),
+}
+
+internal data class PendingTeleportPrompt(
+    val targetId: UUID,
+    val recipientName: String,
+    val mode: TeleportMessageMode,
+    val isFriend: Boolean = false,
+)
+
+internal const val MAX_TELEPORT_MESSAGE_UTF8_BYTES = 254
+
+/**
+ * Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without splitting
+ * multi-byte code points or surrogate pairs.
+ */
+internal fun truncateTeleportMessageUtf8(
+    text: String,
+    maxBytes: Int = MAX_TELEPORT_MESSAGE_UTF8_BYTES,
+): String {
+    if (maxBytes <= 0 || text.isEmpty()) return ""
+    var bytes = 0
+    var index = 0
+    while (index < text.length) {
+        val cp = Character.codePointAt(text, index)
+        val cpBytes = when {
+            cp <= 0x7F -> 1
+            cp <= 0x7FF -> 2
+            cp <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (bytes + cpBytes > maxBytes) break
+        bytes += cpBytes
+        index += Character.charCount(cp)
+    }
+    return if (index == text.length) text else text.substring(0, index)
+}
+
+/**
+ * Shared prompt dialog for single-target teleport offers and requests, allowing the resident
+ * to customize the outgoing message (truncated to 254 UTF-8 bytes) and optionally adjust
+ * incoming friend teleport policies inline.
+ */
+@Composable
+internal fun TeleportMessageDialog(
+    recipientName: String,
+    mode: TeleportMessageMode,
+    onConfirm: (message: String) -> Unit,
+    onDismiss: () -> Unit,
+    isFriend: Boolean = false,
+    autoAcceptFriendTp: Boolean? = null,
+    onAutoAcceptFriendTpChange: ((Boolean) -> Unit)? = null,
+    busyExemptFriendsFromTpDecline: Boolean? = null,
+    onBusyExemptFriendsFromTpDeclineChange: ((Boolean) -> Unit)? = null,
+) {
+    var message by remember(recipientName, mode) { mutableStateOf(mode.defaultMessage) }
+    val cs = MaterialTheme.colorScheme
+    val fallbackRecipient = stringResource(R.string.social_people_resident_fallback)
+    val resolvedRecipient = recipientName.ifBlank { fallbackRecipient }
+    val titleRes = when (mode) {
+        TeleportMessageMode.OFFER -> R.string.social_teleport_offer_dialog_title
+        TeleportMessageMode.REQUEST -> R.string.social_teleport_request_dialog_title
+    }
+    val helperRes = when (mode) {
+        TeleportMessageMode.OFFER -> R.string.social_teleport_dialog_offer_helper
+        TeleportMessageMode.REQUEST -> R.string.social_teleport_dialog_request_helper
+    }
+    val confirmLabelRes = when (mode) {
+        TeleportMessageMode.OFFER -> R.string.social_teleport_dialog_send_offer
+        TeleportMessageMode.REQUEST -> R.string.social_teleport_dialog_send_request
+    }
+    val recipientLine = if (isFriend) {
+        stringResource(R.string.social_teleport_dialog_recipient_friend, resolvedRecipient)
+    } else {
+        stringResource(R.string.social_teleport_dialog_recipient, resolvedRecipient)
+    }
+    val showFriendPolicyCard = autoAcceptFriendTp != null &&
+        onAutoAcceptFriendTpChange != null &&
+        busyExemptFriendsFromTpDecline != null &&
+        onBusyExemptFriendsFromTpDeclineChange != null
+
+    ThemedDialog(
+        title = stringResource(titleRes),
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("teleport_message_dialog"),
+        confirmButton = {
+            ThemedButton(
+                onClick = {
+                    val resolved = truncateTeleportMessageUtf8(message.trim())
+                        .ifBlank { mode.defaultMessage }
+                    onConfirm(resolved)
+                },
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("teleport_message_confirm_btn"),
+            ) {
+                Text(stringResource(confirmLabelRes))
+            }
+        },
+        dismissButton = {
+            ThemedButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("teleport_message_cancel_btn"),
+                variant = ThemedButtonVariant.TEXT,
+            ) {
+                Text(stringResource(R.string.social_info_cancel))
+            }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(
+                text = recipientLine,
+                style = MaterialTheme.typography.bodyMedium,
+                color = cs.onSurfaceVariant,
+                modifier = Modifier.testTag("teleport_message_recipient"),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ThemedTextField(
+                    value = message,
+                    onValueChange = { message = truncateTeleportMessageUtf8(it) },
+                    label = { Text(stringResource(R.string.social_contact_sets_teleport_message_label)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("teleport_message_input"),
+                )
+                Text(
+                    text = stringResource(helperRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.testTag("teleport_message_helper"),
+                )
+            }
+            if (showFriendPolicyCard) {
+                ThemedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("teleport_message_friend_policy_card"),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.social_teleport_dialog_friend_policy_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = cs.onSurface,
+                        )
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.social_presence_auto_accept_friend_tp_title),
+                            summary = stringResource(R.string.social_presence_auto_accept_friend_tp_summary),
+                            checked = autoAcceptFriendTp,
+                            onCheckedChange = onAutoAcceptFriendTpChange,
+                            modifier = Modifier.testTag("teleport_dialog_auto_accept_friend_tp_switch"),
+                        )
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.social_presence_busy_exempt_friends_tp_title),
+                            summary = stringResource(R.string.social_presence_busy_exempt_friends_tp_summary),
+                            checked = busyExemptFriendsFromTpDecline,
+                            onCheckedChange = onBusyExemptFriendsFromTpDeclineChange,
+                            modifier = Modifier.testTag("teleport_dialog_busy_exempt_friends_tp_switch"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun HostTeleportMessageDialog(
+    host: ViewerHost,
+    prompt: PendingTeleportPrompt,
+    onConfirm: (message: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val presence by host.session.presenceConfig.collectAsState()
+    TeleportMessageDialog(
+        recipientName = prompt.recipientName,
+        mode = prompt.mode,
+        isFriend = prompt.isFriend,
+        autoAcceptFriendTp = presence.autoAcceptFriendTp,
+        onAutoAcceptFriendTpChange = { enabled ->
+            host.updateFriendTeleportPolicy(autoAcceptFriendTp = enabled)
+        },
+        busyExemptFriendsFromTpDecline = presence.busyExemptFriendsFromTpDecline,
+        onBusyExemptFriendsFromTpDeclineChange = { enabled ->
+            host.updateFriendTeleportPolicy(busyExemptFriendsFromTpDecline = enabled)
+        },
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+internal fun HostTeleportPromptDispatcher(
+    host: ViewerHost,
+    prompt: PendingTeleportPrompt?,
+    onDismiss: () -> Unit,
+) {
+    prompt?.let { active ->
+        HostTeleportMessageDialog(
+            host = host,
+            prompt = active,
+            onConfirm = { msg ->
+                onDismiss()
+                val _ = runConnectedSessionAction(host.session) {
+                    when (active.mode) {
+                        TeleportMessageMode.OFFER -> host.session.offerTeleport(active.targetId, msg)
+                        TeleportMessageMode.REQUEST -> host.session.requestTeleport(active.targetId, msg)
+                    }
+                }
+            },
+            onDismiss = onDismiss,
+        )
+    }
+}
+
 private sealed interface ContactSetManagerMode {
     data object ListSets : ContactSetManagerMode
     data class EditSet(val existing: ContactSet?) : ContactSetManagerMode
@@ -407,6 +674,7 @@ internal fun ContactSetsManagerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ThemedBottomSheet(
         onDismissRequest = onDismiss,
+        paneTitleText = stringResource(R.string.social_contact_sets_title),
         sheetState = sheetState,
     ) {
         ContactSetsManagerContent(
@@ -521,6 +789,7 @@ internal fun ContactSetsManagerContent(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("contact_set_manager_row_${set.id}"),
+                                contentPadding = PaddingValues(0.dp),
                             ) {
                                 SafeListItem(
                                     leadingContent = {
@@ -673,14 +942,19 @@ internal fun ContactSetsManagerContent(
                     ) {
                         ContactSets.PALETTE_COLORS.forEachIndexed { idx, argb ->
                             val isPicked = selectedColor == argb
+                            val swatchCd = stringResource(R.string.social_contact_set_color_swatch_cd, idx + 1)
+                            val swatchColor = Color(argb)
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
-                                    .clickable(role = Role.Button) { selectedColor = argb }
+                                    .audioClickable(
+                                        role = Role.Button,
+                                        sound = UiInteractionSound.SELECTION_TICK,
+                                    ) { selectedColor = argb }
                                     .semantics {
                                         this.selected = isPicked
-                                        contentDescription = "Color swatch ${idx + 1}"
+                                        contentDescription = swatchCd
                                     }
                                     .testTag("contact_set_color_$idx"),
                                 contentAlignment = Alignment.Center,
@@ -689,7 +963,7 @@ internal fun ContactSetsManagerContent(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(CircleShape)
-                                        .background(Color(argb))
+                                        .background(swatchColor)
                                         .then(
                                             if (isPicked) {
                                                 Modifier.border(2.5.dp, cs.onSurface, CircleShape)
@@ -703,7 +977,7 @@ internal fun ContactSetsManagerContent(
                                         Icon(
                                             imageVector = Icons.Filled.Check,
                                             contentDescription = null,
-                                            tint = Color.White,
+                                            tint = contactSetSwatchCheckTint(swatchColor, cs.onPrimary, cs.onSurface),
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
@@ -792,8 +1066,13 @@ internal fun ContactSetsManagerContent(
                         color = cs.onSurfaceVariant,
                     )
                 } else {
-                    val sortedFriends = remember(friends) {
-                        friends.sortedBy { (it.name ?: "~").lowercase() }
+                    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+                    val defaultLocale = Locale.getDefault()
+                    val sortedFriends = remember(friends, activeLocaleTags, defaultLocale) {
+                        friends.sortedWith(
+                            compareBy<Friend, String?>(LocaleFormatters.nullableBlankLastComparator(locale = defaultLocale)) { it.name }
+                                .thenBy { it.id },
+                        )
                     }
                     LazyColumn(
                         modifier = Modifier
@@ -822,8 +1101,11 @@ internal fun ContactSetsManagerContent(
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 48.dp)
                                     .semantics { selected = isMember }
-                                    .clickable(role = Role.Checkbox) {
-                                        selectedIds = if (isMember) selectedIds - friend.id else selectedIds + friend.id
+                                    .audioToggleable(
+                                        value = isMember,
+                                        role = Role.Checkbox,
+                                    ) { next ->
+                                        selectedIds = if (next) selectedIds + friend.id else selectedIds - friend.id
                                     }
                                     .testTag("contact_set_member_toggle_${friend.id}"),
                             )
@@ -950,6 +1232,127 @@ internal fun FriendAliasAndSetsSection(
                 icon = Icons.Filled.Tune,
                 onClick = onOpenSetsManager,
                 modifier = Modifier.testTag("friend_detail_manage_sets_button"),
+            )
+        }
+    }
+}
+
+/**
+ * Computes a WCAG AA contrast-verified checkmark tint for a selected Contact Set swatch
+ * using semantic theme foreground tokens.
+ */
+internal fun contactSetSwatchCheckTint(
+    swatchColor: Color,
+    preferred: Color,
+    alternate: Color,
+): Color = ColorContrast.bestOnColor(
+    container = swatchColor,
+    preferred = preferred,
+    alternate = alternate,
+    minRatio = ColorContrast.WCAG_AA_TEXT,
+)
+
+@StringRes
+internal fun MiniMapMarkColor.labelRes(): Int = when (this) {
+    MiniMapMarkColor.RED -> R.string.world_minimap_mark_color_red
+    MiniMapMarkColor.GREEN -> R.string.world_minimap_mark_color_green
+    MiniMapMarkColor.BLUE -> R.string.world_minimap_mark_color_blue
+    MiniMapMarkColor.PURPLE -> R.string.world_minimap_mark_color_purple
+    MiniMapMarkColor.YELLOW -> R.string.world_minimap_mark_color_yellow
+}
+
+private fun MiniMapMarkColor.testTagSuffix(): String = when (this) {
+    MiniMapMarkColor.RED -> "red"
+    MiniMapMarkColor.GREEN -> "green"
+    MiniMapMarkColor.BLUE -> "blue"
+    MiniMapMarkColor.PURPLE -> "purple"
+    MiniMapMarkColor.YELLOW -> "yellow"
+}
+
+/**
+ * Inline reflowing Mark color swatch strip (five 48dp circular swatches with contrast-safe
+ * checkmark state plus a Clear chip) shared by Mini-Map callout and Radar action bar.
+ */
+@Composable
+internal fun AvatarMarkColorPickerStrip(
+    selectedColor: MiniMapMarkColor?,
+    onSelectColor: (MiniMapMarkColor) -> Unit,
+    onClearColor: () -> Unit,
+    testTagPrefix: String,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val stripSurface = cs.surfaceContainerLowest
+    ThemedSurface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("${testTagPrefix}_picker_strip"),
+        role = ThemedSurfaceRole.TILE,
+        containerColor = stripSurface.copy(alpha = 0.90f),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+    ) {
+        ThemedFlowActionRow(
+            horizontalSpacing = 2.dp,
+            verticalSpacing = 2.dp,
+        ) {
+            for (preset in MiniMapMarkColor.entries) {
+                val isSelected = selectedColor == preset
+                val swatchLabel = stringResource(preset.labelRes())
+                val swatchColor = rememberContrastSafeContactColor(
+                    colorArgb = preset.argb,
+                    surface = stripSurface,
+                    minRatio = ColorContrast.WCAG_AA_CHROME,
+                )
+                val checkTint = remember(swatchColor, cs.onPrimary, cs.onSurface) {
+                    contactSetSwatchCheckTint(swatchColor, cs.onPrimary, cs.onSurface)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .audioClickable(
+                            role = Role.Button,
+                            sound = UiInteractionSound.SELECTION_TICK,
+                        ) { onSelectColor(preset) }
+                        .semantics {
+                            this.selected = isSelected
+                            contentDescription = swatchLabel
+                        }
+                        .testTag("${testTagPrefix}_swatch_${preset.testTagSuffix()}"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(swatchColor)
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) cs.onSurface else cs.outlineVariant.copy(alpha = 0.45f),
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = checkTint,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            val clearLabel = stringResource(R.string.world_minimap_mark_clear)
+            ThemedHudChip(
+                label = clearLabel,
+                onClick = onClearColor,
+                enabled = selectedColor != null,
+                accent = cs.secondary,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("${testTagPrefix}_clear_button"),
             )
         }
     }

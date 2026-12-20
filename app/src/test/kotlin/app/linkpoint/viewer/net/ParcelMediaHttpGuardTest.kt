@@ -19,6 +19,30 @@ import javax.net.SocketFactory
 class ParcelMediaHttpGuardTest {
 
     @Test
+    fun parcelMediaCleartextScopeAllowsPublicStreamsAndDeniesGridAndPrivate() {
+        // Legitimate parcel streams: plain HTTP on arbitrary public hosts plays.
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://peace.str3am.com:8000/stream"))
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://93.184.216.34:8000/stream"))
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaUrl("https://streams.example.org/live"))
+        // Cleartext to Linden Lab grid hosts stays denied; HTTPS grid is fine.
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://login.agni.lindenlab.com/stream"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://secondlife.com/stream"))
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaUrl("https://viewer-splash.secondlife.com/x"))
+        // Non-public targets stay denied on either scheme.
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://127.0.0.1:8000/stream"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://192.168.1.10/stream"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("http://localhost/stream"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaUrl("ftp://streams.example.org/live"))
+        // Redirects: http->https and http->http public hops are fine;
+        // https->http downgrade and grid/private targets are not.
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaRedirect("http", "https://cdn.example.org/s"))
+        assertTrue(ParcelMediaHttpGuard.isAllowedParcelMediaRedirect("http", "http://cdn.example.org/s"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaRedirect("https", "http://cdn.example.org/s"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaRedirect("http", "http://agni.lindenlab.com/s"))
+        assertTrue(!ParcelMediaHttpGuard.isAllowedParcelMediaRedirect("http", "http://10.0.0.5/s"))
+    }
+
+    @Test
     fun publicOnlyDnsRejectsLocalHostsAndAllNonPublicAddresses() {
         val fakeRecords = mapOf(
             "loopback4.example" to listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))),

@@ -200,9 +200,7 @@ internal fun requestQuickSettingsTilesRefresh(context: Context) {
 
 private fun TileService.resolveEffectiveSnapshot(): SessionPresenceSnapshot = SessionPresenceStore.readEffective(this, ViewerService.isRunning)
 
-private fun TileService.resolveViewerHost(): ViewerHost? = (application as? LinkpointApp)?.let { app ->
-    runCatching { app.host }.getOrNull()
-}
+private fun TileService.resolveViewerHost(): ViewerHost? = (application as? LinkpointApp)?.hostOrNull
 
 private fun Tile.applyModel(context: Context, model: QuickSettingsTileModel) {
     val localized = LocalizedContextProvider.wrap(context)

@@ -66,22 +66,36 @@ sealed interface PairingPayload {
         override val containsSecrets: Boolean
             get() = !bearerToken.isNullOrBlank() || !relayToken.isNullOrBlank()
     }
+
+    /**
+     * A QuickRoutine trigger payload (`linkpoint://routine/<routineId>`).
+     *
+     * Contains only a validated routine identifier and never carries credentials or secrets.
+     */
+    data class RoutineTrigger(
+        val routineId: String,
+    ) : PairingPayload {
+        override val containsSecrets: Boolean = false
+    }
 }
 
 /**
- * Pure-Kotlin encoder and parser for Linkpoint QR pairing payloads:
+ * Pure-Kotlin encoder and parser for Linkpoint QR/NFC payloads:
  * - SLURLs (delegating to [SlurlParser.parseAction])
  * - LAN Local Region invites (`linkpoint://pair/local-region`)
  * - MCP client pairing configs (`linkpoint://pair/mcp`)
+ * - QuickRoutine NFC triggers (`linkpoint://routine/<routineId>`)
  */
 object PairingPayloadCodec {
     private const val SCHEME_LINKPOINT = "linkpoint"
     private const val HOST_PAIR = "pair"
+    private const val HOST_ROUTINE = "routine"
     private const val PATH_LOCAL_REGION = "/local-region"
     private const val PATH_MCP = "/mcp"
 
     private val INVITE_CODE_REGEX = Regex("""^[A-Za-z0-9_-]{4,64}$""")
     private val TLS_FINGERPRINT_REGEX = Regex("""^[0-9A-Fa-f:]{16,128}$""")
+    private val ROUTINE_ID_REGEX = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$""")
 
     /**
      * Encodes a canonical SLurl (`secondlife://...` or `hop://<gridHost>/...`) for QR display.
@@ -172,16 +186,31 @@ object PairingPayloadCodec {
     }
 
     /**
-     * Parses any supported QR payload string into a typed [PairingPayload], or returns `null` if
+     * Encodes a QuickRoutine trigger URI (`linkpoint://routine/<routineId>`) for NFC tags.
+     *
+     * Returns `null` if [routineId] fails strict identifier validation.
+     */
+    fun encodeRoutineTrigger(routineId: String): String? {
+        val validated = validateRoutineId(routineId) ?: return null
+        return "$SCHEME_LINKPOINT://$HOST_ROUTINE/$validated"
+    }
+
+    /**
+     * Validates a QuickRoutine identifier used in `linkpoint://routine/<routineId>` URIs.
+     */
+    fun isValidRoutineId(routineId: String): Boolean = validateRoutineId(routineId) != null
+
+    /**
+     * Parses any supported QR/NFC payload string into a typed [PairingPayload], or returns `null` if
      * the payload is malformed, unsupported, or fails security validation (such as non-LAN Local
-     * Region hosts).
+     * Region hosts or invalid routine IDs).
      */
     fun parse(raw: String): PairingPayload? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || containsControlChars(trimmed)) return null
 
         if (trimmed.startsWith("$SCHEME_LINKPOINT://", ignoreCase = true)) {
-            return parseLinkpointPairUri(trimmed)
+            return parseLinkpointUri(trimmed)
         }
         return parseSlurl(trimmed)
     }
@@ -227,17 +256,36 @@ object PairingPayloadCodec {
         )
     }
 
-    private fun parseLinkpointPairUri(raw: String): PairingPayload? {
+    private fun parseLinkpointUri(raw: String): PairingPayload? {
         val uri = runCatching { URI(raw) }.getOrNull() ?: return null
         if (!uri.scheme.equals(SCHEME_LINKPOINT, ignoreCase = true)) return null
-        if (!uri.host.equals(HOST_PAIR, ignoreCase = true)) return null
+        if (uri.userInfo != null || uri.port != -1 || uri.rawFragment != null) return null
 
-        val params = parseQueryParams(uri.rawQuery ?: return null) ?: return null
-        return when (uri.path?.lowercase()) {
-            PATH_LOCAL_REGION -> parseLocalRegionParams(params)
-            PATH_MCP -> parseMcpParams(params)
+        val host = uri.host?.lowercase() ?: return null
+        return when (host) {
+            HOST_PAIR -> {
+                val params = parseQueryParams(uri.rawQuery ?: return null) ?: return null
+                when (uri.path?.lowercase()) {
+                    PATH_LOCAL_REGION -> parseLocalRegionParams(params)
+                    PATH_MCP -> parseMcpParams(params)
+                    else -> null
+                }
+            }
+
+            HOST_ROUTINE -> parseRoutineTriggerUri(uri)
+
             else -> null
         }
+    }
+
+    private fun parseRoutineTriggerUri(uri: URI): PairingPayload.RoutineTrigger? {
+        if (uri.rawQuery != null || uri.rawFragment != null) return null
+        val rawPath = uri.rawPath ?: return null
+        if (!rawPath.startsWith("/")) return null
+        val idSegment = rawPath.removePrefix("/")
+        if (idSegment.contains('/') || idSegment.contains('%')) return null
+        val validatedId = validateRoutineId(idSegment) ?: return null
+        return PairingPayload.RoutineTrigger(routineId = validatedId)
     }
 
     private fun parseLocalRegionParams(params: Map<String, String>): PairingPayload.LocalRegion? {
@@ -307,6 +355,11 @@ object PairingPayloadCodec {
     private fun validateInviteCode(rawCode: String): String? {
         val trimmed = rawCode.trim()
         return trimmed.takeIf { INVITE_CODE_REGEX.matches(it) }
+    }
+
+    private fun validateRoutineId(rawId: String): String? {
+        val trimmed = rawId.trim()
+        return trimmed.takeIf { ROUTINE_ID_REGEX.matches(it) }
     }
 
     private fun buildLinkpointPairUri(

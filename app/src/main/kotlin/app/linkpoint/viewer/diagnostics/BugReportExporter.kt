@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import app.linkpoint.core.diagnostics.BugReport
 import app.linkpoint.core.diagnostics.BugReportFormatter
 import app.linkpoint.core.diagnostics.BugReportSanitizer
+import app.linkpoint.viewer.R
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -108,13 +109,17 @@ object BugReportExporter {
         var insertedUri: Uri? = null
         return try {
             insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return BugReportSaveResult.Failed("MediaStore declined creating $safeName in Downloads.")
+                ?: return BugReportSaveResult.Failed(
+                    ctx.getString(R.string.shell_bug_report_save_result_mediastore_declined, safeName),
+                )
             resolver.openOutputStream(insertedUri)?.use { out ->
                 out.write(cleanContent.toByteArray(Charsets.UTF_8))
                 out.flush()
             } ?: run {
                 resolver.delete(insertedUri, null, null)
-                return BugReportSaveResult.Failed("Could not open Downloads output stream for $safeName.")
+                return BugReportSaveResult.Failed(
+                    ctx.getString(R.string.shell_bug_report_save_result_stream_unavailable, safeName),
+                )
             }
             val publishValues = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
@@ -126,7 +131,10 @@ object BugReportExporter {
             )
         } catch (t: Throwable) {
             insertedUri?.let { uri -> val _ = runCatching { resolver.delete(uri, null, null) } }
-            BugReportSaveResult.Failed(t.message ?: t::class.simpleName ?: "Unknown error saving to Downloads")
+            BugReportSaveResult.Failed(
+                t.message ?: t::class.simpleName
+                    ?: ctx.getString(R.string.shell_bug_report_save_result_unknown_error),
+            )
         }
     }
 
@@ -163,13 +171,17 @@ object BugReportExporter {
         var insertedUri: Uri? = null
         return try {
             insertedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return BugReportSaveResult.Failed("MediaStore declined creating $safeName in Downloads.")
+                ?: return BugReportSaveResult.Failed(
+                    ctx.getString(R.string.shell_bug_report_save_result_mediastore_declined, safeName),
+                )
             resolver.openOutputStream(insertedUri)?.use { out ->
                 out.write(bytes)
                 out.flush()
             } ?: run {
                 resolver.delete(insertedUri, null, null)
-                return BugReportSaveResult.Failed("Could not open Downloads output stream for $safeName.")
+                return BugReportSaveResult.Failed(
+                    ctx.getString(R.string.shell_bug_report_save_result_stream_unavailable, safeName),
+                )
             }
             val publishValues = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
@@ -181,7 +193,10 @@ object BugReportExporter {
             )
         } catch (t: Throwable) {
             insertedUri?.let { uri -> val _ = runCatching { resolver.delete(uri, null, null) } }
-            BugReportSaveResult.Failed(t.message ?: t::class.simpleName ?: "Unknown error saving snapshot to Downloads")
+            BugReportSaveResult.Failed(
+                t.message ?: t::class.simpleName
+                    ?: ctx.getString(R.string.shell_bug_report_save_result_unknown_error_snapshot),
+            )
         }
     }
 }

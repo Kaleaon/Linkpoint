@@ -1,12 +1,10 @@
 name: Refresh Gradle Verification Metadata
 
 on:
-  issue_comment:
-    types: [created]
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Open Dependabot Gradle pull request number in this repository'
+        description: 'Open same-repository pull request number (Dependabot or feature PR) in this repository'
         required: true
         type: string
 
@@ -14,51 +12,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: refresh-verification-${{ github.event.issue.number || inputs.pr_number || github.run_id }}
+  group: refresh-verification-${{ inputs.pr_number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
-  refresh-verification:
-    name: Refresh Gradle Verification Metadata
+  compute-refresh:
+    name: Compute Refreshed Verification Metadata
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request != null &&
-        (
-          github.event.comment.author_association == 'OWNER' ||
-          github.event.comment.author_association == 'MEMBER' ||
-          github.event.comment.author_association == 'COLLABORATOR'
-        ) &&
-        contains(github.event.comment.body, '/refresh-verification')
-      )
+    if: github.event_name == 'workflow_dispatch'
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+    outputs:
+      head_sha: ${{ steps.validate.outputs.head_sha }}
+      head_ref: ${{ steps.validate.outputs.head_ref }}
     steps:
-      - name: Validate maintainer authorization and Dependabot Gradle PR
+      - name: Validate maintainer authorization and same-repo PR
         id: validate
         env:
-          GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
-          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
           REPO: ${{ github.repository }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
-          EVENT_PR_NUMBER: ${{ github.event.issue.number }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
-
-          if [ "$EVENT_NAME" = "issue_comment" ]; then
-            TRIMMED_COMMENT="$(printf '%s' "$COMMENT_BODY" | python3 -c 'import sys; sys.stdout.write(sys.stdin.read().strip())')"
-            if [ "$TRIMMED_COMMENT" != "/refresh-verification" ]; then
-              echo "Ignoring comment: trimmed body is not '/refresh-verification'."
-              echo "should_run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
 
           # Verify the triggering actor has write/maintain/admin permission on this repository.
           ACTOR_PERM="$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo 'none')"
@@ -72,11 +49,7 @@ jobs:
               ;;
           esac
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            PR_NUMBER="$INPUT_PR_NUMBER"
-          else
-            PR_NUMBER="$EVENT_PR_NUMBER"
-          fi
+          PR_NUMBER="$INPUT_PR_NUMBER"
 
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "Invalid pull request number: '${PR_NUMBER}'." >&2
@@ -94,16 +67,8 @@ jobs:
             echo "Refusing to run: PR #${PR_NUMBER} is not open (state=${PR_STATE})." >&2
             exit 1
           fi
-          if [ "$PR_AUTHOR" != "dependabot[bot]" ]; then
-            echo "Refusing to run: PR #${PR_NUMBER} author is '${PR_AUTHOR}' (expected 'dependabot[bot]')." >&2
-            exit 1
-          fi
           if [ "$HEAD_REPO" != "$REPO" ]; then
             echo "Refusing to run: PR #${PR_NUMBER} head repo '${HEAD_REPO}' is not '${REPO}' (forks are forbidden)." >&2
-            exit 1
-          fi
-          if [[ "$HEAD_REF" != dependabot/gradle/* ]]; then
-            echo "Refusing to run: PR #${PR_NUMBER} branch '${HEAD_REF}' is not a Dependabot Gradle branch." >&2
             exit 1
           fi
 
@@ -113,31 +78,15 @@ jobs:
             echo "head_ref=${HEAD_REF}"
             echo "head_sha=${HEAD_SHA}"
           } >> "$GITHUB_OUTPUT"
-          echo "Validated Dependabot Gradle PR #${PR_NUMBER} (${HEAD_REF} @ ${HEAD_SHA})."
+          echo "Validated same-repo PR #${PR_NUMBER} (author=${PR_AUTHOR}, ${HEAD_REF} @ ${HEAD_SHA})."
 
-      - name: Check out trusted default branch to stage diff summarizer
+      - name: Check out PR commit
         if: steps.validate.outputs.should_run == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          path: trusted-base
-          sparse-checkout: |
-            tools/ci/summarize_verification_diff.py
-          sparse-checkout-cone-mode: false
-
-      - name: Stage trusted diff summarizer script
-        if: steps.validate.outputs.should_run == 'true'
-        run: |
-          cp trusted-base/tools/ci/summarize_verification_diff.py "$RUNNER_TEMP/summarize_verification_diff.py"
-          chmod +x "$RUNNER_TEMP/summarize_verification_diff.py"
-          rm -rf trusted-base
-
-      - name: Check out Dependabot PR commit
-        if: steps.validate.outputs.should_run == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.validate.outputs.head_sha }}
           fetch-depth: 0
-          token: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Set up JDK 21
         if: steps.validate.outputs.should_run == 'true'
@@ -150,17 +99,20 @@ jobs:
         if: steps.validate.outputs.should_run == 'true'
         uses: ./.github/actions/setup-android-sdk
 
+      - name: Set up Filament matc
+        if: steps.validate.outputs.should_run == 'true'
+        uses: ./.github/actions/setup-filament-matc
+
       - name: Set up Gradle
         if: steps.validate.outputs.should_run == 'true'
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          cache-read-only: false
+          cache-read-only: true
 
       - name: Refresh gradle/verification-metadata.xml across JVM and Android configurations
         if: steps.validate.outputs.should_run == 'true'
         run: |
           set -euo pipefail
-          cp gradle/verification-metadata.xml "$RUNNER_TEMP/verification-metadata.before.xml"
 
           cleanup_refresh() {
             python3 - <<'PY'
@@ -212,6 +164,7 @@ jobs:
             spotlessCheck \
             -PspotlessRatchetFrom=HEAD \
             :core:compileTestKotlin \
+            :core:settingsTest \
             :core:compileBenchmarkTestKotlin \
             :core:compileLiveTestKotlin \
             :mockgrid:compileTestKotlin \
@@ -223,7 +176,7 @@ jobs:
             --no-daemon \
             --stacktrace
 
-          # Resolve all Android configurations (debug/release, unit tests, AAR metadata, lint, APKs, instrumentation APKs).
+          # Resolve all Android configurations (:app and :wear debug/release, unit tests, AAR metadata, lint, APKs, instrumentation APKs).
           ./gradlew \
             :app:verifyDesignTokensParity \
             :app:testDebugUnitTest \
@@ -234,6 +187,14 @@ jobs:
             :app:assembleDebug \
             :app:assembleRelease \
             :app:assembleDebugAndroidTest \
+            :wear:testDebugUnitTest \
+            :wear:checkDebugAarMetadata \
+            :wear:checkReleaseAarMetadata \
+            :wear:lintDebug \
+            :wear:lintRelease \
+            :wear:assembleDebug \
+            :wear:assembleRelease \
+            :macrobenchmark:assembleBenchmark \
             --write-verification-metadata pgp,sha256 \
             --export-keys \
             --build-cache \
@@ -242,23 +203,6 @@ jobs:
 
           cleanup_refresh
           trap - EXIT
-
-      - name: Validate strict invariants and generate diff summary
-        id: summary
-        if: steps.validate.outputs.should_run == 'true'
-        run: |
-          set -euo pipefail
-          python3 "$RUNNER_TEMP/summarize_verification_diff.py" \
-            "$RUNNER_TEMP/verification-metadata.before.xml" \
-            gradle/verification-metadata.xml \
-            > "$RUNNER_TEMP/verification-summary.md"
-          cat "$RUNNER_TEMP/verification-summary.md"
-
-          if [ -z "$(git status --porcelain -- gradle/verification-metadata.xml gradle/verification-keyring.keys)" ]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Re-verify strict dependency verification
         if: steps.validate.outputs.should_run == 'true'
@@ -275,6 +219,7 @@ jobs:
             --stacktrace
           ./gradlew \
             :core:compileTestKotlin \
+            :core:settingsTest \
             :core:compileBenchmarkTestKotlin \
             :core:compileLiveTestKotlin \
             :mockgrid:compileTestKotlin \
@@ -293,10 +238,227 @@ jobs:
             :app:assembleDebug \
             :app:assembleRelease \
             :app:assembleDebugAndroidTest \
+            :wear:testDebugUnitTest \
+            :wear:checkDebugAarMetadata \
+            :wear:checkReleaseAarMetadata \
+            :wear:lintDebug \
+            :wear:lintRelease \
+            :wear:assembleDebug \
+            :wear:assembleRelease \
+            :macrobenchmark:assembleBenchmark \
             --dependency-verification=strict \
             --build-cache \
             --no-daemon \
             --stacktrace
+
+      - name: Stage refreshed verification metadata for upload
+        if: steps.validate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/verification-artifact"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          if [ -L gradle/verification-metadata.xml ] || [ ! -f gradle/verification-metadata.xml ]; then
+            echo "ERROR: gradle/verification-metadata.xml must be a regular file." >&2
+            exit 1
+          fi
+          cp gradle/verification-metadata.xml "${STAGE_DIR}/verification-metadata.xml"
+
+          if [ -e gradle/verification-keyring.keys ] || [ -L gradle/verification-keyring.keys ]; then
+            if [ -L gradle/verification-keyring.keys ] || [ ! -f gradle/verification-keyring.keys ]; then
+              echo "ERROR: gradle/verification-keyring.keys must be a regular file." >&2
+              exit 1
+            fi
+            cp gradle/verification-keyring.keys "${STAGE_DIR}/verification-keyring.keys"
+          fi
+
+      - name: Upload refreshed verification metadata artifact
+        if: steps.validate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verification-metadata-${{ github.run_id }}
+          path: ${{ runner.temp }}/verification-artifact
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  commit-and-comment:
+    name: Validate, Commit & Comment
+    needs: [compute-refresh]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Re-validate maintainer authorization and same-repo PR
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ needs.compute-refresh.outputs.head_sha }}
+          EXPECTED_HEAD_REF: ${{ needs.compute-refresh.outputs.head_ref }}
+        run: |
+          set -euo pipefail
+
+          ACTOR_PERM="$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo 'none')"
+          case "$ACTOR_PERM" in
+            admin|maintain|write)
+              echo "Authorized actor '${ACTOR}' (permission: ${ACTOR_PERM})."
+              ;;
+            *)
+              echo "Refusing to run: actor '${ACTOR}' has permission '${ACTOR_PERM}' (requires write, maintain, or admin)." >&2
+              exit 1
+              ;;
+          esac
+
+          PR_NUMBER="$INPUT_PR_NUMBER"
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Invalid pull request number: '${PR_NUMBER}'." >&2
+            exit 1
+          fi
+
+          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(printf '%s' "$PR_JSON" | jq -r '.state')"
+          PR_AUTHOR="$(printf '%s' "$PR_JSON" | jq -r '.user.login')"
+          HEAD_REPO="$(printf '%s' "$PR_JSON" | jq -r '.head.repo.full_name // ""')"
+          HEAD_REF="$(printf '%s' "$PR_JSON" | jq -r '.head.ref')"
+          HEAD_SHA="$(printf '%s' "$PR_JSON" | jq -r '.head.sha')"
+
+          if [ "$PR_STATE" != "open" ]; then
+            echo "Refusing to run: PR #${PR_NUMBER} is not open (state=${PR_STATE})." >&2
+            exit 1
+          fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "Refusing to run: PR #${PR_NUMBER} head repo '${HEAD_REPO}' is not '${REPO}' (forks are forbidden)." >&2
+            exit 1
+          fi
+          if [ -z "$EXPECTED_HEAD_SHA" ] || [ -z "$EXPECTED_HEAD_REF" ]; then
+            echo "Refusing to run: compute-refresh did not export expected head_sha/head_ref outputs." >&2
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ] || [ "$HEAD_REF" != "$EXPECTED_HEAD_REF" ]; then
+            echo "Refusing to commit stale verification metadata: PR #${PR_NUMBER} head moved from ${EXPECTED_HEAD_REF}@${EXPECTED_HEAD_SHA} to ${HEAD_REF}@${HEAD_SHA} while compute-refresh was running. Re-run workflow_dispatch (gh workflow run refresh-verification-metadata.yml -f pr_number=${PR_NUMBER}) on the updated PR head." >&2
+            exit 1
+          fi
+
+          {
+            echo "should_run=true"
+            echo "pr_number=${PR_NUMBER}"
+            echo "head_ref=${HEAD_REF}"
+            echo "head_sha=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Re-validated same-repo PR #${PR_NUMBER} (author=${PR_AUTHOR}, ${HEAD_REF} @ ${HEAD_SHA})."
+
+      - name: Download refreshed verification metadata artifact
+        if: steps.validate.outputs.should_run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verification-metadata-${{ github.run_id }}
+          path: ${{ runner.temp }}/verification-artifact
+
+      - name: Verify downloaded artifact files
+        if: steps.validate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          python3 - "${RUNNER_TEMP}/verification-artifact" <<'PY'
+          import os
+          import sys
+
+          artifact_dir = sys.argv[1]
+          allowed = {"verification-metadata.xml", "verification-keyring.keys"}
+
+          if os.path.islink(artifact_dir) or not os.path.isdir(artifact_dir):
+              raise SystemExit(f"ERROR: Artifact directory {artifact_dir!r} is missing or not a regular directory.")
+
+          seen = set()
+          with os.scandir(artifact_dir) as entries:
+              for entry in entries:
+                  if entry.is_symlink():
+                      raise SystemExit(f"ERROR: Refusing symlink in downloaded artifact: {entry.name!r}")
+                  if entry.name not in allowed:
+                      raise SystemExit(f"ERROR: Unexpected file in downloaded artifact: {entry.name!r}")
+                  if not entry.is_file(follow_symlinks=False):
+                      raise SystemExit(f"ERROR: Non-regular entry in downloaded artifact: {entry.name!r}")
+                  seen.add(entry.name)
+
+          if "verification-metadata.xml" not in seen:
+              raise SystemExit("ERROR: Downloaded artifact is missing required verification-metadata.xml.")
+
+          metadata_path = os.path.join(artifact_dir, "verification-metadata.xml")
+          if os.lstat(metadata_path).st_size <= 0:
+              raise SystemExit("ERROR: Downloaded verification-metadata.xml is empty.")
+
+          print(f"Verified downloaded artifact files: {sorted(seen)}")
+          PY
+
+      - name: Check out trusted default branch to stage diff summarizer
+        if: steps.validate.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: trusted-base
+          persist-credentials: false
+          sparse-checkout: |
+            tools/ci/summarize_verification_diff.py
+          sparse-checkout-cone-mode: false
+
+      - name: Stage trusted diff summarizer script
+        if: steps.validate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          cp trusted-base/tools/ci/summarize_verification_diff.py "$RUNNER_TEMP/summarize_verification_diff.py"
+          chmod +x "$RUNNER_TEMP/summarize_verification_diff.py"
+          rm -rf trusted-base
+
+      - name: Check out PR commit
+        if: steps.validate.outputs.should_run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.validate.outputs.head_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.VERIFICATION_REFRESH_TOKEN || github.token }}
+
+      - name: Validate strict invariants, apply artifact files, and generate diff summary
+        id: summary
+        if: steps.validate.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="${RUNNER_TEMP}/verification-artifact"
+
+          if [ -L gradle ] || [ ! -d gradle ]; then
+            echo "ERROR: gradle/ must be a regular directory." >&2
+            exit 1
+          fi
+          if [ -L gradle/verification-metadata.xml ] || [ ! -f gradle/verification-metadata.xml ]; then
+            echo "ERROR: gradle/verification-metadata.xml in PR checkout must be a regular file." >&2
+            exit 1
+          fi
+
+          python3 "$RUNNER_TEMP/summarize_verification_diff.py" \
+            gradle/verification-metadata.xml \
+            "${ARTIFACT_DIR}/verification-metadata.xml" \
+            > "$RUNNER_TEMP/verification-summary.md"
+          cat "$RUNNER_TEMP/verification-summary.md"
+
+          cp "${ARTIFACT_DIR}/verification-metadata.xml" gradle/verification-metadata.xml
+          if [ -f "${ARTIFACT_DIR}/verification-keyring.keys" ]; then
+            if [ -L gradle/verification-keyring.keys ]; then
+              echo "ERROR: gradle/verification-keyring.keys in PR checkout must not be a symlink." >&2
+              exit 1
+            fi
+            cp "${ARTIFACT_DIR}/verification-keyring.keys" gradle/verification-keyring.keys
+          fi
+
+          if [ -z "$(git status --porcelain -- gradle/verification-metadata.xml gradle/verification-keyring.keys)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit and push refreshed verification metadata
         if: steps.validate.outputs.should_run == 'true' && steps.summary.outputs.changed == 'true'

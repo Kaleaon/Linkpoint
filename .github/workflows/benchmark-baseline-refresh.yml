@@ -1,0 +1,128 @@
+name: Benchmark Baseline Refresh
+
+on:
+  schedule:
+    # Nightly at 04:00 UTC to generate a fresh candidate baseline artifact on main.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      soft_threshold_pct:
+        description: 'Soft regression warning threshold (%) to record in candidate baseline defaults'
+        required: false
+        default: '35'
+        type: string
+      hard_threshold_pct:
+        description: 'Hard regression failure threshold (%) to record in candidate baseline defaults'
+        required: false
+        default: '100'
+        type: string
+
+# Read-only permissions: this workflow produces a downloadable candidate baseline artifact
+# for manual review and PR promotion; it never auto-commits directly to main.
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-baseline-refresh-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  refresh-baseline:
+    name: Generate Candidate Benchmark Baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and JVM benchmarks must run on JDK 21+.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (benchmarks)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-benchmarks-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-benchmarks-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (benchmarks)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-benchmarks-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run core and app JVM benchmark suites
+        run: >-
+          ./gradlew
+          :core:benchmarkTest
+          :app:benchmarkTest
+          --dependency-verification=strict
+          --max-workers=1
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Generate candidate benchmark baseline JSON
+        env:
+          SOFT_THRESHOLD_PCT: ${{ inputs.soft_threshold_pct || '35' }}
+          HARD_THRESHOLD_PCT: ${{ inputs.hard_threshold_pct || '100' }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/reports
+          python3 tools/ci/report_benchmarks.py \
+            --title "Nightly Benchmark Baseline Candidate" \
+            --results-dir core/build/reports/benchmarks \
+            --results-dir app/build/reports/benchmarks \
+            --baseline tools/ci/benchmark_baseline.json \
+            --write-baseline build/reports/benchmark_baseline_candidate.json \
+            --soft-threshold-pct "${SOFT_THRESHOLD_PCT}" \
+            --hard-threshold-pct "${HARD_THRESHOLD_PCT}" \
+            --no-fail-on-regression
+
+      - name: Upload candidate baseline and raw benchmark reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-baseline-candidate-${{ github.run_attempt }}
+          path: |
+            build/reports/benchmark_baseline_candidate.json
+            core/build/reports/benchmarks/**/*.json
+            app/build/reports/benchmarks/**/*.json
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (benchmarks)
+        if: always() && !cancelled() && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-benchmarks-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (benchmarks)
+        if: success() && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-benchmarks-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}

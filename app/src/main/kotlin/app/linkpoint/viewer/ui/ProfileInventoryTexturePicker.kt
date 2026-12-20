@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -37,23 +37,31 @@ import app.linkpoint.viewer.ui.components.AsyncLoadState
 import app.linkpoint.viewer.ui.components.LinkpointAsyncStateContainer
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.loadAsyncOrError
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 private val cooldownDateFmt: DateTimeFormatter =
     DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)
@@ -88,9 +96,7 @@ internal fun selectProfileTexturesRootFolderId(
             it.typeDefault == InventoryActionLogic.ASSET_TEXTURE && inventory.isLibraryFolder(it.id)
         }?.id ?: libraryRootId
     }
-    return inventory.folders.values.firstOrNull {
-        it.typeDefault == InventoryActionLogic.ASSET_TEXTURE && !inventory.isLibraryFolder(it.id)
-    }?.id
+    return inventory.personalSystemFolderId(InventoryActionLogic.ASSET_TEXTURE)
 }
 
 /**
@@ -122,6 +128,7 @@ internal fun collectProfilePickerTextures(
     inventory: InventoryState,
     query: String = "",
     useLibrary: Boolean = false,
+    locale: Locale = Locale.getDefault(),
 ): List<PickerTextureEntry> {
     val effectiveUseLibrary = useLibrary && inventory.libraryRootId != null
     val trashId = inventory.trashFolderId()
@@ -156,7 +163,26 @@ internal fun collectProfilePickerTextures(
                 )
             }
         }
-    }.sortedBy { it.displayName.lowercase() }
+    }.sortedWith(
+        compareBy<PickerTextureEntry, String>(LocaleFormatters.stringComparator(locale = locale)) { it.displayName }
+            .thenBy { it.item.id },
+    )
+}
+
+/** Runs [collectProfilePickerTextures] off the main thread on [dispatcher] (defaults to [Dispatchers.Default]). */
+internal suspend fun collectProfilePickerTexturesOffMainThread(
+    inventory: InventoryState,
+    query: String = "",
+    useLibrary: Boolean = false,
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    locale: Locale = Locale.getDefault(),
+): List<PickerTextureEntry> = withContext(dispatcher) {
+    collectProfilePickerTextures(
+        inventory = inventory,
+        query = query,
+        useLibrary = useLibrary,
+        locale = locale,
+    )
 }
 
 /**
@@ -169,10 +195,13 @@ internal fun InventoryTexturePickerDialog(
     slot: ProfilePortraitSlot,
     onSelectTexture: (UUID?) -> Unit,
     onDismiss: () -> Unit,
+    titleOverride: String? = null,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     val inventory by host.session.inventory.collectAsState()
+    val crawlProgress by host.session.inventoryCrawlProgress.collectAsState()
     var query by remember { mutableStateOf("") }
     var useLibrary by remember { mutableStateOf(false) }
     val effectiveUseLibrary = useLibrary && inventory.libraryRootId != null
@@ -201,11 +230,48 @@ internal fun InventoryTexturePickerDialog(
         }
     }
 
-    val filteredTextures = remember(inventory, query, effectiveUseLibrary) {
-        collectProfilePickerTextures(inventory, query = query, useLibrary = effectiveUseLibrary)
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    var filteredTextures by remember { mutableStateOf<List<PickerTextureEntry>>(emptyList()) }
+    var hasLoadedTextures by remember { mutableStateOf(false) }
+    var lastAsyncQuery by remember { mutableStateOf(query) }
+    val filterGeneration = remember { AtomicInteger(0) }
+    LaunchedEffect(inventory, query, effectiveUseLibrary, activeLocaleTags, defaultLocale, filterDispatcher) {
+        // Claim the generation up front so an older in-flight filter can
+        // never publish after this effect has started.
+        val generation = filterGeneration.incrementAndGet()
+        val queryChanged = query != lastAsyncQuery
+        lastAsyncQuery = query
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = queryChanged,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = hasLoadedTextures,
+        )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        // Run the filter to completion even if this effect is restarted by
+        // a fresh inventory emission while it is in flight: cancelling and
+        // re-queueing on every emission can starve the first result
+        // indefinitely under a busy inventory crawl (the same starvation
+        // WardrobeLayerPickerSheet already guards against). The generation
+        // guard keeps a superseded result from overwriting a newer one.
+        val filtered = withContext(NonCancellable) {
+            collectProfilePickerTexturesOffMainThread(
+                inventory = inventory,
+                query = query,
+                useLibrary = effectiveUseLibrary,
+                dispatcher = filterDispatcher,
+                locale = defaultLocale,
+            )
+        }
+        if (filterGeneration.get() == generation) {
+            filteredTextures = filtered
+            hasLoadedTextures = true
+        }
     }
 
-    val title = stringResource(
+    val title = titleOverride ?: stringResource(
         if (slot == ProfilePortraitSlot.SECOND_LIFE) {
             R.string.social_texture_picker_title_sl
         } else {
@@ -269,11 +335,16 @@ internal fun InventoryTexturePickerDialog(
         }
 
         when {
-            loadingFolder && filteredTextures.isEmpty() -> {
+            (loadingFolder || !hasLoadedTextures) && filteredTextures.isEmpty() -> {
                 LinkpointLoadingState(
                     modifier = Modifier.fillMaxWidth(),
                     layout = LinkpointLoadingLayout.Block,
                     label = stringResource(R.string.social_texture_picker_loading),
+                    // Bounded: this loader sits beside the interactive search field while
+                    // filtering runs on a background dispatcher; an unbounded crystal loop
+                    // recomposes every frame indefinitely (and never lets Compose idle)
+                    // until the result lands.
+                    boundedAnimation = true,
                 )
             }
 
@@ -344,7 +415,7 @@ internal fun InventoryTexturePickerDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 56.dp)
-                                .clickable(role = Role.Button) {
+                                .audioClickable(role = Role.Button) {
                                     onSelectTexture(entry.assetId)
                                 }
                                 .testTag("profile_texture_picker_item_${entry.item.id}"),
@@ -361,6 +432,7 @@ internal fun InventoryTexturePickerDialog(
                                     textureId = entry.assetId,
                                     contentDescription = entry.displayName,
                                     isAvatarPortrait = false,
+                                    previewSize = 44.dp,
                                     modifier = Modifier.size(44.dp),
                                 )
                                 Column(
@@ -625,6 +697,7 @@ internal fun ProfileGroupInspectorDialog(
                             textureId = gp.insigniaId.takeUnless { it == Messages.NULL_UUID } ?: group.insigniaId,
                             contentDescription = gp.name,
                             isAvatarPortrait = false,
+                            previewSize = 60.dp,
                             modifier = Modifier.size(60.dp),
                         )
                         val enrollment = stringResource(

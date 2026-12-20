@@ -5,6 +5,7 @@ import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.ParcelFlags
+import app.linkpoint.core.model.TeleportPhase
 import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.net.AgentControl
 import app.linkpoint.core.net.HttpResponse
@@ -27,13 +28,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * Verifies session-owned flight state (`ViewerSession.isFlying`), movement halting that preserves
@@ -263,7 +269,7 @@ class SessionFlightStateTest {
         FakeSim().use { sim ->
             val sc = scope()
             val nowMs = AtomicLong(10_000L)
-            val s = createTestViewerSession(noHttp, sc, clock = { nowMs.get() })
+            val s = createTestViewerSession(noHttp, sc, clock = { nowMs.get() }, monotonicClock = { nowMs.get() })
             try {
                 s.connect(login(sim.socket.localPort, sim.agent))
 
@@ -297,6 +303,7 @@ class SessionFlightStateTest {
                     ),
                 )
                 val _ = s.isSeated.awaitState(what = "isSeated true") { it }
+                val _ = s.locomotion.awaitState(what = "locomotion.isSeated true") { it.isSeated }
                 assertTrue(s.isSeated.value)
                 assertEquals(AoSlot.SIT, s.locomotion.value.detectSlot())
 
@@ -331,6 +338,7 @@ class SessionFlightStateTest {
                 )
                 val _ = s.isSeated.awaitState(what = "isSeated true from SceneStore") { it }
                 val _ = s.isFlying.awaitState(what = "isFlying false from SceneStore") { !it }
+                val _ = s.locomotion.awaitState(what = "locomotion.isFlying false from SceneStore") { !it.isFlying }
                 assertFalse("followOwnAvatar seating must clear isFlying", s.isFlying.value)
                 assertFalse("followOwnAvatar seating must clear locomotion.isFlying", s.locomotion.value.isFlying)
 
@@ -390,7 +398,7 @@ class SessionFlightStateTest {
         FakeSim().use { sim ->
             val sc = scope()
             val nowMs = AtomicLong(20_000L)
-            val s = createTestViewerSession(noHttp, sc, clock = { nowMs.get() })
+            val s = createTestViewerSession(noHttp, sc, clock = { nowMs.get() }, monotonicClock = { nowMs.get() })
             val standUuid = UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f")
             val hoverUuid = UUID.fromString("4ae8016b-31b9-03bb-c401-b1ea941db41d")
             val otherAvatar = UUID.randomUUID()
@@ -406,15 +414,9 @@ class SessionFlightStateTest {
                 assertTrue("Stale grounded animation during grace window must not clear isFlying", s.isFlying.value)
                 assertTrue(s.locomotion.value.isFlying)
 
-                // Another avatar's grounded animation must never affect our flight state even after grace expires.
+                // Once the grace window expires, cached own-avatar grounded animation reconciles on followOwnAvatar tick.
                 nowMs.addAndGet(4_000L)
-                sim.inject(avatarAnimationPacket(otherAvatar, standUuid))
-                delay(150)
-                assertTrue("Other avatar animation must not affect own isFlying", s.isFlying.value)
-
-                // Once the grace window has expired, own-avatar grounded animation clears flight and AgentControl.FLY.
-                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
-                val _ = s.isFlying.awaitState(what = "isFlying false after stand animation") { !it }
+                val _ = s.isFlying.awaitState(what = "isFlying false after grace expiry") { !it }
                 val _ = s.locomotion.awaitState(what = "locomotion.isFlying false") { !it.isFlying }
                 assertFalse(s.isFlying.value)
                 assertFalse(s.locomotion.value.isFlying)
@@ -430,6 +432,16 @@ class SessionFlightStateTest {
                 val _ = s.isFlying.awaitState(what = "isFlying true after hover animation") { it }
                 val _ = s.locomotion.awaitState(what = "locomotion.isFlying true") { it.isFlying }
                 assertEquals(AoSlot.HOVER, s.locomotion.value.detectSlot())
+
+                // Another avatar's grounded animation must never affect our flight state.
+                sim.inject(avatarAnimationPacket(otherAvatar, standUuid))
+                delay(150)
+                assertTrue("Other avatar animation must not affect own isFlying", s.isFlying.value)
+
+                // Own-avatar grounded animation after grace clears flight immediately.
+                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
+                val _ = s.isFlying.awaitState(what = "isFlying false after stand animation") { !it }
+                assertFalse(s.locomotion.value.isFlying)
             } finally {
                 s.logout()
                 sc.cancel()
@@ -577,6 +589,7 @@ class SessionFlightStateTest {
                 noHttp,
                 sc,
                 clock = { nowMs.get() },
+                monotonicClock = { nowMs.get() },
             )
             try {
                 s.connect(login(sim.socket.localPort, sim.agent))
@@ -893,11 +906,34 @@ class SessionFlightStateTest {
                 val _ = s.locomotion.awaitState(what = "locomotion not falling after TeleportLocal") { !it.isFalling }
                 assertEquals(AoSlot.STAND, s.locomotion.value.detectSlot())
 
-                // 6. Ground sit clears reconciled posture flags.
+                // 6. Ground sit rejects airborne states (flying, falling, jumping) without clearing flight
+                // and clears grounded posture flags when grounded.
+                s.setFlying(true)
+                assertFalse("sitOnGround() must reject flying state", s.sitOnGround())
+                assertTrue("Rejected airborne ground sit must keep flight active", s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+                assertFalse(s.isSeated.value)
+                assertFalse(s.isGroundSitting.value)
+                s.setFlying(false)
+
                 sim.inject(avatarAnimationPacket(sim.agent, fallUuid))
                 val _ = s.locomotion.awaitState(what = "locomotion falling before ground sit") { it.isFalling }
-                assertTrue(s.sitOnGround())
-                assertFalse(s.locomotion.value.isFalling)
+                assertFalse("sitOnGround() must reject falling state", s.sitOnGround())
+                assertTrue("Rejected ground sit while falling must preserve isFalling", s.locomotion.value.isFalling)
+                assertFalse(s.isSeated.value)
+                assertFalse(s.isGroundSitting.value)
+
+                sim.inject(avatarAnimationPacket(sim.agent, jumpUuid))
+                val _ = s.locomotion.awaitState(what = "locomotion jumping before ground sit") { it.isJumping && !it.isFalling }
+                assertFalse("sitOnGround() must reject jumping state", s.sitOnGround())
+                assertTrue("Rejected ground sit while jumping must preserve isJumping", s.locomotion.value.isJumping)
+                assertFalse(s.isSeated.value)
+                assertFalse(s.isGroundSitting.value)
+
+                sim.inject(avatarAnimationPacket(sim.agent, crouchUuid))
+                val _ = s.locomotion.awaitState(what = "locomotion crouching before ground sit") { it.isCrouching && !it.isJumping }
+                assertTrue("sitOnGround() must succeed when grounded and crouching", s.sitOnGround())
+                assertFalse(s.locomotion.value.isCrouching)
                 assertEquals(AoSlot.GROUND_SIT, s.locomotion.value.detectSlot())
             } finally {
                 s.logout()
@@ -1734,6 +1770,489 @@ class SessionFlightStateTest {
                 val _ = s.region.awaitState(what = "waterHeight raised to 25m") { it?.waterHeight == 25f }
                 val _ = s.locomotion.awaitState(what = "swimming when waterHeight raised above agentZ") { it.isSwimming }
                 assertEquals(AoSlot.SWIM_IDLE, s.locomotion.value.detectSlot())
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun followOwnAvatarExpiresRejectedFlightAfterMonotonicGraceWithoutNewAnimationPacket() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val monoMs = AtomicLong(50_000L)
+            val s = createTestViewerSession(
+                noHttp,
+                sc,
+                clock = { 1_700_000_000_000L },
+                monotonicClock = { monoMs.get() },
+            )
+            val standUuid = UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f")
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                // Seed cached grounded animation before requesting flight (simulator will send no new packet on rejection).
+                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
+                val _ = s._selfActiveAnimations.awaitState(what = "cached STAND animation") { standUuid in it }
+
+                // 1. Rejected setFlying(true): suppressed during the 3s grace window, cleared after expiry with no new packet.
+                s.setFlying(true)
+                assertTrue(s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+
+                monoMs.addAndGet(2_999L)
+                s.followOwnAvatar()
+                delay(150)
+                assertTrue("followOwnAvatar must suppress cached STAND during grace window", s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+
+                monoMs.addAndGet(1L)
+                val _ = s.isFlying.awaitState(what = "isFlying false after monotonic grace expiry") { !it }
+                val _ = s.locomotion.awaitState(what = "locomotion.isFlying false after expiry") { !it.isFlying }
+                assertFalse(s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+                assertEquals(AoSlot.STAND, s.locomotion.value.detectSlot())
+                val _ = sim.awaitState(what = "AgentUpdate without FLY after rejected setFlying") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { (it and AgentControl.FLY) == 0L }
+                }
+
+                // 2. Rejected setMovement(fly = true): also armed with monotonicClock and expired on followOwnAvatar tick.
+                s.setMovement(forward = 1, strafe = 0, fly = true)
+                assertTrue(s.isFlying.value)
+                monoMs.addAndGet(2_500L)
+                s.followOwnAvatar()
+                assertTrue("setMovement flight latch must stay active inside grace window", s.isFlying.value)
+
+                monoMs.addAndGet(500L)
+                val _ = s.isFlying.awaitState(what = "isFlying false after setMovement grace expiry") { !it }
+                assertFalse(s.locomotion.value.isFlying)
+                val _ = sim.awaitState(what = "AgentUpdate without FLY after rejected setMovement") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { (it and AgentControl.FLY) == 0L }
+                }
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun followOwnAvatarPreservesFlightWhenCachedAnimationsAreEmptyOrCustomOnly() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val monoMs = AtomicLong(60_000L)
+            val s = createTestViewerSession(
+                noHttp,
+                sc,
+                monotonicClock = { monoMs.get() },
+            )
+            val customAoAnim = UUID.randomUUID()
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+
+                // 1. No cached animations at all -> inferFlightState is null -> flight is preserved after grace expiry.
+                s.setFlying(true)
+                assertTrue(s.isFlying.value)
+                monoMs.addAndGet(5_000L)
+                s.followOwnAvatar()
+                delay(150)
+                assertTrue("Empty cached animations must not force-land after grace expiry", s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+
+                // 2. Custom-only cached animation -> inferFlightState returns null -> flight is preserved after grace expiry.
+                s.setFlying(false)
+                sim.inject(avatarAnimationPacket(sim.agent, customAoAnim))
+                val _ = s._selfActiveAnimations.awaitState(what = "cached custom animation") { customAoAnim in it }
+
+                s.setFlying(true)
+                assertTrue(s.isFlying.value)
+                monoMs.addAndGet(5_000L)
+                s.followOwnAvatar()
+                delay(150)
+                assertTrue("Custom-only cached animations must not force-land after grace expiry", s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun pendingFlightGraceWindowUsesMonotonicClockAndIgnoresWallClockJumps() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val wallMs = AtomicLong(1_700_000_000_000L)
+            val monoMs = AtomicLong(70_000L)
+            val s = createTestViewerSession(
+                noHttp,
+                sc,
+                clock = { wallMs.get() },
+                monotonicClock = { monoMs.get() },
+            )
+            val standUuid = UUID.fromString("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f")
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
+                val _ = s._selfActiveAnimations.awaitState(what = "cached STAND animation") { standUuid in it }
+
+                s.setFlying(true)
+                assertTrue(s.isFlying.value)
+
+                // Large forward wall-clock jump (e.g. NTP step +60s) must NOT expire the monotonic grace window.
+                wallMs.addAndGet(60_000L)
+                monoMs.addAndGet(1_000L)
+                sim.inject(avatarAnimationPacket(sim.agent, standUuid))
+                s.followOwnAvatar()
+                delay(150)
+                assertTrue("Forward wall-clock jump must not expire pending flight grace window", s.isFlying.value)
+
+                // Large backward wall-clock jump (-120s) must NOT prevent monotonic expiry once 3s have elapsed.
+                wallMs.addAndGet(-120_000L)
+                monoMs.addAndGet(2_000L)
+                val _ = s.isFlying.awaitState(what = "isFlying false once monotonic grace elapses despite backward wall jump") { !it }
+                assertFalse(s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun concurrentMovementHaltAndFlightReconciliationNeverDiverge() = runBlocking {
+        val sc = scope()
+        val monoMs = AtomicLong(100_000L)
+        val s = createTestViewerSession(
+            noHttp,
+            sc,
+            monotonicClock = { monoMs.get() },
+        )
+        val iterations = 2_000
+        val startBarrier = CyclicBarrier(5)
+        val running = AtomicBoolean(true)
+        val failure = AtomicReference<Throwable?>(null)
+        val divergence = AtomicReference<String?>(null)
+
+        fun recordFailure(t: Throwable) {
+            failure.compareAndSet(null, t)
+        }
+
+        try {
+            val movementThread = thread(name = "flight-stress-movement") {
+                try {
+                    startBarrier.await()
+                    for (i in 0 until iterations) {
+                        val fly = (i and 1) == 0
+                        s.setMovement(
+                            forward = 1,
+                            strafe = 0,
+                            up = if (fly) 1 else 0,
+                            yaw = (i % 360) * 0.01f,
+                            fly = fly,
+                            fast = fly,
+                        )
+                    }
+                } catch (t: Throwable) {
+                    recordFailure(t)
+                }
+            }
+            val cameraThread = thread(name = "flight-stress-camera") {
+                try {
+                    startBarrier.await()
+                    for (i in 0 until iterations) {
+                        s.setMovement(
+                            forward = 0,
+                            strafe = 0,
+                            yaw = (i % 360) * 0.02f,
+                            mouselook = (i and 1) == 0,
+                            cameraHeadingOnly = true,
+                        )
+                    }
+                } catch (t: Throwable) {
+                    recordFailure(t)
+                }
+            }
+            val haltThread = thread(name = "flight-stress-halt") {
+                try {
+                    startBarrier.await()
+                    for (i in 0 until iterations) {
+                        s.haltMovement()
+                    }
+                } catch (t: Throwable) {
+                    recordFailure(t)
+                }
+            }
+            val reconcileThread = thread(name = "flight-stress-reconcile") {
+                try {
+                    startBarrier.await()
+                    for (i in 0 until iterations) {
+                        monoMs.addAndGet(5_000L)
+                        when (i % 3) {
+                            0 -> s.reconcileFlightState(simFlying = false, onlyIfPendingExpired = false)
+                            1 -> s.clearFlightState(clearPending = true)
+                            else -> s.reconcileFlightState(simFlying = true, onlyIfPendingExpired = false)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    recordFailure(t)
+                }
+            }
+            val observerThread = thread(name = "flight-stress-observer") {
+                try {
+                    startBarrier.await()
+                    while (running.get()) {
+                        val (isFlying, locoFlying, flyFlag) = s.flightStateSnapshotForTest()
+                        if (isFlying != locoFlying || isFlying != flyFlag) {
+                            divergence.compareAndSet(
+                                null,
+                                "Diverged flight state during concurrent stress: isFlying=$isFlying, " +
+                                    "locomotion.isFlying=$locoFlying, controlFlags.FLY=$flyFlag",
+                            )
+                            break
+                        }
+                    }
+                } catch (t: Throwable) {
+                    recordFailure(t)
+                }
+            }
+
+            movementThread.join()
+            cameraThread.join()
+            haltThread.join()
+            reconcileThread.join()
+            running.set(false)
+            observerThread.join()
+
+            assertNull("Worker thread threw an unexpected exception: ${failure.get()}", failure.get())
+            assertNull(divergence.get(), divergence.get())
+
+            val (isFlying, locoFlying, flyFlag) = s.flightStateSnapshotForTest()
+            assertEquals("locomotion.isFlying must match isFlying after stress", isFlying, locoFlying)
+            assertEquals("controlFlags.FLY must match isFlying after stress", isFlying, flyFlag)
+            assertEquals("Public isFlying must match snapshot", isFlying, s.isFlying.value)
+            assertEquals("Public locomotion.isFlying must match snapshot", isFlying, s.locomotion.value.isFlying)
+        } finally {
+            s.logout()
+            sc.cancel()
+        }
+    }
+
+    @Test
+    fun concurrentCameraHeadingOnlyAndHaltWithClearFlightStateNeverResurrectStaleFlyFlag() = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val monoMs = AtomicLong(200_000L)
+            val s = createTestViewerSession(
+                noHttp,
+                sc,
+                monotonicClock = { monoMs.get() },
+            )
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                val rounds = 200
+                for (round in 0 until rounds) {
+                    s.setMovement(forward = 1, strafe = 0, up = 1, fly = true, fast = true)
+                    monoMs.addAndGet(5_000L)
+
+                    val barrier = CyclicBarrier(3)
+                    val failure = AtomicReference<Throwable?>(null)
+                    val cameraThread = thread(name = "flight-race-camera-$round") {
+                        try {
+                            barrier.await()
+                            s.setMovement(
+                                forward = 0,
+                                strafe = 0,
+                                yaw = round * 0.05f,
+                                mouselook = (round and 1) == 0,
+                                cameraHeadingOnly = true,
+                            )
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        }
+                    }
+                    val haltThread = thread(name = "flight-race-halt-$round") {
+                        try {
+                            barrier.await()
+                            s.haltMovement()
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        }
+                    }
+                    val clearThread = thread(name = "flight-race-clear-$round") {
+                        try {
+                            barrier.await()
+                            if ((round and 1) == 0) {
+                                s.clearFlightState(clearPending = true)
+                            } else {
+                                s.reconcileFlightState(simFlying = false, onlyIfPendingExpired = false)
+                            }
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        }
+                    }
+
+                    cameraThread.join()
+                    haltThread.join()
+                    clearThread.join()
+                    assertNull("Race worker threw on round $round: ${failure.get()}", failure.get())
+
+                    val (isFlying, locoFlying, flyFlag) = s.flightStateSnapshotForTest()
+                    assertFalse("Round $round: isFlying must be false after flight clear/reconcile", isFlying)
+                    assertFalse("Round $round: locomotion.isFlying must not be resurrected by haltMovement", locoFlying)
+                    assertFalse("Round $round: AgentControl.FLY must not be resurrected by cameraHeadingOnly or haltMovement", flyFlag)
+                }
+
+                s.haltMovement()
+                val _ = sim.awaitState(what = "AgentUpdate without FLY after concurrent flight clears") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { (it and AgentControl.FLY) == 0L }
+                }
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun teleportLocalPreservesFlightWhilePendingAndAfterFailureUntilArrival(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = createTestViewerSession(noHttp, sc)
+            val notices = s.notices.recordIn(sc)
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                val _ = s.region.awaitState(timeoutMs = 8_000) { it != null && it.handle != 0L }
+                s.setAgentPositionForTest(Vec3(120f, 120f, 60f))
+
+                // Start flying with directional movement and active AutoPilot.
+                s.setFlying(true)
+                assertTrue(s.startAutoPilotTo(x = 180f, y = 180f, z = 80f, label = "Mid-Air Target"))
+                s.setMovement(forward = 1, strafe = 0, up = 1, fly = true, fromAutoPilot = true)
+                assertTrue(s.isFlying.value)
+                assertTrue(s.locomotion.value.isFlying)
+                assertEquals(1, s.locomotion.value.forward)
+
+                // Initiate a same-region teleport: AutoPilot and directional motion stop, but flight stays active.
+                assertTrue(s.teleportLocal(160f, 160f, 30f))
+                assertEquals(AutoPilotState.Idle, s.autoPilot.value)
+                assertTrue("Pending teleport must keep isFlying true", s.isFlying.value)
+                assertTrue("Pending teleport must keep locomotion.isFlying true", s.locomotion.value.isFlying)
+                assertEquals(0, s.locomotion.value.forward)
+                assertEquals(0, s.locomotion.value.strafe)
+                assertEquals(0, s.locomotion.value.up)
+
+                val pendingFlags = sim.awaitState(what = "hovering AgentUpdate during pending teleport") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { flags ->
+                        (flags and AgentControl.FLY) != 0L &&
+                            (flags and AgentControl.AT_POS) == 0L &&
+                            (flags and AgentControl.UP_POS) == 0L
+                    }
+                }
+                assertEquals(AgentControl.FLY, pendingFlags)
+
+                // 1) Simulator rejects the teleport with TeleportFailed -> avatar must remain flying.
+                sim.inject(
+                    Outgoing(
+                        Msg.TeleportFailed,
+                        WireWriter()
+                            .uuid(sim.agent)
+                            .str1("Destination parcel is full")
+                            .u8(0)
+                            .toByteArray(),
+                        reliable = true,
+                    ),
+                )
+                val _ = notices.awaitStateValue(what = "TeleportFailed notice") { list ->
+                    list.filterIsInstance<ViewerNotice.Error>().firstOrNull {
+                        it.text.contains("full", ignoreCase = true) ||
+                            it.text.contains("teleport", ignoreCase = true)
+                    }
+                }
+                assertTrue("TeleportFailed must preserve isFlying", s.isFlying.value)
+                assertTrue("TeleportFailed must preserve locomotion.isFlying", s.locomotion.value.isFlying)
+                val failedFlags = sim.awaitState(what = "AgentUpdate after TeleportFailed") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)
+                }
+                assertEquals(AgentControl.FLY, failedFlags and AgentControl.FLY)
+
+                // 2) A subsequent teleport that succeeds with TeleportLocal must clear flight on arrival.
+                assertTrue(s.teleportLocal(160f, 160f, 30f))
+                assertTrue("Second pending teleport must keep isFlying true until arrival", s.isFlying.value)
+
+                val tpLocal = WireWriter()
+                    .uuid(sim.agent)
+                    .u32(0)
+                    .vec3(160f, 160f, 30f)
+                    .vec3(1f, 0f, 0f)
+                    .u32(0)
+                sim.inject(Outgoing(Msg.TeleportLocal, tpLocal.toByteArray(), reliable = true))
+
+                val _ = s.isFlying.awaitState(what = "isFlying false after TeleportLocal arrival") { !it }
+                assertFalse(s.isFlying.value)
+                assertFalse(s.locomotion.value.isFlying)
+                val arrivedFlags = sim.awaitState(what = "post-arrival AgentUpdate with FLY cleared") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { flags ->
+                        (flags and AgentControl.FLY) == 0L
+                    }
+                }
+                assertEquals(0L, arrivedFlags and AgentControl.FLY)
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun teleportTimeoutAndCancelPreserveFlightState(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val sc = scope()
+            val s = createTestViewerSession(
+                noHttp,
+                sc,
+                teleportTimeoutMs = 300L,
+            )
+            try {
+                s.connect(login(sim.socket.localPort, sim.agent))
+                val _ = s.region.awaitState(timeoutMs = 8_000) { it != null && it.handle != 0L }
+                s.setAgentPositionForTest(Vec3(128f, 128f, 75f))
+
+                s.setFlying(true)
+                s.setMovement(forward = 1, strafe = 0, up = 0, fly = true)
+                assertTrue(s.isFlying.value)
+
+                // 1) Teleport timeout must keep the avatar flying in place.
+                s.teleportHome()
+                assertNotNull(s.teleportSession.value)
+                val _ = s.teleportSession.awaitState(timeoutMs = 5_000) { it?.phase == TeleportPhase.FAILED }
+                assertTrue("Teleport timeout must preserve isFlying", s.isFlying.value)
+                assertTrue("Teleport timeout must preserve locomotion.isFlying", s.locomotion.value.isFlying)
+                val timeoutFlags = sim.awaitState(what = "hovering AgentUpdate after timeout") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { flags ->
+                        (flags and AgentControl.FLY) != 0L && (flags and AgentControl.AT_POS) == 0L
+                    }
+                }
+                assertEquals(AgentControl.FLY, timeoutFlags and AgentControl.FLY)
+
+                // 2) Cancelling an in-flight teleport session must keep the avatar flying in place.
+                s.setMovement(forward = 1, strafe = 0, up = 0, fly = true)
+                s.teleportHome()
+                assertNotNull(s.teleportSession.value)
+                val _ = sim.awaitState(what = "second TeleportLandmarkRequest packet sent") { f ->
+                    (f.packets.count { it.first == Msg.TeleportLandmarkRequest } >= 2).takeIf { it }
+                }
+                s.cancelTeleportSession()
+                assertNull(s.teleportSession.value)
+                assertTrue("cancelTeleportSession must preserve isFlying", s.isFlying.value)
+                assertTrue("cancelTeleportSession must preserve locomotion.isFlying", s.locomotion.value.isFlying)
+                val cancelledFlags = sim.awaitState(what = "hovering AgentUpdate after cancel") { f ->
+                    f.agentUpdates.lastOrNull()?.let(::controlFlagsOf)?.takeIf { flags ->
+                        (flags and AgentControl.FLY) != 0L && (flags and AgentControl.AT_POS) == 0L
+                    }
+                }
+                assertEquals(AgentControl.FLY, cancelledFlags and AgentControl.FLY)
             } finally {
                 s.logout()
                 sc.cancel()

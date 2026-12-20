@@ -4,12 +4,18 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import app.linkpoint.viewer.R
-import org.json.JSONArray
-import org.json.JSONException
-import org.json.JSONObject
-import org.json.JSONTokener
-import java.util.Base64
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
 import java.util.Locale
+import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
 
 /**
@@ -90,7 +96,7 @@ data class ThemeValidationResult(
 
 /**
  * Pure Kotlin/Compose implementation of the upstream Linkpoint v1 custom theme schema,
- * validator (`themeValidator.js`), 25-pair WCAG AA contrast auditor and surface token
+ * validator (`themeValidator.js`), 34-pair WCAG AA contrast auditor and surface token
  * derivation (`customTheme.js`), base64url share codec, and [PaletteDef] merge helper.
  */
 object CustomThemeCodec {
@@ -176,6 +182,15 @@ object CustomThemeCodec {
         ThemeContrastPair(R.string.theme_studio_contrast_sec_surf, "sec", "surf"),
         ThemeContrastPair(R.string.theme_studio_contrast_sec2_bg, "sec2", "bg"),
         ThemeContrastPair(R.string.theme_studio_contrast_sec2_surf, "sec2", "surf"),
+        ThemeContrastPair(R.string.theme_studio_contrast_ok_bg, "ok", "bg"),
+        ThemeContrastPair(R.string.theme_studio_contrast_ok_surf, "ok", "surf"),
+        ThemeContrastPair(R.string.theme_studio_contrast_ok_surf2, "ok", "surf2"),
+        ThemeContrastPair(R.string.theme_studio_contrast_warn_bg, "warn", "bg"),
+        ThemeContrastPair(R.string.theme_studio_contrast_warn_surf, "warn", "surf"),
+        ThemeContrastPair(R.string.theme_studio_contrast_warn_surf2, "warn", "surf2"),
+        ThemeContrastPair(R.string.theme_studio_contrast_err_bg, "err", "bg"),
+        ThemeContrastPair(R.string.theme_studio_contrast_err_surf, "err", "surf"),
+        ThemeContrastPair(R.string.theme_studio_contrast_err_surf2, "err", "surf2"),
         ThemeContrastPair(R.string.theme_studio_contrast_onok_ok, "onok", "ok"),
         ThemeContrastPair(R.string.theme_studio_contrast_onwarn_warn, "onwarn", "warn"),
         ThemeContrastPair(R.string.theme_studio_contrast_onerr_err, "onerr", "err"),
@@ -231,6 +246,59 @@ object CustomThemeCodec {
         ?.ifEmpty { DEFAULT_THEME_NAME }
         ?: DEFAULT_THEME_NAME
 
+    private val themeCompactJson = Json {
+        encodeDefaults = true
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private val themePrettyJson = Json {
+        prettyPrint = true
+        prettyPrintIndent = "  "
+        encodeDefaults = true
+    }
+
+    @Serializable
+    private data class CustomThemeDto(
+        val version: Int,
+        val active: Boolean,
+        val name: String,
+        val colors: Map<String, String>,
+    )
+
+    private fun rootTypeName(element: JsonElement): String = when (element) {
+        is JsonNull -> "null"
+
+        is JsonArray -> "Array"
+
+        is JsonObject -> "JSONObject"
+
+        is JsonPrimitive -> when {
+            element.isString -> "String"
+            element.content == "true" || element.content == "false" -> "Boolean"
+            element.content.toIntOrNull() != null -> "Int"
+            element.content.toLongOrNull() != null -> "Long"
+            element.content.toDoubleOrNull() != null -> "Double"
+            else -> "unknown"
+        }
+    }
+
+    private fun tokenTypeName(element: JsonElement?): String = when (element) {
+        null, is JsonNull -> "null"
+
+        is JsonArray -> "JSONArray"
+
+        is JsonObject -> "JSONObject"
+
+        is JsonPrimitive -> when {
+            element.isString -> "String"
+            element.content == "true" || element.content == "false" -> "Boolean"
+            element.content.toIntOrNull() != null -> "Integer"
+            element.content.toLongOrNull() != null -> "Long"
+            element.content.toDoubleOrNull() != null -> "Double"
+            else -> "Object"
+        }
+    }
+
     /**
      * Validates a version 1 theme JSON payload matching upstream `validateThemeJson`.
      */
@@ -257,9 +325,15 @@ object CustomThemeCodec {
             )
         }
 
-        val parsedAny: Any? = try {
-            JSONTokener(jsonInput).nextValue()
-        } catch (err: JSONException) {
+        val parsedElem: JsonElement = try {
+            themeCompactJson.parseToJsonElement(jsonInput)
+        } catch (err: SerializationException) {
+            return ThemeValidationResult(
+                valid = false,
+                errors = listOf(ThemeValidationError.InvalidJsonSyntax(detail = err.message)),
+                theme = null,
+            )
+        } catch (err: IllegalArgumentException) {
             return ThemeValidationResult(
                 valid = false,
                 errors = listOf(ThemeValidationError.InvalidJsonSyntax(detail = err.message)),
@@ -267,43 +341,42 @@ object CustomThemeCodec {
             )
         }
 
-        if (parsedAny !is JSONObject) {
-            val got = when (parsedAny) {
-                null, JSONObject.NULL -> "null"
-                is JSONArray -> "Array"
-                else -> parsedAny::class.simpleName ?: "unknown"
-            }
+        if (parsedElem !is JsonObject) {
             return ThemeValidationResult(
                 valid = false,
-                errors = listOf(ThemeValidationError.NonObjectRoot(actualType = got)),
+                errors = listOf(ThemeValidationError.NonObjectRoot(actualType = rootTypeName(parsedElem))),
                 theme = null,
             )
         }
 
         val errors = mutableListOf<ThemeValidationError>()
 
-        if (parsedAny.has("version")) {
-            val versionVal = parsedAny.opt("version")
-            val isVersionOne = when (versionVal) {
-                is Int -> versionVal == SCHEMA_VERSION
-                is Long -> versionVal == SCHEMA_VERSION.toLong()
-                is Double -> versionVal == SCHEMA_VERSION.toDouble()
-                else -> false
-            }
+        if ("version" in parsedElem) {
+            val versionVal = parsedElem["version"]
+            val isVersionOne = versionVal is JsonPrimitive &&
+                !versionVal.isString &&
+                versionVal !is JsonNull &&
+                versionVal.doubleOrNull == SCHEMA_VERSION.toDouble()
             if (!isVersionOne) {
+                val versionText = when (versionVal) {
+                    null, is JsonNull -> "null"
+                    is JsonPrimitive -> versionVal.content
+                    else -> versionVal.toString()
+                }
                 errors += ThemeValidationError.UnsupportedVersion(
-                    version = versionVal?.toString() ?: "null",
+                    version = versionText,
                     supportedVersion = SCHEMA_VERSION,
                 )
             }
         }
 
-        val colorsVal = if (parsedAny.has("colors")) parsedAny.opt("colors") else null
-        if (colorsVal !is JSONObject) {
+        val colorsVal = parsedElem["colors"]
+        if (colorsVal !is JsonObject) {
             errors += ThemeValidationError.MissingColorsObject
         } else {
             for (token in EDITABLE_THEME_TOKENS) {
-                val present = colorsVal.has(token.key) && !colorsVal.isNull(token.key)
+                val rawVal = colorsVal[token.key]
+                val present = rawVal != null && rawVal !is JsonNull
                 if (!present) {
                     if (!token.optional) {
                         errors += ThemeValidationError.MissingRequiredToken(
@@ -311,19 +384,16 @@ object CustomThemeCodec {
                             labelRes = token.labelRes,
                         )
                     }
-                } else {
-                    val rawVal = colorsVal.opt(token.key)
-                    if (rawVal !is String) {
-                        errors += ThemeValidationError.NonStringToken(
-                            tokenKey = token.key,
-                            actualType = rawVal?.javaClass?.simpleName ?: "null",
-                        )
-                    } else if (!HEX_REGEX.matches(rawVal.trim())) {
-                        errors += ThemeValidationError.InvalidHexColor(
-                            tokenKey = token.key,
-                            rawValue = rawVal,
-                        )
-                    }
+                } else if (rawVal !is JsonPrimitive || !rawVal.isString) {
+                    errors += ThemeValidationError.NonStringToken(
+                        tokenKey = token.key,
+                        actualType = tokenTypeName(rawVal),
+                    )
+                } else if (!HEX_REGEX.matches(rawVal.content.trim())) {
+                    errors += ThemeValidationError.InvalidHexColor(
+                        tokenKey = token.key,
+                        rawValue = rawVal.content,
+                    )
                 }
             }
         }
@@ -336,19 +406,20 @@ object CustomThemeCodec {
             )
         }
 
-        val colorsObj = colorsVal as JSONObject
+        val colorsObj = colorsVal as JsonObject
         val normalizedColors = LinkedHashMap<String, String>(EDITABLE_THEME_TOKENS.size)
         for (token in EDITABLE_THEME_TOKENS) {
-            if (colorsObj.has(token.key) && !colorsObj.isNull(token.key)) {
-                val rawVal = colorsObj.getString(token.key)
-                normalizedColors[token.key] = normalizeHexColor(rawVal)
+            val rawVal = colorsObj[token.key]
+            if (rawVal is JsonPrimitive && rawVal.isString) {
+                normalizedColors[token.key] = normalizeHexColor(rawVal.content)
             }
         }
 
-        val rawName = if (parsedAny.has("name") && !parsedAny.isNull("name")) {
-            parsedAny.opt("name")?.toString()
-        } else {
-            null
+        val nameElem = parsedElem["name"]
+        val rawName = when {
+            nameElem == null || nameElem is JsonNull -> null
+            nameElem is JsonPrimitive -> nameElem.content
+            else -> nameElem.toString()
         }
         val themeName = normalizeThemeName(rawName)
 
@@ -366,20 +437,20 @@ object CustomThemeCodec {
 
     /** Serializes [theme] into version 1 JSON compatible with upstream `validateThemeJson`. */
     fun toJsonString(theme: CustomTheme, pretty: Boolean = true): String {
-        val colorsObj = JSONObject()
+        val colorsMap = LinkedHashMap<String, String>(EDITABLE_THEME_TOKENS.size)
         for (token in EDITABLE_THEME_TOKENS) {
             val hex = theme.colors[token.key] ?: continue
             if (isValidHexColor(hex)) {
-                val _ = colorsObj.put(token.key, normalizeHexColor(hex))
+                colorsMap[token.key] = normalizeHexColor(hex)
             }
         }
-        val root = JSONObject().apply {
-            val _ = put("version", SCHEMA_VERSION)
-            val _ = put("active", theme.active)
-            val _ = put("name", normalizeThemeName(theme.name))
-            val _ = put("colors", colorsObj)
-        }
-        return if (pretty) root.toString(2) else root.toString()
+        val dto = CustomThemeDto(
+            version = SCHEMA_VERSION,
+            active = theme.active,
+            name = normalizeThemeName(theme.name),
+            colors = colorsMap,
+        )
+        return (if (pretty) themePrettyJson else themeCompactJson).encodeToString(CustomThemeDto.serializer(), dto)
     }
 
     /** Safely parses a persisted JSON string from [app.linkpoint.viewer.data.Prefs], returning null if absent or invalid. */
@@ -392,9 +463,8 @@ object CustomThemeCodec {
     /** Encodes [theme] as an unpadded base64url string matching upstream `encodeSharedTheme`. */
     fun encodeSharedTheme(theme: CustomTheme): String {
         val compactJson = toJsonString(theme, pretty = false)
-        return Base64.getUrlEncoder()
-            .withoutPadding()
-            .encodeToString(compactJson.toByteArray(Charsets.UTF_8))
+        return Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
+            .encode(compactJson.toByteArray(Charsets.UTF_8))
     }
 
     /** Formats a shareable URL containing the base64url encoded theme payload. */
@@ -410,7 +480,7 @@ object CustomThemeCodec {
         val token = extractSharePayload(trimmed)
         if (token.isBlank()) return null
         return runCatching {
-            val bytes = Base64.getUrlDecoder().decode(token)
+            val bytes = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL).decode(token)
             val json = bytes.toString(Charsets.UTF_8)
             val result = validateThemeJson(json)
             if (result.valid) result.theme else null
@@ -494,11 +564,40 @@ object CustomThemeCodec {
     )
 
     /**
+     * Infers light polarity by comparing foreground [ink] luminance against [surf] and [bg]
+     * luminance, falling back to [fallbackLight] when ink/surface polarity is ambiguous or
+     * [ink] is unavailable.
+     */
+    internal fun inferLightPolarity(
+        bg: Color,
+        surf: Color,
+        ink: Color?,
+        fallbackLight: Boolean? = null,
+    ): Boolean {
+        val bgLum = ColorContrast.relativeLuminance(bg)
+        val surfLum = ColorContrast.relativeLuminance(surf)
+        if (ink != null) {
+            val inkLum = ColorContrast.relativeLuminance(ink)
+            val darkerThanBoth = inkLum < surfLum && inkLum < bgLum
+            val lighterThanBoth = inkLum > surfLum && inkLum > bgLum
+            if (darkerThanBoth) return true
+            if (lighterThanBoth) return false
+            if (fallbackLight != null) return fallbackLight
+            val surfaceMidLum = (bgLum + surfLum) / 2.0
+            if (inkLum != surfaceMidLum) return inkLum < surfaceMidLum
+        }
+        return fallbackLight ?: (surfLum >= 0.5)
+    }
+
+    /**
      * Derives Material 3 tonal surface container tokens (`surfaceDim` through `surfaceBright`)
      * plus `priC`, `onpriC`, and `outv` from custom theme colors, matching upstream
      * `deriveCustomSurfaceTokens` in `linkpoint-design/docs/react/src/theme/customTheme.js`.
      */
-    fun deriveCustomSurfaceTokens(colors: Map<String, String>): Map<String, String> {
+    fun deriveCustomSurfaceTokens(
+        colors: Map<String, String>,
+        fallbackLight: Boolean? = null,
+    ): Map<String, String> {
         val bgHex = colors["bg"]?.takeIf(::isValidHexColor)
             ?: colors["surf"]?.takeIf(::isValidHexColor)
         val surfHex = colors["surf"]?.takeIf(::isValidHexColor) ?: bgHex
@@ -513,7 +612,7 @@ object CustomThemeCodec {
         val ink = colors["ink"]?.let(::parseHexToColor)
         val ink2 = colors["ink2"]?.let(::parseHexToColor) ?: ink
 
-        val isLight = ColorContrast.relativeLuminance(bg) >= 0.5
+        val isLight = inferLightPolarity(bg = bg, surf = surf, ink = ink, fallbackLight = fallbackLight)
         val surfLum = ColorContrast.relativeLuminance(surf)
         val surf2Lum = ColorContrast.relativeLuminance(surf2)
         val sameSurface = normalizeHexColor(surfHex) == normalizeHexColor(surf2Hex)
@@ -597,7 +696,7 @@ object CustomThemeCodec {
     }
 
     /**
-     * Audits raw and derived token values across all 25 upstream WCAG AA contrast pairs
+     * Audits raw and derived token values across all 34 WCAG AA contrast pairs
      * using [ColorContrast.contrastRatio]. Returns warnings for every pair below [minRatio].
      */
     fun auditCustomThemeContrast(
@@ -658,17 +757,20 @@ object CustomThemeCodec {
         for ((key, argb) in mergedColors) {
             mergedHexColors[key] = argbLongToHex(argb)
         }
-        val derived = deriveCustomSurfaceTokens(mergedHexColors)
+        val derived = deriveCustomSurfaceTokens(mergedHexColors, fallbackLight = base.light)
         derived["priC"]?.let(::parseHexToArgbLong)?.let { mergedColors["priC"] = it }
         derived["onpriC"]?.let(::parseHexToArgbLong)?.let { mergedColors["onpriC"] = it }
         derived["outv"]?.let(::parseHexToArgbLong)?.let { mergedColors["outv"] = it }
 
         val mergedBg = mergedColors["bg"]?.let(::Color) ?: Color(base.c.getValue("bg"))
-        val effectiveLight = if (customTheme.colors["bg"]?.let(::parseHexToArgbLong) != null) {
-            ColorContrast.relativeLuminance(mergedBg) >= 0.5
-        } else {
-            base.light
-        }
+        val mergedSurf = mergedColors["surf"]?.let(::Color) ?: mergedBg
+        val mergedInk = mergedColors["ink"]?.let(::Color)
+        val effectiveLight = inferLightPolarity(
+            bg = mergedBg,
+            surf = mergedSurf,
+            ink = mergedInk,
+            fallbackLight = base.light,
+        )
 
         return PaletteDef(
             key = base.key,
@@ -688,6 +790,7 @@ object CustomThemeCodec {
             surfaceContainerHighest = derived["surfaceContainerHighest"]?.let(::parseHexToArgbLong)
                 ?: base.surfaceContainerHighest,
             surfaceBright = derived["surfaceBright"]?.let(::parseHexToArgbLong) ?: base.surfaceBright,
+            effects = base.effects,
         )
     }
 

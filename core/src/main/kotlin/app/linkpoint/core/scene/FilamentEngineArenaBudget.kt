@@ -12,6 +12,9 @@ enum class FilamentEngineWorkload {
 
     /** Lightweight single-sphere planet view renderer (`PlanetRenderer`). */
     PLANET,
+
+    /** Lightweight embedded offline 3D avatar dressing room (`OfflineDressingRoomRenderer`). */
+    DRESSING_ROOM,
 }
 
 /**
@@ -120,6 +123,16 @@ data class FilamentEngineArenaBudget(
             useFilamentDefaults = false,
         )
 
+        /** Compact dressing-room arena ceilings for constrained devices (20 MiB; 75% reduction). */
+        val CONSTRAINED_DRESSING_ROOM: FilamentEngineArenaBudget = FilamentEngineArenaBudget(
+            resourceAllocatorCacheSizeMB = 12L,
+            driverHandleArenaSizeMB = 3L,
+            commandBufferSizeMB = 2L,
+            perRenderPassArenaSizeMB = 2L,
+            perFrameCommandsSizeMB = 1L,
+            useFilamentDefaults = false,
+        )
+
         /**
          * Returns true when physical RAM, low-RAM flag, or JVM heap cap indicates a constrained
          * memory environment matching `MemoryBudgetProfile`'s constrained branch.
@@ -155,6 +168,7 @@ data class FilamentEngineArenaBudget(
             return when (workload) {
                 FilamentEngineWorkload.WORLD -> CONSTRAINED_WORLD
                 FilamentEngineWorkload.PLANET -> CONSTRAINED_PLANET
+                FilamentEngineWorkload.DRESSING_ROOM -> CONSTRAINED_DRESSING_ROOM
             }
         }
     }

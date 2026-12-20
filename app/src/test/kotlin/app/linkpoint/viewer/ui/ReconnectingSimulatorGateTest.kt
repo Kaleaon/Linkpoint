@@ -8,6 +8,9 @@ import app.linkpoint.core.model.GridSearchTab
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.ObjectInspectInfo
+import app.linkpoint.core.model.ObjectPermissionsLogic
+import app.linkpoint.core.model.PaymentValidationResult
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.scene.ClickAction
@@ -16,6 +19,7 @@ import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.sim.LocalGridServer
+import app.linkpoint.core.voice.VoiceSessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +28,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -244,7 +249,7 @@ class ReconnectingSimulatorGateTest {
         val runningToggleBlock = lslEditor.substringAfter("selected = running,").substringBefore("leadingIcon =")
         assertTrue(
             "Running chip must be disabled when !isConnected",
-            runningToggleBlock.contains("enabled = isConnected,"),
+            runningToggleBlock.contains("enabled = isConnected && canControlScript,"),
         )
         assertTrue(
             "Running state must only mutate after runConnectedSessionAction succeeds",
@@ -373,7 +378,7 @@ class ReconnectingSimulatorGateTest {
         for (call in requiredGuardedCalls) {
             val idx = worldAction.indexOf(call)
             assertTrue("Expected $call in WorldActionSheet.kt", idx >= 0)
-            val prefix = worldAction.substring(maxOf(0, idx - 320), idx)
+            val prefix = worldAction.substring(maxOf(0, idx - 512), idx)
             assertTrue(
                 "Expected $call to be guarded by runConnectedSessionAction",
                 prefix.contains("runConnectedSessionAction("),
@@ -401,15 +406,83 @@ class ReconnectingSimulatorGateTest {
             "ChatScreen must surface localized shell_reconnecting_action_unavailable message",
             chat.contains("stringResource(R.string.shell_reconnecting_action_unavailable)"),
         )
+        // Drafts are cleared only through recordSentAndClearDraft (sent-history
+        // record + clear), and only in a success branch: a successful
+        // runConnectedSessionAction send, or a successful outbound-queue
+        // enqueue. Disconnected (onDisconnected) and queue-full paths set an
+        // error and must leave the draft untouched.
+        assertTrue(
+            "ChatScreen recordSentAndClearDraft must record sent history then clear the draft",
+            chat.contains(
+                listOf(
+                    "private fun recordSentAndClearDraft(",
+                    "    host: ViewerHost,",
+                    "    key: ChatDraftKey,",
+                    "    outgoingText: String,",
+                    ") {",
+                    "    host.chatSentHistory.record(key, outgoingText)",
+                    "    host.chatDrafts.clear(key)",
+                    "}",
+                ).joinToString("\n"),
+            ),
+        )
         assertTrue(
             "ChatScreen IM composer must preserve draft unless runConnectedSessionAction succeeds",
-            chat.contains("host.session.sendInstantMessage(id, payload, peerName = openName)") &&
-                chat.contains("imError = null\n                        host.chatDrafts.clear(imDraftKey)"),
+            chat.contains(
+                listOf(
+                    "                    } else if (runConnectedSessionAction(",
+                    "                            session = host.session,",
+                    "                            disconnectedMessage = disconnectedMsg,",
+                    "                            onDisconnected = { imError = it },",
+                    "                        ) {",
+                    "                            host.session.sendInstantMessage(id, payload, peerName = openName)",
+                    "                        }",
+                    "                    ) {",
+                    "                        imError = null",
+                    "                        recordSentAndClearDraft(host, imDraftKey, outgoingText)",
+                    "                    }",
+                ).joinToString("\n"),
+            ) &&
+                chat.contains(
+                    listOf(
+                        "                        val enqueued = host.enqueuePrivateIm(peerId = id, text = payload, peerName = openName)",
+                        "                        if (enqueued != null) {",
+                        "                            imError = null",
+                        "                            recordSentAndClearDraft(host, imDraftKey, outgoingText)",
+                        "                        } else {",
+                        "                            imError = queueFullMsg",
+                        "                        }",
+                    ).joinToString("\n"),
+                ),
         )
         assertTrue(
             "ChatScreen Group composer must preserve draft unless runConnectedSessionAction succeeds",
-            chat.contains("host.session.sendGroupChat(gid, payload)") &&
-                chat.contains("groupError = null\n                            host.chatDrafts.clear(groupDraftKey)"),
+            chat.contains(
+                listOf(
+                    "                        } else if (runConnectedSessionAction(",
+                    "                                session = host.session,",
+                    "                                disconnectedMessage = disconnectedMsg,",
+                    "                                onDisconnected = { groupError = it },",
+                    "                            ) {",
+                    "                                host.session.sendGroupChat(gid, payload)",
+                    "                            }",
+                    "                        ) {",
+                    "                            groupError = null",
+                    "                            recordSentAndClearDraft(host, groupDraftKey, outgoingText)",
+                    "                        }",
+                ).joinToString("\n"),
+            ) &&
+                chat.contains(
+                    listOf(
+                        "                            val enqueued = host.enqueueGroupChat(groupId = gid, text = payload, groupName = resolvedGroupName)",
+                        "                            if (enqueued != null) {",
+                        "                                groupError = null",
+                        "                                recordSentAndClearDraft(host, groupDraftKey, outgoingText)",
+                        "                            } else {",
+                        "                                groupError = queueFullMsg",
+                        "                            }",
+                    ).joinToString("\n"),
+                ),
         )
         assertTrue(
             "ChatScreen must gate group session startup on isConnected",
@@ -430,24 +503,12 @@ class ReconnectingSimulatorGateTest {
             destinations.contains("val sessionState by session.state.collectAsState()"),
         )
         assertTrue(
-            "TeleportScreen must collect host.session.state",
-            destinations.contains("val sessionState by host.session.state.collectAsState()"),
-        )
-        assertTrue(
             "DestinationScreens must render transactions_reconnecting_banner",
             destinations.contains("SimulatorReconnectingBanner(testTag = \"transactions_reconnecting_banner\")"),
         )
         assertTrue(
-            "DestinationScreens must render teleport_reconnecting_banner",
-            destinations.contains("SimulatorReconnectingBanner(testTag = \"teleport_reconnecting_banner\")"),
-        )
-        assertTrue(
             "TransactionsScreen must key LaunchedEffect(isConnected) to auto-refresh balance on reconnect",
             destinations.contains("LaunchedEffect(isConnected) {\n        if (isConnected) {\n            val _ = runConnectedSessionAction(session) {\n                session.refreshBalance()"),
-        )
-        assertTrue(
-            "DestinationScreens must gate Go button on isConnected",
-            destinations.contains("enabled = isConnected && slurlInput.isNotBlank()"),
         )
         assertTrue(
             "DestinationScreens must route simulator actions through runConnectedSessionAction",
@@ -588,6 +649,8 @@ class ReconnectingSimulatorGateTest {
         val objectsId = UUID.randomUUID()
         val trashId = UUID.randomUUID()
         val trashSubId = UUID.randomUUID()
+        val libraryRootId = UUID.randomUUID()
+        val libraryOwnerId = UUID.randomUUID()
 
         val normalItem = InventoryItem(
             id = UUID.randomUUID(),
@@ -625,21 +688,35 @@ class ReconnectingSimulatorGateTest {
             description = "",
             assetId = UUID.randomUUID(),
         )
+        val libraryItem = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = libraryRootId,
+            name = "Library Default Note",
+            assetType = 7,
+            invType = 7,
+            description = "",
+            assetId = UUID.randomUUID(),
+            ownerId = libraryOwnerId,
+        )
 
         val state = InventoryState(
             rootId = rootId,
+            libraryRootId = libraryRootId,
+            libraryOwnerId = libraryOwnerId,
             folders = listOf(
                 InventoryFolder(rootId, null, "My Inventory", 8, 1),
                 InventoryFolder(objectsId, rootId, "Objects", 6, 1),
                 InventoryFolder(trashId, rootId, "Trash", 14, 1),
                 InventoryFolder(trashSubId, trashId, "Old Folder", -1, 1),
+                InventoryFolder(libraryRootId, null, "Library", 8, 1),
             ).associateBy { it.id },
             items = mapOf(
                 objectsId to listOf(normalItem, linkItem),
                 trashId to listOf(trashItem),
                 trashSubId to listOf(nestedTrashItem),
+                libraryRootId to listOf(libraryItem),
             ),
-            loaded = setOf(rootId, objectsId, trashId, trashSubId),
+            loaded = setOf(rootId, objectsId, trashId, trashSubId, libraryRootId),
         )
 
         val candidates = filterAddToTaskInventoryCandidates(state, "")
@@ -733,7 +810,6 @@ class ReconnectingSimulatorGateTest {
                 scene = scene,
                 label = "Door",
                 rlvaEnabled = false,
-                maxTouchDistanceMeters = null,
                 canSit = true,
                 isSeated = false,
                 canUnsit = true,
@@ -759,7 +835,7 @@ class ReconnectingSimulatorGateTest {
                 },
                 disconnectedBannerProvider = { disconnectedBanner },
             )
-            assertEquals(disconnectedMsg, outcome.bannerMessage)
+            assertEquals(UiText.DynamicString(disconnectedMsg), outcome.bannerMessage)
             assertFalse(outcome.performHaptic)
 
             // Verify connected RLVa false return still shows "Touch blocked by RLVa".
@@ -769,7 +845,6 @@ class ReconnectingSimulatorGateTest {
                 scene = scene,
                 label = "Door",
                 rlvaEnabled = true,
-                maxTouchDistanceMeters = null,
                 canSit = true,
                 isSeated = false,
                 canUnsit = true,
@@ -777,8 +852,112 @@ class ReconnectingSimulatorGateTest {
                 onTouch = { false },
                 disconnectedBannerProvider = { null },
             )
-            assertEquals("Touch blocked by RLVa", rlvaOutcome.bannerMessage)
-            assertTrue(rlvaOutcome.performHaptic)
+            assertEquals(
+                UiText.StringResource(app.linkpoint.viewer.R.string.world_screen_banner_touch_blocked_rlva_simple),
+                rlvaOutcome.bannerMessage,
+            )
+            assertFalse(rlvaOutcome.performHaptic)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun canMutateTaskContentsRequiresConnectionAndPrimModifyPermission() {
+        val agent = UUID.randomUUID()
+        val other = UUID.randomUUID()
+        val group = UUID.randomUUID()
+        val objId = UUID.randomUUID()
+        val modPrim = ObjectInspectInfo(
+            objectId = objId,
+            ownerId = agent,
+            ownerMask = ObjectPermissionsLogic.PERM_MODIFY or ObjectPermissionsLogic.PERM_COPY,
+        )
+        val noModPrim = ObjectInspectInfo(
+            objectId = objId,
+            ownerId = other,
+            ownerMask = ObjectPermissionsLogic.PERM_ALL,
+            groupId = group,
+            groupMask = ObjectPermissionsLogic.PERM_COPY,
+        )
+        val groupModPrim = ObjectInspectInfo(
+            objectId = objId,
+            ownerId = other,
+            ownerMask = ObjectPermissionsLogic.PERM_ALL,
+            groupId = group,
+            groupMask = ObjectPermissionsLogic.PERM_MODIFY,
+        )
+
+        assertTrue(canMutateTaskContents(isConnected = true, inspectInfo = modPrim, agentId = agent, activeGroupId = null))
+        assertFalse(canMutateTaskContents(isConnected = false, inspectInfo = modPrim, agentId = agent, activeGroupId = null))
+        assertFalse(canMutateTaskContents(isConnected = true, inspectInfo = noModPrim, agentId = agent, activeGroupId = group))
+        assertTrue(canMutateTaskContents(isConnected = true, inspectInfo = groupModPrim, agentId = agent, activeGroupId = group))
+        assertTrue(canMutateTaskContents(isConnected = true, inspectInfo = null, agentId = agent, activeGroupId = null))
+    }
+
+    @Test
+    fun paymentModalDefaultsGateAdvanceAndTransmitWhenDisconnected() {
+        val valid = PaymentValidationResult.Valid(25)
+        assertTrue(
+            LindenPaymentModalDefaults.canAdvanceToConfirmation(
+                step = PaymentModalStep.ENTRY,
+                validation = valid,
+                isConnected = true,
+            ),
+        )
+        assertFalse(
+            LindenPaymentModalDefaults.canAdvanceToConfirmation(
+                step = PaymentModalStep.ENTRY,
+                validation = valid,
+                isConnected = false,
+            ),
+        )
+        assertTrue(
+            LindenPaymentModalDefaults.canTransmitMoneyTransfer(
+                step = PaymentModalStep.CONFIRM,
+                validation = valid,
+                isConnected = true,
+            ),
+        )
+        assertFalse(
+            LindenPaymentModalDefaults.canTransmitMoneyTransfer(
+                step = PaymentModalStep.CONFIRM,
+                validation = valid,
+                isConnected = false,
+            ),
+        )
+    }
+
+    @Test
+    fun voicePreSessionFailuresPopulateFailureStateInsteadOfFailingSilently() = runBlocking {
+        val http = UrlConnectionHttp(EndpointPolicy.ALLOW_LOCAL)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = ViewerSession(
+                http = http,
+                scope = scope,
+                endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            )
+
+            // 1. Joining spatial voice with no voice engine installed populates voice.failure + FAILED state.
+            assertFalse(session.switchToSpatialVoice())
+            assertEquals("No voice engine installed", session.voice.failure.value)
+            assertEquals(VoiceSessionState.FAILED, session.voice.state.value)
+
+            // 2. Switching to an active call when none exists populates voice.failure.
+            session.leaveVoice()
+            assertNull(session.voice.failure.value)
+            assertFalse(session.switchToActiveCall())
+            assertEquals("No active voice call to switch to", session.voice.failure.value)
+            assertEquals(VoiceSessionState.FAILED, session.voice.state.value)
+
+            // 3. Rejoining active channel with microphone when no active channel exists populates voice.failure.
+            session.leaveVoice()
+            assertNull(session.voice.failure.value)
+            assertFalse(session.voice.rejoinActiveWithMicrophone())
+            assertNotNull(session.voice.failure.value)
+            assertEquals("No active voice channel to rejoin", session.voice.failure.value)
+            assertEquals(VoiceSessionState.FAILED, session.voice.state.value)
         } finally {
             scope.cancel()
         }

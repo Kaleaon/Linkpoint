@@ -42,6 +42,7 @@ object GridCacheKey {
      * - Blank [gridKey] and blank [loginUrl] -> [DEFAULT].
      * - Built-in preset key (`agni`, `aditi`, `osgrid`, `kitely`, `local`, or legacy `mock` -> `local`)
      *   with empty or matching canonical [loginUrl] -> the preset key itself.
+     * - Any key paired with a canonical [loginUrl] matching a built-in preset login URI -> that preset key.
      * - Any custom grid or non-standard URI -> `<slug>-<16-char sha256>` where the digest is computed
      *   over the canonical login URI (or canonicalized grid key if no URI is supplied).
      */
@@ -61,9 +62,7 @@ object GridCacheKey {
         // Also match by canonical login URL alone if caller passed a preset's login URL with an empty/custom key.
         if (canonicalUrl.isNotEmpty()) {
             PRESET_CANONICAL_URLS.entries.firstOrNull { it.value == canonicalUrl }?.let { (presetKey, _) ->
-                if (rawKey.isEmpty() || normalizedPresetKey == presetKey) {
-                    return presetKey
-                }
+                return presetKey
             }
         }
 
@@ -132,26 +131,8 @@ object GridCacheKey {
         return cleaned.ifEmpty { "grid" }
     }
 
-    private fun canonicalUriOrRaw(rawUrl: String): String {
-        val normalized = runCatching { LoginClient.normalizeLoginUri(rawUrl) }.getOrNull()
-        if (normalized != null) {
-            // Strip explicit default port (:80 for http, :443 for https) so equivalent URIs map identically.
-            val uri = runCatching { URI(normalized) }.getOrNull()
-            if (uri != null) {
-                val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
-                val effectivePort = when {
-                    scheme == "http" && uri.port == 80 -> -1
-                    scheme == "https" && uri.port == 443 -> -1
-                    else -> uri.port
-                }
-                return runCatching {
-                    URI(scheme, null, uri.host?.lowercase(Locale.US), effectivePort, uri.path, uri.query, null).toASCIIString()
-                }.getOrDefault(normalized)
-            }
-            return normalized
-        }
-        return rawUrl.trim().lowercase(Locale.US)
-    }
+    private fun canonicalUriOrRaw(rawUrl: String): String = runCatching { LoginClient.normalizeLoginUri(rawUrl) }.getOrNull()
+        ?: rawUrl.trim().lowercase(Locale.US)
 
     private fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
@@ -159,7 +140,7 @@ object GridCacheKey {
         for (b in digest) {
             val i = b.toInt() and 0xFF
             if (i < 16) sb.append('0')
-            sb.append(Integer.toHexString(i))
+            sb.append(i.toString(16))
         }
         return sb.toString()
     }

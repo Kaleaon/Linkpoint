@@ -7,12 +7,10 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -22,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +54,7 @@ import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Outbox
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
@@ -77,7 +75,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -142,8 +139,10 @@ import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.input.KeyChord
 import app.linkpoint.viewer.input.WorldAction
+import app.linkpoint.viewer.localizedLabel
 import app.linkpoint.viewer.security.BiometricGate
 import app.linkpoint.viewer.security.BiometricGatePolicy
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
@@ -153,6 +152,7 @@ import app.linkpoint.viewer.theme.PaletteFamily
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.theme.PreviewCardChrome
 import app.linkpoint.viewer.theme.family
+import app.linkpoint.viewer.theme.opaqueContainerColors
 import app.linkpoint.viewer.ui.components.ChamferedCornerShape
 import app.linkpoint.viewer.ui.components.EntityActionButtonStyle
 import app.linkpoint.viewer.ui.components.LinkpointHaptics
@@ -160,6 +160,8 @@ import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
 import app.linkpoint.viewer.ui.components.LocalSnackbarHostState
 import app.linkpoint.viewer.ui.components.PredictiveBackContentHost
+import app.linkpoint.viewer.ui.components.ResponsiveLazyColumn
+import app.linkpoint.viewer.ui.components.ResponsiveScreenContainer
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.SkeletonDetail
 import app.linkpoint.viewer.ui.components.SliderValueUnit
@@ -176,6 +178,7 @@ import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
@@ -202,12 +205,12 @@ import java.time.format.DateTimeParseException
 import java.util.UUID
 import kotlin.math.roundToInt
 
-private enum class MoreSection(
+internal enum class MoreSection(
     @param:StringRes val titleRes: Int,
 ) {
-    AVATAR_CREATION(R.string.more_section_avatar_creation),
-    WORLD_SOCIAL(R.string.more_section_world_social),
-    VIEWER_SYSTEM(R.string.more_section_viewer_system),
+    WORLD_AND_ASSETS(R.string.more_section_world_and_assets),
+    SOCIAL_AND_GRID(R.string.more_section_social_and_grid),
+    SYSTEM_AND_ACCOUNT(R.string.more_section_system_and_account),
 }
 
 /** Pure back-stack logic for More sub-screens (multi-hop, cross-tab return). */
@@ -233,7 +236,7 @@ object MoreRouteStack {
     fun <T : Enum<T>> decode(names: List<String>, entries: List<T>): List<T> = names.mapNotNull { name -> entries.firstOrNull { it.name == name } }
 }
 
-private enum class MoreScreen(
+internal enum class MoreScreen(
     @param:StringRes val labelRes: Int,
     @param:StringRes val shortTitleRes: Int = labelRes,
     @param:StringRes val subtitleRes: Int = R.string.more_empty_subtitle,
@@ -267,19 +270,19 @@ private enum class MoreScreen(
         labelRes = R.string.more_gestures_label,
         subtitleRes = R.string.more_gestures_subtitle,
         icon = Icons.Filled.RecordVoiceOver,
-        section = MoreSection.AVATAR_CREATION,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     ASSET_UPLOAD(
         labelRes = R.string.more_asset_upload_label,
         subtitleRes = R.string.more_asset_upload_subtitle,
         icon = Icons.Filled.CloudUpload,
-        section = MoreSection.AVATAR_CREATION,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     CONTROLS(
         labelRes = R.string.more_controls_label,
         subtitleRes = R.string.more_controls_subtitle,
         icon = Icons.Filled.Gamepad,
-        section = MoreSection.AVATAR_CREATION,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     PROFILE(
         labelRes = R.string.more_profile_label,
@@ -291,31 +294,31 @@ private enum class MoreScreen(
         labelRes = R.string.more_area_search_label,
         subtitleRes = R.string.more_area_search_subtitle,
         icon = Icons.Filled.Radar,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     GROUPS(
         labelRes = R.string.more_groups_label,
         subtitleRes = R.string.more_groups_subtitle,
         icon = Icons.Filled.Groups,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     NOTICES(
         labelRes = R.string.more_notices_label,
         subtitleRes = R.string.more_notices_subtitle,
         icon = Icons.Filled.Notifications,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     PARCEL(
         labelRes = R.string.more_parcel_label,
         subtitleRes = R.string.more_parcel_subtitle,
         icon = Icons.Filled.Landscape,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     TRANSACTIONS(
         labelRes = R.string.more_transactions_label,
         subtitleRes = R.string.more_transactions_subtitle,
         icon = Icons.Filled.AccountBalanceWallet,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     PLACES(
         labelRes = R.string.more_places_label,
@@ -328,49 +331,49 @@ private enum class MoreScreen(
         labelRes = R.string.more_teleport_label,
         subtitleRes = R.string.more_teleport_subtitle,
         icon = Icons.Filled.Explore,
-        section = null,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     DESTINATIONS(
         labelRes = R.string.more_destinations_label,
         subtitleRes = R.string.more_destinations_subtitle,
         icon = Icons.Filled.Public,
-        section = null,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     SOUND(
         labelRes = R.string.more_sound_label,
         subtitleRes = R.string.more_sound_subtitle,
         icon = Icons.AutoMirrored.Filled.VolumeUp,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     BLOCKED(
         labelRes = R.string.more_blocked_label,
         subtitleRes = R.string.more_blocked_subtitle,
         icon = Icons.Filled.Block,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     EXPERIENCES(
         labelRes = R.string.more_experiences_label,
         subtitleRes = R.string.more_experiences_subtitle,
         icon = Icons.Filled.Security,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     ASSET_BLACKLIST(
         labelRes = R.string.more_asset_blacklist_label,
         subtitleRes = R.string.more_asset_blacklist_subtitle,
         icon = Icons.Filled.VisibilityOff,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.WORLD_AND_ASSETS,
     ),
     CALENDAR(
         labelRes = R.string.more_calendar_label,
         subtitleRes = R.string.more_calendar_subtitle,
         icon = Icons.Filled.Event,
-        section = MoreSection.WORLD_SOCIAL,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     MCP_AGENT(
         labelRes = R.string.more_mcp_agent_label,
         subtitleRes = R.string.more_mcp_agent_subtitle,
         icon = Icons.Filled.SmartToy,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     SETTINGS(
         labelRes = R.string.more_settings_label,
@@ -384,42 +387,42 @@ private enum class MoreScreen(
         labelRes = R.string.more_cache_label,
         subtitleRes = R.string.more_cache_subtitle,
         icon = Icons.Filled.Storage,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     DIAGNOSTICS(
         labelRes = R.string.more_diagnostics_label,
         subtitleRes = R.string.more_diagnostics_subtitle,
         icon = Icons.Filled.BugReport,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     HELP_GRID_STATUS(
         labelRes = R.string.more_help_grid_status_label,
         subtitleRes = R.string.more_help_grid_status_subtitle,
         icon = Icons.AutoMirrored.Filled.HelpOutline,
-        section = MoreSection.VIEWER_SYSTEM,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     REPORT_ABUSE(
         labelRes = R.string.more_report_abuse_label,
         subtitleRes = R.string.more_report_abuse_subtitle,
         icon = Icons.Filled.Flag,
-        section = MoreSection.VIEWER_SYSTEM,
+        section = MoreSection.SOCIAL_AND_GRID,
     ),
     OFFLINE_GRID(
         labelRes = R.string.more_offline_grid_label,
         subtitleRes = R.string.more_offline_grid_subtitle,
         icon = Icons.Filled.Dns,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     GRID_CONSOLE(
         labelRes = R.string.more_grid_console_label,
         subtitleRes = R.string.more_grid_console_subtitle,
         icon = Icons.Filled.Terminal,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
     DEVELOPER_SETTINGS(
         labelRes = R.string.more_developer_settings_label,
         icon = Icons.Filled.Build,
-        section = null,
+        section = MoreSection.SYSTEM_AND_ACCOUNT,
     ),
 }
 
@@ -506,6 +509,7 @@ fun MoreScreen(
         val presence by host.session.presenceConfig.collectAsState()
         val unreadNotifications by host.session.unreadNotificationCount.collectAsState()
         val unreadGroupNotices by host.session.unreadNoticeCount.collectAsState()
+        val pendingOutbox by host.pendingOutboxItems.collectAsState()
         val quickTiles = remember { MoreScreen.entries.filter { it.isQuickTile } }
         val openItem: (MoreScreen) -> Unit = { target ->
             when (target) {
@@ -518,7 +522,6 @@ fun MoreScreen(
             }
         }
 
-        val hubSpacing = look.listSpacing
         val profileShape = look.cardShape
         val tileShape = look.tileShape
         val sectionShape = look.cardShape
@@ -536,10 +539,10 @@ fun MoreScreen(
                 look.cardBorder
             }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().testTag("more_menu_list"),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(hubSpacing.coerceAtLeast(10.dp)),
+        ResponsiveLazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            listModifier = Modifier.testTag("more_menu_list"),
+            maxWidth = 760.dp,
         ) {
             item(key = "my_profile") {
                 val dotColor =
@@ -629,7 +632,7 @@ fun MoreScreen(
                         .fillMaxWidth()
                         .then(profileDecor)
                         .clip(profileShape)
-                        .clickable(role = Role.Button) { openRoute(MoreScreen.PROFILE) }
+                        .audioClickable(role = Role.Button) { openRoute(MoreScreen.PROFILE) }
                         .testTag("more_item_my_profile"),
                 ) {
                     Row(
@@ -683,12 +686,7 @@ fun MoreScreen(
                                         .background(dotColor),
                                 )
                                 Text(
-                                    text =
-                                    if (layout.uppercaseHeaders) {
-                                        presence.status.label.uppercase()
-                                    } else {
-                                        presence.status.label
-                                    },
+                                    text = presence.status.localizedLabel().let { if (layout.uppercaseHeaders) it.uppercase() else it },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = cs.onSurfaceVariant,
                                 )
@@ -748,7 +746,7 @@ fun MoreScreen(
                                             .weight(1f)
                                             .defaultMinSize(minHeight = 96.dp)
                                             .background(liveBg, RectangleShape)
-                                            .clickable(role = Role.Button) { openItem(tile) }
+                                            .audioClickable(role = Role.Button) { openItem(tile) }
                                             .padding(12.dp)
                                             .testTag("more_item_${tile.name.lowercase()}"),
                                     ) {
@@ -810,7 +808,7 @@ fun MoreScreen(
                                             .defaultMinSize(minHeight = 68.dp)
                                             .then(tileDecor)
                                             .clip(tileShape)
-                                            .clickable(role = Role.Button) { openItem(tile) }
+                                            .audioClickable(role = Role.Button) { openItem(tile) }
                                             .testTag("more_item_${tile.name.lowercase()}"),
                                     ) {
                                         Row(
@@ -835,7 +833,7 @@ fun MoreScreen(
                                                         if (navChrome == NavChrome.PIP_BOY) {
                                                             cs.primary.copy(alpha = 0.16f)
                                                         } else {
-                                                            cs.primaryContainer.copy(alpha = 0.72f)
+                                                            cs.opaqueContainerColors(ContainerTone.PRIMARY).container
                                                         },
                                                     ),
                                                 contentAlignment = Alignment.Center,
@@ -849,7 +847,7 @@ fun MoreScreen(
                                                     ) {
                                                         cs.primary
                                                     } else {
-                                                        cs.onPrimaryContainer
+                                                        cs.opaqueContainerColors(ContainerTone.PRIMARY).content
                                                     },
                                                     modifier = Modifier.size(20.dp),
                                                 )
@@ -898,13 +896,16 @@ fun MoreScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
+                                if (section == MoreSection.SYSTEM_AND_ACCOUNT && pendingOutbox.isNotEmpty()) {
+                                    PendingOutboxMoreRow(pendingOutbox.size, sectionItems.isNotEmpty()) { host.openOutboxReviewSheet() }
+                                }
                                 sectionItems.forEachIndexed { idx, m ->
                                     Row(
                                         modifier =
                                         Modifier
                                             .fillMaxWidth()
                                             .defaultMinSize(minHeight = 56.dp)
-                                            .clickable(role = Role.Button) { openItem(m) }
+                                            .audioClickable(role = Role.Button) { openItem(m) }
                                             .padding(horizontal = 14.dp, vertical = 10.dp)
                                             .testTag("more_item_${m.name.lowercase()}"),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -935,45 +936,15 @@ fun MoreScreen(
                                             }
                                         }
                                         if (m == MoreScreen.NOTICES && unreadNotifications > 0) {
-                                            val badgeLabel =
-                                                if (unreadNotifications > 99) "99+" else unreadNotifications.toString()
-                                            Surface(
-                                                shape = LocalLinkpointLook.current.badgeShape,
-                                                color = cs.primaryContainer,
-                                                contentColor = cs.onPrimaryContainer,
-                                                modifier = Modifier.testTag("more_item_notices_badge"),
-                                            ) {
-                                                Text(
-                                                    text = badgeLabel,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                )
-                                            }
+                                            MoreCountBadge(unreadNotifications, "more_item_notices_badge")
                                         }
                                         if (m == MoreScreen.GROUPS && unreadGroupNotices > 0) {
-                                            val badgeLabel =
-                                                if (unreadGroupNotices > 99) "99+" else unreadGroupNotices.toString()
-                                            Surface(
-                                                shape = LocalLinkpointLook.current.badgeShape,
-                                                color = cs.primaryContainer,
-                                                contentColor = cs.onPrimaryContainer,
-                                                modifier = Modifier.testTag("more_item_groups_badge"),
-                                            ) {
-                                                Text(
-                                                    text = badgeLabel,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                )
-                                            }
+                                            MoreCountBadge(unreadGroupNotices, "more_item_groups_badge")
                                         }
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                             contentDescription = null,
-                                            tint = cs.onSurfaceVariant.copy(alpha = 0.7f),
+                                            tint = cs.onSurfaceVariant,
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
@@ -1035,7 +1006,7 @@ fun MoreScreen(
 
                 MoreScreen.GESTURES -> GesturesScreen(host)
 
-                MoreScreen.AREA_SEARCH -> Box(Modifier.fillMaxSize().padding(12.dp)) { AreaSearchPanel(host = host) }
+                MoreScreen.AREA_SEARCH -> ResponsiveScreenContainer { AreaSearchPanel(host = host) }
 
                 MoreScreen.GROUPS -> GroupsScreen(host)
 
@@ -1112,29 +1083,119 @@ fun MoreScreen(
                     onOpenDiagnostics = { openRoute(MoreScreen.DIAGNOSTICS, pushCurrent = true) },
                 )
 
-                MoreScreen.REPORT_ABUSE -> {
-                    Column(
-                        modifier = Modifier.fillMaxSize().padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.report_abuse_subtitle),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        ThemedButton(
-                            onClick = { host.openAbuseReport() },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("more_open_report_abuse_btn"),
-                        ) {
-                            Icon(Icons.Filled.Flag, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.report_abuse_title))
-                        }
-                    }
-                }
+                MoreScreen.REPORT_ABUSE -> ReportAbuseMoreRoute(host)
 
                 MoreScreen.OFFLINE_GRID -> OfflineGridScreen(host = host)
 
                 MoreScreen.GRID_CONSOLE -> GridConsoleScreen(host)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoreCountBadge(
+    count: Int,
+    badgeTag: String,
+) {
+    val cs = MaterialTheme.colorScheme
+    val badgeLabel = if (count > 99) "99+" else count.toString()
+    Surface(
+        shape = LocalLinkpointLook.current.badgeShape,
+        color = cs.primaryContainer,
+        contentColor = cs.onPrimaryContainer,
+        modifier = Modifier.testTag(badgeTag),
+    ) {
+        Text(
+            text = badgeLabel,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun PendingOutboxMoreRow(
+    pendingCount: Int,
+    showDivider: Boolean,
+    onClick: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        modifier =
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 56.dp)
+            .audioClickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("more_item_offline_outbox"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Outbox,
+            contentDescription = null,
+            tint = cs.primary,
+            modifier = Modifier.size(22.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.offline_outbox_more_title),
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = pluralStringResource(
+                    R.plurals.offline_outbox_banner_subtitle,
+                    pendingCount,
+                    pendingCount,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        MoreCountBadge(pendingCount, "more_item_offline_outbox_badge")
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = cs.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+    if (showDivider) {
+        HorizontalDivider(
+            color = cs.outlineVariant.copy(alpha = 0.55f),
+            modifier = Modifier.padding(start = 48.dp),
+        )
+    }
+}
+
+@Composable
+private fun ReportAbuseMoreRoute(host: ViewerHost) {
+    val densityTokens = LocalLinkpointLook.current.densityTokens
+    ResponsiveScreenContainer(
+        contentModifier = Modifier.testTag("report_abuse_screen_content"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(densityTokens.listSpacing),
+        ) {
+            Text(
+                text = stringResource(R.string.report_abuse_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            ThemedButton(
+                onClick = { host.openAbuseReport() },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("more_open_report_abuse_btn"),
+            ) {
+                Icon(Icons.Filled.Flag, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.report_abuse_title))
             }
         }
     }
@@ -1158,12 +1219,19 @@ fun CacheScreen(
 ) {
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
     val activeSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_CACHE] ?: "prefs"
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("cache_screen"),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    val cacheSectionMode = if (activeSubView == "prefs") {
+        CacheSectionMode.PREFS
+    } else {
+        CacheSectionMode.CACHE
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(activeSubView) {
+        listState.scrollToItem(0)
+    }
+    ResponsiveLazyColumn(
+        modifier = modifier.fillMaxSize(),
+        listModifier = Modifier.testTag("cache_screen"),
+        state = listState,
     ) {
         item(key = "cache_subview_marker") {
             Box(
@@ -1178,6 +1246,6 @@ fun CacheScreen(
                 }
             }
         }
-        storageAndCacheSettingsItems(host)
+        storageAndCacheSettingsItems(host = host, mode = cacheSectionMode)
     }
 }

@@ -1,5 +1,6 @@
 package app.linkpoint.core.image
 
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -212,7 +213,7 @@ object EquirectangularStitcher {
       <GPano:CroppedAreaImageHeightPixels>$height</GPano:CroppedAreaImageHeightPixels>
       <GPano:CroppedAreaLeftPixels>0</GPano:CroppedAreaLeftPixels>
       <GPano:CroppedAreaTopPixels>0</GPano:CroppedAreaTopPixels>
-      <GPano:PoseHeadingDegrees>${"%.1f".format(headingDegrees)}</GPano:PoseHeadingDegrees>
+      <GPano:PoseHeadingDegrees>${String.format(Locale.ROOT, "%.1f", headingDegrees)}</GPano:PoseHeadingDegrees>
     </rdf:Description>
   </rdf:RDF>
 </x:xmpmeta>"""

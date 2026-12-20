@@ -1,11 +1,17 @@
 package app.linkpoint.core.scene
 
 import app.linkpoint.core.cache.DiskByteCache
+import app.linkpoint.core.diagnostics.AssetFetcherTelemetry
 import app.linkpoint.core.image.J2kDecoder
 import app.linkpoint.core.image.J2kHeader
 import app.linkpoint.core.image.J2kImage
+import app.linkpoint.core.image.TextureOps
+import app.linkpoint.core.image.TextureUsage
+import app.linkpoint.core.net.AssetTelemetryCounters
 import app.linkpoint.core.net.CapabilityAssetCache
+import app.linkpoint.core.net.DynamicConcurrencyGate
 import app.linkpoint.core.net.Http
+import app.linkpoint.core.net.NoCapabilityException
 import app.linkpoint.core.net.completedFailureOrNull
 import app.linkpoint.core.net.completedValueOrNull
 import kotlinx.coroutines.CancellationException
@@ -15,8 +21,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -42,12 +46,11 @@ class MeshFetcher(
     maxResponseBytes: Int = MAX_MESH_RESPONSE_BYTES,
     maxInflatedBytes: Int = LlMesh.DEFAULT_MAX_INFLATED_BYTES,
 ) {
-    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
-    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
-    val maxDecodeConcurrent: Int = maxDecodeConcurrent.coerceAtLeast(1)
-    val maxPriorityDecodeConcurrent: Int = maxPriorityDecodeConcurrent.coerceAtLeast(1)
-    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
-    val maxInflatedBytes: Int = maxInflatedBytes.coerceAtLeast(1)
+    private val decodeGate = DynamicConcurrencyGate(maxDecodeConcurrent)
+    private val priorityDecodeGate = DynamicConcurrencyGate(maxPriorityDecodeConcurrent)
+
+    @Volatile
+    private var _maxInflatedBytes: Int = maxInflatedBytes.coerceAtLeast(1)
 
     @Volatile
     var maxDecodedEntries: Int = maxDecodedEntries.coerceAtLeast(1)
@@ -56,12 +59,6 @@ class MeshFetcher(
     @Volatile
     var maxDecodedCacheBytes: Long = maxDecodedCacheBytes.coerceAtLeast(0L)
         private set
-
-    val maxRawCacheBytes: Long
-        get() = downloads.maxCachedBytes
-
-    private val decodeGate = Semaphore(this.maxDecodeConcurrent)
-    private val priorityDecodeGate = Semaphore(this.maxPriorityDecodeConcurrent)
 
     @Volatile
     internal var meshDecoder: (ByteArray, String?, Int) -> LlMesh.Decoded = LlMesh::decode
@@ -73,27 +70,53 @@ class MeshFetcher(
         capability = capability,
         queryParam = "mesh_id",
         label = "Mesh",
-        maxConcurrent = this.maxConcurrent,
+        maxConcurrent = maxConcurrent.coerceAtLeast(1),
         headers = mapOf("Accept" to "application/vnd.ll.mesh"),
         timeoutMs = 60_000,
-        maxResponseBytes = this.maxResponseBytes,
+        maxResponseBytes = maxResponseBytes.coerceAtLeast(1),
         diskCache = diskCache,
         cacheKeyPrefix = "mesh",
         maxCachedBytes = maxRawCacheBytes,
         sizeOf = { it.size.toLong() },
-        maxPriorityConcurrent = this.maxPriorityConcurrent,
+        maxPriorityConcurrent = maxPriorityConcurrent.coerceAtLeast(1),
     ) { it }
+
+    val maxConcurrent: Int
+        get() = downloads.maxConcurrent
+
+    val maxPriorityConcurrent: Int
+        get() = downloads.maxPriorityConcurrent
+
+    val maxDecodeConcurrent: Int
+        get() = decodeGate.maxPermits
+
+    val maxPriorityDecodeConcurrent: Int
+        get() = priorityDecodeGate.maxPermits
+
+    val maxResponseBytes: Int
+        get() = downloads.maxResponseBytes
+
+    val maxInflatedBytes: Int
+        get() = _maxInflatedBytes
+
+    val maxRawCacheBytes: Long
+        get() = downloads.maxCachedBytes
 
     /** Decoded meshes, one job per (id, preferred LOD); a null LOD means highest available. */
     private val decoded = ConcurrentHashMap<Pair<UUID, String?>, Deferred<Result<LlMesh.Decoded>>>()
     private val triangleCounts = ConcurrentHashMap<UUID, Int>()
+    private val headRiggedFlags = ConcurrentHashMap<UUID, Boolean>()
     private val decodedLruLock = Any()
     private val decodedLru = LinkedHashMap<Pair<UUID, String?>, Long>(64, 0.75f, true)
     private var decodedLruBytes: Long = 0L
     private val generation = AtomicLong(0L)
     private val decodeCompletionCounter = AtomicLong(0L)
+    private val decodeTelemetry = AssetTelemetryCounters()
 
-    /** Monotonic version incremented whenever a mesh asset's cached triangle count is populated, raised, or cleared. */
+    /** Snapshot of mesh cache hits, misses, HTTP errors, active HTTP requests, and decode latency. */
+    fun telemetrySnapshot(): AssetFetcherTelemetry = downloads.telemetrySnapshotWithDecode(decodeTelemetry)
+
+    /** Monotonic version incremented whenever a mesh asset's cached triangle count or head-rigged metadata is populated, updated, or cleared. */
     val decodeCompletionVersion: Long get() = decodeCompletionCounter.get()
 
     /**
@@ -101,6 +124,13 @@ class MeshFetcher(
      * or `null` while no LOD of the asset has finished decoding. Never triggers synchronous decoding.
      */
     fun peekTriangleCount(id: UUID): Int? = triangleCounts[id]
+
+    /**
+     * Non-blocking, allocation-free lookup of whether decoded mesh asset [id] is a rigged
+     * head-region mesh (`LlMesh.Decoded.isRiggedHeadRegion`), or `false` while undecoded.
+     * Never triggers synchronous decoding.
+     */
+    fun peekIsHeadRigged(id: UUID): Boolean = headRiggedFlags[id] == true
 
     internal val decodedCacheBytes: Long get() = synchronized(decodedLruLock) { decodedLruBytes }
     internal val decodedCacheEntryCount: Int get() = synchronized(decodedLruLock) { decodedLru.size }
@@ -110,19 +140,42 @@ class MeshFetcher(
         val key = id to preferredLod
         val done = decoded[key]
         if (done != null) {
-            val value = done.completedValueOrNull()
-            if (value != null) synchronized(decodedLruLock) { val _ = decodedLru[key] }
-            return value
+            if (done.isCancelled) {
+                val _ = decoded.remove(key, done)
+            } else {
+                val value = done.completedValueOrNull()
+                if (value != null) {
+                    decodeTelemetry.recordRamHit()
+                    synchronized(decodedLruLock) { val _ = decodedLru[key] }
+                }
+                return value
+            }
         }
         // No decode job yet: if the bytes already landed, decode them synchronously (one-off per LOD).
+        val reqGen = generation.get()
         val bytes = downloads.peek(id) ?: return null
-        val result = runCatching { meshDecoder(bytes, preferredLod, maxInflatedBytes) }
-        val decodedMesh = result.getOrNull()
-        if (decoded.putIfAbsent(key, CompletableDeferred(result)) == null && decodedMesh != null) {
-            trackDecodedKey(key, decodedMesh)
+        if (generation.get() != reqGen) return null
+        val decodeStartNs = System.nanoTime()
+        val result = runCatching { meshDecoder(bytes, preferredLod, maxInflatedBytes) }.onFailure { err ->
+            if (err is CancellationException) throw err
         }
-        decodedMesh?.let { recordDecodedMesh(id, it) }
-        return decodedMesh
+        if (result.isSuccess) decodeTelemetry.recordDecodeNanos(System.nanoTime() - decodeStartNs)
+        if (generation.get() != reqGen) return null
+        val decodedMesh = result.getOrNull()
+        val entry = CompletableDeferred(result)
+        if (decoded.putIfAbsent(key, entry) == null) {
+            if (generation.get() != reqGen) {
+                val _ = decoded.remove(key, entry)
+                return null
+            }
+            if (decodedMesh != null && !trackDecodedKey(key, decodedMesh, reqGen)) {
+                val _ = decoded.remove(key, entry)
+                return null
+            }
+        }
+        if (generation.get() != reqGen) return null
+        decodedMesh?.let { recordDecodedMesh(id, it, reqGen) }
+        return if (generation.get() == reqGen) decodedMesh else null
     }
 
     /**
@@ -139,26 +192,38 @@ class MeshFetcher(
         val key = id to preferredLod
         val done = decoded[key]
         if (done != null) {
-            val value = done.completedValueOrNull()
-            if (value != null) synchronized(decodedLruLock) { val _ = decodedLru[key] }
-            return value
+            if (done.isCancelled) {
+                val _ = decoded.remove(key, done)
+            } else {
+                val value = done.completedValueOrNull()
+                if (value != null) {
+                    decodeTelemetry.recordRamHit()
+                    synchronized(decodedLruLock) { val _ = decodedLru[key] }
+                }
+                return value
+            }
         }
-        val bytes = downloads.peek(id) ?: return null
         val reqGen = generation.get()
+        val bytes = downloads.peek(id) ?: return null
+        if (generation.get() != reqGen) return null
         val activeDecodeGate = if (highPriority) priorityDecodeGate else decodeGate
         val job = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
             if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
             activeDecodeGate.withPermit {
                 if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
+                val decodeStartNs = System.nanoTime()
                 val result = runCatching {
                     meshDecoder(bytes, preferredLod, maxInflatedBytes)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                 }
+                if (result.isSuccess) decodeTelemetry.recordDecodeNanos(System.nanoTime() - decodeStartNs)
                 if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
                 result.getOrNull()?.let { mesh ->
-                    trackDecodedKey(key, mesh)
-                    recordDecodedMesh(id, mesh)
+                    if (!trackDecodedKey(key, mesh, reqGen)) {
+                        throw CancellationException("MeshFetcher reset for grid switch")
+                    }
+                    recordDecodedMesh(id, mesh, reqGen)
                 }
                 result
             }
@@ -168,6 +233,16 @@ class MeshFetcher(
             job.cancel()
             prior.start()
             return prior.completedValueOrNull()
+        }
+        if (generation.get() != reqGen) {
+            val _ = decoded.remove(key, job)
+            job.cancel()
+            return null
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                val _ = decoded.remove(key, job)
+            }
         }
         job.start()
         return null
@@ -183,32 +258,48 @@ class MeshFetcher(
         preferredLod: String? = null,
         highPriority: Boolean = false,
     ): Deferred<Result<LlMesh.Decoded>>? {
+        val reqGen = generation.get()
         val download = downloads.request(id, highPriority = highPriority) ?: return null
         val key = id to preferredLod
         decoded[key]?.let {
-            it.start()
-            return it
+            if (!it.isCancelled) {
+                it.start()
+                return it
+            }
+            val _ = decoded.remove(key, it)
         }
-        val reqGen = generation.get()
+        if (generation.get() != reqGen) {
+            return CompletableDeferred<Result<LlMesh.Decoded>>().apply {
+                cancel(CancellationException("MeshFetcher reset for grid switch"))
+            }
+        }
         val activeDecodeGate = if (highPriority) priorityDecodeGate else decodeGate
-        val job = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+        lateinit var job: Deferred<Result<LlMesh.Decoded>>
+        job = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
             val dlResult = download.await()
             val bytes = dlResult.getOrElse { err ->
                 if (err is CancellationException) throw err
+                if (err is NoCapabilityException) {
+                    val _ = decoded.remove(key, job)
+                }
                 return@async Result.failure(err)
             }
             if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
             activeDecodeGate.withPermit {
                 if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
+                val decodeStartNs = System.nanoTime()
                 val result = runCatching {
                     meshDecoder(bytes, preferredLod, maxInflatedBytes)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
                 }
+                if (result.isSuccess) decodeTelemetry.recordDecodeNanos(System.nanoTime() - decodeStartNs)
                 if (generation.get() != reqGen) throw CancellationException("MeshFetcher reset for grid switch")
                 result.getOrNull()?.let { mesh ->
-                    trackDecodedKey(key, mesh)
-                    recordDecodedMesh(id, mesh)
+                    if (!trackDecodedKey(key, mesh, reqGen)) {
+                        throw CancellationException("MeshFetcher reset for grid switch")
+                    }
+                    recordDecodedMesh(id, mesh, reqGen)
                 }
                 result
             }
@@ -219,6 +310,16 @@ class MeshFetcher(
             prior.start()
             return prior
         }
+        if (generation.get() != reqGen) {
+            val _ = decoded.remove(key, job)
+            job.cancel()
+            return job
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                val _ = decoded.remove(key, job)
+            }
+        }
         job.start()
         return job
     }
@@ -228,6 +329,7 @@ class MeshFetcher(
 
     /** Snapshot of all currently decoded LLMesh assets in memory, keyed by mesh asset UUID. */
     fun loadedMeshes(): Map<UUID, LlMesh.Decoded> {
+        val reqGen = generation.get()
         val result = LinkedHashMap<UUID, LlMesh.Decoded>()
         for ((key, deferred) in decoded.entries) {
             val value = deferred.completedValueOrNull()
@@ -236,18 +338,45 @@ class MeshFetcher(
             }
         }
         for ((id, rawBytes) in downloads.completedEntries()) {
+            if (generation.get() != reqGen) break
             if (!result.containsKey(id)) {
-                runCatching { meshDecoder(rawBytes, null, maxInflatedBytes) }.getOrNull()?.let { dec ->
-                    val key = id to null
-                    if (decoded.putIfAbsent(key, CompletableDeferred(Result.success(dec))) == null) {
-                        trackDecodedKey(key, dec)
+                val dec = runCatching { meshDecoder(rawBytes, null, maxInflatedBytes) }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                }.getOrNull() ?: continue
+                if (generation.get() != reqGen) break
+                val key = id to null
+                val entry = CompletableDeferred(Result.success(dec))
+                if (decoded.putIfAbsent(key, entry) == null) {
+                    if (generation.get() != reqGen) {
+                        val _ = decoded.remove(key, entry)
+                        break
                     }
-                    recordDecodedMesh(id, dec)
-                    result[id] = dec
+                    if (!trackDecodedKey(key, dec, reqGen)) {
+                        val _ = decoded.remove(key, entry)
+                        break
+                    }
                 }
+                if (generation.get() != reqGen) break
+                recordDecodedMesh(id, dec, reqGen)
+                result[id] = dec
             }
         }
-        return result
+        return if (generation.get() == reqGen) result else emptyMap()
+    }
+
+    /**
+     * Update download/decode concurrency, HTTP payload size, and inflated mesh block limits live
+     * after runtime device-tier reclassification without cancelling in-flight requests.
+     */
+    fun updateTierLimits(tier: AssetStreamingTier) {
+        downloads.updateLimits(
+            maxConcurrent = tier.meshMaxConcurrent,
+            maxPriorityConcurrent = tier.meshMaxPriorityConcurrent,
+            maxResponseBytes = tier.meshMaxResponseBytes,
+        )
+        decodeGate.updateLimit(tier.meshMaxDecodeConcurrent)
+        priorityDecodeGate.updateLimit(tier.meshMaxPriorityDecodeConcurrent)
+        _maxInflatedBytes = tier.meshMaxInflatedBytes.coerceAtLeast(1)
     }
 
     /** Update raw byte, decoded entry, and decoded byte ceilings and immediately evict excess completed meshes. */
@@ -290,7 +419,7 @@ class MeshFetcher(
     /** Drop completed raw and decoded meshes from RAM under OS memory pressure. */
     fun trimMemory() {
         downloads.trimMemory()
-        val snapshot = decoded.entries.toList()
+        val snapshot = ArrayList(decoded.entries)
         for ((key, deferred) in snapshot) {
             if (deferred.completedValueOrNull() != null) decoded.remove(key, deferred)
         }
@@ -300,11 +429,12 @@ class MeshFetcher(
         }
     }
 
-    private fun trackDecodedKey(key: Pair<UUID, String?>, mesh: LlMesh.Decoded) {
-        if (maxDecodedEntries <= 0 && maxDecodedCacheBytes <= 0L) return
+    private fun trackDecodedKey(key: Pair<UUID, String?>, mesh: LlMesh.Decoded, reqGen: Long): Boolean {
+        if (maxDecodedEntries <= 0 && maxDecodedCacheBytes <= 0L) return generation.get() == reqGen
         val estimatedBytes = estimateDecodedMeshBytes(mesh)
         val evicted = ArrayList<Pair<UUID, String?>>()
         synchronized(decodedLruLock) {
+            if (generation.get() != reqGen) return false
             decodedLru.remove(key)?.let { previousBytes ->
                 decodedLruBytes = (decodedLruBytes - previousBytes).coerceAtLeast(0L)
             }
@@ -327,13 +457,18 @@ class MeshFetcher(
                 }
             }
         }
+        if (generation.get() != reqGen) return false
         for (victim in evicted) {
             val d = decoded[victim]
-            if (d != null && d.completedValueOrNull() != null) decoded.remove(victim, d)
+            if (d != null && d.completedValueOrNull() != null) {
+                val _ = decoded.remove(victim, d)
+            }
         }
+        return true
     }
 
-    private fun recordDecodedMesh(id: UUID, mesh: LlMesh.Decoded) {
+    private fun recordDecodedMesh(id: UUID, mesh: LlMesh.Decoded, reqGen: Long) {
+        if (generation.get() != reqGen) return
         var tris = 0
         val faces = mesh.faces
         for (i in faces.indices) {
@@ -341,14 +476,23 @@ class MeshFetcher(
         }
         var updated = false
         while (true) {
+            if (generation.get() != reqGen) return
             val prev = triangleCounts[id]
             if (prev == null) {
                 if (triangleCounts.putIfAbsent(id, tris) == null) {
+                    if (generation.get() != reqGen) {
+                        val _ = triangleCounts.remove(id, tris)
+                        return
+                    }
                     updated = true
                     break
                 }
             } else if (tris > prev) {
                 if (triangleCounts.replace(id, prev, tris)) {
+                    if (generation.get() != reqGen) {
+                        val _ = triangleCounts.remove(id, tris)
+                        return
+                    }
                     updated = true
                     break
                 }
@@ -356,24 +500,51 @@ class MeshFetcher(
                 break
             }
         }
-        if (updated) {
-            decodeCompletionCounter.incrementAndGet()
+        val isHeadRigged = mesh.isRiggedHeadRegion
+        while (true) {
+            if (generation.get() != reqGen) return
+            val prevHead = headRiggedFlags[id]
+            if (prevHead == null) {
+                if (headRiggedFlags.putIfAbsent(id, isHeadRigged) == null) {
+                    if (generation.get() != reqGen) {
+                        val _ = headRiggedFlags.remove(id, isHeadRigged)
+                        return
+                    }
+                    updated = true
+                    break
+                }
+            } else if (isHeadRigged && !prevHead) {
+                if (headRiggedFlags.replace(id, false, true)) {
+                    if (generation.get() != reqGen) {
+                        val _ = headRiggedFlags.remove(id, true)
+                        return
+                    }
+                    updated = true
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if (updated && generation.get() == reqGen) {
+            val _ = decodeCompletionCounter.incrementAndGet()
         }
     }
 
     fun clear() {
-        generation.incrementAndGet()
+        val _ = generation.incrementAndGet()
         downloads.clear()
-        val snapshot = decoded.values.toList()
-        decoded.clear()
-        triangleCounts.clear()
-        decodeCompletionCounter.incrementAndGet()
-        for (deferred in snapshot) {
-            if (!deferred.isCompleted) deferred.cancel()
-        }
         synchronized(decodedLruLock) {
             decodedLru.clear()
             decodedLruBytes = 0L
+        }
+        val snapshot = ArrayList(decoded.values)
+        decoded.clear()
+        triangleCounts.clear()
+        headRiggedFlags.clear()
+        val _ = decodeCompletionCounter.incrementAndGet()
+        for (deferred in snapshot) {
+            if (!deferred.isCompleted) deferred.cancel()
         }
     }
 
@@ -461,27 +632,32 @@ class MaterialFetcher(
     maxPriorityConcurrent: Int = (maxConcurrent / 2).coerceAtLeast(2),
     maxResponseBytes: Int = Http.DEFAULT_MAX_RESPONSE_BYTES,
 ) {
-    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
-    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
-    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
-
     private val cache = CapabilityAssetCache(
         http = http,
         scope = scope,
         capability = capability,
         queryParam = "material_id",
         label = "Material",
-        maxConcurrent = this.maxConcurrent,
+        maxConcurrent = maxConcurrent.coerceAtLeast(1),
         headers = emptyMap(),
         timeoutMs = 60_000,
-        maxResponseBytes = this.maxResponseBytes,
+        maxResponseBytes = maxResponseBytes.coerceAtLeast(1),
         diskCache = diskCache,
         cacheKeyPrefix = "mat",
         maxCachedBytes = maxCachedBytes,
         sizeOf = ::estimateMaterialBytes,
-        maxPriorityConcurrent = this.maxPriorityConcurrent,
+        maxPriorityConcurrent = maxPriorityConcurrent.coerceAtLeast(1),
         decode = GltfMaterial::parseAsset,
     )
+
+    val maxConcurrent: Int
+        get() = cache.maxConcurrent
+
+    val maxPriorityConcurrent: Int
+        get() = cache.maxPriorityConcurrent
+
+    val maxResponseBytes: Int
+        get() = cache.maxResponseBytes
 
     /** Monotonic version incremented whenever a material finishes downloading or is cleared. */
     val completionVersion: Long get() = cache.completionVersion
@@ -491,6 +667,9 @@ class MaterialFetcher(
 
     /** Number of material downloads currently in flight. */
     val pending: Int get() = cache.pending
+
+    /** Snapshot of material cache hits, misses, HTTP errors, active HTTP requests, and decode latency. */
+    fun telemetrySnapshot(): AssetFetcherTelemetry = cache.telemetrySnapshot()
 
     /** The parsed material if it has arrived, null while pending, failed or unavailable. */
     fun peek(id: UUID): GltfMaterial? = cache.peek(id)
@@ -502,6 +681,18 @@ class MaterialFetcher(
 
     /** Current in-memory material cache ceiling in bytes. */
     val maxCachedBytes: Long get() = cache.maxCachedBytes
+
+    /**
+     * Update download concurrency and HTTP response byte limits live after runtime device-tier
+     * reclassification without cancelling in-flight material downloads.
+     */
+    fun updateTierLimits(tier: AssetStreamingTier) {
+        cache.updateLimits(
+            maxConcurrent = tier.materialMaxConcurrent,
+            maxPriorityConcurrent = tier.materialMaxPriorityConcurrent,
+            maxResponseBytes = tier.materialMaxResponseBytes,
+        )
+    }
 
     /** Update the in-memory material cache ceiling and immediately evict oldest completed entries. */
     fun updateCacheLimits(maxCachedBytes: Long) = cache.updateMaxCachedBytes(maxCachedBytes)
@@ -559,10 +750,8 @@ class SculptFetcher(
     maxSourcePixels: Long = J2kDecoder.DEFAULT_MAX_SOURCE_PIXELS,
     maxPriorityConcurrent: Int = (maxConcurrent / 2).coerceAtLeast(2),
 ) {
-    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
-    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
-    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
-    val maxSourcePixels: Long = maxSourcePixels.coerceAtLeast(1L)
+    @Volatile
+    private var _maxSourcePixels: Long = maxSourcePixels.coerceAtLeast(1L)
 
     private val cache = CapabilityAssetCache(
         http = http,
@@ -570,23 +759,36 @@ class SculptFetcher(
         capability = capability,
         queryParam = "texture_id",
         label = "Sculpt map",
-        maxConcurrent = this.maxConcurrent,
+        maxConcurrent = maxConcurrent.coerceAtLeast(1),
         headers = mapOf("Accept" to "image/x-j2c"),
         timeoutMs = 60_000,
-        maxResponseBytes = this.maxResponseBytes,
+        maxResponseBytes = maxResponseBytes.coerceAtLeast(1),
         dispatcher = Dispatchers.Default,
         diskCache = diskCache,
         cacheKeyPrefix = "sculpt",
         maxCachedBytes = maxCachedBytes,
         sizeOf = { it.data.size.toLong() },
-        maxPriorityConcurrent = this.maxPriorityConcurrent,
+        maxPriorityConcurrent = maxPriorityConcurrent.coerceAtLeast(1),
     ) { body ->
-        J2kDecoder.decode(
+        val decoded = J2kDecoder.decode(
             bytes = body,
             discardLevels = J2kHeader.discardLevelsFor(body, maxDimension),
             maxSourcePixels = this.maxSourcePixels,
         )
+        TextureOps.downsampleToMaxDimension(decoded, maxDimension, TextureUsage.LINEAR_DATA)
     }
+
+    val maxConcurrent: Int
+        get() = cache.maxConcurrent
+
+    val maxPriorityConcurrent: Int
+        get() = cache.maxPriorityConcurrent
+
+    val maxResponseBytes: Int
+        get() = cache.maxResponseBytes
+
+    val maxSourcePixels: Long
+        get() = _maxSourcePixels
 
     /** Monotonic counter incremented each time a sculpt map finishes decoding. */
     val completionVersion: Long get() = cache.completionVersion
@@ -602,6 +804,19 @@ class SculptFetcher(
 
     /** Current in-memory sculpt map cache ceiling in bytes. */
     val maxCachedBytes: Long get() = cache.maxCachedBytes
+
+    /**
+     * Update download concurrency, HTTP response byte cap, and J2K source pixel ceiling live
+     * after runtime device-tier reclassification without cancelling in-flight sculpt downloads.
+     */
+    fun updateTierLimits(tier: AssetStreamingTier) {
+        cache.updateLimits(
+            maxConcurrent = tier.sculptMaxConcurrent,
+            maxPriorityConcurrent = tier.sculptMaxPriorityConcurrent,
+            maxResponseBytes = tier.sculptMaxResponseBytes,
+        )
+        _maxSourcePixels = tier.sculptMaxSourcePixels.coerceAtLeast(1L)
+    }
 
     /** Update the in-memory sculpt cache ceiling and immediately evict oldest completed entries. */
     fun updateCacheLimits(maxCachedBytes: Long) = cache.updateMaxCachedBytes(maxCachedBytes)

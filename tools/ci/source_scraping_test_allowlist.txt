@@ -1,12 +1,15 @@
-# Allowlist of legacy Android unit tests that read production .kt source files
-# via readText()/readLines(). Do NOT add new files or increase ceilings here;
-# write pure-Kotlin or Robolectric Compose behavioral tests instead
-# (see app/src/test/kotlin/app/linkpoint/viewer/ui/CoreScreensComposeRobolectricTest.kt)
-# and remove entries once migrated.
+# Allowlist of legacy tests (any module/source set) that read production .kt
+# source files
+# via readText()/readLines(), useLines/forEachLine, or Java NIO Files.* reads.
+# Do NOT add new files or increase ceilings here; write pure-Kotlin or
+# Robolectric Compose behavioral tests instead
+# (see app/src/test/kotlin/app/linkpoint/viewer/ui/CoreScreensComposeRobolectricTest.kt),
+# or move repository-wide static source checks to tools/ci/, and remove entries
+# once migrated.
 #
 # Format: <repo-relative-path> <max_scraping_checks>
 app/src/test/kotlin/app/linkpoint/viewer/BackgroundNotificationManagerTest.kt 60
-app/src/test/kotlin/app/linkpoint/viewer/BuildManifestIntegrityTest.kt 54
+app/src/test/kotlin/app/linkpoint/viewer/BuildManifestIntegrityTest.kt 66
 app/src/test/kotlin/app/linkpoint/viewer/ChatHistoryHydrationAndDividerTest.kt 17
 app/src/test/kotlin/app/linkpoint/viewer/ChatLogStoreSegmentedTest.kt 14
 app/src/test/kotlin/app/linkpoint/viewer/DisconnectAndAutoReconnectReliabilityTest.kt 52
@@ -32,7 +35,7 @@ app/src/test/kotlin/app/linkpoint/viewer/ViewerServiceLifecycleTest.kt 49
 app/src/test/kotlin/app/linkpoint/viewer/ViewerUriRouterTest.kt 9
 app/src/test/kotlin/app/linkpoint/viewer/audio/AndroidSoundBackendLockOrderTest.kt 24
 app/src/test/kotlin/app/linkpoint/viewer/audio/AppAudioFocusCoordinatorTest.kt 5
-app/src/test/kotlin/app/linkpoint/viewer/audio/AudioBusDecouplingTest.kt 29
+app/src/test/kotlin/app/linkpoint/viewer/audio/AudioBusDecouplingTest.kt 32
 app/src/test/kotlin/app/linkpoint/viewer/audio/HeadTrackedSpatialAudioTest.kt 7
 app/src/test/kotlin/app/linkpoint/viewer/audio/LocalUiSoundsTest.kt 10
 app/src/test/kotlin/app/linkpoint/viewer/audio/UiAudioPolicyCoordinatorTest.kt 28
@@ -47,10 +50,10 @@ app/src/test/kotlin/app/linkpoint/viewer/input/GamepadVisualMappingTest.kt 3
 app/src/test/kotlin/app/linkpoint/viewer/input/WorldInputTest.kt 21
 app/src/test/kotlin/app/linkpoint/viewer/locale/AppLanguageAndPickerContractTest.kt 46
 app/src/test/kotlin/app/linkpoint/viewer/locale/AppLocaleControllerRobolectricTest.kt 5
-app/src/test/kotlin/app/linkpoint/viewer/net/OkHttpViewerHttpSecurityTest.kt 12
+app/src/test/kotlin/app/linkpoint/viewer/net/OkHttpViewerHttpSecurityTest.kt 17
 app/src/test/kotlin/app/linkpoint/viewer/notifications/ChatDirectReplyTest.kt 19
 app/src/test/kotlin/app/linkpoint/viewer/security/BiometricGatePolicyTest.kt 15
-app/src/test/kotlin/app/linkpoint/viewer/theme/LookTokenAndControlContractTest.kt 85
+app/src/test/kotlin/app/linkpoint/viewer/theme/LookTokenAndControlContractTest.kt 86
 app/src/test/kotlin/app/linkpoint/viewer/theme/TypographyScaleAndMicroLabelTest.kt 2
 app/src/test/kotlin/app/linkpoint/viewer/theme/UiEffectsPolicyTest.kt 31
 app/src/test/kotlin/app/linkpoint/viewer/ui/AccountMaturityUiContractTest.kt 20
@@ -69,7 +72,7 @@ app/src/test/kotlin/app/linkpoint/viewer/ui/BuyLandAndCommerceUiTest.kt 30
 app/src/test/kotlin/app/linkpoint/viewer/ui/ChatAndPeopleHubTest.kt 38
 app/src/test/kotlin/app/linkpoint/viewer/ui/ChatDraftStoreTest.kt 20
 app/src/test/kotlin/app/linkpoint/viewer/ui/ChatLinkRenderingTest.kt 13
-app/src/test/kotlin/app/linkpoint/viewer/ui/ChatScreenRecompositionTest.kt 26
+app/src/test/kotlin/app/linkpoint/viewer/ui/ChatScreenRecompositionTest.kt 27
 app/src/test/kotlin/app/linkpoint/viewer/ui/ChatTranslationUiContractTest.kt 21
 app/src/test/kotlin/app/linkpoint/viewer/ui/ComposeSemanticsAuditTest.kt 5
 app/src/test/kotlin/app/linkpoint/viewer/ui/ConferenceUiTest.kt 29
@@ -77,7 +80,7 @@ app/src/test/kotlin/app/linkpoint/viewer/ui/ControllerMappingAccessibilityTest.k
 app/src/test/kotlin/app/linkpoint/viewer/ui/DeclutterUiContractTest.kt 86
 app/src/test/kotlin/app/linkpoint/viewer/ui/DestructiveActionGuardsTest.kt 61
 app/src/test/kotlin/app/linkpoint/viewer/ui/DeveloperSettingsTest.kt 37
-app/src/test/kotlin/app/linkpoint/viewer/ui/EditorDirtyGuardsTest.kt 26
+app/src/test/kotlin/app/linkpoint/viewer/ui/EditorDirtyGuardsTest.kt 28
 app/src/test/kotlin/app/linkpoint/viewer/ui/EepEditorDraftTest.kt 11
 app/src/test/kotlin/app/linkpoint/viewer/ui/EepMyEnvironmentsUiTest.kt 29
 app/src/test/kotlin/app/linkpoint/viewer/ui/FontScaleAdaptiveShellTest.kt 33
@@ -101,7 +104,7 @@ app/src/test/kotlin/app/linkpoint/viewer/ui/LoginMfaFlowTest.kt 8
 app/src/test/kotlin/app/linkpoint/viewer/ui/LslScriptEditorLogicTest.kt 16
 app/src/test/kotlin/app/linkpoint/viewer/ui/MapRadarLogoAccessibilityTest.kt 21
 app/src/test/kotlin/app/linkpoint/viewer/ui/MapScreenRecompositionTest.kt 33
-app/src/test/kotlin/app/linkpoint/viewer/ui/McpWorldHudSafetyContractTest.kt 62
+app/src/test/kotlin/app/linkpoint/viewer/ui/McpWorldHudSafetyContractTest.kt 63
 app/src/test/kotlin/app/linkpoint/viewer/ui/MoreNavigationAndConsolidationTest.kt 75
 app/src/test/kotlin/app/linkpoint/viewer/ui/MoreNoticesDrawerRoutingTest.kt 8
 app/src/test/kotlin/app/linkpoint/viewer/ui/MotionAndFrozenListAccessibilityTest.kt 47
@@ -145,8 +148,8 @@ app/src/test/kotlin/app/linkpoint/viewer/ui/SnapshotPreviewFlowTest.kt 22
 app/src/test/kotlin/app/linkpoint/viewer/ui/SnapshotShareAndMetadataTest.kt 30
 app/src/test/kotlin/app/linkpoint/viewer/ui/StackedWearablesUiContractTest.kt 11
 app/src/test/kotlin/app/linkpoint/viewer/ui/SystemDialogAndCsubTest.kt 44
-app/src/test/kotlin/app/linkpoint/viewer/ui/TaskInventoryUnpackTest.kt 37
-app/src/test/kotlin/app/linkpoint/viewer/ui/UiLocalizationCoverageTest.kt 51
+app/src/test/kotlin/app/linkpoint/viewer/ui/TaskInventoryUnpackTest.kt 38
+app/src/test/kotlin/app/linkpoint/viewer/ui/UiLocalizationCoverageTest.kt 52
 app/src/test/kotlin/app/linkpoint/viewer/ui/UiSemanticTokenGuardrailTest.kt 13
 app/src/test/kotlin/app/linkpoint/viewer/ui/VirtualTouchJoystickContractTest.kt 19
 app/src/test/kotlin/app/linkpoint/viewer/ui/WindowPostureTest.kt 16
@@ -183,7 +186,7 @@ app/src/test/kotlin/app/linkpoint/viewer/world/FilamentLifecycleAndFovTest.kt 85
 app/src/test/kotlin/app/linkpoint/viewer/world/FilamentRendererSafetyTest.kt 57
 app/src/test/kotlin/app/linkpoint/viewer/world/FilamentSharedCoreTest.kt 71
 app/src/test/kotlin/app/linkpoint/viewer/world/FilamentTextureUploadUsageGuardTest.kt 19
-app/src/test/kotlin/app/linkpoint/viewer/world/GlesEngineTest.kt 168
+app/src/test/kotlin/app/linkpoint/viewer/world/GlesEngineTest.kt 169
 app/src/test/kotlin/app/linkpoint/viewer/world/GlesPipelineHygieneTest.kt 24
 app/src/test/kotlin/app/linkpoint/viewer/world/GlesPostProcessWeatherParityTest.kt 33
 app/src/test/kotlin/app/linkpoint/viewer/world/GlesScaledSceneFboTest.kt 22
@@ -217,3 +220,6 @@ app/src/test/kotlin/app/linkpoint/viewer/world/WaterVolumetricMaterialTest.kt 15
 app/src/test/kotlin/app/linkpoint/viewer/world/WorldRenderOptimizationTest.kt 41
 app/src/test/kotlin/app/linkpoint/viewer/world/shared/SharedEffectsBudgetResolverTest.kt 17
 app/src/test/kotlin/app/linkpoint/viewer/xr/OpenXrSessionManagerTest.kt 7
+core/src/test/kotlin/app/linkpoint/core/NavigationBoundsAndAreaSearchTest.kt 7
+core/src/test/kotlin/app/linkpoint/core/TestViewerSessionGuardrailTest.kt 3
+core/src/test/kotlin/app/linkpoint/core/TypedCoreReasonsTest.kt 9

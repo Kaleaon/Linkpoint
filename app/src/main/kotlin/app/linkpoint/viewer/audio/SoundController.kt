@@ -3,21 +3,27 @@ package app.linkpoint.viewer.audio
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.util.Log
 import app.linkpoint.core.BackgroundPowerProfile
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.audio.ActiveSoundInfo
+import app.linkpoint.core.audio.BinauralHrtfMixer
 import app.linkpoint.core.audio.Listener
 import app.linkpoint.core.audio.SoundFetcher
+import app.linkpoint.core.audio.SoundHistoryEntry
 import app.linkpoint.core.audio.SoundScene
 import app.linkpoint.core.cache.PurgeResult
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.RegionInfo
+import app.linkpoint.core.scene.GriefGuardCoordinator
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.voice.SlData
 import app.linkpoint.core.voice.VoiceSessionState
 import app.linkpoint.viewer.voice.VoiceAudioRoutingState
+import app.linkpoint.viewer.world.StereoPcmRingBuffer
+import app.linkpoint.viewer.world.VideoAudioPcmTap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +44,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.roundToInt
@@ -60,6 +68,13 @@ class SoundController(
     maxPcmCacheBytes: Long = AndroidSoundBackend.DEFAULT_MAX_PCM_CACHE_BYTES,
     private val headTrackingHub: HeadTrackingHub? = null,
     private val voiceAudioRoutingState: StateFlow<VoiceAudioRoutingState>? = null,
+    private val blacklistedSoundIds: () -> Set<UUID> = { emptySet() },
+    private val quarantinedObjectAndOwnerIds: () -> Set<UUID> = { emptySet() },
+    private val muteNonHud3dSounds: () -> Boolean = { false },
+    private val policyGate: SystemAudioPolicyGate? = null,
+    private val audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+    private val isAppInForeground: () -> Boolean = { true },
+    private val isVoiceOrRingingActive: () -> Boolean = { false },
 ) {
     private val backend = AndroidSoundBackend(
         context = context,
@@ -72,8 +87,15 @@ class SoundController(
         backend = backend,
         assets = sounds,
         mutedIds = { session.mutedIds.value },
+        blacklistedSoundIds = blacklistedSoundIds,
         localAvatarId = { session.selfId },
+        quarantinedObjectAndOwnerIds = quarantinedObjectAndOwnerIds,
+        muteNonHud3dSounds = muteNonHud3dSounds,
     )
+
+    fun setGriefGuard(coordinator: GriefGuardCoordinator?) {
+        scene.griefGuard = coordinator
+    }
     private val _playing = MutableStateFlow(0)
 
     /** How many 3D sound channels are playing right now. */
@@ -83,6 +105,28 @@ class SoundController(
 
     /** Live list of audible 3D sound sources (for SoundScreen monitoring & 1-tap object mute). */
     val activeSources: StateFlow<List<ActiveSoundInfo>> = _activeSources.asStateFlow()
+
+    private val _radarBlips = MutableStateFlow<List<SoundRadarBlip>>(emptyList())
+
+    /**
+     * Bounded, decayed list of listener-relative directional radar blips merging nearby 3D sound
+     * emitters and active remote voice speakers for the peripheral 3D HUD radar ring.
+     */
+    val radarBlips: StateFlow<List<SoundRadarBlip>> = _radarBlips.asStateFlow()
+
+    private val radarTracker = SoundRadarTracker()
+
+    @Volatile private var radarOverlaySuppressed: Boolean = false
+
+    private val _soundHistory = MutableStateFlow<List<SoundHistoryEntry>>(emptyList())
+
+    /** Bounded rolling history of recent and active 3D sound events (frozen while [logPaused] is true). */
+    val soundHistory: StateFlow<List<SoundHistoryEntry>> = _soundHistory.asStateFlow()
+
+    private val _logPaused = MutableStateFlow(false)
+
+    /** When true, freezes UI updates to [soundHistory] while active 3D audio playback continues normally. */
+    val logPaused: StateFlow<Boolean> = _logPaused.asStateFlow()
 
     /** Live Android 13+ Spatializer and head-tracking earbud status. */
     val spatializerStatus: StateFlow<SpatializerStatus> = backend.spatializerStatus
@@ -102,6 +146,7 @@ class SoundController(
     @Volatile private var headDeltaQw: Float = 1f
 
     private val stereoPanTestJob = AtomicReference<Job?>(null)
+    private val stereoPanTestFocusCleanup = AtomicReference<(() -> Unit)?>(null)
 
     private val headTrackingListener: (Float, Float, Float, Float) -> Unit = { qx, qy, qz, qw ->
         headDeltaQx = qx
@@ -118,6 +163,37 @@ class SoundController(
 
     fun trimMemory(aggressive: Boolean) {
         backend.trimMemory(aggressive)
+    }
+
+    /**
+     * Opens a non-blocking 44.1 kHz stereo PCM tap fed from [AndroidSoundBackend]'s binaural
+     * render loop via a bounded [StereoPcmRingBuffer]. Closing the returned tap detaches it.
+     */
+    fun openWorldAudioPcmTap(
+        capacityFrames: Int = StereoPcmRingBuffer.DEFAULT_CAPACITY_FRAMES,
+    ): VideoAudioPcmTap {
+        val ringBuffer = StereoPcmRingBuffer(
+            capacityFrames = capacityFrames,
+            channelCount = StereoPcmRingBuffer.STEREO_CHANNELS,
+        )
+        val detachHandle = backend.attachPcmTap { pcm, offset, sampleCount ->
+            val _ = ringBuffer.offer(pcm, offset, sampleCount)
+        }
+        return object : VideoAudioPcmTap {
+            override val sampleRateHz: Int = BinauralHrtfMixer.SAMPLE_RATE_HZ
+            override val channelCount: Int = StereoPcmRingBuffer.STEREO_CHANNELS
+
+            override fun drainInterleavedPcm16(
+                dest: ShortArray,
+                offset: Int,
+                maxSamples: Int,
+            ): Int = ringBuffer.drain(dest, offset, maxSamples)
+
+            override fun close() {
+                detachHandle.close()
+                ringBuffer.clear()
+            }
+        }
     }
 
     /**
@@ -143,6 +219,9 @@ class SoundController(
     init {
         backend.onFinished = { channel ->
             scene.onChannelFinished(channel)
+            if (!_logPaused.value) {
+                _soundHistory.value = scene.soundHistory
+            }
         }
         headTrackingHub?.addListener(headTrackingListener)
         scope.launch { session.soundEvents.collect { scene.onEvent(it) } }
@@ -150,6 +229,7 @@ class SoundController(
             settings.collect { cfg ->
                 scene.enabled = cfg.effectiveSoundOn
                 scene.masterVolume = cfg.effectiveSoundVolume
+                syncRadarTelemetryFlag(cfg)
                 backend.setSpatialAudioEnabled(cfg.headTrackedSpatialAudio)
             }
         }
@@ -181,6 +261,9 @@ class SoundController(
             session.region.map { it?.handle }.distinctUntilChanged().collect {
                 scene.stopAll()
                 _activeSources.value = emptyList()
+                radarTracker.clear()
+                _radarBlips.value = emptyList()
+                _soundHistory.value = emptyList()
             }
         }
         scope.launch {
@@ -194,6 +277,11 @@ class SoundController(
                     backend.suspend()
                     _playing.value = 0
                     _activeSources.value = emptyList()
+                    radarTracker.clear()
+                    _radarBlips.value = emptyList()
+                    if (!_logPaused.value) {
+                        _soundHistory.value = scene.soundHistory
+                    }
                 },
                 onResume = {
                     backend.resume()
@@ -204,10 +292,19 @@ class SoundController(
                         val region = session.region.value
                         val me = session.agentPosition.value
                         if (session.state.value != ConnectionState.CONNECTED || region == null || me == null) {
-                            if (_playing.value != 0 || _activeSources.value.isNotEmpty()) {
+                            if (
+                                _playing.value != 0 ||
+                                _activeSources.value.isNotEmpty() ||
+                                _radarBlips.value.isNotEmpty() ||
+                                _soundHistory.value.isNotEmpty() ||
+                                scene.soundHistory.isNotEmpty()
+                            ) {
                                 scene.stopAll()
                                 _playing.value = 0
                                 _activeSources.value = emptyList()
+                                radarTracker.clear()
+                                _radarBlips.value = emptyList()
+                                _soundHistory.value = emptyList()
                             }
                             return@runTickLoop
                         }
@@ -215,8 +312,23 @@ class SoundController(
                         val listener = resolveListener(speakerPos)
                         scene.tick(listener, session.scene)
                         pushVoiceSpatial(region, speakerPos)
+                        val activeSourcesSnapshot = scene.activeSources
                         _playing.value = scene.activeChannels
-                        _activeSources.value = scene.activeSources
+                        _activeSources.value = activeSourcesSnapshot
+                        val radarActive = isRadarActive(settings.value)
+                        _radarBlips.value = radarTracker.update(
+                            nowMs = System.currentTimeMillis(),
+                            listener = listener,
+                            activeSources = activeSourcesSnapshot,
+                            voiceParticipants = session.voice.participants.value,
+                            scene = session.scene,
+                            selfId = session.selfId,
+                            mutedIds = session.mutedIds.value,
+                            enabled = radarActive,
+                        )
+                        if (!_logPaused.value) {
+                            _soundHistory.value = scene.soundHistory
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "Sound tick failed: ${e.message}")
                     }
@@ -285,20 +397,28 @@ class SoundController(
 
     /**
      * Plays a warm 440 -> 660 Hz stereo sweep panning Left -> Center -> Right on the 3D spatial
-     * audio bus ([AudioAttributes.USAGE_MEDIA]), gated on [AudioSettings.effectiveSoundOn] and
-     * scaled by [AudioSettings.effectiveSoundVolume].
+     * audio bus ([AudioAttributes.USAGE_MEDIA]), gated on [AudioSettings.effectiveSoundOn],
+     * foreground state, active voice/ringing suppression, [SystemAudioPolicyGate.allowsTonePreview],
+     * and transient tone preview focus via [AppAudioFocusCoordinator], scaled by
+     * [AudioSettings.effectiveSoundVolume].
      */
     fun playStereoPanTest() {
         val _ = playStereoPanTest(
             cfg = settings.value,
             scope = scope,
             activeJob = stereoPanTestJob,
+            policyGate = policyGate,
+            audioFocusCoordinator = audioFocusCoordinator,
+            isAppInForeground = isAppInForeground,
+            isVoiceOrRingingActive = isVoiceOrRingingActive,
+            activeFocusCleanup = stereoPanTestFocusCleanup,
             playPcm = ::playStereoPcmMedia,
         )
     }
 
-    private fun cancelStereoPanTest() {
-        cancelStereoPanTest(stereoPanTestJob)
+    /** Stops any active stereo pan test playback and releases its transient tone preview focus. */
+    fun cancelStereoPanTest() {
+        cancelStereoPanTest(stereoPanTestJob, stereoPanTestFocusCleanup)
     }
 
     private suspend fun playStereoPcmMedia(pcm: ShortArray) = withContext(Dispatchers.IO) {
@@ -337,11 +457,65 @@ class SoundController(
     /** Reclaim oldest inactive staged `.ogg` files until at least [bytesToFree] bytes are freed. */
     fun reclaimStagedBytes(bytesToFree: Long): PurgeResult = backend.reclaimStagedBytes(bytesToFree)
 
+    /** Freezes or resumes UI updates to [soundHistory] without affecting active audio playback. */
+    fun setLogPaused(paused: Boolean) {
+        _logPaused.value = paused
+        if (!paused) {
+            _soundHistory.value = scene.soundHistory
+        }
+    }
+
+    /** Stops active playback matching [soundId] without clearing the recorded sound history log. */
+    fun stopSound(soundId: UUID) {
+        scene.stopSound(soundId)
+        _playing.value = scene.activeChannels
+        _activeSources.value = scene.activeSources
+        if (!_logPaused.value) {
+            _soundHistory.value = scene.soundHistory
+        }
+    }
+
+    /**
+     * Suppresses peripheral radar telemetry and clears active radar blips when the 3D HUD radar
+     * is hidden (for example in Zen mode, 360 capture, or docked full-viewport tool sheets).
+     */
+    fun setRadarOverlaySuppressed(suppressed: Boolean) {
+        if (radarOverlaySuppressed == suppressed) return
+        radarOverlaySuppressed = suppressed
+        syncRadarTelemetryFlag(settings.value)
+    }
+
+    private fun isRadarActive(cfg: AudioSettings): Boolean = cfg.isSoundRadarActive && !radarOverlaySuppressed
+
+    private fun syncRadarTelemetryFlag(cfg: AudioSettings) {
+        val active = isRadarActive(cfg)
+        scene.telemetryEnabled = active
+        if (!active) {
+            radarTracker.clear()
+            _radarBlips.value = emptyList()
+        }
+    }
+
+    /** Stops all active 3D sound channels without clearing the recorded sound history log. */
+    fun stopAllSounds() {
+        scene.stopActiveSounds()
+        _playing.value = scene.activeChannels
+        _activeSources.value = scene.activeSources
+        radarTracker.clear()
+        _radarBlips.value = emptyList()
+        if (!_logPaused.value) {
+            _soundHistory.value = scene.soundHistory
+        }
+    }
+
     /** Switch staged sound directory and flush in-memory SoundPool samples while preserving previous grid staged files. */
     fun switchCacheDirectory(newDir: File) {
         scene.stopAll()
         _playing.value = 0
         _activeSources.value = emptyList()
+        radarTracker.clear()
+        _radarBlips.value = emptyList()
+        _soundHistory.value = emptyList()
         backend.resetForGridSwitch(newDir = newDir, clearOldDir = false)
     }
 
@@ -350,6 +524,9 @@ class SoundController(
         scene.stopAll()
         _playing.value = 0
         _activeSources.value = emptyList()
+        radarTracker.clear()
+        _radarBlips.value = emptyList()
+        _soundHistory.value = emptyList()
         backend.clearStagedSounds()
     }
 
@@ -475,8 +652,12 @@ class SoundController(
             }
         }
 
-        internal fun cancelStereoPanTest(activeJob: AtomicReference<Job?>) {
+        internal fun cancelStereoPanTest(
+            activeJob: AtomicReference<Job?>,
+            activeFocusCleanup: AtomicReference<(() -> Unit)?>? = null,
+        ) {
             activeJob.getAndSet(null)?.cancel()
+            activeFocusCleanup?.getAndSet(null)?.invoke()
         }
 
         internal fun playStereoPanTest(
@@ -484,13 +665,94 @@ class SoundController(
             scope: CoroutineScope,
             activeJob: AtomicReference<Job?>? = null,
             dispatcher: CoroutineDispatcher = Dispatchers.Default,
+            policyGate: SystemAudioPolicyGate? = null,
+            audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+            isAppInForeground: () -> Boolean = { true },
+            isVoiceOrRingingActive: () -> Boolean = { false },
+            activeFocusCleanup: AtomicReference<(() -> Unit)?>? = null,
             playPcm: suspend (ShortArray) -> Unit,
         ): Job? {
+            if (activeJob != null) {
+                cancelStereoPanTest(activeJob, activeFocusCleanup)
+            } else {
+                activeFocusCleanup?.getAndSet(null)?.invoke()
+            }
             val vol = cfg.effectiveSoundVolume
             if (!cfg.effectiveSoundOn || vol <= 0.001f) {
-                activeJob?.getAndSet(null)?.cancel()
                 return null
             }
+            if (!isAppInForeground()) {
+                return null
+            }
+            if (isVoiceOrRingingActive()) {
+                return null
+            }
+            if (policyGate != null && !policyGate.allowsTonePreview()) {
+                return null
+            }
+
+            val focusReleased = AtomicBoolean(false)
+            val cancelledByFocusOrStop = AtomicBoolean(false)
+            val currentJob = AtomicReference<Job?>(null)
+            var cleanupCallback: (() -> Unit)? = null
+            var focusOwner: Any? = null
+
+            fun abandonFocus(
+                externalLoss: Boolean = false,
+                transientExternalLoss: Boolean = false,
+            ) {
+                val owner = focusOwner ?: return
+                val coordinator = audioFocusCoordinator ?: return
+                if (!focusReleased.compareAndSet(false, true)) return
+                cleanupCallback?.let { cb ->
+                    val _ = activeFocusCleanup?.compareAndSet(cb, null)
+                }
+                coordinator.abandonTonePreviewFocus(
+                    owner = owner,
+                    externalLoss = externalLoss,
+                    transientExternalLoss = transientExternalLoss,
+                )
+            }
+
+            if (audioFocusCoordinator != null) {
+                val owner = Any()
+                focusOwner = owner
+                val focusResult = audioFocusCoordinator.requestTonePreviewFocus(owner) { change ->
+                    when (change) {
+                        AudioManager.AUDIOFOCUS_LOSS -> {
+                            cancelledByFocusOrStop.set(true)
+                            currentJob.get()?.let { j ->
+                                val _ = activeJob?.compareAndSet(j, null)
+                                j.cancel()
+                            }
+                            abandonFocus(externalLoss = true)
+                        }
+
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                            cancelledByFocusOrStop.set(true)
+                            currentJob.get()?.let { j ->
+                                val _ = activeJob?.compareAndSet(j, null)
+                                j.cancel()
+                            }
+                            abandonFocus(externalLoss = false, transientExternalLoss = true)
+                        }
+                    }
+                }
+                if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    return null
+                }
+                if (cancelledByFocusOrStop.get()) {
+                    abandonFocus()
+                    return null
+                }
+                val cb: () -> Unit = {
+                    cancelledByFocusOrStop.set(true)
+                    abandonFocus()
+                }
+                cleanupCallback = cb
+                activeFocusCleanup?.getAndSet(cb)?.invoke()
+            }
+
             val job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
                 try {
                     val pcm = synthesizeStereoPanTest(vol)
@@ -501,11 +763,24 @@ class SoundController(
                     val _ = Log.w(TAG, "Stereo pan test failed: ${err.message}")
                 }
             }
+            currentJob.set(job)
+            val _ = job.invokeOnCompletion {
+                val _ = activeJob?.compareAndSet(job, null)
+                abandonFocus()
+            }
+            if (cancelledByFocusOrStop.get()) {
+                job.cancel()
+                abandonFocus()
+                return null
+            }
             if (activeJob != null) {
-                val _ = job.invokeOnCompletion {
-                    val _ = activeJob.compareAndSet(job, null)
-                }
                 activeJob.getAndSet(job)?.cancel()
+            }
+            if (cancelledByFocusOrStop.get()) {
+                val _ = activeJob?.compareAndSet(job, null)
+                job.cancel()
+                abandonFocus()
+                return null
             }
             val _ = job.start()
             return job

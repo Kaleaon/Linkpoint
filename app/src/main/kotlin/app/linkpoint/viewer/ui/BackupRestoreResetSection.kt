@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -28,6 +29,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +62,7 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedCheckboxRow
+import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.showUndoSnackbar
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +94,7 @@ internal fun BackupRestoreResetSection(
 
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
+    val autoBackupSettingsEnabled by host.autoBackupSettingsEnabled.collectAsState()
 
     // Export state
     var showExportSheet by remember { mutableStateOf(false) }
@@ -203,11 +207,20 @@ internal fun BackupRestoreResetSection(
             color = cs.onSurfaceVariant,
         )
 
+        ThemedSwitchRow(
+            title = stringResource(R.string.settings_backup_auto_backup_title),
+            summary = stringResource(R.string.settings_backup_auto_backup_summary),
+            checked = autoBackupSettingsEnabled,
+            onCheckedChange = { host.setAutoBackupSettingsEnabled(it) },
+            modifier = Modifier.testTag("settings_backup_auto_backup_toggle"),
+        )
+
         statusBanner?.let { message ->
             ThemedCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("settings_backup_status_banner"),
+                contentPadding = PaddingValues(0.dp),
             ) {
                 Text(
                     text = message,
@@ -241,7 +254,10 @@ internal fun BackupRestoreResetSection(
 
             ThemedButton(
                 onClick = {
-                    openDocLauncher.launch(arrayOf(SettingsBackupCodec.MIME_TYPE_JSON, "text/plain"))
+                    val _ = openDocLauncher.safeLaunch(arrayOf(SettingsBackupCodec.MIME_TYPE_JSON, "text/plain")) {
+                        statusIsError = true
+                        statusBanner = ctx.getString(R.string.picker_file_unavailable)
+                    }
                 },
                 shape = buttonShape,
                 modifier = Modifier
@@ -353,7 +369,12 @@ internal fun BackupRestoreResetSection(
                             val suggestedName = SettingsBackupCodec.defaultBackupFileName()
                             pendingExportName = suggestedName
                             pendingExportJson = host.exportSettingsBackupJson(selected)
-                            createDocLauncher.launch(suggestedName)
+                            val _ = createDocLauncher.safeLaunch(suggestedName) {
+                                pendingExportJson = null
+                                pendingExportName = ""
+                                statusIsError = true
+                                statusBanner = ctx.getString(R.string.picker_file_unavailable)
+                            }
                         },
                         enabled = exportSelectedCategories.isNotEmpty(),
                         shape = buttonShape,

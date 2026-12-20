@@ -538,10 +538,10 @@ object AnimConstraints {
                     curRot.rotate(childOff)
                 }
                 val fixup = shortestArc(currentAt, targetAt)
-                val targetWorldRot = curRot * fixup
+                val targetWorldRot = fixup * curRot
                 val parentIdx = joints[curIdx].parent?.let { jointIndex[it] }
                 val parentRot = parentIdx?.let { worldRot[it] } ?: Quat.IDENTITY
-                var targetLocal = targetWorldRot * parentRot.inverse()
+                var targetLocal = parentRot.inverse() * targetWorldRot
                 if (weight < 1f - 1e-6f) {
                     val curLocal = rotations[joints[curIdx].name] ?: Quat.IDENTITY
                     targetLocal = KeyframeAnim.nlerpQuat(curLocal, targetLocal, weight)
@@ -553,7 +553,7 @@ object AnimConstraints {
             }
             val endParentIdx = joints[endIdx].parent?.let { jointIndex[it] }
             val endParentRot = endParentIdx?.let { worldRot[it] } ?: Quat.IDENTITY
-            val endLocal = endWorldRotBefore * endParentRot.inverse()
+            val endLocal = endParentRot.inverse() * endWorldRotBefore
             rotations[joints[endIdx].name] = if (weight < 1f - 1e-6f) {
                 val curLocal = rotations[joints[endIdx].name] ?: Quat.IDENTITY
                 KeyframeAnim.nlerpQuat(curLocal, endLocal.normalized(), weight)
@@ -1198,13 +1198,13 @@ object AnimConstraints {
                 }
             }
 
-            // targetWorldRot = curRot * fixup
-            val twx = cqw * fx + cqx * fw + cqy * fz - cqz * fy
-            val twy = cqw * fy - cqx * fz + cqy * fw + cqz * fx
-            val twz = cqw * fz + cqx * fy - cqy * fx + cqz * fw
-            val tww = cqw * fw - cqx * fx - cqy * fy - cqz * fz
+            // targetWorldRot = fixup * curRot
+            val twx = fw * cqx + fx * cqw + fy * cqz - fz * cqy
+            val twy = fw * cqy - fx * cqz + fy * cqw + fz * cqx
+            val twz = fw * cqz + fx * cqy - fy * cqx + fz * cqw
+            val tww = fw * cqw - fx * cqx - fy * cqy - fz * cqz
 
-            // targetLocal = targetWorldRot * parentRot.inverse()
+            // targetLocal = parentRot.inverse() * targetWorldRot
             val parentIdx = parentIndex[curIdx]
             var tlx: Float
             var tly: Float
@@ -1221,10 +1221,10 @@ object AnimConstraints {
                 val ipy = -worldRot[p4 + 1]
                 val ipz = -worldRot[p4 + 2]
                 val ipw = worldRot[p4 + 3]
-                tlx = tww * ipx + twx * ipw + twy * ipz - twz * ipy
-                tly = tww * ipy - twx * ipz + twy * ipw + twz * ipx
-                tlz = tww * ipz + twx * ipy - twy * ipx + twz * ipw
-                tlw = tww * ipw - twx * ipx - twy * ipy - twz * ipz
+                tlx = ipw * twx + ipx * tww + ipy * twz - ipz * twy
+                tly = ipw * twy - ipx * twz + ipy * tww + ipz * twx
+                tlz = ipw * twz + ipx * twy - ipy * twx + ipz * tww
+                tlw = ipw * tww - ipx * twx - ipy * twy - ipz * twz
             }
 
             if (weight < 1f - 1e-6f) {
@@ -1281,10 +1281,10 @@ object AnimConstraints {
             val ipy = -worldRot[ep4 + 1]
             val ipz = -worldRot[ep4 + 2]
             val ipw = worldRot[ep4 + 3]
-            elx = endBeforeW * ipx + endBeforeX * ipw + endBeforeY * ipz - endBeforeZ * ipy
-            ely = endBeforeW * ipy - endBeforeX * ipz + endBeforeY * ipw + endBeforeZ * ipx
-            elz = endBeforeW * ipz + endBeforeX * ipy - endBeforeY * ipx + endBeforeZ * ipw
-            elw = endBeforeW * ipw - endBeforeX * ipx - endBeforeY * ipy - endBeforeZ * ipz
+            elx = ipw * endBeforeX + ipx * endBeforeW + ipy * endBeforeZ - ipz * endBeforeY
+            ely = ipw * endBeforeY - ipx * endBeforeZ + ipy * endBeforeW + ipz * endBeforeX
+            elz = ipw * endBeforeZ + ipx * endBeforeY - ipy * endBeforeX + ipz * endBeforeW
+            elw = ipw * endBeforeW - ipx * endBeforeX - ipy * endBeforeY - ipz * endBeforeZ
         }
         val elLen = kotlin.math.sqrt(elx * elx + ely * ely + elz * elz + elw * elw)
         if (elLen > 1e-6f) {

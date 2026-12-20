@@ -4,7 +4,7 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.WearableType
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -78,7 +78,7 @@ class OutfitFolderResolverTest {
     )
 
     @Test
-    fun batchFetchesNestedUnloadedSubfoldersAndPrefetchesLinkTargetsBeforeClassification() = runBlocking {
+    fun batchFetchesNestedUnloadedSubfoldersAndPrefetchesLinkTargetsBeforeClassification() = runTest {
         val clothesSubId = UUID.randomUUID()
         val meshSubId = UUID.randomUUID()
         val deepGestureSubId = UUID.randomUUID()
@@ -148,7 +148,7 @@ class OutfitFolderResolverTest {
     }
 
     @Test
-    fun handlesCyclicFolderLinksAndDeduplicatesDiamondGraphs() = runBlocking {
+    fun handlesCyclicFolderLinksAndDeduplicatesDiamondGraphs() = runTest {
         val sharedSubId = UUID.randomUUID()
         val branchAId = UUID.randomUUID()
         val branchBId = UUID.randomUUID()
@@ -199,7 +199,7 @@ class OutfitFolderResolverTest {
     }
 
     @Test
-    fun excludesTrashSubtreeAndCurrentOutfitFolder() = runBlocking {
+    fun excludesTrashSubtreeAndCurrentOutfitFolder() = runTest {
         val trashedSubId = UUID.randomUUID()
         val cofSubId = UUID.randomUUID()
         val validSubId = UUID.randomUUID()
@@ -246,7 +246,7 @@ class OutfitFolderResolverTest {
     }
 
     @Test
-    fun enforcesMaxDepthCapOfEight() = runBlocking {
+    fun enforcesMaxDepthCapOfEight() = runTest {
         val folders = baseFolders().toMutableMap()
         val items = mutableMapOf<UUID, List<InventoryItem>>()
         val loaded = mutableSetOf(outfitRootId)
@@ -284,7 +284,7 @@ class OutfitFolderResolverTest {
     }
 
     @Test
-    fun enforcesMaxFoldersCapOfSixtyFour() = runBlocking {
+    fun enforcesMaxFoldersCapOfSixtyFour() = runTest {
         val folders = baseFolders().toMutableMap()
         val items = mutableMapOf<UUID, List<InventoryItem>>()
         val loaded = mutableSetOf(outfitRootId)

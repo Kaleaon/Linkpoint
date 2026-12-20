@@ -37,6 +37,7 @@ data class ParticleParams(
     val interpColor get() = dataFlags and 0x001L != 0L
     val interpScale get() = dataFlags and 0x002L != 0L
     val bounce get() = dataFlags and 0x004L != 0L
+    val followVelocity get() = dataFlags and 0x020L != 0L
     val emissive get() = dataFlags and 0x100L != 0L
     val objectRelative get() = partFlags and 0x01L != 0L
 
@@ -188,8 +189,27 @@ data class ParticleParams(
 
 class Particle(var x: Float, var y: Float, var z: Float, var vx: Float, var vy: Float, var vz: Float, var age: Float)
 
-/** A particle ready to draw: position in region metres, RGBA 0..1, and size in metres. */
-class ParticleSprite(val x: Float, val y: Float, val z: Float, val r: Float, val g: Float, val b: Float, val a: Float, val sizeX: Float, val sizeY: Float)
+/**
+ * A particle ready to draw: position in region metres, sRGB RGBA 0..1, size in metres,
+ * interpolated glow 0..1, lighting/orientation flags, and world-space velocity in m/s.
+ */
+class ParticleSprite(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val r: Float,
+    val g: Float,
+    val b: Float,
+    val a: Float,
+    val sizeX: Float,
+    val sizeY: Float,
+    val glow: Float = 0f,
+    val emissive: Boolean = false,
+    val followVelocity: Boolean = false,
+    val vx: Float = 0f,
+    val vy: Float = 0f,
+    val vz: Float = 0f,
+)
 
 /**
  * CPU simulation of one object's particle system. The grid sends the parameters; the viewer is
@@ -274,9 +294,25 @@ class ParticleEmitter(val params: ParticleParams, seed: Long = System.nanoTime()
         val ec = params.endColor
         fun mix(a: Float, b: Float) = if (params.interpColor) a + (b - a) * t else a
         fun mixS(a: Float, b: Float) = if (params.interpScale) a + (b - a) * t else a
+        val glow = mix(params.startGlow, params.endGlow).let { g ->
+            if (g.isFinite()) g.coerceIn(0f, 1f) else 0f
+        }
         ParticleSprite(
-            p.x, p.y, p.z, mix(sc[0], ec[0]), mix(sc[1], ec[1]), mix(sc[2], ec[2]), mix(sc[3], ec[3]),
-            mixS(params.startScaleX, params.endScaleX), mixS(params.startScaleY, params.endScaleY),
+            x = p.x,
+            y = p.y,
+            z = p.z,
+            r = mix(sc[0], ec[0]),
+            g = mix(sc[1], ec[1]),
+            b = mix(sc[2], ec[2]),
+            a = mix(sc[3], ec[3]),
+            sizeX = mixS(params.startScaleX, params.endScaleX),
+            sizeY = mixS(params.startScaleY, params.endScaleY),
+            glow = glow,
+            emissive = params.emissive,
+            followVelocity = params.followVelocity,
+            vx = p.vx,
+            vy = p.vy,
+            vz = p.vz,
         )
     }
 }

@@ -3,6 +3,10 @@ package app.linkpoint.viewer.input
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import androidx.annotation.StringRes
+import app.linkpoint.core.tools.ActiveGesture
+import app.linkpoint.core.tools.GestureEngine
+import app.linkpoint.viewer.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -19,11 +23,11 @@ import kotlin.math.hypot
 import kotlin.math.sign
 
 /** Logical action categories for the Controls & Keybindings settings screen. */
-enum class ActionCategory(val label: String) {
-    MOVEMENT("Movement"),
-    CAMERA("Camera"),
-    INTERACTION("Interaction"),
-    INTERFACE("Interface"),
+enum class ActionCategory(val label: String, @param:StringRes val labelRes: Int) {
+    MOVEMENT("Movement", labelRes = R.string.enum_action_category_movement),
+    CAMERA("Camera", labelRes = R.string.enum_action_category_camera),
+    INTERACTION("Interaction", labelRes = R.string.enum_action_category_interaction),
+    INTERFACE("Interface", labelRes = R.string.enum_action_category_interface),
 }
 
 /** Every bindable 3D world action in Linkpoint. */
@@ -31,38 +35,39 @@ enum class WorldAction(
     val label: String,
     val category: ActionCategory,
     val isHold: Boolean = false,
+    @param:StringRes val labelRes: Int,
 ) {
-    MOVE_FORWARD("Move Forward", ActionCategory.MOVEMENT, isHold = true),
-    MOVE_BACKWARD("Move Backward", ActionCategory.MOVEMENT, isHold = true),
-    TURN_LEFT("Turn Left", ActionCategory.MOVEMENT, isHold = true),
-    TURN_RIGHT("Turn Right", ActionCategory.MOVEMENT, isHold = true),
-    STRAFE_LEFT("Strafe Left", ActionCategory.MOVEMENT, isHold = true),
-    STRAFE_RIGHT("Strafe Right", ActionCategory.MOVEMENT, isHold = true),
-    JUMP_FLY_UP("Jump / Fly Up", ActionCategory.MOVEMENT, isHold = true),
-    CROUCH_FLY_DOWN("Crouch / Fly Down", ActionCategory.MOVEMENT, isHold = true),
-    TOGGLE_FLY("Toggle Fly", ActionCategory.MOVEMENT),
-    TOGGLE_RUN("Toggle Always Run", ActionCategory.MOVEMENT),
+    MOVE_FORWARD("Move Forward", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_move_forward),
+    MOVE_BACKWARD("Move Backward", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_move_backward),
+    TURN_LEFT("Turn Left", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_turn_left),
+    TURN_RIGHT("Turn Right", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_turn_right),
+    STRAFE_LEFT("Strafe Left", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_strafe_left),
+    STRAFE_RIGHT("Strafe Right", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_strafe_right),
+    JUMP_FLY_UP("Jump / Fly Up", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_jump_fly_up),
+    CROUCH_FLY_DOWN("Crouch / Fly Down", ActionCategory.MOVEMENT, isHold = true, labelRes = R.string.enum_world_action_crouch_fly_down),
+    TOGGLE_FLY("Toggle Fly", ActionCategory.MOVEMENT, labelRes = R.string.enum_world_action_toggle_fly),
+    TOGGLE_RUN("Toggle Always Run", ActionCategory.MOVEMENT, labelRes = R.string.enum_world_action_toggle_run),
 
-    TOGGLE_MOUSELOOK("Toggle Mouselook", ActionCategory.CAMERA),
-    RESET_CAMERA("Reset Camera", ActionCategory.CAMERA),
-    ZOOM_IN("Zoom In", ActionCategory.CAMERA, isHold = true),
-    ZOOM_OUT("Zoom Out", ActionCategory.CAMERA, isHold = true),
-    ORBIT_UP("Orbit Camera Up", ActionCategory.CAMERA, isHold = true),
-    ORBIT_DOWN("Orbit Camera Down", ActionCategory.CAMERA, isHold = true),
-    ORBIT_LEFT("Orbit Camera Left", ActionCategory.CAMERA, isHold = true),
-    ORBIT_RIGHT("Orbit Camera Right", ActionCategory.CAMERA, isHold = true),
+    TOGGLE_MOUSELOOK("Toggle Mouselook", ActionCategory.CAMERA, labelRes = R.string.enum_world_action_toggle_mouselook),
+    RESET_CAMERA("Reset Camera", ActionCategory.CAMERA, labelRes = R.string.enum_world_action_reset_camera),
+    ZOOM_IN("Zoom In", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_zoom_in),
+    ZOOM_OUT("Zoom Out", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_zoom_out),
+    ORBIT_UP("Orbit Camera Up", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_orbit_up),
+    ORBIT_DOWN("Orbit Camera Down", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_orbit_down),
+    ORBIT_LEFT("Orbit Camera Left", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_orbit_left),
+    ORBIT_RIGHT("Orbit Camera Right", ActionCategory.CAMERA, isHold = true, labelRes = R.string.enum_world_action_orbit_right),
 
-    INTERACT_RETICLE("Touch / Interact Target", ActionCategory.INTERACTION),
-    PRIMARY_FIRE("Primary Fire / Trigger", ActionCategory.INTERACTION, isHold = true),
-    RELEASE_CONTROLS("Release Script Controls", ActionCategory.INTERACTION),
-    SIT_OR_STAND("Sit / Stand", ActionCategory.INTERACTION),
-    SIT_ON_GROUND("Sit on Ground", ActionCategory.INTERACTION),
-    TOGGLE_VOICE_MUTE("Toggle Voice Mic", ActionCategory.INTERACTION),
+    INTERACT_RETICLE("Touch / Interact Target", ActionCategory.INTERACTION, labelRes = R.string.enum_world_action_interact_reticle),
+    PRIMARY_FIRE("Primary Fire / Trigger", ActionCategory.INTERACTION, isHold = true, labelRes = R.string.enum_world_action_primary_fire),
+    RELEASE_CONTROLS("Release Script Controls", ActionCategory.INTERACTION, labelRes = R.string.enum_world_action_release_controls),
+    SIT_OR_STAND("Sit / Stand", ActionCategory.INTERACTION, labelRes = R.string.enum_world_action_sit_or_stand),
+    SIT_ON_GROUND("Sit on Ground", ActionCategory.INTERACTION, labelRes = R.string.enum_world_action_sit_on_ground),
+    TOGGLE_VOICE_MUTE("Toggle Voice Mic", ActionCategory.INTERACTION, labelRes = R.string.enum_world_action_toggle_voice_mute),
 
-    FOCUS_CHAT("Focus Local Chat", ActionCategory.INTERFACE),
-    TOGGLE_ZEN_HUD("Hide / Show HUD", ActionCategory.INTERFACE),
-    OPEN_QUICK_MENU("Open Quick Menu", ActionCategory.INTERFACE),
-    TOGGLE_MASTER_MUTE("Mute / Unmute All Audio", ActionCategory.INTERFACE),
+    FOCUS_CHAT("Focus Local Chat", ActionCategory.INTERFACE, labelRes = R.string.enum_world_action_focus_chat),
+    TOGGLE_ZEN_HUD("Hide / Show HUD", ActionCategory.INTERFACE, labelRes = R.string.enum_world_action_toggle_zen_hud),
+    OPEN_QUICK_MENU("Open Quick Menu", ActionCategory.INTERFACE, labelRes = R.string.enum_world_action_open_quick_menu),
+    TOGGLE_MASTER_MUTE("Mute / Unmute All Audio", ActionCategory.INTERFACE, labelRes = R.string.enum_world_action_toggle_master_mute),
 }
 
 /** A keyboard chord: Android KeyEvent keyCode + modifier flags. */
@@ -179,9 +184,9 @@ data class KeyChord(
 }
 
 /** How the physical game controller's Left Analog Stick horizontal axis behaves. */
-enum class LeftStickMode(val label: String, val summary: String) {
-    SL_STRAFE("Twin-Stick (Move & Strafe)", "Left stick moves & strafes; Right stick rotates camera"),
-    SL_TURN("SL Classic (Move & Turn)", "Left stick moves & turns like W/A/S/D; Right stick orbits camera"),
+enum class LeftStickMode(val label: String, val summary: String, @param:StringRes val labelRes: Int, @param:StringRes val summaryRes: Int) {
+    SL_STRAFE("Twin-Stick (Move & Strafe)", "Left stick moves & strafes; Right stick rotates camera", labelRes = R.string.enum_left_stick_mode_sl_strafe, summaryRes = R.string.enum_left_stick_mode_sl_strafe_summary),
+    SL_TURN("SL Classic (Move & Turn)", "Left stick moves & turns like W/A/S/D; Right stick orbits camera", labelRes = R.string.enum_left_stick_mode_sl_turn, summaryRes = R.string.enum_left_stick_mode_sl_turn_summary),
 }
 
 /** Visual layout zone on the interactive physical controller diagram. */
@@ -208,6 +213,8 @@ enum class GamepadPreset(
     val summary: String,
     val bindings: Map<WorldAction, Int>,
     val leftStickMode: LeftStickMode,
+    @param:StringRes val labelRes: Int,
+    @param:StringRes val summaryRes: Int,
 ) {
     SL_STANDARD(
         label = "SL Standard",
@@ -231,6 +238,8 @@ enum class GamepadPreset(
             WorldAction.TOGGLE_ZEN_HUD to KeyEvent.KEYCODE_BUTTON_SELECT,
         ),
         leftStickMode = LeftStickMode.SL_STRAFE,
+        labelRes = R.string.enum_gamepad_preset_sl_standard,
+        summaryRes = R.string.enum_gamepad_preset_sl_standard_summary,
     ),
     SL_CAMERA_ORBIT(
         label = "SL Camera & Flycam",
@@ -254,6 +263,8 @@ enum class GamepadPreset(
             WorldAction.TOGGLE_ZEN_HUD to KeyEvent.KEYCODE_BUTTON_SELECT,
         ),
         leftStickMode = LeftStickMode.SL_TURN,
+        labelRes = R.string.enum_gamepad_preset_sl_camera_orbit,
+        summaryRes = R.string.enum_gamepad_preset_sl_camera_orbit_summary,
     ),
 }
 
@@ -726,6 +737,11 @@ class WorldInputController(
     /** True while Android hardware pointer capture is currently active on the 3D viewport. */
     val pointerCaptured: StateFlow<Boolean> = _pointerCaptured.asStateFlow()
 
+    private val _textInputFocusedState = MutableStateFlow(false)
+
+    /** Observable state mirror of [textInputFocused] for Compose effects such as pointer-capture gating. */
+    val textInputFocusedState: StateFlow<Boolean> = _textInputFocusedState.asStateFlow()
+
     private val _connectedGamepads = MutableStateFlow<List<String>>(emptyList())
     val connectedGamepads: StateFlow<List<String>> = _connectedGamepads.asStateFlow()
 
@@ -761,6 +777,7 @@ class WorldInputController(
         set(value) {
             val prev = _textInputFocused
             _textInputFocused = value
+            _textInputFocusedState.value = value
             if (!prev && value) clearHeld()
         }
 
@@ -821,6 +838,7 @@ class WorldInputController(
     }
 
     private val heldSources = HashMap<WorldAction, MutableSet<HeldInputSource>>()
+    private val activeGestureHotkeyCodes = HashSet<Int>()
     private val digitalHeldPadButtons = HashSet<Int>()
     private val digitalPadButtonsSeen = HashSet<Int>()
     private val virtualHeldPadButtons = HashSet<Int>()
@@ -1054,34 +1072,134 @@ class WorldInputController(
         return true
     }
 
-    /** Called by MainActivity.dispatchGenericMotionEvent for mouse scroll zoom and analog controller axes. */
-    fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
-            (event.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
-        if (isMouse && event.actionMasked == MotionEvent.ACTION_SCROLL) {
-            return dispatchMouseScrollDirect(event.getAxisValue(MotionEvent.AXIS_VSCROLL))
+    /**
+     * Checks active Second Life gesture hotkeys (`F2`..`F12` + modifiers) when [onKeyEvent] did not
+     * consume the key event for a [WorldAction] binding.
+     *
+     * Only triggers on non-repeat `ACTION_DOWN` while the 3D world is active, the viewport is
+     * focused, keyboard input is enabled, and no text input, modal overlay, or key-rebind capture
+     * is active. Matching `ACTION_UP` events are consumed cleanly so they do not leak.
+     */
+    fun tryConsumeGestureHotkey(
+        event: KeyEvent,
+        activeGestures: List<ActiveGesture>,
+        onTriggered: (ActiveGesture) -> Unit,
+    ): Boolean {
+        val keyCode = event.keyCode
+        if (isGamepadKeyEvent(keyCode, event.source, event.device?.sources ?: 0)) return false
+        return dispatchGestureHotkeyDirect(
+            keyCode = keyCode,
+            action = event.action,
+            repeatCount = event.repeatCount,
+            shift = event.isShiftPressed,
+            ctrl = event.isCtrlPressed,
+            alt = event.isAltPressed,
+            activeGestures = activeGestures,
+            onTriggered = onTriggered,
+        )
+    }
+
+    /** Pure-Kotlin active gesture hotkey dispatcher shared with JVM unit tests. */
+    fun dispatchGestureHotkeyDirect(
+        keyCode: Int,
+        action: Int,
+        repeatCount: Int = 0,
+        shift: Boolean = false,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        activeGestures: List<ActiveGesture>,
+        onTriggered: (ActiveGesture) -> Unit,
+    ): Boolean {
+        if (captureListener != null) return false
+        if (!_worldActive || _textInputFocused || _overlayOpen || !_viewportFocused) return false
+        val cfg = _config.value
+        if (!cfg.keyboardEnabled) return false
+        // Existing WorldAction bindings always take priority over gesture hotkeys.
+        if (resolveKeyboardBinding(cfg, keyCode, shift, ctrl, alt, allowShiftFallback = true) != null) {
+            return false
         }
+        val matched = GestureEngine.matchHotkey(
+            androidKeyCode = keyCode,
+            shift = shift,
+            ctrl = ctrl,
+            alt = alt,
+            activeGestures = activeGestures,
+        )
+        return when (action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (matched == null) {
+                    repeatCount > 0 && keyCode in activeGestureHotkeyCodes
+                } else {
+                    if (repeatCount == 0) {
+                        val _ = activeGestureHotkeyCodes.add(keyCode)
+                        lastKeyboardHardwareMs = clockMs()
+                        _activeInputModality.value = InputModality.KEYBOARD
+                        refreshHardwareActive()
+                        scheduleHardwareExpiry()
+                        onTriggered(matched)
+                    }
+                    true
+                }
+            }
 
-        val isJoystick = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
-            (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-        if (!isJoystick || event.action != MotionEvent.ACTION_MOVE) return false
+            KeyEvent.ACTION_UP -> {
+                val wasTracked = activeGestureHotkeyCodes.remove(keyCode)
+                if (wasTracked || matched != null) {
+                    lastKeyboardHardwareMs = clockMs()
+                    _activeInputModality.value = InputModality.KEYBOARD
+                    refreshHardwareActive()
+                    scheduleHardwareExpiry()
+                    true
+                } else {
+                    false
+                }
+            }
 
-        val device = event.device
-        val physicalGamepadId = if (event.deviceId > 0 && device?.isVirtual != true) event.deviceId else null
+            else -> false
+        }
+    }
+
+    /** Called by MainActivity.dispatchGenericMotionEvent for analog controller axes. */
+    fun onGenericMotionEvent(event: MotionEvent): Boolean = dispatchGenericMotionEventDirect(
+        source = event.source,
+        action = event.action,
+        deviceId = event.deviceId,
+        device = event.device,
+        axisValue = event::getAxisValue,
+    )
+
+    /**
+     * Pure-Kotlin generic motion dispatcher shared with JVM unit tests.
+     *
+     * Handles analog gamepad/joystick `ACTION_MOVE` globally while leaving uncaptured mouse
+     * `ACTION_SCROLL` events to flow through the Android/Compose view hierarchy to docked HUD
+     * panels and `WorldSurfaceView`.
+     */
+    internal fun dispatchGenericMotionEventDirect(
+        source: Int,
+        action: Int,
+        deviceId: Int = 0,
+        device: InputDevice? = null,
+        axisValue: (Int) -> Float = { 0f },
+    ): Boolean {
+        val isJoystick = (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (!isJoystick || action != MotionEvent.ACTION_MOVE) return false
+
+        val physicalGamepadId = if (deviceId > 0 && device?.isVirtual != true) deviceId else null
         val rangeProvider: ((Int) -> StickAxisRange?)? = device?.let { dev ->
-            val source = event.source
             { axis -> dev.getMotionRange(axis, source)?.toStickAxisRange() }
         }
         val rightAxes = resolveRightStickAxes(rangeProvider)
         return dispatchMotionDirect(
-            rawLeftX = event.getAxisValue(MotionEvent.AXIS_X),
-            rawLeftY = event.getAxisValue(MotionEvent.AXIS_Y),
-            rawRightX = rightAxes?.let { event.getAxisValue(it.xAxis) } ?: 0f,
-            rawRightY = rightAxes?.let { event.getAxisValue(it.yAxis) } ?: 0f,
-            rawLeftTrigger = maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)),
-            rawRightTrigger = maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)),
-            hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X),
-            hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+            rawLeftX = axisValue(MotionEvent.AXIS_X),
+            rawLeftY = axisValue(MotionEvent.AXIS_Y),
+            rawRightX = rightAxes?.let { axisValue(it.xAxis) } ?: 0f,
+            rawRightY = rightAxes?.let { axisValue(it.yAxis) } ?: 0f,
+            rawLeftTrigger = maxOf(axisValue(MotionEvent.AXIS_LTRIGGER), axisValue(MotionEvent.AXIS_BRAKE)),
+            rawRightTrigger = maxOf(axisValue(MotionEvent.AXIS_RTRIGGER), axisValue(MotionEvent.AXIS_GAS)),
+            hatX = axisValue(MotionEvent.AXIS_HAT_X),
+            hatY = axisValue(MotionEvent.AXIS_HAT_Y),
             leftXRange = rangeProvider?.invoke(MotionEvent.AXIS_X),
             leftYRange = rangeProvider?.invoke(MotionEvent.AXIS_Y),
             rightXRange = rightAxes?.xRange,
@@ -1092,8 +1210,8 @@ class WorldInputController(
     }
 
     /**
-     * Pure-Kotlin helper used by [onGenericMotionEvent], captured-pointer scroll, and JVM unit tests
-     * to convert `AXIS_VSCROLL` into a camera zoom delta in meters.
+     * Pure-Kotlin helper used by `WorldSurfaceView` (uncaptured and captured-pointer scroll) and
+     * JVM unit tests to convert `AXIS_VSCROLL` into a camera zoom delta in meters.
      */
     fun dispatchMouseScrollDirect(vscroll: Float): Boolean {
         if (!vscroll.isFinite() || vscroll == 0f) return false
@@ -1493,6 +1611,7 @@ class WorldInputController(
 
     fun clearHeld() {
         heldSources.clear()
+        activeGestureHotkeyCodes.clear()
         digitalHeldPadButtons.clear()
         digitalPadButtonsSeen.clear()
         virtualHeldPadButtons.clear()
@@ -1597,8 +1716,10 @@ class WorldInputController(
         var strafe = if (cfg.leftStickMode == LeftStickMode.SL_STRAFE) -leftStickX else 0f
         var up = 0f
         var turn = if (cfg.leftStickMode == LeftStickMode.SL_TURN) -leftStickX else 0f
-        var lookYaw = rightStickX * (if (cfg.invertLookX) -1f else 1f) * cfg.lookSensitivity
-        var lookPitch = -rightStickY * (if (cfg.invertLookY) -1f else 1f) * cfg.lookSensitivity
+        val lookXSign = if (cfg.invertLookX) -1f else 1f
+        val lookYSign = if (cfg.invertLookY) -1f else 1f
+        var lookYaw = rightStickX * lookXSign * cfg.lookSensitivity
+        var lookPitch = -rightStickY * lookYSign * cfg.lookSensitivity
 
         val l2Action = cfg.actionForGamepadButton(KeyEvent.KEYCODE_BUTTON_L2)
         val r2Action = cfg.actionForGamepadButton(KeyEvent.KEYCODE_BUTTON_R2)
@@ -1616,10 +1737,10 @@ class WorldInputController(
         if (isActionHeld(WorldAction.TURN_RIGHT)) turn -= 1f
         if (isActionHeld(WorldAction.JUMP_FLY_UP)) up += 1f
         if (isActionHeld(WorldAction.CROUCH_FLY_DOWN)) up -= 1f
-        if (isActionHeld(WorldAction.ORBIT_LEFT)) lookYaw -= 1f * cfg.lookSensitivity
-        if (isActionHeld(WorldAction.ORBIT_RIGHT)) lookYaw += 1f * cfg.lookSensitivity
-        if (isActionHeld(WorldAction.ORBIT_UP)) lookPitch += 1f * cfg.lookSensitivity
-        if (isActionHeld(WorldAction.ORBIT_DOWN)) lookPitch -= 1f * cfg.lookSensitivity
+        if (isActionHeld(WorldAction.ORBIT_LEFT)) lookYaw -= 1f * lookXSign * cfg.lookSensitivity
+        if (isActionHeld(WorldAction.ORBIT_RIGHT)) lookYaw += 1f * lookXSign * cfg.lookSensitivity
+        if (isActionHeld(WorldAction.ORBIT_UP)) lookPitch += 1f * lookYSign * cfg.lookSensitivity
+        if (isActionHeld(WorldAction.ORBIT_DOWN)) lookPitch -= 1f * lookYSign * cfg.lookSensitivity
         val nonRightTriggerZoomInHeld = heldSources[WorldAction.ZOOM_IN]
             ?.any { it != HeldInputSource.Gamepad(KeyEvent.KEYCODE_BUTTON_R2) } == true
         if (isActionHeld(WorldAction.ZOOM_IN) && (r2Action != WorldAction.ZOOM_IN || rightTrigger <= 0.1f || nonRightTriggerZoomInHeld)) {

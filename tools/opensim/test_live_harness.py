@@ -324,6 +324,48 @@ class ReportJunitTest(unittest.TestCase):
         shared_argv = mock_shared_main.call_args[0][0]
         idx = shared_argv.index("--results-dir")
         self.assertEqual(shared_argv[idx + 1], "core/build/test-results/liveTest")
+        lat_idx = shared_argv.index("--latency-dir")
+        self.assertEqual(shared_argv[lat_idx + 1], "core/build/reports/live-latency")
+
+    def test_renders_latency_metrics_table_alongside_junit_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            results = os.path.join(tmp, "results")
+            latency = os.path.join(tmp, "live-latency")
+            os.makedirs(results)
+            os.makedirs(latency)
+            with open(os.path.join(results, "TEST-live.xml"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<testsuite name="app.linkpoint.core.OpenSimLiveTest" tests="1" skipped="0" failures="0" errors="0">\n'
+                    '  <testcase name="logsInAndStreamsTheRegion" classname="app.linkpoint.core.OpenSimLiveTest"/>\n'
+                    '</testsuite>\n'
+                )
+            with open(os.path.join(latency, "OpenSimLiveTest-logsInAndStreamsTheRegion.json"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{\n'
+                    '  "suite": "OpenSimLiveTest",\n'
+                    '  "testName": "logsInAndStreamsTheRegion",\n'
+                    '  "status": "PASS",\n'
+                    '  "totalElapsedMs": 2345,\n'
+                    '  "lastPingRttMs": 22,\n'
+                    '  "packetLossRatio": 0.0,\n'
+                    '  "operations": [{"name": "login", "elapsedMs": 410}]\n'
+                    '}\n'
+                )
+            summary_path = os.path.join(tmp, "summary.md")
+            rc = report_junit.main([
+                "--results-dir", results,
+                "--latency-dir", latency,
+                "--step-outcome", "success",
+                "--summary-file", summary_path,
+            ])
+            self.assertEqual(rc, 0)
+            with open(summary_path, encoding="utf-8") as f:
+                summary = f.read()
+            self.assertIn("| 1 | 1 | 0 | 0 | 0 |", summary)
+            self.assertIn("### Protocol Latency & Packet-Loss Baselines", summary)
+            self.assertIn("`OpenSimLiveTest.logsInAndStreamsTheRegion`", summary)
+            self.assertIn("| 22 | 0.00% | — | `PASS` |", summary)
 
     def test_parses_failures_emits_annotations_and_writes_summary_with_log_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -373,6 +415,214 @@ class ReportJunitTest(unittest.TestCase):
             self.assertIn("geometry failures: [42: bad mesh]", summary)
             self.assertIn("OpenSim Console Log (tail)", summary)
             self.assertIn("ERROR: sample simulator error", summary)
+
+
+class WorkloadProfileHarnessTest(unittest.TestCase):
+    def test_resolve_profile_spec_for_all_canonical_profiles(self):
+        self.assertEqual(
+            live.CANONICAL_WORKLOAD_PROFILES,
+            ("sparse-baseline", "dense-pbr", "crowded-avatars", "teleport-churn"),
+        )
+        sparse = live.resolve_profile_spec("sparse-baseline", udp_port=9100, neighbour_udp=9101)
+        self.assertEqual(len(sparse["regions"]), 1)
+        self.assertEqual(len(sparse["accounts"]), 2)
+
+        dense = live.resolve_profile_spec("dense-pbr", udp_port=9100, neighbour_udp=9101)
+        self.assertEqual(len(dense["regions"]), 1)
+        self.assertEqual(len(dense["accounts"]), 2)
+
+        crowded = live.resolve_profile_spec("crowded-avatars", udp_port=9100, neighbour_udp=9101)
+        self.assertEqual(len(crowded["regions"]), 1)
+        self.assertGreater(len(crowded["accounts"]), 4)
+        self.assertEqual(len(crowded["accounts"]), 6)
+
+        churn = live.resolve_profile_spec("teleport-churn", udp_port=9100, neighbour_udp=9101)
+        self.assertEqual(len(churn["regions"]), 3)
+        self.assertEqual([r["location"] for r in churn["regions"]], ["1000,1000", "1001,1000", "1002,1000"])
+        self.assertEqual([r["udp_port"] for r in churn["regions"]], [9100, 9101, 9102])
+        self.assertEqual([r["region_index"] for r in churn["regions"]], [0, 1, 2])
+
+    def test_configure_writes_all_regions_for_teleport_churn_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "cache")
+            work = os.path.join(tmp, "work")
+            os.makedirs(cache)
+            os.makedirs(work)
+            archive = os.path.join(cache, f"opensim-{live.VERSION}.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr(
+                    "bin/OpenSim.ini.example",
+                    '    Include-Architecture = "config-include/Standalone.ini"\n'
+                    '    PublicPort = "9000"\n'
+                    '    ; http_listener_port = 9000\n'
+                    '  ;; ProfileServiceURL = ${Const|BaseURL}:${Const|PublicPort}\n',
+                )
+                z.writestr(
+                    "bin/config-include/StandaloneCommon.ini.example",
+                    '    Region_Welcome_Area = "DefaultRegion, DefaultHGRegion"\n'
+                    '[UserProfilesService]\n'
+                    '    Enabled = false\n',
+                )
+            archive_sha = live.sha256_file(archive)
+            spec = live.resolve_profile_spec("teleport-churn", udp_port=9300, neighbour_udp=9301)
+
+            with mock.patch.object(live, "DIST_SHA256", archive_sha):
+                sim = live.OpenSim(
+                    work=work,
+                    cache=cache,
+                    login_port=9099,
+                    udp_port=9300,
+                    neighbour_udp=9301,
+                    regions=spec["regions"],
+                    accounts=spec["accounts"],
+                )
+                sim.configure()
+
+            with open(os.path.join(sim.bin, "Regions", "Regions.ini"), encoding="utf-8") as f:
+                regions_ini = f.read()
+            self.assertIn("[Test Isle]", regions_ini)
+            self.assertIn("[Neighbour Isle]", regions_ini)
+            self.assertIn("[Churn Isle]", regions_ini)
+            self.assertIn("InternalPort = 9300", regions_ini)
+            self.assertIn("InternalPort = 9301", regions_ini)
+            self.assertIn("InternalPort = 9302", regions_ini)
+
+    def test_cli_parses_profile_all_profiles_seed_and_report_dir(self):
+        args = live.build_arg_parser().parse_args([
+            "--profile", "crowded-avatars",
+            "--seed", "4242",
+            "--report-dir", "/tmp/workload-reports",
+        ])
+        self.assertEqual(args.profile, "crowded-avatars")
+        self.assertFalse(args.all_profiles)
+        self.assertEqual(args.seed, 4242)
+        self.assertEqual(args.report_dir, "/tmp/workload-reports")
+
+        args_all = live.build_arg_parser().parse_args(["--all-profiles"])
+        self.assertIsNone(args_all.profile)
+        self.assertTrue(args_all.all_profiles)
+
+    def test_run_workload_profile_builds_per_region_oars_and_invokes_benchmark_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_dir = os.path.join(tmp, "reports")
+            args = live.build_arg_parser().parse_args([
+                "--profile", "teleport-churn",
+                "--seed", "2026",
+                "--report-dir", report_dir,
+            ])
+            gradle_calls = []
+
+            def fake_gradle(*gargs, env=None):
+                gradle_calls.append((gargs, env))
+                if env and "OPENSIM_WORKLOAD_REPORT" in env:
+                    with open(env["OPENSIM_WORKLOAD_REPORT"], "w", encoding="utf-8") as fh:
+                        fh.write('{"profile":"teleport-churn","totalAsset404Count":0}\n')
+                return 0
+
+            fake_sim = mock.MagicMock()
+            fake_sim.logfile = os.path.join(tmp, "opensim.log")
+            with mock.patch.object(live, "WORK", os.path.join(tmp, "work")), \
+                 mock.patch.object(live, "gradle", side_effect=fake_gradle), \
+                 mock.patch.object(live, "OpenSim", return_value=fake_sim) as mock_sim_cls:
+                rc, report_path, report_data = live.run_workload_profile("teleport-churn", args)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(report_data["profile"], "teleport-churn")
+            self.assertTrue(os.path.isfile(report_path))
+            # 3 OAR builds (one per region) + 1 liveTest benchmark run
+            self.assertEqual(len(gradle_calls), 4)
+            for idx in range(3):
+                self.assertIn(f"--region-index {idx}", gradle_calls[idx][0][-1])
+            test_args, test_env = gradle_calls[3]
+            self.assertIn(live.WORKLOAD_BENCHMARK_TEST, test_args)
+            self.assertEqual(test_env["OPENSIM_WORKLOAD_PROFILE"], "teleport-churn")
+            self.assertEqual(test_env["OPENSIM_REGIONS"], "Test Isle,Neighbour Isle,Churn Isle")
+            self.assertEqual(fake_sim.load_oar.call_count, 3)
+            fake_sim.stop.assert_called_once()
+            self.assertEqual(len(mock_sim_cls.call_args.kwargs["regions"]), 3)
+            self.assertEqual(test_env["OPENSIM_BUDGET_MODE"], "strict")
+
+    def test_strict_budgets_flag_and_env_passthrough(self):
+        # Default exports OPENSIM_BUDGET_MODE=strict so regressions fail closed.
+        default_env = live.apply_budget_env({}, strict_budgets=False, source_env={})
+        self.assertEqual(default_env, {"OPENSIM_BUDGET_MODE": "strict"})
+
+        # Explicit --strict-budgets sets OPENSIM_BUDGET_MODE=strict and OPENSIM_STRICT_BUDGETS=1.
+        strict_env = live.apply_budget_env({}, strict_budgets=True, source_env={})
+        self.assertEqual(strict_env["OPENSIM_BUDGET_MODE"], "strict")
+        self.assertEqual(strict_env["OPENSIM_STRICT_BUDGETS"], "1")
+
+        # Environment pass-through preserves explicit warn override without --strict-budgets.
+        warn_env = live.apply_budget_env(
+            {},
+            strict_budgets=False,
+            source_env={"OPENSIM_BUDGET_MODE": "warn"},
+        )
+        self.assertEqual(warn_env, {"OPENSIM_BUDGET_MODE": "warn"})
+
+        # Environment pass-through preserves OPENSIM_BUDGET_MODE without --strict-budgets.
+        passed_env = live.apply_budget_env(
+            {},
+            strict_budgets=False,
+            source_env={"OPENSIM_BUDGET_MODE": "strict", "OPENSIM_LATENCY_BUDGET_MODE": "strict"},
+        )
+        self.assertEqual(passed_env["OPENSIM_BUDGET_MODE"], "strict")
+        self.assertEqual(passed_env["OPENSIM_LATENCY_BUDGET_MODE"], "strict")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report_dir = os.path.join(tmp, "reports")
+            args = live.build_arg_parser().parse_args([
+                "--profile", "sparse-baseline",
+                "--report-dir", report_dir,
+                "--strict-budgets",
+            ])
+            self.assertTrue(args.strict_budgets)
+            gradle_calls = []
+
+            def fake_gradle(*gargs, env=None):
+                gradle_calls.append((gargs, env))
+                if env and "OPENSIM_WORKLOAD_REPORT" in env:
+                    with open(env["OPENSIM_WORKLOAD_REPORT"], "w", encoding="utf-8") as fh:
+                        fh.write('{"profile":"sparse-baseline","totalAsset404Count":0}\n')
+                return 0
+
+            fake_sim = mock.MagicMock()
+            fake_sim.logfile = os.path.join(tmp, "opensim.log")
+            with mock.patch.object(live, "WORK", os.path.join(tmp, "work")), \
+                 mock.patch.object(live, "gradle", side_effect=fake_gradle), \
+                 mock.patch.object(live, "OpenSim", return_value=fake_sim):
+                rc, _, _ = live.run_workload_profile("sparse-baseline", args)
+            self.assertEqual(rc, 0)
+            _, test_env = gradle_calls[-1]
+            self.assertEqual(test_env["OPENSIM_BUDGET_MODE"], "strict")
+            self.assertEqual(test_env["OPENSIM_STRICT_BUDGETS"], "1")
+
+    def test_report_junit_renders_unsupported_operation_status(self):
+        md = report_junit.render_markdown(
+            totals={"files": 1, "tests": 1, "passed": 1, "failures": 0, "errors": 0, "skipped": 0},
+            failures=[],
+            step_outcome="success",
+            log_tail=None,
+            latency_reports=[
+                {
+                    "suite": "OpenSimLiveSessionTest",
+                    "testName": "ais3OutfitOperationsMeasureLatencyOrMarkUnsupported",
+                    "status": "PASS",
+                    "enforcementMode": "strict",
+                    "totalElapsedMs": 420,
+                    "lastPingRttMs": 12,
+                    "packetLossRatio": 0.0,
+                    "operations": [
+                        {"name": "capabilities", "elapsedMs": 15},
+                        {"name": "get_texture", "elapsedMs": 120, "p50Ms": 40, "p95Ms": 95},
+                        {"name": "ais3_cof", "elapsedMs": 0, "status": "UNSUPPORTED"},
+                    ],
+                    "assets": None,
+                    "budgetViolations": [],
+                }
+            ],
+        )
+        self.assertIn("capabilities=15, get_texture=120 (p50=40, p95=95), ais3_cof=UNSUPPORTED", md)
 
 
 if __name__ == "__main__":

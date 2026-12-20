@@ -2,7 +2,9 @@ package app.linkpoint.viewer.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.NotificationManager
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,7 +16,6 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -43,11 +44,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -59,8 +62,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
@@ -76,13 +77,16 @@ import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.net.CellularDataSaverMode
 import app.linkpoint.viewer.net.CellularDataSaverPolicy
 import app.linkpoint.viewer.net.CellularDataSaverPreset
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.KeywordAlertStyleResolver
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.PaletteFamily
 import app.linkpoint.viewer.theme.ResolvedKeywordAlertStyle
+import app.linkpoint.viewer.theme.opaqueContainerColors
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.KeywordAlertBadge
 import app.linkpoint.viewer.ui.components.LinkifiedMessageText
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
@@ -91,14 +95,15 @@ import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.voice.VoiceCallNotifications
-import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal const val SETTINGS_KEYWORD_ALERTS_PANEL_KEY = "settings_keyword_alerts_panel"
 internal const val SETTINGS_NOTIFICATIONS_PANEL_KEY = "settings_notifications_panel"
 internal const val SETTINGS_CONNECTION_PANEL_KEY = "settings_connection_panel"
-
-private const val TOTAL_NOTIFICATION_CHANNELS = 7
 
 @Composable
 internal fun resolveKeywordAlertStyle(
@@ -139,6 +144,7 @@ internal fun KeywordAlertsSettingsPanel(
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val config by host.keywordAlertConfig.collectAsState()
     val toneUris by host.notificationToneUris.collectAsState()
@@ -149,9 +155,12 @@ internal fun KeywordAlertsSettingsPanel(
     val isSilent = Prefs.isSilentNotificationTone(storedTone)
     val defaultToneLabel = stringResource(R.string.sound_notif_tone_default)
     val silentToneLabel = stringResource(R.string.sound_notif_tone_silent)
-    val resolvedToneTitle = remember(ctx, storedTone, defaultToneLabel, silentToneLabel) {
-        resolveNotificationToneTitle(ctx, storedTone, defaultToneLabel, silentToneLabel)
-    }
+    val resolvedToneTitle = rememberResolvedNotificationToneTitle(
+        context = ctx,
+        toneUri = storedTone,
+        defaultLabel = defaultToneLabel,
+        silentLabel = silentToneLabel,
+    )
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -192,9 +201,7 @@ internal fun KeywordAlertsSettingsPanel(
 
     fun launchTonePicker() {
         host.stopNotificationTonePreview()
-        val defaultUri = runCatching {
-            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        }.getOrNull() ?: Settings.System.DEFAULT_NOTIFICATION_URI
+        val defaultUri: Uri? = Settings.System.DEFAULT_NOTIFICATION_URI
         val existingUri: Uri? = when {
             isSilent -> null
             !storedTone.isNullOrBlank() -> runCatching { storedTone.toUri() }.getOrNull() ?: defaultUri
@@ -210,7 +217,7 @@ internal fun KeywordAlertsSettingsPanel(
             }
             putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, existingUri)
         }
-        val _ = runCatching { ringtonePickerLauncher.launch(intent) }
+        val _ = ringtonePickerLauncher.safeLaunch(intent)
     }
 
     fun previewTone() {
@@ -218,18 +225,22 @@ internal fun KeywordAlertsSettingsPanel(
     }
 
     fun openChannelSettings() {
-        host.backgroundNotifications.ensureChannelsRegistered()
         val activeRevision = (revisions[channel] ?: 1).coerceAtLeast(1)
-        val _ = runCatching {
-            val intent = BackgroundNotificationManager.buildChannelSettingsIntent(
-                packageName = ctx.packageName,
-                channel = channel,
-                revision = activeRevision,
-            )
-            if (ctx !is Activity) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                host.backgroundNotifications.ensureChannelsRegistered()
             }
-            ctx.startActivity(intent)
+            val _ = runCatching {
+                val intent = BackgroundNotificationManager.buildChannelSettingsIntent(
+                    packageName = ctx.packageName,
+                    channel = channel,
+                    revision = activeRevision,
+                )
+                if (ctx !is Activity) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(intent)
+            }
         }
     }
 
@@ -502,8 +513,11 @@ internal fun NotificationsSettingsPanel(
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val notifyIncomingVoiceCalls by host.notifyIncomingVoiceCalls.collectAsState()
+    val notifyMissedVoiceCalls by host.notifyMissedVoiceCalls.collectAsState()
+    val notifyAppUpdates by host.notifyAppUpdates.collectAsState()
     val incomingVoiceCallChannelRevision by host.incomingVoiceCallChannelRevision.collectAsState()
     val incomingVoiceCallRingtoneUri by host.incomingVoiceCallRingtoneUri.collectAsState()
     val notifyPrivateIm by host.notifyPrivateIm.collectAsState()
@@ -512,6 +526,8 @@ internal fun NotificationsSettingsPanel(
     val notifyWorldAlerts by host.notifyWorldAlerts.collectAsState()
     val notifyLocalChat by host.notifyLocalChat.collectAsState()
     val notifyRadarAlerts by host.notifyRadarAlerts.collectAsState()
+    val notifyMcpApprovals by host.notifyMcpApprovals.collectAsState()
+    val notifyEventReminders by host.notifyEventReminders.collectAsState()
     val radarAlertChatRange by host.radarAlertChatRange.collectAsState()
     val radarAlertDrawDistance by host.radarAlertDrawDistance.collectAsState()
     val radarAlertRegion by host.radarAlertRegion.collectAsState()
@@ -547,39 +563,67 @@ internal fun NotificationsSettingsPanel(
         postNotificationsGranted = isPostNotificationsPermissionGranted(ctx)
     }
 
-    val activeLabels = buildList {
-        if (notifyPrivateIm) add(stringResource(R.string.sound_notif_channel_private_im_title))
-        if (notifyGroupChat) add(stringResource(R.string.sound_notif_channel_group_chat_title))
-        if (notifyInventoryOffers) add(stringResource(R.string.sound_notif_channel_inventory_offers_title))
-        if (notifyWorldAlerts) add(stringResource(R.string.sound_notif_channel_world_alerts_title))
-        if (notifyLocalChat) add(stringResource(R.string.sound_notif_channel_local_chat_title))
-        if (notifyRadarAlerts) add(stringResource(R.string.sound_notif_channel_radar_alerts_title))
-        if (keywordAlertConfig.enabled) add(stringResource(R.string.sound_notif_channel_keyword_alerts_title))
-    }
+    val extraChannelStates = listOf(
+        notifyIncomingVoiceCalls to stringResource(R.string.sound_notif_channel_voice_incoming_call_title),
+        notifyMissedVoiceCalls to stringResource(R.string.sound_notif_channel_voice_missed_call_title),
+        notifyAppUpdates to stringResource(R.string.sound_notif_channel_app_updates_title),
+    )
+    val totalNotificationChannels = BackgroundNotificationChannel.entries.size + extraChannelStates.size
+    val activeLabels = BackgroundNotificationChannel.entries.mapNotNull { channel ->
+        val enabled = when (channel) {
+            BackgroundNotificationChannel.PRIVATE_IM -> notifyPrivateIm
+            BackgroundNotificationChannel.GROUP_CHAT -> notifyGroupChat
+            BackgroundNotificationChannel.LOCAL_CHAT -> notifyLocalChat
+            BackgroundNotificationChannel.INVENTORY_OFFERS -> notifyInventoryOffers
+            BackgroundNotificationChannel.WORLD_ALERTS -> notifyWorldAlerts
+            BackgroundNotificationChannel.RADAR_ALERTS -> notifyRadarAlerts
+            BackgroundNotificationChannel.KEYWORD_ALERTS -> keywordAlertConfig.enabled
+            BackgroundNotificationChannel.MCP_APPROVALS -> notifyMcpApprovals
+            BackgroundNotificationChannel.EVENT_REMINDERS -> notifyEventReminders
+        }
+        if (!enabled) return@mapNotNull null
+        when (channel) {
+            BackgroundNotificationChannel.PRIVATE_IM -> stringResource(R.string.sound_notif_channel_private_im_title)
+            BackgroundNotificationChannel.GROUP_CHAT -> stringResource(R.string.sound_notif_channel_group_chat_title)
+            BackgroundNotificationChannel.LOCAL_CHAT -> stringResource(R.string.sound_notif_channel_local_chat_title)
+            BackgroundNotificationChannel.INVENTORY_OFFERS -> stringResource(R.string.sound_notif_channel_inventory_offers_title)
+            BackgroundNotificationChannel.WORLD_ALERTS -> stringResource(R.string.sound_notif_channel_world_alerts_title)
+            BackgroundNotificationChannel.RADAR_ALERTS -> stringResource(R.string.sound_notif_channel_radar_alerts_title)
+            BackgroundNotificationChannel.KEYWORD_ALERTS -> stringResource(R.string.sound_notif_channel_keyword_alerts_title)
+            BackgroundNotificationChannel.MCP_APPROVALS -> stringResource(R.string.sound_notif_channel_mcp_approvals_title)
+            BackgroundNotificationChannel.EVENT_REMINDERS -> stringResource(R.string.notif_channel_event_reminders_name)
+        }
+    } + extraChannelStates.mapNotNull { (enabled, label) -> if (enabled) label else null }
 
     val panelAccent = SettingsThemeStyle.sectionAccent(SettingsSectionRole.NOTIFICATIONS, presetGroup, cs, lp)
 
     fun openIncomingVoiceCallChannelSettings() {
-        val nm = ctx.getSystemService(NotificationManager::class.java)
-        val activeRevision = incomingVoiceCallChannelRevision
+        var effectiveRevision = incomingVoiceCallChannelRevision
             .coerceAtLeast(VoiceCallNotifications.DEFAULT_INCOMING_CALL_CHANNEL_REVISION)
-        if (nm != null) {
-            VoiceCallNotifications.ensureChannels(
-                context = ctx,
-                nm = nm,
-                incomingRevision = activeRevision,
-                incomingToneUri = incomingVoiceCallRingtoneUri,
-            )
-        }
-        val _ = runCatching {
-            val intent = VoiceCallNotifications.buildIncomingChannelSettingsIntent(
-                packageName = ctx.packageName,
-                revision = activeRevision,
-            )
-            if (ctx !is Activity) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val toneUri = incomingVoiceCallRingtoneUri
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val nm = ctx.getSystemService(NotificationManager::class.java)
+                if (nm != null) {
+                    VoiceCallNotifications.ensureChannels(
+                        context = ctx,
+                        nm = nm,
+                        incomingRevision = effectiveRevision,
+                        incomingToneUri = toneUri,
+                        onIncomingRevisionUpdated = { effectiveRevision = it },
+                    )
+                }
             }
-            ctx.startActivity(intent)
+            val _ = runCatching {
+                val intent = VoiceCallNotifications.buildIncomingChannelSettingsIntent(
+                    packageName = ctx.packageName,
+                    revision = effectiveRevision,
+                )
+                if (ctx !is Activity) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(intent)
+            }
         }
     }
 
@@ -599,7 +643,7 @@ internal fun NotificationsSettingsPanel(
         alreadyRequested = host.hasRequestedNotificationPermission(),
         shouldShowRationale = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             (ctx as? Activity)?.let {
-                ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.POST_NOTIFICATIONS)
+                it.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
             } == true,
     )
     ThemedToolPanel(
@@ -607,9 +651,9 @@ internal fun NotificationsSettingsPanel(
         subtitle = if (osNotificationsEnabled) {
             pluralStringResource(
                 R.plurals.settings_notifications_panel_subtitle,
-                TOTAL_NOTIFICATION_CHANNELS,
+                totalNotificationChannels,
                 activeLabels.size,
-                TOTAL_NOTIFICATION_CHANNELS,
+                totalNotificationChannels,
             )
         } else {
             stringResource(R.string.settings_notifications_panel_subtitle_blocked)
@@ -622,9 +666,10 @@ internal fun NotificationsSettingsPanel(
         modifier = modifier.testTag(SETTINGS_NOTIFICATIONS_PANEL_KEY),
     ) {
         if (!osNotificationsEnabled) {
+            val errorColors = cs.opaqueContainerColors(ContainerTone.ERROR)
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = cs.errorContainer.copy(alpha = 0.7f),
+                color = errorColors.container,
                 border = BorderStroke(1.dp, cs.error.copy(alpha = 0.5f)),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -641,14 +686,14 @@ internal fun NotificationsSettingsPanel(
                         Icon(
                             imageVector = Icons.Filled.NotificationsOff,
                             contentDescription = null,
-                            tint = cs.error,
+                            tint = errorColors.content,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = stringResource(R.string.settings_notifications_blocked_title),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = cs.onErrorContainer,
+                            color = errorColors.content,
                         )
                     }
                     Text(
@@ -834,28 +879,26 @@ internal fun ConnectionSettingsPanel(
 
     val autoReconnect by host.autoReconnect.collectAsState()
     val keepWifiOn by host.keepWifiOn.collectAsState()
+    val androidHandoffEnabled by host.androidHandoffEnabled.collectAsState()
+    val localHandoffReleaseEnabled by host.localHandoffReleaseEnabled.collectAsState()
     val dataSaverMode by host.cellularDataSaverMode.collectAsState()
     val dataSaverPreset by host.cellularDataSaverPreset.collectAsState()
     val dataBudgetMb by host.cellularDataBudgetMb.collectAsState()
     val dataSaverActive by host.cellularDataSaverActive.collectAsState()
     val meteredSessionBytes by host.meteredSessionBytes.collectAsState()
     val budgetWarningActive by host.cellularBudgetWarningActive.collectAsState()
-    val powerManager = remember(ctx) { ctx.getSystemService(PowerManager::class.java) }
-    var ignoringBatteryOptimizations by remember(ctx, powerManager) {
-        mutableStateOf(
-            runCatching { powerManager?.isIgnoringBatteryOptimizations(ctx.packageName) == true }
-                .getOrDefault(false),
-        )
+    var batteryComplianceState by remember(ctx) {
+        mutableStateOf(readBatteryComplianceState(ctx))
     }
+    var batterySettingsUnavailable by remember(ctx) { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, ctx, powerManager, host) {
+    DisposableEffect(lifecycleOwner, ctx, host) {
         host.refreshMeteredTrafficSample()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 host.refreshMeteredTrafficSample()
-                ignoringBatteryOptimizations = runCatching {
-                    powerManager?.isIgnoringBatteryOptimizations(ctx.packageName) == true
-                }.getOrDefault(false)
+                batteryComplianceState = readBatteryComplianceState(ctx)
+                batterySettingsUnavailable = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -871,10 +914,10 @@ internal fun ConnectionSettingsPanel(
         },
     )
     val batterySubtitle = stringResource(
-        if (ignoringBatteryOptimizations) {
-            R.string.settings_connection_subtitle_battery_unrestricted
-        } else {
-            R.string.settings_connection_subtitle_battery_optimized
+        when (batteryComplianceState) {
+            BatteryComplianceState.UNRESTRICTED -> R.string.settings_connection_subtitle_battery_unrestricted
+            BatteryComplianceState.OPTIMIZED -> R.string.settings_connection_subtitle_battery_optimized
+            BatteryComplianceState.RESTRICTED -> R.string.settings_connection_subtitle_battery_restricted
         },
     )
 
@@ -919,14 +962,9 @@ internal fun ConnectionSettingsPanel(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)
                 .clip(MaterialTheme.shapes.small)
-                .clickable(role = Role.Button) {
-                    val _ = runCatching {
-                        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                        if (ctx !is Activity) {
-                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        ctx.startActivity(intent)
-                    }
+                .audioClickable(role = Role.Button) {
+                    val outcome = openBatteryOptimizationSettings(ctx)
+                    batterySettingsUnavailable = outcome == BatterySettingsLaunchOutcome.UNAVAILABLE
                 }
                 .padding(vertical = 6.dp)
                 .testTag("settings_battery_optimization_row"),
@@ -940,30 +978,85 @@ internal fun ConnectionSettingsPanel(
                     color = cs.onSurface,
                 )
                 Text(
-                    text = if (ignoringBatteryOptimizations) {
-                        stringResource(R.string.settings_background_battery_opt_unrestricted)
-                    } else {
-                        stringResource(R.string.settings_background_battery_opt_restricted)
-                    },
+                    text = stringResource(
+                        when (batteryComplianceState) {
+                            BatteryComplianceState.UNRESTRICTED -> R.string.settings_background_battery_opt_unrestricted
+                            BatteryComplianceState.OPTIMIZED -> R.string.settings_background_battery_opt_optimized
+                            BatteryComplianceState.RESTRICTED -> R.string.settings_background_battery_opt_restricted
+                        },
+                    ),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )
             }
+            val (badgeContainerColor, badgeContentColor) = when (batteryComplianceState) {
+                BatteryComplianceState.UNRESTRICTED -> cs.primaryContainer to cs.onPrimaryContainer
+                BatteryComplianceState.OPTIMIZED -> cs.surfaceVariant to cs.onSurfaceVariant
+                BatteryComplianceState.RESTRICTED -> cs.errorContainer to cs.onErrorContainer
+            }
             Surface(
-                color = if (ignoringBatteryOptimizations) cs.primaryContainer else cs.surfaceVariant,
+                color = badgeContainerColor,
                 shape = MaterialTheme.shapes.small,
+                modifier = Modifier.testTag("settings_battery_optimization_badge"),
             ) {
                 Text(
-                    text = if (ignoringBatteryOptimizations) {
-                        stringResource(R.string.settings_background_battery_opt_badge_unrestricted)
-                    } else {
-                        stringResource(R.string.settings_background_battery_opt_badge_optimized)
-                    },
+                    text = stringResource(
+                        when (batteryComplianceState) {
+                            BatteryComplianceState.UNRESTRICTED -> R.string.settings_background_battery_opt_badge_unrestricted
+                            BatteryComplianceState.OPTIMIZED -> R.string.settings_background_battery_opt_badge_optimized
+                            BatteryComplianceState.RESTRICTED -> R.string.settings_background_battery_opt_badge_restricted
+                        },
+                    ),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (ignoringBatteryOptimizations) cs.onPrimaryContainer else cs.onSurfaceVariant,
+                    color = badgeContentColor,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
+        }
+        if (batterySettingsUnavailable) {
+            ThemedInlineStatusBanner(
+                message = stringResource(R.string.settings_background_battery_opt_unavailable),
+                tone = StatusBadgeTone.WARNING,
+                liveRegionMode = LiveRegionMode.Polite,
+                modifier = Modifier.testTag("settings_battery_optimization_unavailable_notice"),
+            )
+        }
+        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_android_handoff_section"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_connection_handoff_section_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = cs.onSurface,
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.settings_connection_handoff_enabled_title),
+                summary = if (androidHandoffEnabled) {
+                    stringResource(R.string.settings_connection_handoff_enabled_summary_on)
+                } else {
+                    stringResource(R.string.settings_connection_handoff_enabled_summary_off)
+                },
+                checked = androidHandoffEnabled,
+                onCheckedChange = { host.setAndroidHandoffEnabled(it) },
+                modifier = Modifier.testTag("settings_android_handoff_toggle"),
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.settings_connection_handoff_local_release_title),
+                summary = if (localHandoffReleaseEnabled) {
+                    stringResource(R.string.settings_connection_handoff_local_release_summary_on)
+                } else {
+                    stringResource(R.string.settings_connection_handoff_local_release_summary_off)
+                },
+                checked = localHandoffReleaseEnabled,
+                onCheckedChange = { host.setLocalHandoffReleaseEnabled(it) },
+                enabled = androidHandoffEnabled,
+                modifier = Modifier.testTag("settings_local_handoff_release_toggle"),
+            )
         }
         HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
         Column(
@@ -1056,11 +1149,11 @@ internal fun ConnectionSettingsPanel(
                     )
                 }
             }
-            val sessionMbText = remember(meteredSessionBytes) {
-                String.format(
-                    Locale.ROOT,
-                    "%.1f",
+            val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+            val sessionMbText = remember(meteredSessionBytes, activeLocaleTags) {
+                LocaleFormatters.formatDecimal(
                     CellularDataSaverPolicy.bytesToMegabytes(meteredSessionBytes),
+                    decimals = 1,
                 )
             }
             Row(
@@ -1152,8 +1245,7 @@ internal fun buildAppNotificationSettingsIntent(packageName: String): Intent = I
 }
 
 private fun isPostNotificationsPermissionGranted(context: Context): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-    ContextCompat.checkSelfPermission(
-        context,
+    context.checkSelfPermission(
         Manifest.permission.POST_NOTIFICATIONS,
     ) == PackageManager.PERMISSION_GRANTED
 
@@ -1165,5 +1257,89 @@ private fun isOsNotificationsEnabled(context: Context): Boolean {
         sdkInt = Build.VERSION.SDK_INT,
         postNotificationsGranted = postGranted,
         areNotificationsEnabled = nmEnabled,
+    )
+}
+
+internal enum class BatteryComplianceState {
+    UNRESTRICTED,
+    OPTIMIZED,
+    RESTRICTED,
+}
+
+internal enum class BatterySettingsLaunchOutcome {
+    OPENED_BATTERY_OPTIMIZATION_LIST,
+    OPENED_APP_DETAILS_FALLBACK,
+    UNAVAILABLE,
+}
+
+internal fun classifyBatteryComplianceState(
+    isIgnoringBatteryOptimizations: Boolean,
+    isBackgroundRestricted: Boolean,
+    isStandbyBucketRestricted: Boolean = false,
+): BatteryComplianceState = when {
+    isIgnoringBatteryOptimizations -> BatteryComplianceState.UNRESTRICTED
+    isBackgroundRestricted || isStandbyBucketRestricted -> BatteryComplianceState.RESTRICTED
+    else -> BatteryComplianceState.OPTIMIZED
+}
+
+internal fun readBatteryComplianceState(context: Context): BatteryComplianceState {
+    val powerManager = context.getSystemService(PowerManager::class.java)
+    val activityManager = context.getSystemService(ActivityManager::class.java)
+    val usageStatsManager = context.getSystemService(UsageStatsManager::class.java)
+    val ignoringBatteryOptimizations = runCatching {
+        powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+    }.getOrDefault(false)
+    val backgroundRestricted = runCatching {
+        activityManager?.isBackgroundRestricted == true
+    }.getOrDefault(false)
+    val standbyBucketRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        runCatching {
+            val bucket = usageStatsManager?.appStandbyBucket
+            bucket != null && bucket >= UsageStatsManager.STANDBY_BUCKET_RESTRICTED
+        }.getOrDefault(false)
+    } else {
+        false
+    }
+    return classifyBatteryComplianceState(
+        isIgnoringBatteryOptimizations = ignoringBatteryOptimizations,
+        isBackgroundRestricted = backgroundRestricted,
+        isStandbyBucketRestricted = standbyBucketRestricted,
+    )
+}
+
+internal fun buildBatteryOptimizationSettingsIntent(): Intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+
+internal fun launchBatterySettingsWithFallback(
+    resolvePrimary: () -> Boolean,
+    startPrimary: () -> Unit,
+    resolveFallback: () -> Boolean,
+    startFallback: () -> Unit,
+): BatterySettingsLaunchOutcome {
+    if (resolvePrimary() && runCatching { startPrimary() }.isSuccess) {
+        return BatterySettingsLaunchOutcome.OPENED_BATTERY_OPTIMIZATION_LIST
+    }
+    if (resolveFallback() && runCatching { startFallback() }.isSuccess) {
+        return BatterySettingsLaunchOutcome.OPENED_APP_DETAILS_FALLBACK
+    }
+    return BatterySettingsLaunchOutcome.UNAVAILABLE
+}
+
+/**
+ * Opens Android's battery optimization list, falling back to Linkpoint's package-scoped App Info
+ * screen ([Settings.ACTION_APPLICATION_DETAILS_SETTINGS]) when an OEM omits or fails to launch
+ * [Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS].
+ */
+internal fun openBatteryOptimizationSettings(context: Context): BatterySettingsLaunchOutcome {
+    val primary = buildBatteryOptimizationSettingsIntent().apply {
+        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val fallback = buildAppDetailsSettingsIntent(context.packageName).apply {
+        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return launchBatterySettingsWithFallback(
+        resolvePrimary = { primary.resolveActivity(context.packageManager) != null },
+        startPrimary = { context.startActivity(primary) },
+        resolveFallback = { fallback.resolveActivity(context.packageManager) != null },
+        startFallback = { context.startActivity(fallback) },
     )
 }

@@ -1,16 +1,26 @@
 package app.linkpoint.viewer.data
 
 import android.content.SharedPreferences
+import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
+import app.linkpoint.core.scene.AssetBlacklistCodec
+import app.linkpoint.core.scene.AssetBlacklistEntry
+import app.linkpoint.core.scene.AssetBlacklistType
+import app.linkpoint.core.tools.AoCodec
+import app.linkpoint.core.tools.AoProfile
+import app.linkpoint.core.tools.AoSet
 import app.linkpoint.core.tools.Contact
+import app.linkpoint.viewer.world.HudStableKey
+import app.linkpoint.viewer.world.PersistedHudEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -501,6 +511,123 @@ class PrefsCustomGridTest {
     }
 
     @Test
+    fun addCustomGridDeduplicatesDefaultPortVariantsAndKeepsCrossSchemePortsDistinct() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val httpsPortless = Grid(
+            key = LoginClient.customGridKey("https://alpha.example.org/", "alpha"),
+            label = "Alpha HTTPS",
+            loginUrl = "https://alpha.example.org/",
+        )
+        val httpsPort443 = Grid(
+            key = "custom-alpha-legacy-443",
+            label = "Alpha HTTPS 443",
+            loginUrl = "https://alpha.example.org:443/",
+        )
+        val httpPort80 = Grid(
+            key = LoginClient.customGridKey("http://beta.example.org:80/", "beta"),
+            label = "Beta HTTP 80",
+            loginUrl = "http://beta.example.org:80/",
+        )
+        val httpPort443 = Grid(
+            key = LoginClient.customGridKey("http://beta.example.org:443/", "beta"),
+            label = "Beta HTTP 443",
+            loginUrl = "http://beta.example.org:443/",
+        )
+        val httpsPort80 = Grid(
+            key = LoginClient.customGridKey("https://alpha.example.org:80/", "alpha"),
+            label = "Alpha HTTPS 80",
+            loginUrl = "https://alpha.example.org:80/",
+        )
+
+        val afterFirst = prefs.addCustomGrid(httpsPortless)
+        assertEquals(1, afterFirst.size)
+
+        // Adding the :443 variant deduplicates against the portless HTTPS entry and stores the normalized URL.
+        val after443 = prefs.addCustomGrid(httpsPort443)
+        assertEquals(1, after443.size)
+        assertEquals("https://alpha.example.org/", after443[0].loginUrl)
+        assertEquals("Alpha HTTPS 443", after443[0].label)
+
+        // Adding http:80, http:443, and https:80 keeps all distinct grids while normalizing http:80.
+        val _ = prefs.addCustomGrid(httpPort80)
+        val _ = prefs.addCustomGrid(httpPort443)
+        val finalGrids = prefs.addCustomGrid(httpsPort80)
+        assertEquals(4, finalGrids.size)
+        assertEquals(
+            setOf(
+                "https://alpha.example.org/",
+                "http://beta.example.org/",
+                "http://beta.example.org:443/",
+                "https://alpha.example.org:80/",
+            ),
+            finalGrids.map { it.loginUrl }.toSet(),
+        )
+
+        // Legacy saved custom grid JSON with :443 preserves its stored key while normalizing loginUrl.
+        sp.edit().putString(
+            "custom_grids",
+            """[{"key":"custom-legacy-443","label":"Legacy 443","loginUrl":"https://legacy443.example.org:443/"}]""",
+        ).apply()
+        val legacyLoaded = prefs.loadCustomGrids()
+        assertEquals(1, legacyLoaded.size)
+        assertEquals("custom-legacy-443", legacyLoaded[0].key)
+        assertEquals("https://legacy443.example.org/", legacyLoaded[0].loginUrl)
+    }
+
+    @Test
+    fun removeCustomGridPreservesSharedScopePrefsAndAccountsWhenAliasedBySurvivingGrid() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val localScope = app.linkpoint.core.cache.GridCacheKey.fromGrid(Grid.LOCAL)
+        prefs.gridKey = Grid.LOCAL.key
+        prefs.activeGridCacheKey = localScope
+
+        // Seed shared Grid.LOCAL scope prefs plus legacy "mock"-keyed entries that alias Grid.LOCAL's scope.
+        val localContact = Contact(
+            id = "00000000-0000-0000-0000-000000000099",
+            name = "Local Friend",
+            note = "Keep me",
+            savedAt = 10L,
+            updatedAt = 20L,
+        )
+        prefs.saveContacts(listOf(localContact), localScope)
+        prefs.setTosAccepted(Grid.LOCAL.key, true)
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.LOCAL.key, Grid.LOCAL.label, "Alice Resident"))
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.LEGACY_MOCK_KEY, "Legacy Mock", "Bob Resident"))
+
+        val legacyMockMfa = AccountKey.mfaCustomPrefix(Grid.LEGACY_MOCK_KEY) + "bob"
+        val legacyMockPwd = AccountKey.passwordCustomPrefix(Grid.LEGACY_MOCK_KEY) + "bob"
+        val localMfa = AccountKey.mfaStorageKey(Grid.LOCAL.key, "Alice Resident")
+        val localPwd = AccountKey.passwordStorageKey(Grid.LOCAL.key, "Alice Resident")
+        sp.edit()
+            .putString(legacyMockMfa, "enc-mock-mfa")
+            .putString(legacyMockPwd, "enc-mock-pwd")
+            .putString(localMfa, "enc-local-mfa")
+            .putString(localPwd, "enc-local-pwd")
+            .putBoolean("tos_accepted_${Grid.LEGACY_MOCK_KEY}", true)
+            .apply()
+
+        // Removing the legacy "mock" alias must NOT wipe Grid.LOCAL's shared scope, accounts, or activeGridCacheKey.
+        val _ = prefs.removeCustomGrid(Grid.LEGACY_MOCK_KEY)
+
+        assertEquals(localScope, prefs.activeGridCacheKey)
+        assertEquals(Grid.LOCAL.key, prefs.gridKey)
+        assertEquals(listOf(localContact), prefs.loadContacts(localScope))
+        assertTrue(prefs.tosAccepted(Grid.LOCAL.key))
+        assertTrue(sp.contains(localMfa))
+        assertTrue(sp.contains(localPwd))
+        assertEquals(listOf(Grid.LOCAL.key), prefs.loadSavedAccounts().map { it.gridKey })
+
+        // Keys scoped specifically to the removed "mock" key are still cleaned up.
+        assertFalse(sp.contains(legacyMockMfa))
+        assertFalse(sp.contains(legacyMockPwd))
+        assertFalse(sp.contains("tos_accepted_${Grid.LEGACY_MOCK_KEY}"))
+    }
+
+    @Test
     fun removeCustomGridPurgesOnlyTargetGridSpendGuardrails() {
         val sp = InMemorySharedPreferences()
         val prefs = Prefs(sp)
@@ -585,5 +712,207 @@ class PrefsCustomGridTest {
         assertFalse(sp.contains("${Prefs.KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX}$customAliceScope"))
         assertEquals(LindenSpendGuardrailConfig(), prefs.loadLindenSpendGuardrails(customAliceScope))
         assertEquals(bobAgniConfig, prefs.loadLindenSpendGuardrails(agniBobScope))
+    }
+
+    @Test
+    fun removeSavedAccountPurgesCanonicalAndLegacyAoProfileAndAssetBlacklistOnlyForTargetAccount() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val customGrid = Grid(
+            key = LoginClient.customGridKey("http://craft.example.org:8002/", "craft"),
+            label = "Craft World",
+            loginUrl = "http://craft.example.org:8002/",
+        )
+        val _ = prefs.addCustomGrid(customGrid)
+
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.AGNI.key, Grid.AGNI.label, "Alice Resident"))
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(Grid.AGNI.key, Grid.AGNI.label, "Bob Resident"))
+        val _ = prefs.upsertSavedAccount(SavedAccountProfile(customGrid.key, customGrid.label, "Alice Resident"))
+
+        val agniAliceScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Alice Resident")
+        val agniBobScope = prefs.canonicalAccountScope(Grid.AGNI.key, "Bob Resident")
+        val customAliceScope = prefs.canonicalAccountScope(customGrid.key, "Alice Resident")
+
+        val agniAliceLegacy = "${Grid.AGNI.key}_Alice Resident"
+        val agniBobLegacy = "${Grid.AGNI.key}_Bob Resident"
+        val customAliceLegacy = "${customGrid.key}_Alice Resident"
+
+        val aliceAgniAo = AoProfile(
+            enabled = true,
+            activeSetId = "alice_agni",
+            sets = listOf(AoSet(id = "alice_agni", name = "Alice Agni AO")),
+        )
+        val bobAgniAo = AoProfile(
+            enabled = true,
+            activeSetId = "bob_agni",
+            sets = listOf(AoSet(id = "bob_agni", name = "Bob Agni AO")),
+        )
+        val aliceCustomAo = AoProfile(
+            enabled = true,
+            activeSetId = "alice_custom",
+            sets = listOf(AoSet(id = "alice_custom", name = "Alice Custom AO")),
+        )
+
+        val aliceAgniBlacklist = listOf(
+            AssetBlacklistEntry(UUID.randomUUID(), "Agni Alice Spammer", AssetBlacklistType.OBJECT, "Sandbox", 100L),
+        )
+        val bobAgniBlacklist = listOf(
+            AssetBlacklistEntry(UUID.randomUUID(), "Agni Bob Spammer", AssetBlacklistType.AVATAR, "Hub", 200L),
+        )
+        val aliceCustomBlacklist = listOf(
+            AssetBlacklistEntry(UUID.randomUUID(), "Custom Alice Spammer", AssetBlacklistType.SOUND, "Club", 300L),
+        )
+
+        // Persist canonical entries via Prefs APIs.
+        prefs.saveAoProfile(agniAliceScope, aliceAgniAo)
+        prefs.saveAoProfile(agniBobScope, bobAgniAo)
+        prefs.saveAoProfile(customAliceScope, aliceCustomAo)
+        prefs.saveAssetBlacklist(agniAliceScope, aliceAgniBlacklist)
+        prefs.saveAssetBlacklist(agniBobScope, bobAgniBlacklist)
+        prefs.saveAssetBlacklist(customAliceScope, aliceCustomBlacklist)
+
+        // Seed legacy keys alongside canonical keys and unrelated non-account-scoped keys.
+        val agniAliceCanonicalAoKey = "ao_profile_${ChatLogStore.sanitizeKey(agniAliceScope)}"
+        val agniAliceLegacyAoKey = "ao_profile_${ChatLogStore.sanitizeKey(agniAliceLegacy)}"
+        val agniBobLegacyAoKey = "ao_profile_${ChatLogStore.sanitizeKey(agniBobLegacy)}"
+        val customAliceCanonicalAoKey = "ao_profile_${ChatLogStore.sanitizeKey(customAliceScope)}"
+        val customAliceLegacyAoKey = "ao_profile_${ChatLogStore.sanitizeKey(customAliceLegacy)}"
+
+        val agniAliceCanonicalBlKey = "asset_blacklist_v1_${ChatLogStore.sanitizeKey(agniAliceScope)}"
+        val agniAliceLegacyBlKey = "asset_blacklist_v1_${ChatLogStore.sanitizeKey(agniAliceLegacy)}"
+        val agniBobLegacyBlKey = "asset_blacklist_v1_${ChatLogStore.sanitizeKey(agniBobLegacy)}"
+        val customAliceCanonicalBlKey = "asset_blacklist_v1_${ChatLogStore.sanitizeKey(customAliceScope)}"
+        val customAliceLegacyBlKey = "asset_blacklist_v1_${ChatLogStore.sanitizeKey(customAliceLegacy)}"
+
+        sp.edit()
+            .putString(agniAliceLegacyAoKey, AoCodec.encode(aliceAgniAo))
+            .putString(agniBobLegacyAoKey, AoCodec.encode(bobAgniAo))
+            .putString(customAliceLegacyAoKey, AoCodec.encode(aliceCustomAo))
+            .putString(agniAliceLegacyBlKey, AssetBlacklistCodec.encode(aliceAgniBlacklist))
+            .putString(agniBobLegacyBlKey, AssetBlacklistCodec.encode(bobAgniBlacklist))
+            .putString(customAliceLegacyBlKey, AssetBlacklistCodec.encode(aliceCustomBlacklist))
+            .putString("notify_tone_im", "chime")
+            .putFloat("avatar_hover_z_agni", 0.25f)
+            .apply()
+
+        val _ = prefs.removeSavedAccount(Grid.AGNI.key, "Alice Resident")
+
+        // Target account's canonical and legacy keys are purged.
+        assertFalse(sp.contains(agniAliceCanonicalAoKey))
+        assertFalse(sp.contains(agniAliceLegacyAoKey))
+        assertFalse(sp.contains(agniAliceCanonicalBlKey))
+        assertFalse(sp.contains(agniAliceLegacyBlKey))
+        assertEquals(AoProfile(), prefs.loadAoProfile(agniAliceScope, agniAliceLegacy))
+        assertTrue(prefs.loadAssetBlacklist(agniAliceScope, agniAliceLegacy).isEmpty())
+
+        // Other resident on same grid and same resident on custom grid remain intact.
+        assertTrue(sp.contains(agniBobLegacyAoKey))
+        assertTrue(sp.contains(agniBobLegacyBlKey))
+        assertTrue(sp.contains(customAliceCanonicalAoKey))
+        assertTrue(sp.contains(customAliceLegacyAoKey))
+        assertTrue(sp.contains(customAliceCanonicalBlKey))
+        assertTrue(sp.contains(customAliceLegacyBlKey))
+        assertEquals(bobAgniAo, prefs.loadAoProfile(agniBobScope))
+        assertEquals(bobAgniBlacklist, prefs.loadAssetBlacklist(agniBobScope))
+        assertEquals(aliceCustomAo, prefs.loadAoProfile(customAliceScope))
+        assertEquals(aliceCustomBlacklist, prefs.loadAssetBlacklist(customAliceScope))
+
+        // Non-account-scoped keys remain untouched.
+        assertEquals("chime", sp.getString("notify_tone_im", null))
+        assertEquals(0.25f, sp.getFloat("avatar_hover_z_agni", 0f))
+
+        // Removing the custom grid account purges its canonical and legacy keys without affecting Bob on Agni.
+        val _ = prefs.removeSavedAccount(customGrid.key, "Alice Resident")
+        assertFalse(sp.contains(customAliceCanonicalAoKey))
+        assertFalse(sp.contains(customAliceLegacyAoKey))
+        assertFalse(sp.contains(customAliceCanonicalBlKey))
+        assertFalse(sp.contains(customAliceLegacyBlKey))
+        assertEquals(AoProfile(), prefs.loadAoProfile(customAliceScope, customAliceLegacy))
+        assertTrue(prefs.loadAssetBlacklist(customAliceScope, customAliceLegacy).isEmpty())
+        assertEquals(bobAgniAo, prefs.loadAoProfile(agniBobScope))
+        assertEquals(bobAgniBlacklist, prefs.loadAssetBlacklist(agniBobScope))
+    }
+
+    @Test
+    fun removeCustomGridPurgesMultiHudStateAndChatAiOptOutThreadsForTargetGridOnly() {
+        val sp = InMemorySharedPreferences()
+        val prefs = Prefs(sp)
+
+        val grid1 = Grid(
+            key = LoginClient.customGridKey("http://craft.example.org:8002/", "craft"),
+            label = "Craft World",
+            loginUrl = "http://craft.example.org:8002/",
+        )
+        val grid2 = Grid(
+            key = LoginClient.customGridKey("http://metro.example.org:8002/", "metro"),
+            label = "Metropolis",
+            loginUrl = "http://metro.example.org:8002/",
+        )
+        val _ = prefs.addCustomGrid(grid1)
+        val _ = prefs.addCustomGrid(grid2)
+
+        val grid1Scope = GridCacheKey.fromGrid(grid1)
+        val grid2Scope = GridCacheKey.fromGrid(grid2)
+        val agniScope = GridCacheKey.fromGrid(Grid.AGNI)
+        val localScope = GridCacheKey.fromGrid(Grid.LOCAL)
+
+        val avatar1 = UUID.fromString("11111111-1111-1111-1111-111111111111")
+        val avatar2 = UUID.fromString("22222222-2222-2222-2222-222222222222")
+        val hudItem1 = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        val hudItem2 = UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+
+        val grid1Avatar1Entries = listOf(PersistedHudEntry(HudStableKey.AttachItem(hudItem1), scaleFactor = 1.4f, offsetX = 0.2f))
+        val grid1Avatar2Entries = listOf(PersistedHudEntry(HudStableKey.ObjectUuid(hudItem2), scaleFactor = 0.8f, hidden = true))
+        val grid2Entries = listOf(PersistedHudEntry(HudStableKey.AttachItem(hudItem1), scaleFactor = 1.2f, offsetY = -0.1f))
+        val agniEntries = listOf(PersistedHudEntry(HudStableKey.AttachItem(hudItem2), scaleFactor = 1.6f))
+        val localEntries = listOf(PersistedHudEntry(HudStableKey.ObjectUuid(hudItem1), scaleFactor = 1.1f))
+
+        prefs.saveMultiHudState(avatar1, grid1Avatar1Entries, grid1Scope)
+        prefs.saveMultiHudState(avatar2, grid1Avatar2Entries, grid1Scope)
+        prefs.saveMultiHudState(avatar1, grid2Entries, grid2Scope)
+        prefs.saveMultiHudState(avatar1, agniEntries, agniScope)
+        prefs.saveMultiHudState(avatar1, localEntries, localScope)
+
+        val grid1OptOuts = setOf("im_$avatar1", "group_$hudItem1")
+        val grid2OptOuts = setOf("im_$avatar2")
+        val agniOptOuts = setOf("group_$hudItem2")
+        val localOptOuts = setOf("im_$hudItem1")
+
+        prefs.saveChatAiOptOutThreadIds(grid1OptOuts, grid1Scope)
+        prefs.saveChatAiOptOutThreadIds(grid2OptOuts, grid2Scope)
+        prefs.saveChatAiOptOutThreadIds(agniOptOuts, agniScope)
+        prefs.saveChatAiOptOutThreadIds(localOptOuts, localScope)
+
+        val _ = prefs.removeCustomGrid(grid1.key)
+
+        // Deleted custom grid's multi-HUD and Chat AI opt-out keys are purged.
+        assertFalse(sp.contains("${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${grid1Scope}_$avatar1"))
+        assertFalse(sp.contains("${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${grid1Scope}_$avatar2"))
+        assertFalse(sp.contains("${Prefs.KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$grid1Scope"))
+        assertTrue(prefs.loadMultiHudState(avatar1, grid1Scope).isEmpty())
+        assertTrue(prefs.loadMultiHudState(avatar2, grid1Scope).isEmpty())
+        assertTrue(prefs.loadChatAiOptOutThreadIds(grid1Scope).isEmpty())
+
+        // Other custom grid and built-in grids are untouched.
+        assertTrue(sp.contains("${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${grid2Scope}_$avatar1"))
+        assertTrue(sp.contains("${Prefs.KEY_MULTI_HUD_STATE_PREFIX}${agniScope}_$avatar1"))
+        assertTrue(sp.contains("${Prefs.KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$grid2Scope"))
+        assertTrue(sp.contains("${Prefs.KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$agniScope"))
+        assertEquals(grid2Entries, prefs.loadMultiHudState(avatar1, grid2Scope))
+        assertEquals(agniEntries, prefs.loadMultiHudState(avatar1, agniScope))
+        assertEquals(grid2OptOuts, prefs.loadChatAiOptOutThreadIds(grid2Scope))
+        assertEquals(agniOptOuts, prefs.loadChatAiOptOutThreadIds(agniScope))
+
+        // Re-adding the deleted custom grid starts with clean state.
+        val _ = prefs.addCustomGrid(grid1)
+        assertTrue(prefs.loadMultiHudState(avatar1, grid1Scope).isEmpty())
+        assertTrue(prefs.loadMultiHudState(avatar2, grid1Scope).isEmpty())
+        assertTrue(prefs.loadChatAiOptOutThreadIds(grid1Scope).isEmpty())
+
+        // Removing an aliased grid whose canonical scope is still used by Grid.LOCAL preserves Grid.LOCAL's data.
+        val _ = prefs.removeCustomGrid(Grid.LEGACY_MOCK_KEY)
+        assertEquals(localEntries, prefs.loadMultiHudState(avatar1, localScope))
+        assertEquals(localOptOuts, prefs.loadChatAiOptOutThreadIds(localScope))
     }
 }

@@ -3,7 +3,9 @@ package app.linkpoint.core
 import app.linkpoint.core.env.WaterFog
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Water fog — underwater detection + the water-fog pass on objects (design
@@ -180,5 +182,51 @@ class WaterFogTest {
             fogColor,
         )
         assertEquals(0.996014, out[0], delta)
+    }
+
+    @Test fun upwardUnderwaterRayPreservesNegativeExtinctionTerm() {
+        // Eye (0,0,5), fragment (0,0,19): view (0,0,+1), es = -1, e0 = 15, l = 14,
+        // kd = 1.0, ks = 2.0 -> t2 = 1.0 - 2.0 = -1.0 < 0.
+        // t1 = -0.98^30 ≈ -0.545484, t3 = 0.98^(-14) - 1 ≈ +0.326825,
+        // inscatter = t1 / t2 * t3 ≈ 0.178278, L = inscatter^(1/1.7) ≈ 0.362709,
+        // D = 0.98^14 ≈ 0.753642.
+        val fog = WaterFog.waterFogViewNoClip(
+            doubleArrayOf(0.0, 0.0, 19.0),
+            doubleArrayOf(0.0, 0.0, 5.0),
+            h,
+            1.0,
+            2.0,
+            fogColor,
+        )
+        val t1 = -1.0 * 0.98.pow(30.0)
+        val expectedL = (t1 / -1.0 * (0.98.pow(-14.0) - 1.0)).pow(1.0 / 1.7)
+        assertEquals(0.98.pow(14.0), fog.alpha, 1e-9)
+        assertTrue("Upward ray fog RGB must be finite and positive", fog.rgb.all { it.isFinite() && it > 0.0 })
+        assertEquals(0.051265 * expectedL, fog.rgb[2], delta)
+    }
+
+    @Test fun nearZeroExtinctionUsesContinuousAnalyticalLimit() {
+        // Eye (0,0,5), kd = 1.0, ks = 2.0, l = 10.0.
+        // At view.z = +0.5 -> es = -0.5 -> t2 = 1.0 + 2.0 * (-0.5) = 0.0 exactly.
+        val l = 10.0
+        val eye = doubleArrayOf(0.0, 0.0, 5.0)
+        val zeroFrag = doubleArrayOf(l * sqrt(3.0) / 2.0, 0.0, 5.0 + l * 0.5)
+        val zeroFog = WaterFog.waterFogViewNoClip(zeroFrag, eye, h, 1.0, 2.0, fogColor)
+        val t1 = -1.0 * 0.98.pow(30.0)
+        val expectedLimitL = (t1 * l * ln(0.98)).pow(1.0 / 1.7)
+        assertTrue("Exact t2 == 0 must stay finite", zeroFog.rgb.all { it.isFinite() && it > 0.0 })
+        assertEquals(0.98.pow(10.0), zeroFog.alpha, 1e-9)
+        assertEquals(0.051265 * expectedLimitL, zeroFog.rgb[2], delta)
+
+        // Just outside the ±1e-4 guard, values must closely match the analytical limit.
+        val posViewZ = (1.0 - 2e-4) / 2.0
+        val negViewZ = (1.0 + 2e-4) / 2.0
+        val posFrag = doubleArrayOf(l * sqrt(1.0 - posViewZ * posViewZ), 0.0, 5.0 + l * posViewZ)
+        val negFrag = doubleArrayOf(l * sqrt(1.0 - negViewZ * negViewZ), 0.0, 5.0 + l * negViewZ)
+        val posFog = WaterFog.waterFogViewNoClip(posFrag, eye, h, 1.0, 2.0, fogColor)
+        val negFog = WaterFog.waterFogViewNoClip(negFrag, eye, h, 1.0, 2.0, fogColor)
+        assertEquals(zeroFog.rgb[2], posFog.rgb[2], 1e-4)
+        assertEquals(zeroFog.rgb[2], negFog.rgb[2], 1e-4)
+        assertTrue("Inscatter increases monotonically as t2 crosses 0 downward", posFog.rgb[2] <= zeroFog.rgb[2] && zeroFog.rgb[2] <= negFog.rgb[2])
     }
 }

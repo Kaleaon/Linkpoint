@@ -4,11 +4,13 @@ import app.linkpoint.core.ViewerIdentity
 import app.linkpoint.core.audio.StreamUrlResolver
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.MaturityRating
+import app.linkpoint.core.net.EndpointBlockedException
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponseTooLargeException
 import app.linkpoint.core.net.ReconnectAttemptResult
 import app.linkpoint.core.util.XmlSupport
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -201,14 +203,79 @@ data class Grid(
     }
 }
 
-/** What a grid refused a login for. The UI uses [code] and [mfaRequired] to respond. */
+/**
+ * Pure-JVM typed reason for login failures, input validation errors, redirect violations,
+ * and login transport limits. Mapped exhaustively to localized Android string resources in `:app`.
+ */
+sealed interface LoginFailureReason {
+    // Grid refusals
+    data class MfaChallenge(val gridDetail: String? = null) : LoginFailureReason
+    data object BadCredentials : LoginFailureReason
+    data object AlreadyLoggedIn : LoginFailureReason
+    data object TermsOfServiceRequired : LoginFailureReason
+    data class TermsOfServiceNotAccepted(val gridLabel: String) : LoginFailureReason
+    data object UpdateRequired : LoginFailureReason
+    data class CriticalMessage(val gridMessage: String? = null) : LoginFailureReason
+    data object AccountDisabled : LoginFailureReason
+    data class MfaFailed(val gridDetail: String? = null) : LoginFailureReason
+    data class XmlRpcFault(val detail: String) : LoginFailureReason
+    data object TooManyRedirects : LoginFailureReason
+    data class GridRefused(val gridMessage: String? = null) : LoginFailureReason
+
+    // Client-side input validation
+    data object MissingAvatarName : LoginFailureReason
+    data object InvalidAvatarNameCharacters : LoginFailureReason
+    data object InvalidStartLocation : LoginFailureReason
+    data object MissingPassword : LoginFailureReason
+    data object InvalidInput : LoginFailureReason
+
+    // Login redirect security violations
+    data object RedirectInvalidInitialUrl : LoginFailureReason
+    data object RedirectInvalidTarget : LoginFailureReason
+    data object RedirectHttpsDowngrade : LoginFailureReason
+    data class RedirectCrossDomain(val targetHost: String) : LoginFailureReason
+    data class RedirectDisallowedTarget(val targetHost: String, val detail: String? = null) : LoginFailureReason
+
+    // Transport and protocol limits
+    data class ResponseTooLarge(val maxBytes: Int) : LoginFailureReason
+    data class HttpStatus(val statusCode: Int) : LoginFailureReason
+    data class Timeout(val timeoutSeconds: Long) : LoginFailureReason
+    data class ConnectionError(val detail: String) : LoginFailureReason
+    data class LocalGridFailed(val detail: String) : LoginFailureReason
+}
+
+/** Input validation exception carrying a typed [LoginFailureReason] while preserving [IllegalArgumentException]. */
+class LoginValidationException(
+    val typedReason: LoginFailureReason,
+    override val message: String,
+    cause: Throwable? = null,
+) : IllegalArgumentException(message, cause) {
+    /** Raw English diagnostic message for logs and bug reports. */
+    val debugMessage: String get() = message
+}
+
+/** Transport-level login exception carrying a typed [LoginFailureReason] while preserving [java.io.IOException]. */
+class LoginTransportException(
+    val typedReason: LoginFailureReason,
+    override val message: String,
+    cause: Throwable? = null,
+) : java.io.IOException(message, cause) {
+    /** Raw English diagnostic message for logs and bug reports. */
+    val debugMessage: String get() = message
+}
+
+/** What a grid refused a login for. The UI uses [code], [mfaRequired], and [typedReason] to respond. */
 class LoginFailure(
     val reason: String,
     val code: String,
     val mfaRequired: Boolean,
     override val message: String,
     val gridMessage: String? = null,
-) : Exception(message)
+    val typedReason: LoginFailureReason = LoginFailureReason.GridRefused(gridMessage),
+) : Exception(message) {
+    /** Raw English diagnostic message preserved for telemetry logs and bug reports. */
+    val debugMessage: String get() = message
+}
 
 data class LoginRequest(
     val grid: Grid,
@@ -223,7 +290,7 @@ data class LoginRequest(
     val platformVersion: String = "Android",
     /**
      * The actual build version of the running shell (Android: `BuildConfig.VERSION_NAME`,
-     * CI-stamped `2.0.<run-102>`; see ViewerIdentity). Sent as the login `version` so the grid sees the real build,
+     * CI-stamped `2.((run-102)/1000).((run-102)%1000)`; see ViewerIdentity). Sent as the login `version` so the grid sees the real build,
      * not a source constant. Defaults to [ViewerIdentity.VERSION] as a fallback.
      */
     val viewerVersion: String = ViewerIdentity.VERSION,
@@ -340,8 +407,15 @@ object LoginClient {
         }
         val first = name.substring(0, split).trim()
         val last = (if (split < name.length) name.substring(split + 1) else "").trim().ifEmpty { "Resident" }
-        require(first.isNotEmpty()) { "Enter your avatar name" }
-        require((first + last).none { it.code < 0x20 || it in "<>&\"'" }) { "The avatar name contains characters that are not allowed" }
+        if (first.isEmpty()) {
+            throw LoginValidationException(LoginFailureReason.MissingAvatarName, "Enter your avatar name")
+        }
+        if ((first + last).any { it.code < 0x20 || it in "<>&\"'" }) {
+            throw LoginValidationException(
+                LoginFailureReason.InvalidAvatarNameCharacters,
+                "The avatar name contains characters that are not allowed",
+            )
+        }
         return first to last
     }
 
@@ -356,10 +430,14 @@ object LoginClient {
         val parts = value.substring(4).split('&')
         val region = parts[0]
         val coords = parts.drop(1)
-        require(
-            Regex("""[\w .'-]{1,64}""").matches(region) && (coords.isEmpty() || coords.size == 3) &&
-                coords.all { Regex("""-?\d{1,4}""").matches(it) },
-        ) { "The start location is not a valid region and position" }
+        val validStart = Regex("""[\w .'-]{1,64}""").matches(region) && (coords.isEmpty() || coords.size == 3) &&
+            coords.all { Regex("""-?\d{1,4}""").matches(it) }
+        if (!validStart) {
+            throw LoginValidationException(
+                LoginFailureReason.InvalidStartLocation,
+                "The start location is not a valid region and position",
+            )
+        }
         return "uri:" + (listOf(region) + (if (coords.size == 3) coords else listOf("128", "128", "30"))).joinToString("&")
     }
 
@@ -376,7 +454,9 @@ object LoginClient {
 
     fun buildParams(req: LoginRequest): Map<String, Any?> {
         val (first, last) = parseName(req.username)
-        require(req.password.isNotEmpty()) { "Enter your password" }
+        if (req.password.isEmpty()) {
+            throw LoginValidationException(LoginFailureReason.MissingPassword, "Enter your password")
+        }
         val params = LinkedHashMap<String, Any?>()
         params["first"] = first
         params["last"] = last
@@ -427,12 +507,28 @@ object LoginClient {
 
             else -> "Login failed"
         }
+        val code = known?.first ?: if (mfaRequired) "mfa_required" else "login_failed"
+        val mfaGridDetail = gridMessage?.takeIf {
+            it.isNotBlank() && (known == null || !it.equals(known.second, ignoreCase = true))
+        }
+        val typedReason = when (code) {
+            "mfa_required" -> LoginFailureReason.MfaChallenge(mfaGridDetail)
+            "bad_credentials" -> LoginFailureReason.BadCredentials
+            "already_logged_in" -> LoginFailureReason.AlreadyLoggedIn
+            "terms" -> LoginFailureReason.TermsOfServiceRequired
+            "update_required" -> LoginFailureReason.UpdateRequired
+            "critical_message" -> LoginFailureReason.CriticalMessage(gridMessage?.takeIf { it.isNotBlank() })
+            "account_disabled" -> LoginFailureReason.AccountDisabled
+            "mfa_failed" -> LoginFailureReason.MfaFailed(mfaGridDetail)
+            else -> LoginFailureReason.GridRefused(gridMessage?.takeIf { it.isNotBlank() })
+        }
         return LoginFailure(
             reason = reason,
-            code = known?.first ?: if (mfaRequired) "mfa_required" else "login_failed",
+            code = code,
             mfaRequired = mfaRequired,
             message = message,
             gridMessage = gridMessage,
+            typedReason = typedReason,
         )
     }
 
@@ -489,24 +585,28 @@ object LoginClient {
      * targets that local host). Throws [LoginFailure] with code `"redirect_blocked"` on violation
      * without including any credentials.
      */
-    fun validateLoginRedirectTarget(initialUrl: String, candidateUrl: String): String {
-        fun blocked(detail: String): Nothing = throw LoginFailure("redirect_blocked", "redirect_blocked", false, detail)
+    fun validateLoginRedirectTarget(
+        initialUrl: String,
+        candidateUrl: String,
+        endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
+    ): String {
+        fun blocked(detail: String, typedReason: LoginFailureReason): Nothing = throw LoginFailure("redirect_blocked", "redirect_blocked", false, detail, typedReason = typedReason)
 
         val initialUri = try {
             EndpointPolicy.parseHttpUri(initialUrl)
         } catch (_: Exception) {
-            blocked("Initial login URL is invalid")
+            blocked("Initial login URL is invalid", LoginFailureReason.RedirectInvalidInitialUrl)
         }
         val candidateUri = try {
             EndpointPolicy.parseHttpUri(candidateUrl)
         } catch (_: Exception) {
-            blocked("Blocked invalid login redirect target")
+            blocked("Blocked invalid login redirect target", LoginFailureReason.RedirectInvalidTarget)
         }
 
         val initialScheme = initialUri.scheme.lowercase()
         val candidateScheme = candidateUri.scheme.lowercase()
         if (initialScheme == "https" && candidateScheme != "https") {
-            blocked("Blocked login redirect downgrading HTTPS to HTTP")
+            blocked("Blocked login redirect downgrading HTTPS to HTTP", LoginFailureReason.RedirectHttpsDowngrade)
         }
 
         val initialHost = initialUri.host.lowercase().removeSurrounding("[", "]")
@@ -521,28 +621,25 @@ object LoginClient {
             registrableDomain(initialHost) == registrableDomain(candidateHost)
         }
         if (!sameSite) {
-            blocked("Blocked cross-domain login redirect to '$candidateHost'")
+            blocked(
+                "Blocked cross-domain login redirect to '$candidateHost'",
+                LoginFailureReason.RedirectCrossDomain(candidateHost),
+            )
         }
 
         if (!initialIsLocal) {
-            if (EndpointPolicy.isLoopbackHost(candidateHost) || EndpointPolicy.isIpv4MappedIpv6Literal(candidateHost)) {
-                blocked("Blocked login redirect to disallowed local host '$candidateHost'")
-            }
-            if (EndpointPolicy.isIpLiteral(candidateHost)) {
-                val addr = runCatching { InetAddress.getByName(candidateHost) }.getOrNull()
-                    ?: blocked("Blocked login redirect to invalid IP '$candidateHost'")
-                if (EndpointPolicy.isDisallowedPublicAddress(addr)) {
-                    blocked("Blocked login redirect to non-public IP '$candidateHost'")
-                }
-            } else {
-                val resolved = try {
-                    InetAddress.getAllByName(candidateHost)
-                } catch (_: UnknownHostException) {
-                    null
-                }
-                if (resolved != null && resolved.any { EndpointPolicy.isDisallowedPublicAddress(it) }) {
-                    blocked("Blocked login redirect resolving to a non-public address")
-                }
+            try {
+                val _ = endpointPolicy.resolveAndValidate(
+                    candidateHost,
+                    allowTrustedGridPrivateProxy = candidateScheme == "https",
+                )
+            } catch (_: UnknownHostException) {
+                // Unresolvable hostnames are deferred to transport connection time.
+            } catch (e: EndpointBlockedException) {
+                blocked(
+                    e.message ?: "Blocked login redirect to disallowed target '$candidateHost'",
+                    LoginFailureReason.RedirectDisallowedTarget(candidateHost, e.message),
+                )
             }
         }
 
@@ -556,6 +653,7 @@ object LoginClient {
         stepTimeoutMs: Int = DEFAULT_STEP_TIMEOUT_MS,
         overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
         maxResponseBytes: Int = MAX_XMLRPC_RESPONSE_BYTES,
+        endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
     ): LoginResult = try {
         require(maxResponseBytes >= 0) { "maxResponseBytes must be non-negative: $maxResponseBytes" }
         val initialUrl = EndpointPolicy.requireHttpsOrLoopback(req.grid.loginUrl).toASCIIString()
@@ -579,13 +677,26 @@ object LoginClient {
                         code = "response_too_large",
                         mfaRequired = false,
                         message = "The login server's response exceeded the maximum supported size (${formatByteLimit(e.maxBytes)}).",
+                        typedReason = LoginFailureReason.ResponseTooLarge(e.maxBytes),
                     )
                 }
-                if (!response.ok) throw java.io.IOException("The login server answered HTTP ${response.status}")
+                if (!response.ok) {
+                    throw LoginTransportException(
+                        typedReason = LoginFailureReason.HttpStatus(response.status),
+                        message = "The login server answered HTTP ${response.status}",
+                    )
+                }
                 val value = try {
                     XmlRpc.parseResponse(response.text)
                 } catch (e: XmlRpc.Fault) {
-                    throw LoginFailure("", "login_failed", false, "Login failed: ${e.text}", e.text)
+                    throw LoginFailure(
+                        reason = "",
+                        code = "login_failed",
+                        mfaRequired = false,
+                        message = "Login failed: ${e.text}",
+                        gridMessage = e.text,
+                        typedReason = LoginFailureReason.XmlRpcFault(e.text),
+                    )
                 }
 
                 @Suppress("UNCHECKED_CAST")
@@ -596,7 +707,7 @@ object LoginClient {
                     "indeterminate" -> {
                         // The grid redirects the login to another service, with extra options to request.
                         val next = map["next_url"]?.toString() ?: throw describeFailure(map)
-                        url = validateLoginRedirectTarget(initialUrl, next)
+                        url = validateLoginRedirectTarget(initialUrl, next, endpointPolicy)
                         val extra = (map["next_options"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
                         params = params + ("options" to extra.ifEmpty { OPTIONS })
                     }
@@ -604,10 +715,21 @@ object LoginClient {
                     else -> throw describeFailure(map)
                 }
             }
-            throw LoginFailure("", "login_failed", false, "The grid kept redirecting the login.")
+            throw LoginFailure(
+                reason = "",
+                code = "login_failed",
+                mfaRequired = false,
+                message = "The grid kept redirecting the login.",
+                typedReason = LoginFailureReason.TooManyRedirects,
+            )
         }
     } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-        throw java.io.IOException("Login timed out after ${overallTimeoutMs / 1000}s", e)
+        val timeoutSec = overallTimeoutMs / 1000
+        throw LoginTransportException(
+            typedReason = LoginFailureReason.Timeout(timeoutSec),
+            message = "Login timed out after ${timeoutSec}s",
+            cause = e,
+        )
     }
 
     private fun formatByteLimit(bytes: Int): String = when {
@@ -693,7 +815,7 @@ object LoginClient {
         else -> null
     }?.trim()?.takeIf { it.isNotEmpty() }
 
-    private fun parseInventorySkeleton(raw: Any?): List<InventoryFolder> = (raw as? List<*>).orEmpty().mapNotNull { f ->
+    internal fun parseInventorySkeleton(raw: Any?): List<InventoryFolder> = (raw as? List<*>).orEmpty().mapNotNull { f ->
         val fm = f as? Map<*, *> ?: return@mapNotNull null
         val id = runCatching { java.util.UUID.fromString(fm["folder_id"]?.toString()) }.getOrNull() ?: return@mapNotNull null
         val parent = runCatching { java.util.UUID.fromString(fm["parent_id"]?.toString()) }.getOrNull()
@@ -704,6 +826,7 @@ object LoginClient {
             name = fm["name"]?.toString() ?: "",
             typeDefault = (fm["type_default"] as? Number)?.toInt() ?: -1,
             version = (fm["version"] as? Number)?.toInt() ?: 0,
+            thumbnailId = app.linkpoint.core.inventory.parseLlsdThumbnailId(fm["thumbnail"]),
         )
     }
 
@@ -749,7 +872,13 @@ object LoginClient {
             else -> path
         }
         val finalPath = strippedPath.ifEmpty { "/" }
-        return URI(uri.scheme.lowercase(), null, host.lowercase(), uri.port, finalPath, uri.query, null).toASCIIString()
+        val scheme = uri.scheme.lowercase()
+        val effectivePort = when {
+            scheme == "http" && uri.port == 80 -> -1
+            scheme == "https" && uri.port == 443 -> -1
+            else -> uri.port
+        }
+        return URI(scheme, null, host.lowercase(), effectivePort, finalPath, uri.query, null).toASCIIString()
     }
 
     /** Derive the OpenSim `/get_grid_info` probe URL for a login URI. */
@@ -856,6 +985,8 @@ object LoginClient {
                 maxResponseBytes = MAX_GRID_INFO_RESPONSE_BYTES,
             )
             if (response.ok) parseGridInfoXml(response.text) else null
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
         }.getOrNull()
         val resolvedLoginUrl = probed?.loginUrl?.takeIf { it.isNotEmpty() }?.let { candidate ->
             validateLoginRedirectTarget(fallbackLoginUrl, candidate)

@@ -221,4 +221,108 @@ class AssetCacheManagerErrorReportingTest {
         assertFalse(targetPreparedCalled)
         assertTrue(manager.overview().externalLocation)
     }
+
+    @Test
+    fun configureLocationInvokesOnBeforeDeleteOldRootAfterBucketCutoverAndBeforeOldRootDeletion() {
+        val oldRoot = File(tempRoot, "internal-old").apply { mkdirs() }
+        val newRoot = File(tempRoot, "external-new")
+        val events = mutableListOf<String>()
+        var streamingRootAtCutover: File? = null
+        var soundDirAtCutover: File? = null
+        var streamingRootAtDelete: File? = null
+        var soundDirAtDelete: File? = null
+
+        val manager = AssetCacheManager(
+            initialRootDir = oldRoot,
+            initialGridKey = "agni",
+            initialExternalLocation = false,
+            onStreamingDirDeleted = { dir ->
+                if (dir.absolutePath.startsWith(oldRoot.absolutePath)) {
+                    events += "onStreamingDirDeleted"
+                }
+            },
+        )
+        val oldGridRoot = manager.rootDirectory()
+        val _ = File(oldGridRoot, CacheBucket.STREAMING.dirName).mkdirs()
+        streamingRootAtCutover = oldGridRoot
+        soundDirAtCutover = File(oldGridRoot, "sound_stage")
+
+        val expectedNextGridRoot = File(File(newRoot, "grids"), "agni")
+        manager.deleteTreeAction = { target ->
+            if (target.absolutePath == oldRoot.absolutePath) {
+                events += "deleteTreeAction"
+                streamingRootAtDelete = streamingRootAtCutover
+                soundDirAtDelete = soundDirAtCutover
+            }
+            target.deleteRecursively()
+        }
+
+        val result = manager.configureLocation(
+            newRootDir = newRoot,
+            isExternal = true,
+            clearOldLocation = true,
+            onTargetPrepared = {
+                events += "onTargetPrepared"
+            },
+            onBeforeDeleteOldRoot = { nextGridRoot ->
+                events += "onBeforeDeleteOldRoot"
+                assertEquals(expectedNextGridRoot.absolutePath, nextGridRoot.absolutePath)
+                assertEquals(newRoot.absolutePath, manager.baseRootDirectory().absolutePath)
+                assertEquals(expectedNextGridRoot.absolutePath, manager.rootDirectory().absolutePath)
+                for ((bucket, cache) in manager.allDiskCaches()) {
+                    assertEquals(
+                        "Bucket ${bucket.dirName} must point to nextGridRoot before onBeforeDeleteOldRoot",
+                        File(expectedNextGridRoot, bucket.dirName).absolutePath,
+                        cache.directory().absolutePath,
+                    )
+                }
+                streamingRootAtCutover = nextGridRoot
+                soundDirAtCutover = File(nextGridRoot, "sound_stage")
+            },
+        )
+
+        assertTrue(result.changed)
+        assertTrue("Expected no cleanup warnings, got: ${result.cleanupWarnings}", result.cleanupWarnings.isEmpty())
+        assertEquals(
+            listOf("onTargetPrepared", "onBeforeDeleteOldRoot", "onStreamingDirDeleted", "deleteTreeAction"),
+            events,
+        )
+        assertEquals(expectedNextGridRoot.absolutePath, streamingRootAtDelete?.absolutePath)
+        assertEquals(File(expectedNextGridRoot, "sound_stage").absolutePath, soundDirAtDelete?.absolutePath)
+        assertFalse("Old root should be deleted cleanly", oldRoot.exists())
+    }
+
+    @Test
+    fun configureLocationDoesNotInvokeOnBeforeDeleteOldRootOnTargetFailureOrSamePath() {
+        val oldRoot = File(tempRoot, "internal-guard").apply { mkdirs() }
+        val blockedTarget = File(tempRoot, "blocked-guard").apply { writeText("file-not-dir") }
+        val manager = AssetCacheManager(
+            initialRootDir = oldRoot,
+            initialGridKey = "agni",
+            initialExternalLocation = false,
+        )
+        var beforeDeleteCalled = false
+
+        try {
+            val _ = manager.configureLocation(
+                newRootDir = blockedTarget,
+                isExternal = true,
+                clearOldLocation = true,
+                onBeforeDeleteOldRoot = { beforeDeleteCalled = true },
+            )
+            fail("Expected IOException for blocked target")
+        } catch (_: IOException) {
+            // Expected.
+        }
+        assertFalse("onBeforeDeleteOldRoot must not run on Phase 1 failure", beforeDeleteCalled)
+
+        val samePathResult = manager.configureLocation(
+            newRootDir = oldRoot,
+            isExternal = true,
+            clearOldLocation = true,
+            onBeforeDeleteOldRoot = { beforeDeleteCalled = true },
+        )
+        assertFalse(samePathResult.changed)
+        assertFalse("onBeforeDeleteOldRoot must not run on same-path call", beforeDeleteCalled)
+    }
 }

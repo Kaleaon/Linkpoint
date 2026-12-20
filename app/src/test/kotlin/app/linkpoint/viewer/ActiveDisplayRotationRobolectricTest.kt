@@ -21,9 +21,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.SensorBuilder
 import org.robolectric.shadows.SensorEventBuilder
 import org.robolectric.shadows.ShadowDisplayManager
-import org.robolectric.shadows.ShadowSensor
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -54,7 +54,7 @@ class ActiveDisplayRotationRobolectricTest {
 
     private fun registerRotationSensor(context: Context): Sensor {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val sensor = ShadowSensor.newInstance(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        val sensor = SensorBuilder.newBuilder().setType(Sensor.TYPE_GAME_ROTATION_VECTOR).build()
         shadowOf(sensorManager).addSensor(sensor)
         return sensor
     }
@@ -293,10 +293,10 @@ class ActiveDisplayRotationRobolectricTest {
         yawOffsetRad: Float,
         pitchRad: Float,
         displayRotation: Int,
-    ) = SensorEventBuilder.newBuilder()
-        .setSensor(sensor)
-        .setValues(buildRotationVectorValues(yawOffsetRad, pitchRad, displayRotation))
-        .build()
+    ) = SensorEventBuilder.newBuilder(
+        sensor,
+        buildRotationVectorValues(yawOffsetRad, pitchRad, displayRotation),
+    ).build()
 
     private fun buildRotationVectorValues(
         yawOffsetRad: Float,

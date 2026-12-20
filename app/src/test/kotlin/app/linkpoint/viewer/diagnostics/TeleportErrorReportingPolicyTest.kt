@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.diagnostics
 
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.SessionNoticeReason
 import app.linkpoint.core.model.TeleportMessages
 import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.viewer.R
@@ -26,6 +27,7 @@ class TeleportErrorReportingPolicyTest {
         val classified = TeleportMessages.classifyFailure("no_host")
         val notice = ViewerNotice.Error(
             text = "Teleport failed: ${classified.message}",
+            typedReason = SessionNoticeReason.TeleportFailed(classified.message),
             expectedUserError = classified.expectedUserError,
             reasonCode = classified.reasonCode,
         )
@@ -60,6 +62,7 @@ class TeleportErrorReportingPolicyTest {
             val classified = TeleportMessages.classifyFailure(token)
             val notice = ViewerNotice.Error(
                 text = "Teleport failed: ${classified.message}",
+                typedReason = SessionNoticeReason.TeleportFailed(classified.message),
                 expectedUserError = classified.expectedUserError,
                 reasonCode = classified.reasonCode,
             )
@@ -72,19 +75,26 @@ class TeleportErrorReportingPolicyTest {
 
     @Test
     fun transientHandoverCircuitErrorIsNotAutoReportedWhileReconnecting() {
-        val notice = ViewerNotice.Error("The simulator did not answer the circuit request")
+        val notice = ViewerNotice.Error(
+            text = "The simulator did not answer the circuit request",
+            typedReason = SessionNoticeReason.CircuitRequestUnanswered,
+        )
         assertFalse(shouldReportSessionErrorNotice(ConnectionState.RECONNECTING, notice))
         assertTrue(shouldReportSessionErrorNotice(ConnectionState.CONNECTED, notice))
     }
 
     @Test
     fun unexpectedTeleportAndSessionErrorsRemainAutoReported() {
-        val timeoutNotice = ViewerNotice.Error("Teleport timed out")
+        val timeoutNotice = ViewerNotice.Error(
+            text = "Teleport timed out",
+            typedReason = SessionNoticeReason.TeleportTimedOut,
+        )
         assertTrue(shouldReportSessionErrorNotice(ConnectionState.CONNECTED, timeoutNotice))
 
         val unknownClassified = TeleportMessages.classifyFailure("Unexpected simulator error")
         val unknownNotice = ViewerNotice.Error(
             text = "Teleport failed: ${unknownClassified.message}",
+            typedReason = SessionNoticeReason.TeleportFailed(unknownClassified.message),
             expectedUserError = unknownClassified.expectedUserError,
             reasonCode = unknownClassified.reasonCode,
         )

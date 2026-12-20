@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world.shared
 
+import app.linkpoint.core.env.WeatherFrame
 import app.linkpoint.core.scene.FlexibleParams
 import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.Vec3
@@ -83,9 +84,25 @@ object SharedFlexiblePrimPolicy {
     }
 
     /**
-     * Compute a conservative world-space bounding sphere radius covering the prim's rest extents
-     * plus maximum possible [FlexibleParams] spine bend so prims bending into the view frustum do
-     * not pop.
+     * Resolve the world-space wind direction for flexible prims from an evaluated [WeatherFrame].
+     *
+     * Falls back to [FlexibleParams.DEFAULT_WIND_DIR] when weather wind drift is inactive or zero
+     * so clear-weather frames allocate nothing.
+     */
+    fun resolveWorldWindDir(weatherFrame: WeatherFrame?): Vec3 {
+        if (weatherFrame == null) return FlexibleParams.DEFAULT_WIND_DIR
+        val dx = weatherFrame.windDriftX
+        val dy = weatherFrame.windDriftY
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-6f || !lenSq.isFinite()) return FlexibleParams.DEFAULT_WIND_DIR
+        val invLen = 1f / sqrt(lenSq)
+        return Vec3(dx * invLen, dy * invLen, 0f)
+    }
+
+    /**
+     * Compute a conservative, rotation-invariant world-space bounding sphere radius covering the
+     * prim's rest extents plus maximum possible [FlexibleParams] spine bend under any prim
+     * orientation (including when world gravity rotates onto local X or Y axes).
      */
     fun expandedBoundingRadius(
         worldHalfExtents: Vec3,
@@ -95,10 +112,15 @@ object SharedFlexiblePrimPolicy {
         val baseRadius = worldHalfExtents.length()
         val flexScale = ((flex.softness.coerceIn(0, 3) + 1) * 0.08f) / flex.tension.coerceAtLeast(0.25f)
         val absWind = abs(flex.wind)
-        val maxBendX = (absWind + abs(flex.force.x)) * flexScale
-        val maxBendY = (absWind + abs(flex.force.y)) * flexScale
-        val maxBendZ = (abs(flex.gravity) * 0.45f + abs(flex.force.z)) * flexScale * 0.5f
-        val maxLocalBend = sqrt(maxBendX * maxBendX + maxBendY * maxBendY + maxBendZ * maxBendZ)
+        val maxWorldForceX = abs(flex.force.x)
+        val maxWorldForceY = abs(flex.force.y)
+        val maxWorldForceZ = abs(flex.gravity) * 0.45f + abs(flex.force.z)
+        val staticForceMag = sqrt(
+            maxWorldForceX * maxWorldForceX +
+                maxWorldForceY * maxWorldForceY +
+                maxWorldForceZ * maxWorldForceZ,
+        )
+        val maxLocalBend = (absWind + staticForceMag) * flexScale
         val maxScale = maxOf(abs(scale.x), abs(scale.y), abs(scale.z)).coerceAtLeast(0.01f)
         return (baseRadius + maxLocalBend * maxScale).coerceAtLeast(MIN_FRUSTUM_RADIUS)
     }

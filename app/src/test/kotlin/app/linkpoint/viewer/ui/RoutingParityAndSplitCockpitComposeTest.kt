@@ -6,6 +6,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -14,10 +16,12 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.ParcelInfo
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ScreenSubViewRegistry
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.theme.LayoutPacks
@@ -33,7 +37,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class RoutingParityAndSplitCockpitComposeTest {
 
     @get:Rule
@@ -147,10 +151,26 @@ class RoutingParityAndSplitCockpitComposeTest {
         val _ = composeRule.onNodeWithTag("parcel_tab_media").assertExists()
 
         // Open themed Tools menu and verify all three cockpit-only tools have >= 48dp touch targets.
-        val _ = composeRule.onNodeWithTag("split_cockpit_tools_menu_trigger").performClick()
+        val toolsTrigger = composeRule.onNodeWithTag("split_cockpit_tools_menu_trigger")
+        assertEquals(
+            app.getString(R.string.a11y_state_collapsed),
+            toolsTrigger.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
+        val _ = toolsTrigger.performClick()
         composeRule.waitForIdle()
 
-        val _ = composeRule.onNodeWithTag("split_cockpit_tools_menu").assertIsDisplayed()
+        assertEquals(
+            app.getString(R.string.a11y_state_expanded),
+            toolsTrigger.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
+        val toolsMenu = composeRule.onNodeWithTag("split_cockpit_tools_menu")
+        val _ = toolsMenu.assertIsDisplayed()
+        val menuSemantics = toolsMenu.fetchSemanticsNode().config
+        assertEquals(
+            app.getString(R.string.shell_root_split_cockpit_tools_cd),
+            menuSemantics.getOrNull(SemanticsProperties.PaneTitle),
+        )
+        assertEquals(true, menuSemantics.getOrNull(SemanticsProperties.IsTraversalGroup))
         val _ = composeRule
             .onNodeWithTag("split_pane_tab_search")
             .assertIsDisplayed()
@@ -172,6 +192,10 @@ class RoutingParityAndSplitCockpitComposeTest {
 
         assertEquals(SplitCockpitPane.VOICE, selectedPane)
         composeRule.onNodeWithTag("split_cockpit_tools_menu").assertDoesNotExist()
+        assertEquals(
+            app.getString(R.string.a11y_state_collapsed),
+            toolsTrigger.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
+        )
     }
 
     @Test
@@ -220,11 +244,23 @@ class RoutingParityAndSplitCockpitComposeTest {
         showCache = true
         composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("cache_subview_prefs").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_budget_slider").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_external_switch").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_autopurge_switch").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_cache_clear_current_grid").assertDoesNotExist()
+        composeRule.onNodeWithTag("settings_cache_clear_all").assertDoesNotExist()
+        composeRule.onNodeWithTag("settings_cache_toggle_textures").assertDoesNotExist()
 
         composeRule.runOnUiThread {
             host.subViews.select(ScreenSubViewRegistry.SCREEN_CACHE, "cache")
         }
         composeRule.waitForIdle()
         val _ = composeRule.onNodeWithTag("cache_subview_cache").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_clear_current_grid").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_clear_all").performScrollTo().assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("settings_cache_toggle_textures").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_cache_budget_slider").assertDoesNotExist()
+        composeRule.onNodeWithTag("settings_cache_external_switch").assertDoesNotExist()
+        composeRule.onNodeWithTag("settings_cache_autopurge_switch").assertDoesNotExist()
     }
 }

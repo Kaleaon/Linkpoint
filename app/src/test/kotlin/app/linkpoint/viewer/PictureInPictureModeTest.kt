@@ -272,8 +272,11 @@ class PictureInPictureModeTest {
                 mainActivity.contains("PictureInPicturePolicy.ACTION_RESTORE_FULLSCREEN"),
         )
         assertTrue(
-            "Root must observe host.isInPictureInPictureMode and render chrome-free worldViewport",
-            root.contains("host.isInPictureInPictureMode.collectAsState()") &&
+            "Root must observe host.isInPictureInPictureMode, announce PiP transitions " +
+                "politely to TalkBack, and render chrome-free worldViewport",
+            Regex(
+                """host\.isInPictureInPictureMode\.collectAsState\(\)[\s\S]*?pip_announcement_entered[\s\S]*?pip_announcement_exited[\s\S]*?linkpointPoliteStatus\(pipAnnouncement\)[\s\S]*?testTag\("pip_mode_live_region"\)""",
+            ).containsMatchIn(root) &&
                 root.contains("if (isInPictureInPictureMode && destination == NavDestination.WORLD)"),
         )
         assertTrue(

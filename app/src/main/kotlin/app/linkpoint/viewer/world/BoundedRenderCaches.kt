@@ -195,21 +195,28 @@ internal class PendingBudgetSignal {
  * [app.linkpoint.viewer.ViewerHost] cache clears or grid switches so texture and geometry
  * destruction always executes on the owning render or GL thread.
  *
- * Requests OR-coalesce `FLUSH_TEXTURES` and `FLUSH_GEOMETRY` bits so back-to-back Settings
- * clears while `WorldScreen` is paused never lose either flag before the next frame.
+ * Requests OR-coalesce `FLUSH_TEXTURES`, `FLUSH_GEOMETRY`, and `FLUSH_MEDIA` bits so
+ * back-to-back Settings clears while `WorldScreen` is paused never lose any flag before the
+ * next frame.
  */
 internal class PendingGpuCacheFlushSignal {
     data class Request(
         val flushTextures: Boolean,
         val flushGeometry: Boolean,
+        val flushMedia: Boolean = false,
     )
 
     private val bits = AtomicInteger(NONE)
 
-    fun request(flushTextures: Boolean, flushGeometry: Boolean) {
+    fun request(
+        flushTextures: Boolean,
+        flushGeometry: Boolean,
+        flushMedia: Boolean = false,
+    ) {
         var mask = NONE
         if (flushTextures) mask = mask or FLUSH_TEXTURES
         if (flushGeometry) mask = mask or FLUSH_GEOMETRY
+        if (flushMedia) mask = mask or FLUSH_MEDIA
         if (mask == NONE) return
         while (true) {
             val current = bits.get()
@@ -229,6 +236,7 @@ internal class PendingGpuCacheFlushSignal {
         return Request(
             flushTextures = (mask and FLUSH_TEXTURES) != 0,
             flushGeometry = (mask and FLUSH_GEOMETRY) != 0,
+            flushMedia = (mask and FLUSH_MEDIA) != 0,
         )
     }
 
@@ -243,6 +251,7 @@ internal class PendingGpuCacheFlushSignal {
         const val NONE = 0
         const val FLUSH_TEXTURES = 1 shl 0
         const val FLUSH_GEOMETRY = 1 shl 1
+        const val FLUSH_MEDIA = 1 shl 2
     }
 }
 
@@ -286,10 +295,15 @@ internal class ActiveRenderEngineRegistry {
     fun dispatchInvalidateGpuCaches(
         flushTextures: Boolean = true,
         flushGeometry: Boolean = true,
+        flushMedia: Boolean = false,
     ): Boolean {
-        if (!flushTextures && !flushGeometry) return false
+        if (!flushTextures && !flushGeometry && !flushMedia) return false
         val engine = current() as? WorldRenderEngine ?: return false
-        engine.invalidateGpuCaches(flushTextures = flushTextures, flushGeometry = flushGeometry)
+        engine.invalidateGpuCaches(
+            flushTextures = flushTextures,
+            flushGeometry = flushGeometry,
+            flushMedia = flushMedia,
+        )
         return true
     }
 
@@ -302,6 +316,19 @@ internal class ActiveRenderEngineRegistry {
     fun dispatchUpdateDeviceTier(tier: DeviceTier): Boolean {
         val engine = current() as? WorldRenderEngine ?: return false
         engine.updateDeviceTier(tier)
+        return true
+    }
+
+    fun dispatchEvictTextures(ids: Collection<java.util.UUID>): Boolean {
+        if (ids.isEmpty()) return false
+        val engine = current() as? WorldRenderEngine ?: return false
+        engine.evictTextures(ids)
+        return true
+    }
+
+    fun dispatchEvictLocalTextures(): Boolean {
+        val engine = current() as? WorldRenderEngine ?: return false
+        engine.evictLocalTextures()
         return true
     }
 
@@ -536,6 +563,8 @@ internal class BoundedGpuGeometryCache<K, F>(
     companion object {
         const val DEFAULT_MAX_PRIM_ENTRIES: Int = 384
         const val DEFAULT_MAX_PRIM_BYTES: Long = 8L * 1024 * 1024
+        const val DEFAULT_MAX_FOLIAGE_ENTRIES: Int = 192
+        const val DEFAULT_MAX_FOLIAGE_BYTES: Long = 4L * 1024 * 1024
         const val DEFAULT_MAX_MESH_ENTRIES: Int = 512
         const val DEFAULT_MAX_MESH_BYTES: Long = 32L * 1024 * 1024
         const val DEFAULT_MAX_RIGGED_MESH_ENTRIES: Int = 256
@@ -555,10 +584,10 @@ internal class BoundedMaterialCache<K, MI>(
     maxEntries: Int,
     private val onEvict: (K, MI) -> Unit,
 ) {
-    var maxEntries: Int = maxEntries.coerceAtLeast(1)
+    var maxEntries: Int = maxEntries.coerceAtLeast(0)
         private set
 
-    private val map = LinkedHashMap<K, MI>(64, 0.75f, true)
+    private val map = LinkedHashMap<K, MI>(if (this.maxEntries == 0) 0 else 64, 0.75f, true)
 
     val size: Int get() = map.size
     val values: Collection<MI> get() = map.values
@@ -569,6 +598,10 @@ internal class BoundedMaterialCache<K, MI>(
     fun getOrPut(key: K, create: () -> MI): MI {
         map[key]?.let { return it }
         val created = create()
+        if (maxEntries <= 0) {
+            onEvict(key, created)
+            return created
+        }
         map[key] = created
         evictOverflow(protectedKey = key)
         return created
@@ -585,7 +618,7 @@ internal class BoundedMaterialCache<K, MI>(
 
     /** Update [maxEntries] at runtime and immediately retire oldest excess entries via [onEvict]. */
     fun resize(newMaxEntries: Int) {
-        maxEntries = newMaxEntries.coerceAtLeast(1)
+        maxEntries = newMaxEntries.coerceAtLeast(0)
         evictOldestTo(maxEntries)
     }
 
@@ -641,4 +674,45 @@ internal class BoundedMaterialCache<K, MI>(
             onEvict(k, v)
         }
     }
+}
+
+/**
+ * Recompute [MemoryBudgetProfile] for [nextTier] while preserving the active heap, RAM, low-RAM,
+ * and VRAM budget inputs from [current].
+ */
+internal fun recomputeMemoryBudgetForDeviceTier(
+    current: MemoryBudgetProfile,
+    nextTier: DeviceTier,
+): MemoryBudgetProfile = MemoryBudgetProfile.forDevice(
+    maxHeapBytes = current.maxHeapBytes,
+    totalDeviceRamBytes = current.totalDeviceRamBytes,
+    vramBudgetMb = current.vramBudgetMb,
+    isLowRamDevice = current.isLowRamDevice,
+    deviceTier = nextTier,
+)
+
+/**
+ * Resize and sweep all five GPU geometry caches to [budget] while keeping every resource in
+ * [activeEntries] alive.
+ */
+internal fun <KP, KF, KM, KR, KS, F> resizeAndSweepGpuGeometryCaches(
+    budget: MemoryBudgetProfile,
+    primCache: BoundedGpuGeometryCache<KP, F>,
+    foliageCache: BoundedGpuGeometryCache<KF, F>,
+    meshCache: BoundedGpuGeometryCache<KM, F>,
+    riggedMeshCache: BoundedGpuGeometryCache<KR, F>,
+    sculptCache: BoundedGpuGeometryCache<KS, F>,
+    activeEntries: Set<F>,
+    destroyEntry: (F) -> Unit,
+) {
+    primCache.resize(budget.gpuPrimCacheEntries, budget.gpuPrimCacheBytes, activeEntries)
+    foliageCache.resize(budget.gpuFoliageCacheEntries, budget.gpuFoliageCacheBytes, activeEntries)
+    meshCache.resize(budget.gpuMeshCacheEntries, budget.gpuMeshCacheBytes, activeEntries)
+    riggedMeshCache.resize(budget.gpuRiggedMeshCacheEntries, budget.gpuRiggedMeshCacheBytes, activeEntries)
+    sculptCache.resize(budget.gpuSculptCacheEntries, budget.gpuSculptCacheBytes, activeEntries)
+    val _ = primCache.sweepPending(activeEntries, destroyEntry)
+    val _ = foliageCache.sweepPending(activeEntries, destroyEntry)
+    val _ = meshCache.sweepPending(activeEntries, destroyEntry)
+    val _ = riggedMeshCache.sweepPending(activeEntries, destroyEntry)
+    val _ = sculptCache.sweepPending(activeEntries, destroyEntry)
 }

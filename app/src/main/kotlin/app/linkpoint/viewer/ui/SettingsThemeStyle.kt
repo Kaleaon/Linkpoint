@@ -233,7 +233,7 @@ fun SettingsHeroBanner(
 
     ThemedToolPanel(
         title = stringResource(R.string.settings_brand_header_title),
-        subtitle = "${layout.name} · ${palette.name} · ${group.label}",
+        subtitle = "${layout.name} · ${palette.name} · ${stringResource(group.labelRes)}",
         accentColor = accent,
     ) {
         Row(
@@ -249,7 +249,7 @@ fun SettingsHeroBanner(
                 val context = LocalContext.current
                 val appVersion = remember(context) { AppVersion.read(context) }
                 Text(
-                    text = SettingsThemeStyle.formatTitle("Linkpoint Viewer", layout),
+                    text = SettingsThemeStyle.formatTitle(stringResource(R.string.shell_brand_linkpoint_viewer), layout),
                     style = MaterialTheme.typography.titleMedium,
                     color = cs.primary,
                 )
@@ -268,7 +268,7 @@ fun SettingsHeroBanner(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     SettingsAccentBadge(
-                        text = group.label,
+                        text = stringResource(group.labelRes),
                         accent = SettingsThemeStyle.presetGroupAccent(group, cs, lp),
                     )
                     SettingsAccentBadge(text = layout.name, accent = cs.secondary)
@@ -383,7 +383,7 @@ fun PresetGroupHeaderStrip(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = SettingsThemeStyle.formatTitle(family.label, layout),
+                    text = SettingsThemeStyle.formatTitle(stringResource(family.labelRes), layout),
                     style =
                     MaterialTheme.typography.labelLarge.copy(
                         letterSpacing = layout.headerLetterSpacing.sp,

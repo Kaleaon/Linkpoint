@@ -72,10 +72,10 @@ class VoiceCaptionPcmRingBuffer(
             }
 
             val firstChunk = minOf(effectiveLength, capacityBytes - writePos)
-            System.arraycopy(src, effectiveOffset, buffer, writePos, firstChunk)
+            src.copyInto(buffer, destinationOffset = writePos, startIndex = effectiveOffset, endIndex = effectiveOffset + firstChunk)
             val remaining = effectiveLength - firstChunk
             if (remaining > 0) {
-                System.arraycopy(src, effectiveOffset + firstChunk, buffer, 0, remaining)
+                src.copyInto(buffer, destinationOffset = 0, startIndex = effectiveOffset + firstChunk, endIndex = effectiveOffset + firstChunk + remaining)
             }
             writePos = (writePos + effectiveLength) % capacityBytes
             available += effectiveLength
@@ -183,10 +183,10 @@ class VoiceCaptionPcmRingBuffer(
             }
             val toRead = minOf(maxLength, available)
             val firstChunk = minOf(toRead, capacityBytes - readPos)
-            System.arraycopy(buffer, readPos, dest, offset, firstChunk)
+            buffer.copyInto(dest, destinationOffset = offset, startIndex = readPos, endIndex = readPos + firstChunk)
             val remaining = toRead - firstChunk
             if (remaining > 0) {
-                System.arraycopy(buffer, 0, dest, offset + firstChunk, remaining)
+                buffer.copyInto(dest, destinationOffset = offset + firstChunk, startIndex = 0, endIndex = remaining)
             }
             readPos = (readPos + toRead) % capacityBytes
             available -= toRead

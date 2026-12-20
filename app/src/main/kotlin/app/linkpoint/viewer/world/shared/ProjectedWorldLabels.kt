@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.ScriptDebugObjectGroup
 import app.linkpoint.core.scene.AssetBlacklistStore
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarPose
@@ -9,6 +10,7 @@ import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.core.scene.VisualParams
 import app.linkpoint.core.scene.WaterPrim
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import java.util.Locale
@@ -40,14 +42,29 @@ data class ProjectedWorldLabel(
 )
 
 /**
+ * Screen-space projection of a floating script error warning badge over a visible offending
+ * in-world object, matching Second Life / Firestorm `script_error.j2c` object markers.
+ */
+data class ProjectedScriptErrorBadge(
+    val objectId: UUID,
+    val objectName: String,
+    val errorCount: Int,
+    val screenX: Float,
+    val screenY: Float,
+    val distanceMeters: Float,
+)
+
+/**
  * Shared pure-Kotlin 3D-to-2D world-label projection helper used alongside
  * [SharedSceneDiagnostics.buildVirtualAccessibilityNodes] by both Filament and OpenGL ES.
  */
 object WorldLabelProjector {
     const val MAX_DISTANCE_METERS: Float = 40f
     const val MAX_VISIBLE_LABELS: Int = 32
+    const val MAX_VISIBLE_SCRIPT_ERROR_BADGES: Int = 16
     const val MIN_UPDATE_INTERVAL_NANOS: Long = 33_000_000L
     private const val HOVER_TEXT_Z_OFFSET: Float = 0.25f
+    private const val SCRIPT_ERROR_Z_OFFSET: Float = 0.40f
     private const val AVATAR_HEAD_Z_OFFSET: Float = 0.35f
     private const val MAX_OBJECT_HALF_HEIGHT: Float = 4.0f
     private const val MAX_HOVER_LINES: Int = 8
@@ -205,7 +222,7 @@ object WorldLabelProjector {
                 if (distSq > maxDistSq) continue
 
                 val avatarHeight = avatar.scale.z.coerceIn(0.6f, 4.0f)
-                val hoverZ = scene.avatarAppearance(avatar.fullId)?.hoverHeight?.z ?: 0f
+                val hoverZ = VisualParams.effectiveHoverHeightZ(scene.avatarAppearance(avatar.fullId))
                 val anchor = Vec3(
                     wt.first.x,
                     wt.first.y,
@@ -341,6 +358,141 @@ object WorldLabelProjector {
                 a.text != b.text ||
                 a.secondaryText != b.secondaryText
             ) {
+                return true
+            }
+            if (abs(a.screenX - b.screenX) >= POSITION_CHANGE_THRESHOLD_PX ||
+                abs(a.screenY - b.screenY) >= POSITION_CHANGE_THRESHOLD_PX
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Project active offending script objects in [groups] that are currently present in [scene]
+     * into screen-space [ProjectedScriptErrorBadge] markers.
+     */
+    fun projectScriptErrorBadges(
+        scene: SceneStore,
+        groups: List<ScriptDebugObjectGroup>,
+        selfAvatarId: UUID?,
+        pose: CameraPose,
+        fovDegrees: Float,
+        nearPlane: Float,
+        farPlane: Float,
+        selfLocalId: Long?,
+        width: Int,
+        height: Int,
+        nowNanos: Long = System.nanoTime(),
+        derenderedIds: Set<UUID> = emptySet(),
+        maxBadges: Int = MAX_VISIBLE_SCRIPT_ERROR_BADGES,
+        maxDistanceMeters: Float = MAX_DISTANCE_METERS,
+        viewportOffsetX: Int = 0,
+        viewportWidth: Int = width,
+        avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        hideSelfAttachments: Boolean = false,
+    ): List<ProjectedScriptErrorBadge> {
+        if (groups.isEmpty()) return emptyList()
+        val vpWidth = viewportWidth.coerceAtMost(width - viewportOffsetX).coerceAtLeast(0)
+        if (width <= 0 || height <= 0 || vpWidth <= 0 || maxBadges <= 0) return emptyList()
+
+        val fwd = (pose.center - pose.eye).normalized(1e-6f, Vec3(1f, 0f, 0f))
+        val right = fwd.cross(pose.up).normalized(1e-6f, Vec3(0f, 1f, 0f))
+        val camUp = right.cross(fwd).normalized(1e-6f, Vec3(0f, 0f, 1f))
+        val tanHalfFov = tan(Math.toRadians((fovDegrees * 0.5).coerceIn(5.0, 85.0))).toFloat()
+        val safeAspect = (vpWidth.toFloat() / height.coerceAtLeast(1).toFloat()).coerceAtLeast(0.2f)
+        val maxDistSq = maxDistanceMeters * maxDistanceMeters
+        val effectiveFar = minOf(farPlane, maxDistanceMeters + 8f)
+
+        val candidates = ArrayList<ProjectedScriptErrorBadge>(groups.size.coerceAtMost(maxBadges))
+        for (group in groups) {
+            if (group.entries.isEmpty()) continue
+            val obj = scene.findByFullId(group.objectId) ?: continue
+            if (obj.isAvatar) continue
+            if (obj.localId == selfLocalId) continue
+            if (AssetBlacklistStore.isObjectDerendered(obj, scene, derenderedIds, selfAvatarId)) continue
+            val attachRoot = scene.attachmentRoot(obj)
+            if (attachRoot != null && AttachmentPoint.isHud(attachRoot.attachmentPoint)) continue
+
+            val worldPos = if (attachRoot != null) {
+                val ownerAv = scene.get(attachRoot.parentId)?.takeIf { it.isAvatar }
+                if (ownerAv != null) {
+                    val isSelfOwner = (selfLocalId != null && ownerAv.localId == selfLocalId) ||
+                        (selfAvatarId != null && ownerAv.fullId == selfAvatarId)
+                    if (hideSelfAttachments && isSelfOwner) continue
+                    val (avPos, avRot) = scene.interpolatedWorldTransform(ownerAv, nowNanos) ?: continue
+                    val ownerPose = avatarPoseProvider(ownerAv.localId) ?: AvatarRig.computePose(ownerAv.scale.z)
+                    val (bonePos, boneRot) = ownerPose.attachmentTransform(attachRoot.attachmentPoint)
+                    val relPos = if (obj.localId == attachRoot.localId) {
+                        attachRoot.position
+                    } else {
+                        scene.relativeTransform(obj, attachRoot)?.first ?: continue
+                    }
+                    avPos + avRot.rotate(bonePos + boneRot.rotate(relPos))
+                } else {
+                    scene.interpolatedWorldTransform(obj, nowNanos)?.first ?: continue
+                }
+            } else {
+                scene.interpolatedWorldTransform(obj, nowNanos)?.first ?: continue
+            }
+
+            val dx = worldPos.x - pose.eye.x
+            val dy = worldPos.y - pose.eye.y
+            val dz = worldPos.z - pose.eye.z
+            val distSq = dx * dx + dy * dy + dz * dz
+            if (distSq > maxDistSq) continue
+
+            val halfHeight = (obj.scale.z * 0.5f).coerceIn(0.1f, MAX_OBJECT_HALF_HEIGHT)
+            val anchor = Vec3(
+                worldPos.x,
+                worldPos.y,
+                worldPos.z + halfHeight + SCRIPT_ERROR_Z_OFFSET,
+            )
+            val projected = projectPointWithBasis(
+                worldPoint = anchor,
+                eye = pose.eye,
+                fwd = fwd,
+                right = right,
+                camUp = camUp,
+                tanHalfFov = tanHalfFov,
+                safeAspect = safeAspect,
+                nearPlane = nearPlane,
+                farPlane = effectiveFar,
+                viewportOffsetX = viewportOffsetX,
+                vpWidth = vpWidth,
+                height = height,
+            ) ?: continue
+
+            candidates += ProjectedScriptErrorBadge(
+                objectId = group.objectId,
+                objectName = group.objectName,
+                errorCount = group.entries.size,
+                screenX = projected.x,
+                screenY = projected.y,
+                distanceMeters = sqrt(distSq),
+            )
+        }
+
+        if (candidates.size <= 1) return candidates
+        candidates.sortBy { it.distanceMeters }
+        return if (candidates.size > maxBadges) {
+            ArrayList(candidates.subList(0, maxBadges))
+        } else {
+            candidates
+        }
+    }
+
+    /** Returns true when [next] differs visually from [previous] script error badges. */
+    fun scriptErrorBadgesChanged(
+        previous: List<ProjectedScriptErrorBadge>,
+        next: List<ProjectedScriptErrorBadge>,
+    ): Boolean {
+        if (previous.size != next.size) return true
+        for (i in previous.indices) {
+            val a = previous[i]
+            val b = next[i]
+            if (a.objectId != b.objectId || a.errorCount != b.errorCount || a.objectName != b.objectName) {
                 return true
             }
             if (abs(a.screenX - b.screenX) >= POSITION_CHANGE_THRESHOLD_PX ||

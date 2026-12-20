@@ -16,12 +16,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -57,24 +55,33 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.data.SafDocumentWriter
 import app.linkpoint.viewer.theme.*
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.subtleContainerTint
+import app.linkpoint.viewer.ui.components.AdaptiveSheetArchetype
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
-import app.linkpoint.viewer.ui.components.LinkpointUiAudio
+import app.linkpoint.viewer.ui.components.LocalAdaptiveSheetSpec
+import app.linkpoint.viewer.ui.components.LocalModalTransitionCloseAudio
 import app.linkpoint.viewer.ui.components.MacAquaTrafficLights
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
+import app.linkpoint.viewer.ui.components.ThemedSurface
+import app.linkpoint.viewer.ui.components.ThemedSurfaceRole
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.UiInteractionSound
 import app.linkpoint.viewer.ui.components.WinampEqVisualizer
 import app.linkpoint.viewer.ui.components.XmbSilkWaveBackdrop
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.audioSelectable
 import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
 import app.linkpoint.viewer.ui.components.macAquaPinstripe
@@ -197,7 +204,6 @@ fun AppearanceBottomSheet(
         if (latestIsDirty) {
             showUnsavedChangesDialog = true
         } else {
-            performUiAudio(UiInteractionSound.DRAWER_CLOSE)
             onDismiss()
         }
     }
@@ -337,12 +343,21 @@ fun AppearanceBottomSheet(
         onDismissRequest = requestDismiss,
         sheetState = sheetState,
         paneTitleText = sheetTitle,
+        archetype = AdaptiveSheetArchetype.CREATIVE_STUDIO,
+        canDismiss = !isDirty,
+        onDismissBlocked = { showUnsavedChangesDialog = true },
     ) {
+        val emitModalCloseAudio = LocalModalTransitionCloseAudio.current
+        val adaptiveSpec = LocalAdaptiveSheetSpec.current
+        val sheetMaxWidth = if (adaptiveSpec.maxWidth != androidx.compose.ui.unit.Dp.Unspecified) {
+            adaptiveSpec.maxWidth
+        } else {
+            640.dp
+        }
         Box(
             modifier = Modifier
+                .widthIn(max = sheetMaxWidth)
                 .fillMaxWidth()
-                .widthIn(max = 640.dp)
-                .navigationBarsPadding()
                 .fillMaxHeight(0.88f),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -378,6 +393,9 @@ fun AppearanceBottomSheet(
                     }
                     ThemedIconButton(
                         onClick = {
+                            if (!latestIsDirty) {
+                                emitModalCloseAudio?.invoke()
+                            }
                             requestDismiss()
                         },
                         modifier = Modifier
@@ -409,14 +427,12 @@ fun AppearanceBottomSheet(
                             modifier = Modifier
                                 .weight(1f)
                                 .defaultMinSize(minHeight = 48.dp)
-                                .selectable(
+                                .audioSelectable(
                                     selected = selected,
                                     role = Role.Tab,
+                                    sound = UiInteractionSound.TAB_SWITCH,
                                     onClick = {
                                         performHaptic(HapticEffect.CHIP_TAP)
-                                        if (!selected) {
-                                            performUiAudio(UiInteractionSound.TAB_SWITCH)
-                                        }
                                         activeTab = tab
                                     },
                                 )
@@ -509,35 +525,30 @@ fun AppearanceBottomSheet(
                                 statusMessage = context.getString(R.string.theme_studio_status_saved)
                             },
                             onShareLink = {
-                                val link = CustomThemeCodec.encodeShareLink(
-                                    draftTheme.copy(
-                                        version = CustomThemeCodec.SCHEMA_VERSION,
-                                        active = true,
-                                    ),
-                                )
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(
-                                    ClipData.newPlainText(
-                                        context.getString(R.string.theme_studio_clipboard_label),
-                                        link,
-                                    ),
-                                )
+                                val link = CustomThemeCodec.encodeShareLink(draftTheme.copy(version = CustomThemeCodec.SCHEMA_VERSION, active = true))
+                                context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.theme_studio_clipboard_label), link))
                                 errorMessage = null
                                 validationErrors = emptyList()
                                 statusMessage = context.getString(R.string.theme_studio_status_share_copied)
                             },
                             onExportJson = {
-                                val toExport = draftTheme.copy(
-                                    version = CustomThemeCodec.SCHEMA_VERSION,
-                                    active = true,
-                                )
+                                val toExport = draftTheme.copy(version = CustomThemeCodec.SCHEMA_VERSION, active = true)
                                 pendingExportJson = CustomThemeCodec.toJsonString(toExport, pretty = true)
-                                exportDocLauncher.launch(CustomThemeCodec.exportFileName(toExport))
+                                val _ = exportDocLauncher.safeLaunch(CustomThemeCodec.exportFileName(toExport)) {
+                                    pendingExportJson = null
+                                    statusMessage = null
+                                    validationErrors = emptyList()
+                                    errorMessage = context.getString(R.string.picker_file_unavailable)
+                                }
                             },
                             onImportJson = {
                                 errorMessage = null
                                 validationErrors = emptyList()
-                                importDocLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                val _ = importDocLauncher.safeLaunch(arrayOf("application/json", "text/plain", "*/*")) {
+                                    statusMessage = null
+                                    validationErrors = emptyList()
+                                    errorMessage = context.getString(R.string.picker_file_unavailable)
+                                }
                             },
                             onReset = {
                                 val hasThemeToReset = persistedCustomTheme != null || isDirty || savedCustomTheme != null
@@ -619,10 +630,9 @@ fun AppearanceBottomSheet(
                                         glassPausedByPowerPolicy = uiEffects.glassPausedByPowerPolicy,
                                         largeTypeEnabled = largeTypeEnabled,
                                     )
-                                    Surface(
-                                        shape = MaterialTheme.shapes.small,
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    ThemedSurface(
+                                        role = ThemedSurfaceRole.TILE,
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         ThemedSwitchRow(
@@ -694,6 +704,7 @@ fun AppearanceBottomSheet(
                         onDismiss()
                     },
                     variant = ThemedButtonVariant.OUTLINED,
+                    playInteractionSound = false,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("theme_studio_unsaved_discard"),
@@ -717,6 +728,7 @@ fun AppearanceBottomSheet(
                         onDismiss()
                     },
                     variant = ThemedButtonVariant.PRIMARY,
+                    playInteractionSound = false,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("theme_studio_unsaved_save"),
@@ -904,7 +916,7 @@ internal fun AppearanceStudioLauncherCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SettingsAccentBadge(text = activeGroup.label, accent = cs.secondary)
+                    SettingsAccentBadge(text = stringResource(activeGroup.labelRes), accent = cs.secondary)
                     SettingsAccentBadge(
                         text = crtLabel,
                         accent = if (crtEffectsEnabled) lp.ok else cs.onSurfaceVariant,
@@ -927,6 +939,42 @@ internal fun AppearanceStudioLauncherCard(
         }
     }
 }
+
+internal fun previewCardUsesShaderBackdrop(previewCardChrome: PreviewCardChrome): Boolean = when (previewCardChrome) {
+    PreviewCardChrome.LIQUID_GLASS,
+    PreviewCardChrome.FRUTIGER_AERO_GLOSS,
+    PreviewCardChrome.MAC_AQUA_PINSTRIPE,
+    -> true
+
+    PreviewCardChrome.BEVEL_3D,
+    PreviewCardChrome.SWISS_HAIRLINE,
+    PreviewCardChrome.BRUTALIST_FRAME,
+    PreviewCardChrome.SKEUOMORPH_TACTILE,
+    PreviewCardChrome.CYBERPUNK_CHAMFER,
+    PreviewCardChrome.LCARS_CAP,
+    PreviewCardChrome.CRT_TERMINAL,
+    PreviewCardChrome.METRO_FLAT,
+    PreviewCardChrome.STANDARD,
+    -> false
+}
+
+internal fun previewCardContainerColor(
+    previewCardChrome: PreviewCardChrome,
+    cardSurface: Color,
+): Color = if (previewCardUsesShaderBackdrop(previewCardChrome)) {
+    Color.Transparent
+} else {
+    cardSurface
+}
+
+/**
+ * Returns `true` when [LiveDesignPreviewCard] must draw the preview card's backdrop decoration
+ * inside `Surface` content so `Surface`'s `previewShape` clips full-bounds geometry (such as
+ * `MAC_AQUA`'s horizontal pinstripes) to the card's rounded corners.
+ */
+internal fun previewCardAppliesBackdropInsideSurfaceClip(
+    previewCardChrome: PreviewCardChrome,
+): Boolean = previewCardChrome == PreviewCardChrome.MAC_AQUA_PINSTRIPE
 
 /** Live visual card showing the currently selected Layout Pack × Palette and optional CRT overlay. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -970,11 +1018,7 @@ private fun LiveDesignPreviewCard(
                 .fillMaxWidth()
                 .frutigerAeroGloss(cornerRadius = activeLayout.cornerMedium, tint = cs.surfaceContainerHigh)
 
-        PreviewCardChrome.MAC_AQUA_PINSTRIPE ->
-            Modifier
-                .fillMaxWidth()
-                .macAquaPinstripe()
-
+        PreviewCardChrome.MAC_AQUA_PINSTRIPE,
         PreviewCardChrome.SWISS_HAIRLINE,
         PreviewCardChrome.BRUTALIST_FRAME,
         PreviewCardChrome.SKEUOMORPH_TACTILE,
@@ -986,22 +1030,10 @@ private fun LiveDesignPreviewCard(
         -> Modifier.fillMaxWidth()
     }
 
-    val cardColor = when (previewLook.previewCardChrome) {
-        PreviewCardChrome.LIQUID_GLASS -> Color.Transparent
-
-        PreviewCardChrome.BEVEL_3D,
-        PreviewCardChrome.FRUTIGER_AERO_GLOSS,
-        PreviewCardChrome.SWISS_HAIRLINE,
-        PreviewCardChrome.BRUTALIST_FRAME,
-        PreviewCardChrome.SKEUOMORPH_TACTILE,
-        PreviewCardChrome.CYBERPUNK_CHAMFER,
-        PreviewCardChrome.LCARS_CAP,
-        PreviewCardChrome.MAC_AQUA_PINSTRIPE,
-        PreviewCardChrome.CRT_TERMINAL,
-        PreviewCardChrome.METRO_FLAT,
-        PreviewCardChrome.STANDARD,
-        -> previewLook.cardSurface
-    }
+    val cardColor = previewCardContainerColor(
+        previewCardChrome = previewLook.previewCardChrome,
+        cardSurface = previewLook.cardSurface,
+    )
     val cardBorder = when (previewLook.previewCardChrome) {
         PreviewCardChrome.LIQUID_GLASS, PreviewCardChrome.BEVEL_3D -> null
 
@@ -1044,7 +1076,12 @@ private fun LiveDesignPreviewCard(
                 tonalElevation = cardElevation,
                 modifier = cardModifier.testTag("appearance_live_preview_card"),
             ) {
-                Box(modifier = Modifier.fillMaxWidth()) {
+                val clippedBackdropModifier = if (previewCardAppliesBackdropInsideSurfaceClip(previewLook.previewCardChrome)) {
+                    Modifier.macAquaPinstripe()
+                } else {
+                    Modifier
+                }
+                Box(modifier = Modifier.fillMaxWidth().then(clippedBackdropModifier)) {
                     if (chrome == NavChrome.PSP_XMB) {
                         XmbSilkWaveBackdrop(modifier = Modifier.matchParentSize())
                     }
@@ -1116,9 +1153,9 @@ private fun LiveDesignPreviewCard(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        SettingsAccentBadge(text = activePalette.family().label, accent = cs.secondary)
+                                        SettingsAccentBadge(text = stringResource(activePalette.family().labelRes), accent = cs.secondary)
                                         if (LayoutPacks.isCanonical(activeLayout.key)) {
-                                            SettingsAccentBadge(text = "Canonical", accent = cs.primary)
+                                            SettingsAccentBadge(text = stringResource(R.string.shell_appearance_canonical_badge), accent = cs.primary)
                                         }
                                         if (largeTypeEnabled) {
                                             SettingsAccentBadge(
@@ -1222,7 +1259,7 @@ private fun LiveDesignPreviewCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Corners: ${activeLayout.cornerProfile.label}",
+                    text = stringResource(R.string.settings_appearance_corners_value, stringResource(activeLayout.cornerProfile.labelRes)),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -1232,7 +1269,7 @@ private fun LiveDesignPreviewCard(
                     color = cs.outlineVariant,
                 )
                 Text(
-                    text = "Density: ${activeLayout.densityProfile.label}",
+                    text = stringResource(R.string.settings_appearance_density_value, stringResource(activeLayout.densityProfile.labelRes)),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -1242,7 +1279,7 @@ private fun LiveDesignPreviewCard(
                     color = cs.outlineVariant,
                 )
                 Text(
-                    text = "Motion: ${activeLayout.motionProfile.label}",
+                    text = stringResource(R.string.settings_appearance_motion_value, stringResource(activeLayout.motionProfile.labelRes)),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -1277,7 +1314,7 @@ private fun FeaturedDesignCombosStrip(
                 val shape = SettingsThemeStyle.buttonShape(layout)
                 Surface(
                     shape = shape,
-                    color = if (isSelected) cs.primaryContainer.copy(alpha = 0.65f) else cs.surfaceContainerLow,
+                    color = if (isSelected) cs.subtleContainerTint(ContainerTone.PRIMARY) else cs.surfaceContainerLow,
                     border = BorderStroke(
                         width = if (isSelected) 1.5.dp else 1.dp,
                         color = if (isSelected) cs.primary else cs.outlineVariant,
@@ -1285,7 +1322,7 @@ private fun FeaturedDesignCombosStrip(
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .clip(shape)
-                        .clickable(role = Role.Button) {
+                        .audioClickable(role = Role.Button) {
                             performHaptic(HapticEffect.CHIP_TAP)
                             onSelectCombo(combo)
                         }
@@ -1351,10 +1388,14 @@ private fun AppearanceLayoutPackSection(
             exit = fadeOut() + shrinkVertically(),
         ) {
             if (onToggleCrtEffects != null) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                val crtLook = LocalLinkpointLook.current
+                ThemedSurface(
+                    role = ThemedSurfaceRole.TILE,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(
+                        crtLook.controlBorderWidth.coerceAtLeast(1.dp),
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1390,10 +1431,14 @@ private fun AppearanceLayoutPackSection(
             exit = fadeOut() + shrinkVertically(),
         ) {
             if (onToggleGlassEffects != null) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                val glassLook = LocalLinkpointLook.current
+                ThemedSurface(
+                    role = ThemedSurfaceRole.TILE,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(
+                        glassLook.controlBorderWidth.coerceAtLeast(1.dp),
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1425,9 +1470,10 @@ private fun AppearanceLayoutPackSection(
         }
         val activeLayout = LayoutPacks.byKey(currentLayoutKey)
         val gridPad = (activeLayout.spacingUnit * 0.65f).coerceIn(6.dp, 12.dp)
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.surfaceDim.copy(alpha = 0.45f),
+        ThemedSurface(
+            role = ThemedSurfaceRole.CARD,
+            containerColor = MaterialTheme.colorScheme.surfaceDim.copy(alpha = 0.45f),
+            useDefaultBorder = false,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("appearance_layout_packs_recessed_container"),
@@ -1478,7 +1524,6 @@ private fun AppearanceColourPackSection(
     val lp = LocalLinkpoint.current
     val layout = LocalLinkpointLayout.current
     val performHaptic = rememberHapticPerformer()
-    val performUiAudio = rememberUiAudioPerformer()
     val activePalette = Palettes.byKey(currentPaletteKey)
     val activeGroup = activePalette.family()
 
@@ -1530,10 +1575,9 @@ private fun AppearanceColourPackSection(
         }
 
         // Compact active colour preset indicator visible even when all preset groups are minimized.
-        Surface(
-            shape = MaterialTheme.shapes.small,
-            color = cs.surfaceContainerLow,
-            border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.7f)),
+        ThemedSurface(
+            role = ThemedSurfaceRole.TILE,
+            containerColor = cs.surfaceContainerLow,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("colour_presets_active_summary"),
@@ -1565,7 +1609,7 @@ private fun AppearanceColourPackSection(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = stringResource(R.string.settings_appearance_picker_tap_any_preset_group_below, activeGroup.label),
+                        text = stringResource(R.string.settings_appearance_picker_tap_any_preset_group_below, stringResource(activeGroup.labelRes)),
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
                         maxLines = 1,
@@ -1575,16 +1619,12 @@ private fun AppearanceColourPackSection(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ThemedFlowActionRow(
+            modifier = Modifier.selectableGroup(),
         ) {
             for (fam in PaletteFamily.entries) {
                 ThemedHudChip(
-                    label = fam.label,
+                    label = stringResource(fam.labelRes),
                     selected = selectedFamily == fam,
                     accent = SettingsThemeStyle.presetGroupAccent(fam, cs, lp),
                     role = Role.RadioButton,
@@ -1614,25 +1654,41 @@ private fun AppearanceColourPackSection(
                     }
                 }
 
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (isExpanded) cs.surfaceContainer else cs.surfaceContainerLow,
+                ThemedSurface(
+                    role = ThemedSurfaceRole.CARD,
+                    containerColor = if (isExpanded) cs.surfaceContainer else cs.surfaceContainerLow,
                     contentColor = cs.onSurface,
-                    border = BorderStroke(
-                        width = if (containsActive || isExpanded) 1.5.dp else 1.dp,
-                        color = if (containsActive || isExpanded) groupAccent.copy(alpha = 0.72f) else cs.outlineVariant,
-                    ),
+                    border = if (containsActive || isExpanded) {
+                        BorderStroke(
+                            width = 1.5.dp,
+                            color = groupAccent.copy(alpha = 0.72f),
+                        )
+                    } else {
+                        null
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.fillMaxWidth()) {
+                        val groupLabel = stringResource(group.labelRes)
+                        val groupClickLabel = if (isExpanded) {
+                            stringResource(R.string.settings_appearance_minimize_group_action, groupLabel)
+                        } else {
+                            stringResource(R.string.settings_appearance_expand_group_action, groupLabel)
+                        }
+                        val groupStateDescription = if (isExpanded) {
+                            stringResource(R.string.settings_panel_state_expanded)
+                        } else {
+                            stringResource(R.string.settings_panel_state_minimized)
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .minimumInteractiveComponentSize()
                                 .defaultMinSize(minHeight = 56.dp)
-                                .clickable(
+                                .audioClickable(
                                     role = Role.Button,
-                                    onClickLabel = if (isExpanded) "Minimize ${group.label}" else "Expand ${group.label}",
+                                    onClickLabel = groupClickLabel,
+                                    sound = if (!isExpanded) UiInteractionSound.TOGGLE_ON else UiInteractionSound.TOGGLE_OFF,
                                 ) {
                                     performHaptic(HapticEffect.CHIP_TAP)
                                     val nextExpanded = !isExpanded
@@ -1641,10 +1697,9 @@ private fun AppearanceColourPackSection(
                                     } else {
                                         expandedGroupKeys - group.name
                                     }
-                                    LinkpointUiAudio.performToggle(performUiAudio, nextExpanded)
                                 }
                                 .semantics {
-                                    stateDescription = if (isExpanded) "Expanded" else "Minimized"
+                                    stateDescription = groupStateDescription
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                                 .testTag("preset_group_toggle_${group.name.lowercase()}"),
@@ -1702,8 +1757,7 @@ private fun LayoutPackTile(
     val cs = MaterialTheme.colorScheme
     val borderColor = if (selected) cs.primary else cs.outlineVariant
     val containerColor = when {
-        selected && activeLayout.navChrome == NavChrome.LCARS_SPLIT_FRAME -> cs.primaryContainer.copy(alpha = 0.45f)
-        selected -> cs.primaryContainer.copy(alpha = 0.35f)
+        selected -> cs.subtleContainerTint(ContainerTone.PRIMARY)
         activeLayout.navChrome == NavChrome.LCARS_SPLIT_FRAME -> cs.surfaceContainerLow
         else -> cs.surfaceContainerLow
     }
@@ -1713,18 +1767,20 @@ private fun LayoutPackTile(
         else -> activeLayout.borderWidth.coerceAtLeast(1.dp)
     }
 
-    Surface(
+    val tileLook = LocalLinkpointLook.current
+    ThemedSurface(
+        role = ThemedSurfaceRole.TILE,
         modifier = modifier
             .defaultMinSize(minHeight = 96.dp)
-            .clip(MaterialTheme.shapes.medium)
-            .selectable(
+            .clip(tileLook.tileShape)
+            .audioSelectable(
                 selected = selected,
                 onClick = onClick,
                 role = Role.RadioButton,
+                sound = null,
             )
             .testTag("layout_pack_${pack.key}"),
-        shape = MaterialTheme.shapes.medium,
-        color = containerColor,
+        containerColor = containerColor,
         contentColor = cs.onSurface,
         border = BorderStroke(borderWidth, borderColor),
     ) {
@@ -2003,16 +2059,16 @@ private fun PaletteRow(
     val activeLayout = LocalLinkpointLayout.current
     val cs = MaterialTheme.colorScheme
     val borderColor = if (selected) groupAccent else cs.outlineVariant
-    val bgColor = if (selected) cs.primaryContainer.copy(alpha = 0.30f) else cs.surfaceContainerLow
+    val bgColor = if (selected) cs.subtleContainerTint(ContainerTone.PRIMARY) else cs.surfaceContainerLow
 
-    Surface(
+    ThemedSurface(
+        role = ThemedSurfaceRole.TILE,
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 56.dp),
-        shape = MaterialTheme.shapes.small,
-        color = bgColor,
+        containerColor = bgColor,
         contentColor = cs.onSurface,
-        border = BorderStroke(if (selected) 2.dp else 1.dp, borderColor),
+        border = if (selected) BorderStroke(2.dp, borderColor) else null,
     ) {
         ThemedRadioRow(
             title = SettingsThemeStyle.formatTitle(palette.name, activeLayout),

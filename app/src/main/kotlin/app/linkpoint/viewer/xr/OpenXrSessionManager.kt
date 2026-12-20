@@ -36,7 +36,7 @@ data class XrRuntimeStatus(
  * (handheld Phototools camera framing).
  */
 class RotationVectorSensorStream(context: Context) : SensorEventListener {
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val sensorManager = context.getSystemService(SensorManager::class.java)
     private val rotationSensor: Sensor? =
         sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)

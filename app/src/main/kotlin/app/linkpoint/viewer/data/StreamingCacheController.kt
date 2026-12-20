@@ -93,6 +93,9 @@ class StreamingCacheController(
         SimpleCache.delete(dir, dbProvider)
     }
 
+    @Volatile
+    internal var onBeforeSimpleCacheReleaseForTesting: (() -> Unit)? = null
+
     private var okHttpCache: Cache? = null
     private var coilDiskCache: CoilDiskCache? = null
     private var activeCoilImageLoader: ImageLoader? = null
@@ -107,7 +110,7 @@ class StreamingCacheController(
         private set
 
     init {
-        rebuildDownloadClientsLocked()
+        val _ = rebuildDownloadClientsLocked()
     }
 
     /** Current Coil in-memory image cache ceiling in bytes. */
@@ -125,6 +128,33 @@ class StreamingCacheController(
         }
     }
 
+    /**
+     * Returns true when [reconfigure] with these streaming parameters would release the active
+     * Media3 [SimpleCache]. Uses the exact same comparison as [reconfigure].
+     */
+    fun willResetStreamingCache(
+        newRootDir: File,
+        newStreamingLimitBytes: Long,
+        newStreamingEnabled: Boolean,
+    ): Boolean = synchronized(lock) {
+        willResetStreamingCacheLocked(
+            newRootDir = newRootDir,
+            newStreamingLimitBytes = newStreamingLimitBytes,
+            newStreamingEnabled = newStreamingEnabled,
+        )
+    }
+
+    private fun willResetStreamingCacheLocked(
+        newRootDir: File,
+        newStreamingLimitBytes: Long,
+        newStreamingEnabled: Boolean,
+    ): Boolean {
+        val rootChanged = rootDir.absolutePath != newRootDir.absolutePath
+        return rootChanged ||
+            streamingLimitBytes != newStreamingLimitBytes.coerceAtLeast(0L) ||
+            streamingEnabled != newStreamingEnabled
+    }
+
     fun reconfigure(
         newRootDir: File,
         newStreamingLimitBytes: Long,
@@ -134,11 +164,13 @@ class StreamingCacheController(
     ) {
         synchronized(lock) {
             val rootChanged = rootDir.absolutePath != newRootDir.absolutePath
-            val streamingChanged = rootChanged ||
-                streamingLimitBytes != newStreamingLimitBytes ||
-                streamingEnabled != newStreamingEnabled
+            val streamingChanged = willResetStreamingCacheLocked(
+                newRootDir = newRootDir,
+                newStreamingLimitBytes = newStreamingLimitBytes,
+                newStreamingEnabled = newStreamingEnabled,
+            )
             val downloadsChanged = rootChanged ||
-                downloadsLimitBytes != newDownloadsLimitBytes ||
+                downloadsLimitBytes != newDownloadsLimitBytes.coerceAtLeast(0L) ||
                 downloadsEnabled != newDownloadsEnabled
 
             rootDir = newRootDir
@@ -152,10 +184,11 @@ class StreamingCacheController(
                 releaseSimpleCacheLocked(deleteDir = false)
             }
             if (downloadsChanged) {
-                rebuildDownloadClientsLocked()
+                val previousCoilDiskCache = rebuildDownloadClientsLocked()
                 if (coilInstalled) {
                     refreshCoilImageLoaderLocked()
                 }
+                val _ = runCatching { previousCoilDiskCache?.shutdown() }
             }
         }
     }
@@ -372,7 +405,11 @@ class StreamingCacheController(
                 cachedStreamingFallbackBytes = null
             }
             if (dir.exists()) {
-                val _ = runCatching { simpleCacheDeleteAction(dir) }
+                val _ = runCatching {
+                    simpleCacheDeleteAction(dir)
+                }.onFailure { err ->
+                    Log.w(TAG, "SimpleCache.delete failed for $dir: ${err.message}")
+                }
                 DiskByteCache.deleteDirectoryContents(dir)
             }
         }
@@ -385,10 +422,11 @@ class StreamingCacheController(
             DiskByteCache.deleteDirectoryContents(File(rootDir, HTTP_CACHE_DIR))
             DiskByteCache.deleteDirectoryContents(File(rootDir, COIL_CACHE_DIR))
             purgeLegacyCoilDiskCacheLocked()
-            rebuildDownloadClientsLocked()
+            val previousCoilDiskCache = rebuildDownloadClientsLocked()
             if (coilInstalled) {
                 refreshCoilImageLoaderLocked()
             }
+            val _ = runCatching { previousCoilDiskCache?.shutdown() }
         }
     }
 
@@ -403,7 +441,9 @@ class StreamingCacheController(
                 val _ = runCatching { loader.memoryCache?.clear() }
                 val _ = runCatching { coilImageLoaderShutdownAction(loader) }
             }
+            val previousCoilDiskCache = coilDiskCache
             coilDiskCache = null
+            val _ = runCatching { previousCoilDiskCache?.shutdown() }
         }
     }
 
@@ -439,6 +479,7 @@ class StreamingCacheController(
     }
 
     private fun releaseSimpleCacheLocked(deleteDir: Boolean) {
+        onBeforeSimpleCacheReleaseForTesting?.invoke()
         val dir = simpleCacheDir ?: File(rootDir, STREAMING_DIR)
         simpleCache?.let { cache ->
             val _ = runCatching { cache.release() }
@@ -447,14 +488,19 @@ class StreamingCacheController(
         simpleCacheDir = null
         simpleCacheLimit = -1L
         if (deleteDir && dir.exists()) {
-            val _ = runCatching { simpleCacheDeleteAction(dir) }
+            val _ = runCatching {
+                simpleCacheDeleteAction(dir)
+            }.onFailure { err ->
+                Log.w(TAG, "SimpleCache.delete failed for $dir: ${err.message}")
+            }
             DiskByteCache.deleteDirectoryContents(dir)
         }
     }
 
-    private fun rebuildDownloadClientsLocked() {
+    private fun rebuildDownloadClientsLocked(): CoilDiskCache? {
         val _ = runCatching { okHttpCache?.close() }
         okHttpCache = null
+        val previousCoilDiskCache = coilDiskCache
 
         val httpBytes = if (downloadsEnabled) (downloadsLimitBytes / 3L).coerceAtLeast(0L) else 0L
         val coilBytes = if (downloadsEnabled) (downloadsLimitBytes / 3L).coerceAtLeast(0L) else 0L
@@ -483,6 +529,7 @@ class StreamingCacheController(
             val _ = attachOkHttpCacheInterceptors(clientBuilder, activeHttpCache)
         }
         cachingOkHttpClient = clientBuilder.build()
+        return previousCoilDiskCache
     }
 
     internal fun attachOkHttpCacheInterceptors(

@@ -212,4 +212,42 @@ class McpRelayProtocolTest {
         val metadataIp = McpRelayProtocol.validateRelayUrl("wss://169.254.169.254/relay", EndpointPolicy.ALLOW_LOCAL)
         assertTrue("Expected link-local metadata IP blocked even under ALLOW_LOCAL", metadataIp is McpUrlValidation.Invalid)
     }
+
+    @Test
+    fun `url validation failures carry a typed reason kind with the English seam intact`() {
+        fun kindOf(validation: McpUrlValidation): McpUrlValidationReason? {
+            assertTrue("Expected Invalid, got $validation", validation is McpUrlValidation.Invalid)
+            return (validation as McpUrlValidation.Invalid).kind
+        }
+        assertEquals(McpUrlValidationReason.RELAY_EMPTY, kindOf(McpRelayProtocol.validateRelayUrl("")))
+        assertEquals(McpUrlValidationReason.RELAY_SCHEME, kindOf(McpRelayProtocol.validateRelayUrl("https://relay.example.com")))
+        assertEquals(
+            McpUrlValidationReason.RELAY_CREDENTIALS,
+            kindOf(McpRelayProtocol.validateRelayUrl("wss://user:pass@relay.example.com")),
+        )
+        assertEquals(
+            McpUrlValidationReason.RELAY_PLAIN_WS,
+            kindOf(McpRelayProtocol.validateRelayUrl("ws://relay.example.com/mcp")),
+        )
+        assertEquals(
+            McpUrlValidationReason.BLOCKED_METADATA_HOST,
+            kindOf(McpRelayProtocol.validateRelayUrl("wss://169.254.169.254/relay")),
+        )
+        val blocked = McpRelayProtocol.validateRelayUrl("wss://127.0.0.1:8443/relay")
+        assertEquals(McpUrlValidationReason.BLOCKED_NON_PUBLIC_HOST, kindOf(blocked))
+        assertTrue((blocked as McpUrlValidation.Invalid).detail!!.contains("127.0.0.1"))
+        assertEquals(McpUrlValidationReason.PUBLIC_EMPTY, kindOf(McpRelayProtocol.validatePublicEndpointUrl("")))
+        assertEquals(
+            McpUrlValidationReason.PUBLIC_SCHEME,
+            kindOf(McpRelayProtocol.validatePublicEndpointUrl("ftp://mcp.example.com")),
+        )
+        assertEquals(
+            McpUrlValidationReason.PUBLIC_PLAIN_HTTP,
+            kindOf(McpRelayProtocol.validatePublicEndpointUrl("http://mcp.example.com")),
+        )
+        assertEquals(
+            "Enter a wss:// WebSocket relay URL.",
+            (McpRelayProtocol.validateRelayUrl("") as McpUrlValidation.Invalid).reason,
+        )
+    }
 }

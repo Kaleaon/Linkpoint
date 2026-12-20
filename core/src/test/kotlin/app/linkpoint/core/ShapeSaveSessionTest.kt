@@ -1,5 +1,6 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.cache.DiskByteCache
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
@@ -29,7 +30,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -109,6 +113,8 @@ class ShapeSaveSessionTest {
         shapeOwnerMask: Long = WearablePermissions.PERM_ALL,
         calls: MutableList<HttpCall>,
         createdShapeItems: MutableList<Map<String, Any?>> = mutableListOf(),
+        includeViewerAssetCap: Boolean = true,
+        viewerAssetHandler: (String) -> HttpResponse = { HttpResponse(200, existingShapeAssetText().toByteArray(Charsets.UTF_8)) },
     ): Http = object : Http {
         override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = request("GET", url, null, null, headers, timeoutMs)
 
@@ -136,14 +142,14 @@ class ShapeSaveSessionTest {
                     val caps = LinkedHashMap<String, String>().apply {
                         put("FetchInventoryDescendents2", "http://sim.test/inv")
                         put("InventoryAPIv3", "http://sim.test/ais")
-                        put("ViewerAsset", "http://sim.test/asset")
+                        if (includeViewerAssetCap) put("ViewerAsset", "http://sim.test/asset")
                         if (includeUpdateCap) put("UpdateAgentInventory", "http://sim.test/update_inv")
                     }
                     HttpResponse(200, Llsd.toXml(caps).toByteArray())
                 }
 
                 url.startsWith("http://sim.test/asset") -> {
-                    HttpResponse(200, existingShapeAssetText().toByteArray(Charsets.UTF_8))
+                    viewerAssetHandler(url)
                 }
 
                 url == "http://sim.test/update_inv" -> {
@@ -629,6 +635,362 @@ class ShapeSaveSessionTest {
                 assertFalse(calls.any { it.url == "http://sim.test/update_inv" })
                 assertFalse(calls.any { it.method == "DELETE" && it.url.contains("/ais/item/") })
                 assertEquals(shapeItemId, session.wornWearables.value[WearableType.SHAPE]?.lastOrNull()?.itemId)
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    private fun serveUdpWearable(sim: FakeSim, transferId: UUID, payload: ByteArray) {
+        val split = (payload.size / 2).coerceAtLeast(1)
+        val p0 = payload.copyOfRange(0, split)
+        val p1 = payload.copyOfRange(split, payload.size)
+        sim.inject(Messages.transferInfo(transferId, size = payload.size, status = Messages.TRANSFER_STATUS_OK))
+        if (p1.isEmpty()) {
+            sim.inject(Messages.transferPacket(transferId, packet = 0, status = Messages.TRANSFER_STATUS_DONE, data = p0))
+        } else {
+            sim.inject(Messages.transferPacket(transferId, packet = 0, status = Messages.TRANSFER_STATUS_OK, data = p0))
+            sim.inject(Messages.transferPacket(transferId, packet = 1, status = Messages.TRANSFER_STATUS_DONE, data = p1))
+        }
+    }
+
+    @Test
+    fun fetchWearableAssetAndFetchWornWearableFallbackToUdpWithoutViewerAssetCap(): Unit = runBlocking {
+        val cacheDir = Files.createTempDirectory("linkpoint-udp-wearable-cache").toFile()
+        val diskCache = DiskByteCache(cacheDir, initialMaxBytes = 1024L * 1024L)
+        val shirtItemId = UUID.fromString("11111111-0000-4000-8000-000000000055")
+        val shirtAssetId = UUID.fromString("22222222-0000-4000-8000-000000000055")
+        val shapeBytes = existingShapeAssetText().toByteArray(Charsets.UTF_8)
+        val shirtBytes = LLWearable.createDefault(WearableType.SHIRT, "Legacy OpenSim Shirt")
+            .copy(parameters = linkedMapOf(606 to 0.42f))
+            .serializeBytes()
+        val transferLog = CopyOnWriteArrayList<Pair<UUID, Int>>()
+
+        FakeSim().use { sim ->
+            sim.onTransferRequest = { fakeSim, transferId, assetId, assetType ->
+                transferLog += assetId to assetType
+                when {
+                    assetId == shapeAssetId && assetType == 13 -> serveUdpWearable(fakeSim, transferId, shapeBytes)
+                    assetId == shirtAssetId && assetType == 5 -> serveUdpWearable(fakeSim, transferId, shirtBytes)
+                    else -> fakeSim.inject(Messages.transferInfo(transferId, status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE, size = 0))
+                }
+            }
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(includeUpdateCap = false, calls = calls, includeViewerAssetCap = false),
+                scope,
+                assetDiskCache = diskCache,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "seed capabilities") {
+                    it["FetchInventoryDescendents2"] != null
+                }
+                assertTrue(session.capabilities.value["ViewerAsset"] == null)
+
+                // Inject both a bodypart (SHAPE) and clothing (SHIRT) wearable.
+                val wearablesBody = WireWriter()
+                    .uuid(sim.agent)
+                    .uuid(UUID.randomUUID())
+                    .u32(1L)
+                    .u8(2)
+                    .uuid(shapeItemId).uuid(shapeAssetId).u8(WearableType.SHAPE.code)
+                    .uuid(shirtItemId).uuid(shirtAssetId).u8(WearableType.SHIRT.code)
+                    .toByteArray()
+                sim.inject(Outgoing(Msg.AgentWearablesUpdate, wearablesBody, true))
+                val _ = session.wornWearables.awaitState(what = "worn shape and shirt") {
+                    it[WearableType.SHAPE]?.isNotEmpty() == true && it[WearableType.SHIRT]?.isNotEmpty() == true
+                }
+
+                val fetchedShape = session.fetchWearableAsset(shapeAssetId, WearableType.SHAPE)
+                assertEquals("Classic Female Shape", fetchedShape.name)
+                assertEquals(0.37f, fetchedShape.parameters[8888]!!, 0.001f)
+
+                val fetchedShirt = session.fetchWornWearable(WearableType.SHIRT)
+                assertNotNull(fetchedShirt)
+                assertEquals("Legacy OpenSim Shirt", fetchedShirt!!.name)
+                assertEquals(0.42f, fetchedShirt.parameters[606]!!, 0.001f)
+
+                assertEquals(listOf(shapeAssetId to 13, shirtAssetId to 5), transferLog.toList())
+                assertNotNull(diskCache.get("wearable_bodypart_$shapeAssetId"))
+                assertNotNull(diskCache.get("wearable_clothing_$shirtAssetId"))
+
+                // Subsequent fetches must hit disk cache with zero new UDP requests.
+                val cachedShape = session.fetchWornWearable(WearableType.SHAPE)
+                val cachedShirt = session.fetchWearableAsset(shirtAssetId, WearableType.SHIRT)
+                assertEquals("Classic Female Shape", cachedShape?.name)
+                assertEquals("Legacy OpenSim Shirt", cachedShirt.name)
+                assertEquals(2, transferLog.size)
+            } finally {
+                session.logout()
+                scope.cancel()
+                cacheDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun fetchWearableAssetFallsBackToUdpOnHttp500AndEmptyBody(): Unit = runBlocking {
+        val cacheDir = Files.createTempDirectory("linkpoint-http-fallback-cache").toFile()
+        val diskCache = DiskByteCache(cacheDir, initialMaxBytes = 1024L * 1024L)
+        val shirtAssetId = UUID.fromString("22222222-0000-4000-8000-000000000066")
+        val shapeBytes = existingShapeAssetText().toByteArray(Charsets.UTF_8)
+        val shirtBytes = LLWearable.createDefault(WearableType.SHIRT, "UDP Fallback Shirt").serializeBytes()
+        val transferLog = CopyOnWriteArrayList<Pair<UUID, Int>>()
+
+        FakeSim().use { sim ->
+            sim.onTransferRequest = { fakeSim, transferId, assetId, assetType ->
+                transferLog += assetId to assetType
+                when {
+                    assetId == shapeAssetId && assetType == 13 -> serveUdpWearable(fakeSim, transferId, shapeBytes)
+                    assetId == shirtAssetId && assetType == 5 -> serveUdpWearable(fakeSim, transferId, shirtBytes)
+                    else -> fakeSim.inject(Messages.transferInfo(transferId, status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE, size = 0))
+                }
+            }
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeUpdateCap = false,
+                    calls = calls,
+                    includeViewerAssetCap = true,
+                    viewerAssetHandler = { url ->
+                        if (url.contains("bodypart_id=$shapeAssetId")) {
+                            HttpResponse(500, "Internal Server Error".toByteArray())
+                        } else {
+                            HttpResponse(200, ByteArray(0))
+                        }
+                    },
+                ),
+                scope,
+                assetDiskCache = diskCache,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "ViewerAsset capability") {
+                    it["ViewerAsset"] != null
+                }
+
+                val shape = session.fetchWearableAsset(shapeAssetId, WearableType.SHAPE)
+                assertEquals("Classic Female Shape", shape.name)
+
+                val shirt = session.fetchWearableAsset(shirtAssetId, WearableType.SHIRT)
+                assertEquals("UDP Fallback Shirt", shirt.name)
+
+                assertEquals(listOf(shapeAssetId to 13, shirtAssetId to 5), transferLog.toList())
+                assertTrue(calls.any { it.url.contains("bodypart_id=$shapeAssetId") })
+                assertTrue(calls.any { it.url.contains("clothing_id=$shirtAssetId") })
+            } finally {
+                session.logout()
+                scope.cancel()
+                cacheDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun fetchWearableAssetRefetchesWhenDiskCacheHasCorruptBytes(): Unit = runBlocking {
+        val cacheDir = Files.createTempDirectory("linkpoint-corrupt-cache").toFile()
+        val diskCache = DiskByteCache(cacheDir, initialMaxBytes = 1024L * 1024L)
+        diskCache.put("wearable_bodypart_$shapeAssetId", "NOT A VALID LLWEARABLE".toByteArray(Charsets.UTF_8))
+        diskCache.put("wearable_$shapeAssetId", "ALSO CORRUPT".toByteArray(Charsets.UTF_8))
+        val shapeBytes = existingShapeAssetText().toByteArray(Charsets.UTF_8)
+
+        FakeSim().use { sim ->
+            sim.onTransferRequest = { fakeSim, transferId, assetId, assetType ->
+                if (assetId == shapeAssetId && assetType == 13) {
+                    serveUdpWearable(fakeSim, transferId, shapeBytes)
+                } else {
+                    fakeSim.inject(Messages.transferInfo(transferId, status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE, size = 0))
+                }
+            }
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(includeUpdateCap = false, calls = calls, includeViewerAssetCap = false),
+                scope,
+                assetDiskCache = diskCache,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "seed capabilities") {
+                    it["FetchInventoryDescendents2"] != null
+                }
+
+                val shape = session.fetchWearableAsset(shapeAssetId, WearableType.SHAPE)
+                assertEquals("Classic Female Shape", shape.name)
+                // Cache must now hold valid wearable bytes.
+                val healed = LLWearable.parse(diskCache.get("wearable_bodypart_$shapeAssetId")!!)
+                assertEquals("Classic Female Shape", healed.name)
+            } finally {
+                session.logout()
+                scope.cancel()
+                cacheDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun fetchWearableAssetThrowsIOExceptionWithTransportContextWhenBothHttpAndUdpFail(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeUpdateCap = false,
+                    calls = calls,
+                    includeViewerAssetCap = true,
+                    viewerAssetHandler = { HttpResponse(503, ByteArray(0)) },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "ViewerAsset capability") {
+                    it["ViewerAsset"] != null
+                }
+
+                try {
+                    val _ = session.fetchWearableAsset(shapeAssetId, WearableType.SHAPE)
+                    fail("Expected IOException when both HTTP ViewerAsset and UDP TransferRequest fail")
+                } catch (e: IOException) {
+                    val msg = e.message.orEmpty()
+                    assertTrue("Expected HTTP status in error: $msg", msg.contains("HTTP 503"))
+                    assertTrue("Expected UDP context in error: $msg", msg.contains("UDP TransferRequest"))
+                }
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun saveWornShapeFailsClosedWhenExistingAssetFailsToDownloadOrParse(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeUpdateCap = false,
+                    calls = calls,
+                    includeViewerAssetCap = true,
+                    viewerAssetHandler = { HttpResponse(500, ByteArray(0)) },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "ViewerAsset capability") {
+                    it["ViewerAsset"] != null
+                }
+                session.fetchInventoryFolder(bodyPartsId)
+                injectWornShapeFromSim(sim)
+                val _ = session.wornWearables.awaitState(what = "worn shape") {
+                    it[WearableType.SHAPE]?.isNotEmpty() == true
+                }
+
+                val result = session.saveWornShape(VisualParams.defaultParams())
+                assertTrue("Expected ShapeSaveResult.Error on fetch failure, got $result", result is ShapeSaveResult.Error)
+                assertFalse("Must not send AssetUploadRequest when existing shape fetch fails", sim.received.any { it == Msg.AssetUploadRequest })
+                assertFalse("Must not send UpdateInventoryItem when existing shape fetch fails", sim.received.any { it == Msg.UpdateInventoryItem })
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun saveWornShapePreservesAssetLevelIsModifiableCheckOverUdpFallback(): Unit = runBlocking {
+        val noModAssetBytes = existingShapeAssetText(ownerMaskHex = "00080000").toByteArray(Charsets.UTF_8)
+        FakeSim().use { sim ->
+            sim.onTransferRequest = { fakeSim, transferId, assetId, assetType ->
+                if (assetId == shapeAssetId && assetType == 13) {
+                    serveUdpWearable(fakeSim, transferId, noModAssetBytes)
+                } else {
+                    fakeSim.inject(Messages.transferInfo(transferId, status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE, size = 0))
+                }
+            }
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeUpdateCap = false,
+                    shapeOwnerMask = WearablePermissions.PERM_ALL,
+                    calls = calls,
+                    includeViewerAssetCap = false,
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "seed capabilities") {
+                    it["FetchInventoryDescendents2"] != null
+                }
+                session.fetchInventoryFolder(bodyPartsId)
+                injectWornShapeFromSim(sim)
+                val _ = session.wornWearables.awaitState(what = "worn shape") {
+                    it[WearableType.SHAPE]?.isNotEmpty() == true
+                }
+
+                val result = session.saveWornShape(VisualParams.defaultParams())
+                assertTrue("Expected NotModifiable from asset permissions over UDP fallback, got $result", result is ShapeSaveResult.NotModifiable)
+                assertFalse(sim.received.any { it == Msg.AssetUploadRequest })
+                assertFalse(sim.received.any { it == Msg.UpdateInventoryItem })
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun saveWornShapeAsFailsClosedWhenExistingAssetFailsToDownloadOrParse(): Unit = runBlocking {
+        FakeSim().use { sim ->
+            sim.onTransferRequest = { fakeSim, transferId, assetId, assetType ->
+                if (assetId == shapeAssetId && assetType == 13) {
+                    // Return corrupt unparseable bytes over UDP as well.
+                    serveUdpWearable(fakeSim, transferId, "CORRUPT_WEARABLE_PAYLOAD".toByteArray(Charsets.UTF_8))
+                } else {
+                    fakeSim.inject(Messages.transferInfo(transferId, status = Messages.TRANSFER_STATUS_UNKNOWN_SOURCE, size = 0))
+                }
+            }
+            val calls = CopyOnWriteArrayList<HttpCall>()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val session = ViewerSession(
+                buildHttp(
+                    includeUpdateCap = false,
+                    calls = calls,
+                    includeViewerAssetCap = true,
+                    viewerAssetHandler = { HttpResponse(200, "ALSO_CORRUPT".toByteArray(Charsets.UTF_8)) },
+                ),
+                scope,
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                session.connect(buildLogin(sim))
+                val _ = session.capabilities.awaitState(what = "ViewerAsset capability") {
+                    it["ViewerAsset"] != null
+                }
+                session.fetchInventoryFolder(bodyPartsId)
+                injectWornShapeFromSim(sim)
+                val _ = session.wornWearables.awaitState(what = "worn shape") {
+                    it[WearableType.SHAPE]?.isNotEmpty() == true
+                }
+
+                val result = session.saveWornShapeAs("Copy Should Fail Closed", VisualParams.defaultParams())
+                assertTrue("Expected ShapeSaveResult.Error when existing shape asset is corrupt, got $result", result is ShapeSaveResult.Error)
+                assertFalse("Must not send CreateInventoryItem when existing shape fetch/parse fails", sim.received.any { it == Msg.CreateInventoryItem })
+                assertFalse("Must not send AssetUploadRequest when existing shape fetch/parse fails", sim.received.any { it == Msg.AssetUploadRequest })
             } finally {
                 session.logout()
                 scope.cancel()

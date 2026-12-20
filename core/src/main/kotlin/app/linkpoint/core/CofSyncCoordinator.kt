@@ -2,13 +2,16 @@ package app.linkpoint.core
 
 import app.linkpoint.core.inventory.AisHttpException
 import app.linkpoint.core.inventory.AisLinkRequest
+import app.linkpoint.core.inventory.InventoryFetchException
 import app.linkpoint.core.inventory.InventoryRepository
 import app.linkpoint.core.inventory.PartialBatchCreateLinksException
 import app.linkpoint.core.inventory.PartialBatchDeleteException
+import app.linkpoint.core.model.CofSyncFailureKind
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.SessionNoticeReason
 import app.linkpoint.core.model.WearableLayerOrderCodec
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.net.Messages
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
 import java.util.UUID
 import java.util.logging.Logger
 
@@ -36,7 +40,8 @@ internal class CofSyncCoordinator(
     private val fetchFolder: suspend (UUID) -> Unit,
     private val refreshFolder: suspend (UUID) -> Unit = fetchFolder,
     private val repositoryProvider: () -> InventoryRepository,
-    private val onSyncFailure: (message: String, cause: Throwable?) -> Unit,
+    private val onSyncFailure: (message: String, cause: Throwable?) -> Unit = { _, _ -> },
+    private val onSyncFailureReason: ((reason: SessionNoticeReason, message: String, cause: Throwable?) -> Unit)? = null,
     private val onUpdatedCategoryVersions: (Map<String, Int>) -> Unit = {},
     private val canFetchCof: () -> Boolean = { false },
     private val onLocalInventoryIdsCreated: (Collection<UUID>) -> Unit = {},
@@ -50,6 +55,15 @@ internal class CofSyncCoordinator(
     private val cofLoadRetryDelayMs: Long = DEFAULT_COF_LOAD_RETRY_DELAY_MS,
 ) {
     private suspend inline fun <T> withOptionalLock(block: suspend () -> T): T = if (mutex != null) mutex.withLock { block() } else block()
+
+    private fun reportSyncFailure(
+        kind: CofSyncFailureKind,
+        message: String,
+        cause: Throwable?,
+    ) {
+        onSyncFailureReason?.invoke(SessionNoticeReason.CofSyncFailed(kind), message, cause)
+        onSyncFailure(message, cause)
+    }
 
     /** Ensure [cofId] is loaded in [inventoryFlow]. */
     suspend fun ensureCofLoaded(cofId: UUID): Boolean = withOptionalLock {
@@ -196,6 +210,7 @@ internal class CofSyncCoordinator(
             val resolved = inv.resolveItem(rawItem)
             if (inv.isLibraryItem(resolved)) continue
             val targetId = inv.linkTargetId(rawItem)
+            if (targetId in replacedItemIds) continue
             if (!existingTargetIds.add(targetId)) continue
             val effType = inv.effectiveAssetType(rawItem)
             val linkInvType = when (effType) {
@@ -238,6 +253,9 @@ internal class CofSyncCoordinator(
         }
 
         val repo = repositoryProvider()
+        val beforeCofItemIds = inventoryFlow.value.items[cofId].orEmpty().mapTo(HashSet()) { it.id }
+        val confirmedLinkIds = HashSet<UUID>()
+        val unconfirmedUdpLinks = mutableListOf<PendingCofLink>()
         val addedEntries = mutableListOf<InventoryItem>()
         var firstCreateError: Throwable? = null
         var anyCreateFailed = false
@@ -286,6 +304,9 @@ internal class CofSyncCoordinator(
                     val trimmed = batchResult.value.getOrNull(index)?.trim().orEmpty()
                     if (trimmed.isEmpty()) {
                         needsCofRefresh = true
+                        if (!batchResult.usedAis) {
+                            unconfirmedUdpLinks += pending
+                        }
                         continue
                     }
                     val parsed =
@@ -299,8 +320,12 @@ internal class CofSyncCoordinator(
                         }
                     if (parsed == Messages.NULL_UUID || parsed == pending.targetId || parsed == cofId) {
                         needsCofRefresh = true
+                        if (!batchResult.usedAis) {
+                            unconfirmedUdpLinks += pending
+                        }
                         continue
                     }
+                    confirmedLinkIds += parsed
                     addedEntries +=
                         InventoryItem(
                             id = parsed,
@@ -348,6 +373,39 @@ internal class CofSyncCoordinator(
             }
         }
 
+        if (!refreshFailed && unconfirmedUdpLinks.isNotEmpty()) {
+            val refreshedItems = inventoryFlow.value.items[cofId].orEmpty()
+            val matchedIds = HashSet<UUID>()
+            var missingCount = 0
+            for (pending in unconfirmedUdpLinks) {
+                val candidates = refreshedItems.filter { candidate ->
+                    candidate.id != Messages.NULL_UUID &&
+                        candidate.id != pending.targetId &&
+                        candidate.id != cofId &&
+                        candidate.id !in beforeCofItemIds &&
+                        candidate.id !in confirmedLinkIds &&
+                        candidate.id !in matchedIds &&
+                        candidate.assetType == pending.request.assetType &&
+                        candidate.assetId == pending.targetId
+                }
+                val matched = candidates.firstOrNull { it.name.equals(pending.request.name, ignoreCase = true) }
+                    ?: candidates.firstOrNull()
+                if (matched != null) {
+                    matchedIds += matched.id
+                } else {
+                    missingCount++
+                }
+            }
+            if (missingCount > 0) {
+                anyCreateFailed = true
+                if (firstCreateError == null) {
+                    firstCreateError = IOException(
+                        "Server did not confirm $missingCount Current Outfit Folder link(s) after refresh.",
+                    )
+                }
+            }
+        }
+
         if (anyCreateFailed || refreshFailed) {
             markCofStale(cofId)
             allSucceeded = false
@@ -360,11 +418,11 @@ internal class CofSyncCoordinator(
                             (refreshError?.message ?: "folder fetch transport unavailable"),
                     )
                 }
-                onSyncFailure(msg, firstCreateError)
+                reportSyncFailure(CofSyncFailureKind.SAVE_LINK, msg, firstCreateError)
             } else {
                 val msg = "Failed to refresh Current Outfit Folder after link creation"
                 logger.warning("$msg ($cofId): ${refreshError?.message ?: "folder fetch transport unavailable"}")
-                onSyncFailure(msg, refreshError)
+                reportSyncFailure(CofSyncFailureKind.REFRESH_AFTER_CREATE, msg, refreshError)
             }
         }
 
@@ -463,7 +521,7 @@ internal class CofSyncCoordinator(
             markCofStale(cofId)
             val msg = "Failed to save wearable layer order on server"
             logger.warning("$msg: ${firstError?.message ?: "unknown error"}")
-            onSyncFailure(msg, firstError)
+            reportSyncFailure(CofSyncFailureKind.SAVE_LAYER_ORDER, msg, firstError)
         }
 
         !anyFailed
@@ -507,7 +565,8 @@ internal class CofSyncCoordinator(
                 false
             }
             if (loaded) return true
-            if (attempt < attempts && canFetchCof()) {
+            val nonRetryable = loadError is InventoryFetchException && !loadError.retryable
+            if (!nonRetryable && attempt < attempts && canFetchCof()) {
                 if (cofLoadRetryDelayMs > 0L) {
                     delay(cofLoadRetryDelayMs * attempt)
                 }
@@ -521,7 +580,7 @@ internal class CofSyncCoordinator(
             if (loadError == null) {
                 logger.warning("$msg ($cofId): folder remained unloaded after fetch")
             }
-            onSyncFailure(msg, loadError)
+            reportSyncFailure(CofSyncFailureKind.LOAD_BEFORE_UPDATE, msg, loadError)
         }
         return false
     }
@@ -608,7 +667,7 @@ internal class CofSyncCoordinator(
             markCofStale(cofId)
             val msg = "Failed to delete Current Outfit Folder link on server"
             logger.warning("$msg: ${firstError?.message ?: "server returned false"}")
-            onSyncFailure(msg, firstError)
+            reportSyncFailure(CofSyncFailureKind.DELETE_LINK, msg, firstError)
         }
 
         return !anyFailed

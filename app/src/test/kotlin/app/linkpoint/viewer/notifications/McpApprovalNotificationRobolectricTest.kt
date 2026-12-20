@@ -67,7 +67,7 @@ import org.robolectric.annotation.Config
 import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class McpApprovalNotificationRobolectricTest {
 
     @get:Rule
@@ -90,7 +90,10 @@ class McpApprovalNotificationRobolectricTest {
     fun `builds high-priority notification with countdown, relay warning, queue badge, deep link, and immutable actions`() {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val nm = app.getSystemService(NotificationManager::class.java)!!
-        val bgPoster = AndroidBackgroundNotificationPoster(context = app)
+        val bgPoster = AndroidBackgroundNotificationPoster(
+            context = app,
+            channelConfigProvider = { BackgroundNotificationChannelConfig() },
+        )
         bgPoster.ensureChannelsRegistered()
 
         val channel = nm.getNotificationChannel(BackgroundNotificationChannel.MCP_APPROVALS.versionedChannelId(1))

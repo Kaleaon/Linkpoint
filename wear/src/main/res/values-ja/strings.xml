@@ -1,0 +1,94 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">離席中</string>
+    <string name="wear_action_back">戻る</string>
+    <string name="wear_action_busy">取り込み中</string>
+    <string name="wear_action_cancel">キャンセル</string>
+    <string name="wear_action_confirm_tp">テレポート</string>
+    <string name="wear_action_mute">マイクをミュート</string>
+    <string name="wear_action_online">オンライン</string>
+    <string name="wear_action_shutter">シャッター</string>
+    <string name="wear_action_stop_routine">ルーチンを停止</string>
+    <string name="wear_action_sync">スマホと同期</string>
+    <string name="wear_action_teleport_home">ホームへテレポート</string>
+    <string name="wear_action_unmute">ミュート解除</string>
+    <string name="wear_camera_capturing">撮影中…</string>
+    <string name="wear_camera_countdown">%1$d秒後に撮影…</string>
+    <string name="wear_camera_error_viewport">先にスマートフォンで3Dビューを開いてください</string>
+    <string name="wear_camera_ready_hint">スマートフォンの3Dビューを撮影します</string>
+    <string name="wear_camera_saved">保存済み: %1$s</string>
+    <string name="wear_camera_take_snapshot">スナップショット撮影</string>
+    <string name="wear_camera_timer_3s">3秒タイマー</string>
+    <string name="wear_camera_title">カメラシャッター</string>
+    <string name="wear_command_error_failed">コマンドに失敗しました</string>
+    <string name="wear_command_error_no_phone">スマートフォン未接続</string>
+    <string name="wear_command_sending">送信中…</string>
+    <string name="wear_command_sent">スマートフォンに送信しました</string>
+    <string name="wear_command_tap_to_retry">タップして再試行</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="other">オンラインのフレンド %1$d 人</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="other">オンラインのフレンド %1$d 人</item>
+    </plurals>
+    <string name="wear_complication_friends_title">フレンド</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="other">未読 IM %1$d 件</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="other">未読 IM %1$d 件</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d IM</string>
+    <string name="wear_complication_im_title">IM</string>
+    <string name="wear_complication_label">Linkpoint ステータス</string>
+    <string name="wear_complication_offline_cd">Linkpoint オフライン</string>
+    <string name="wear_complication_offline_long">Linkpoint オフライン</string>
+    <string name="wear_complication_offline_short">オフ</string>
+    <plurals name="wear_friends_count">
+        <item quantity="other">フレンド %1$d 人</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">音声入力を利用できません</string>
+    <string name="wear_im_empty">未読IMはありません</string>
+    <string name="wear_im_quick_reply_brb">すぐ戻ります</string>
+    <string name="wear_im_quick_reply_busy">今は話せません</string>
+    <string name="wear_im_quick_reply_omw">向かっています</string>
+    <string name="wear_im_quick_reply_thanks">ありがとう！</string>
+    <string name="wear_im_reply_dictate">音声で返信</string>
+    <string name="wear_im_reply_prompt">%1$sに返信</string>
+    <string name="wear_im_title">未読IM</string>
+    <string name="wear_nav_camera">カメラ</string>
+    <string name="wear_nav_im_reply">IM</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="other">未読 %1$d件</item>
+    </plurals>
+    <string name="wear_nav_radar">レーダー</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="other">近く %1$d人</item>
+    </plurals>
+    <string name="wear_nav_routines">ルーチン</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="other">%1$d件利用可能</item>
+    </plurals>
+    <string name="wear_presence_away">離席中</string>
+    <string name="wear_presence_busy">取り込み中</string>
+    <string name="wear_presence_offline">オフライン</string>
+    <string name="wear_presence_online">オンライン</string>
+    <string name="wear_radar_distance_m">%1$d m</string>
+    <string name="wear_radar_empty">近くにアバターはいません</string>
+    <string name="wear_radar_title">周辺レーダー</string>
+    <string name="wear_routines_cancelled">キャンセル済み</string>
+    <string name="wear_routines_completed">完了</string>
+    <string name="wear_routines_empty">同期済みルーチンなし</string>
+    <string name="wear_routines_failed">ルーチン失敗</string>
+    <string name="wear_routines_running">実行中 %1$d/%2$d</string>
+    <string name="wear_routines_title">クイックルーチン</string>
+    <string name="wear_status_disconnected_hint">スマホで接続してセッションを操作</string>
+    <string name="wear_teleport_confirm_body">現在のリージョンを離れてホームへテレポートしますか？</string>
+    <string name="wear_teleport_confirm_title">ホームへテレポートしますか？</string>
+    <string name="wear_tile_description">Second Life の状態を確認し、ボイスミュートや離席中を切り替えます。</string>
+    <string name="wear_tile_label">Linkpoint プレゼンス</string>
+    <string name="wear_unread_im_count">%1$d IM</string>
+    <string name="wear_voice_live">マイク有効</string>
+    <string name="wear_voice_muted">ミュート中</string>
+    <string name="wear_voice_off">ボイスオフ</string>
+</resources>

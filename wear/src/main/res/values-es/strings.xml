@@ -1,0 +1,110 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">Ausente</string>
+    <string name="wear_action_back">Atrás</string>
+    <string name="wear_action_busy">Ocupado</string>
+    <string name="wear_action_cancel">Cancelar</string>
+    <string name="wear_action_confirm_tp">Teletransportar</string>
+    <string name="wear_action_mute">Silenciar mic.</string>
+    <string name="wear_action_online">En línea</string>
+    <string name="wear_action_shutter">Disparar</string>
+    <string name="wear_action_stop_routine">Detener rutina</string>
+    <string name="wear_action_sync">Sincronizar</string>
+    <string name="wear_action_teleport_home">Teletransportar a casa</string>
+    <string name="wear_action_unmute">Activar mic.</string>
+    <string name="wear_camera_capturing">Capturando…</string>
+    <string name="wear_camera_countdown">Capturando en %1$d…</string>
+    <string name="wear_camera_error_viewport">Abre primero la vista 3D en tu teléfono</string>
+    <string name="wear_camera_ready_hint">Captura la vista 3D activa en tu teléfono</string>
+    <string name="wear_camera_saved">Guardado: %1$s</string>
+    <string name="wear_camera_take_snapshot">Tomar captura</string>
+    <string name="wear_camera_timer_3s">Temporizador 3 s</string>
+    <string name="wear_camera_title">Disparador</string>
+    <string name="wear_command_error_failed">Error al enviar</string>
+    <string name="wear_command_error_no_phone">Sin teléfono conectado</string>
+    <string name="wear_command_sending">Enviando…</string>
+    <string name="wear_command_sent">Enviado al teléfono</string>
+    <string name="wear_command_tap_to_retry">Toca para reintentar</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="one">%1$d amigo en línea</item>
+        <item quantity="many">%1$d amigos en línea</item>
+        <item quantity="other">%1$d amigos en línea</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="one">%1$d amigo en línea</item>
+        <item quantity="many">%1$d amigos en línea</item>
+        <item quantity="other">%1$d amigos en línea</item>
+    </plurals>
+    <string name="wear_complication_friends_title">Amigos</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="one">%1$d MI sin leer</item>
+        <item quantity="many">%1$d MI sin leer</item>
+        <item quantity="other">%1$d MI sin leer</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="one">%1$d MI sin leer</item>
+        <item quantity="many">%1$d MI sin leer</item>
+        <item quantity="other">%1$d MI sin leer</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d MI</string>
+    <string name="wear_complication_im_title">MI</string>
+    <string name="wear_complication_label">Estado de Linkpoint</string>
+    <string name="wear_complication_offline_cd">Linkpoint sin conexión</string>
+    <string name="wear_complication_offline_long">Linkpoint sin conexión</string>
+    <string name="wear_complication_offline_short">Desc.</string>
+    <plurals name="wear_friends_count">
+        <item quantity="one">%1$d amigo</item>
+        <item quantity="many">%1$d amigos</item>
+        <item quantity="other">%1$d amigos</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">Entrada de voz no disponible</string>
+    <string name="wear_im_empty">Sin IMs sin leer</string>
+    <string name="wear_im_quick_reply_brb">Vuelvo enseguida</string>
+    <string name="wear_im_quick_reply_busy">No puedo hablar ahora</string>
+    <string name="wear_im_quick_reply_omw">En camino</string>
+    <string name="wear_im_quick_reply_thanks">¡Gracias!</string>
+    <string name="wear_im_reply_dictate">Dictar respuesta</string>
+    <string name="wear_im_reply_prompt">Responder a %1$s</string>
+    <string name="wear_im_title">IMs sin leer</string>
+    <string name="wear_nav_camera">Cámara</string>
+    <string name="wear_nav_im_reply">IMs</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="one">%1$d sin leer</item>
+        <item quantity="many">%1$d sin leer</item>
+        <item quantity="other">%1$d sin leer</item>
+    </plurals>
+    <string name="wear_nav_radar">Radar</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="one">%1$d cerca</item>
+        <item quantity="many">%1$d cerca</item>
+        <item quantity="other">%1$d cerca</item>
+    </plurals>
+    <string name="wear_nav_routines">Rutinas</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="one">%1$d disponibles</item>
+        <item quantity="many">%1$d disponibles</item>
+        <item quantity="other">%1$d disponibles</item>
+    </plurals>
+    <string name="wear_presence_away">Ausente</string>
+    <string name="wear_presence_busy">Ocupado</string>
+    <string name="wear_presence_offline">Sin conexión</string>
+    <string name="wear_presence_online">En línea</string>
+    <string name="wear_radar_distance_m">%1$d m</string>
+    <string name="wear_radar_empty">Sin avatares cerca</string>
+    <string name="wear_radar_title">Radar cercano</string>
+    <string name="wear_routines_cancelled">Cancelada</string>
+    <string name="wear_routines_completed">Completada</string>
+    <string name="wear_routines_empty">Sin rutinas sincronizadas</string>
+    <string name="wear_routines_failed">Error en la rutina</string>
+    <string name="wear_routines_running">Ejecutando %1$d/%2$d</string>
+    <string name="wear_routines_title">Rutinas rápidas</string>
+    <string name="wear_status_disconnected_hint">Conéctate en el teléfono para controlar la sesión</string>
+    <string name="wear_teleport_confirm_body">¿Salir de la región actual y teletransportarte a casa?</string>
+    <string name="wear_teleport_confirm_title">¿Teletransportar a casa?</string>
+    <string name="wear_tile_description">Supervisa el estado de Second Life y cambia el silencio de voz o Ausente.</string>
+    <string name="wear_tile_label">Presencia de Linkpoint</string>
+    <string name="wear_unread_im_count">%1$d MI</string>
+    <string name="wear_voice_live">Mic. activo</string>
+    <string name="wear_voice_muted">Silenciado</string>
+    <string name="wear_voice_off">Voz apagada</string>
+</resources>

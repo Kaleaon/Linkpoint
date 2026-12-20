@@ -7,6 +7,10 @@ import app.linkpoint.core.mcp.McpExecutionResult
 import app.linkpoint.core.mcp.McpSessionBridge
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ConnectionState
+import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.OutfitActionResult
 import app.linkpoint.core.model.PrimPreset
 import app.linkpoint.core.model.TeleportHistoryFilter
 import app.linkpoint.core.scene.AvatarPoser
@@ -17,6 +21,7 @@ import app.linkpoint.core.tools.SlurlParser
 import app.linkpoint.viewer.world.GraphicsPreset
 import app.linkpoint.viewer.world.MobileMaterialCompiler
 import app.linkpoint.viewer.world.RenderEngineBackend
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -28,8 +33,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import java.util.Base64
+import java.util.Locale
 import java.util.UUID
+import kotlin.io.encoding.Base64
 import kotlin.math.sqrt
 
 /**
@@ -51,7 +57,7 @@ class McpSessionBridgeImpl(
             "search_scene_objects" -> searchSceneObjects(arguments)
 
             "get_recent_chat" -> {
-                val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 20).coerceIn(1, 50)
+                val limit = (arguments.argInt("limit") ?: 20).coerceIn(1, 50)
                 McpExecutionResult(text = buildRecentChatJson(limit))
             }
 
@@ -63,8 +69,8 @@ class McpSessionBridgeImpl(
 
             "get_app_diagnostics" -> McpExecutionResult(
                 text = buildAppDiagnosticsJson(
-                    includeBreadcrumbs = arguments["includeBreadcrumbs"]?.jsonPrimitive?.booleanOrNull ?: true,
-                    includeMeshScan = arguments["includeMeshScan"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    includeBreadcrumbs = arguments.argBoolean("includeBreadcrumbs") ?: true,
+                    includeMeshScan = arguments.argBoolean("includeMeshScan") ?: false,
                 ),
             )
 
@@ -81,9 +87,9 @@ class McpSessionBridgeImpl(
             "capture_viewport_and_scene" -> captureViewportAndScene(arguments)
 
             "run_app_test_suite" -> {
-                val suite = arguments["suite"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "all" }
-                val includeNet = arguments["includeNetworkProbe"]?.jsonPrimitive?.booleanOrNull ?: false
-                val restoreRoute = arguments["restoreOriginalRoute"]?.jsonPrimitive?.booleanOrNull ?: true
+                val suite = arguments.argTrimmed("suite").ifEmpty { "all" }
+                val includeNet = arguments.argBoolean("includeNetworkProbe") ?: false
+                val restoreRoute = arguments.argBoolean("restoreOriginalRoute") ?: true
                 val report = McpAppTestRunner.run(
                     host = host,
                     suite = suite,
@@ -100,12 +106,12 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val x = arguments["x"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                val x = arguments.argFloat("x")
                     ?: return McpExecutionResult(isError = true, text = "Missing numeric argument 'x'")
-                val y = arguments["y"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                val y = arguments.argFloat("y")
                     ?: return McpExecutionResult(isError = true, text = "Missing numeric argument 'y'")
-                val z = arguments["z"]?.jsonPrimitive?.doubleOrNull?.toFloat()
-                val label = arguments["label"]?.jsonPrimitive?.contentOrNull?.take(48)
+                val z = arguments.argFloat("z")
+                val label = arguments.argString("label")?.take(48)
                 val ok = host.startWalkToWaypoint(x, y, z, label)
                 if (ok) {
                     McpExecutionResult(text = "Autopilot walking to (${x.toInt()}, ${y.toInt()}${z?.let { ", ${it.toInt()}" } ?: ""}).")
@@ -128,7 +134,7 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val rawDest = arguments["destination"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val rawDest = arguments.argTrimmed("destination")
                 if (rawDest.isEmpty()) {
                     return McpExecutionResult(isError = true, text = "Missing 'destination' argument.")
                 }
@@ -154,7 +160,7 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val action = arguments["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val action = arguments.argLower("action")
                 when (action) {
                     "stand" -> {
                         val ok = session.standUp()
@@ -166,7 +172,7 @@ class McpSessionBridgeImpl(
                     }
 
                     "sit" -> {
-                        val rawUuid = arguments["targetUuid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val rawUuid = arguments.argTrimmed("targetUuid")
                         val targetId = runCatching { UUID.fromString(rawUuid) }.getOrNull()
                             ?: return McpExecutionResult(isError = true, text = "Valid 'targetUuid' is required for action='sit'.")
                         val ok = session.sitOn(targetId)
@@ -182,7 +188,7 @@ class McpSessionBridgeImpl(
             }
 
             "set_camera_preset" -> {
-                val preset = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val preset = arguments.argLower("preset")
                 val valid = setOf("behind", "shoulder", "front", "left", "right", "overhead", "reset")
                 if (preset !in valid) {
                     return McpExecutionResult(isError = true, text = "Unknown preset '$preset'. Use one of: ${valid.joinToString(", ")}")
@@ -196,13 +202,13 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val rawMsg = arguments["message"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val rawMsg = arguments.argTrimmed("message")
                 if (rawMsg.isEmpty()) {
                     return McpExecutionResult(isError = true, text = "Chat 'message' cannot be empty.")
                 }
                 val message = rawMsg.take(250)
-                val channel = arguments["channel"]?.jsonPrimitive?.intOrNull ?: 0
-                val range = arguments["range"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "say"
+                val channel = arguments.argInt("channel") ?: 0
+                val range = arguments.argLowerOrNull("range") ?: "say"
                 val chatType = when (range) {
                     "whisper" -> 0
                     "shout" -> 2
@@ -220,7 +226,7 @@ class McpSessionBridgeImpl(
             "wear_or_detach_inventory" -> wearOrDetachInventory(arguments)
 
             "apply_avatar_pose" -> {
-                val presetName = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val presetName = arguments.argLower("preset")
                 if (presetName == "reset" || presetName == "off" || presetName == "clear") {
                     host.resetAvatarPose()
                     McpExecutionResult(text = "Avatar Poser reset and disabled.")
@@ -240,7 +246,7 @@ class McpSessionBridgeImpl(
 
             // ---- Weather & Cinematic Photography ----
             "set_weather" -> {
-                val presetKey = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val presetKey = arguments.argTrimmed("preset")
                 val preset = WeatherPreset.entries.firstOrNull {
                     it.name.equals(presetKey, ignoreCase = true) ||
                         it.label.replace(" ", "_").equals(presetKey, ignoreCase = true)
@@ -248,7 +254,7 @@ class McpSessionBridgeImpl(
                     isError = true,
                     text = "Unknown weather preset '$presetKey'. Try clear, light_rain, thunderstorm, gentle_snow, blizzard, misty_fog, or northern_lights.",
                 )
-                val intensity = arguments["intensity"]?.jsonPrimitive?.doubleOrNull?.toFloat()
+                val intensity = arguments.argFloat("intensity")
                 var next = preset.toSettings()
                 if (intensity != null) {
                     next = next.copy(intensity = intensity.coerceIn(0f, 1f))
@@ -261,24 +267,24 @@ class McpSessionBridgeImpl(
 
             "set_cinematic_look" -> {
                 var current = host.cinematicLook.value
-                arguments["filter"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { filterKey ->
+                arguments.argNonBlank("filter")?.let { filterKey ->
                     val parsed = PhotoLookFilter.entries.firstOrNull {
                         it.name.equals(filterKey, ignoreCase = true) ||
                             it.label.replace(" ", "_").equals(filterKey, ignoreCase = true)
                     } ?: return McpExecutionResult(isError = true, text = "Unknown look filter '$filterKey'.")
                     current = current.copy(lookFilter = parsed)
                 }
-                arguments["backdrop"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { bdKey ->
+                arguments.argNonBlank("backdrop")?.let { bdKey ->
                     val parsed = StudioBackdropMode.entries.firstOrNull {
                         it.name.equals(bdKey, ignoreCase = true) ||
                             it.label.replace(" ", "_").equals(bdKey, ignoreCase = true)
                     } ?: return McpExecutionResult(isError = true, text = "Unknown studio backdrop '$bdKey'.")
                     current = current.copy(studioBackdrop = parsed)
                 }
-                arguments["dofEnabled"]?.jsonPrimitive?.booleanOrNull?.let { dof ->
+                arguments.argBoolean("dofEnabled")?.let { dof ->
                     current = current.copy(dofEnabled = dof)
                 }
-                arguments["focusDistanceMeters"]?.jsonPrimitive?.doubleOrNull?.toFloat()?.let { focus ->
+                arguments.argFloat("focusDistanceMeters")?.let { focus ->
                     current = current.copy(dofFocusDistanceMeters = focus.coerceIn(0.6f, 64f))
                 }
                 host.updateCinematicLook(current)
@@ -292,7 +298,7 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val shape = arguments["shape"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                val shape = arguments.argLower("shape")
                 val preset = when (shape) {
                     "box", "cube" -> PrimPreset.BOX
                     "sphere", "ball" -> PrimPreset.SPHERE
@@ -309,13 +315,13 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val localId = arguments["localId"]?.jsonPrimitive?.longOrNull
+                val localId = arguments.argLong("localId")
                     ?: return McpExecutionResult(isError = true, text = "Missing integer 'localId'.")
-                val name = arguments["name"]?.jsonPrimitive?.contentOrNull?.trim()?.take(63).orEmpty()
+                val name = arguments.argTrimmedOrNull("name")?.take(63).orEmpty()
                 if (name.isEmpty()) {
                     return McpExecutionResult(isError = true, text = "Missing non-empty 'name'.")
                 }
-                val desc = arguments["description"]?.jsonPrimitive?.contentOrNull?.trim()?.take(127).orEmpty()
+                val desc = arguments.argTrimmedOrNull("description")?.take(127).orEmpty()
                 session.renameObject(localId, name, desc)
                 McpExecutionResult(text = "Renamed object #$localId to '$name'.")
             }
@@ -348,11 +354,11 @@ class McpSessionBridgeImpl(
     // ---- Full App Control Implementations ------------------------------------------------------
 
     private fun navigateApp(arguments: JsonObject): McpExecutionResult {
-        val rawTab = arguments["tab"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
-        val rawMore = arguments["moreScreen"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
-        val rawTool = arguments["worldTool"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
-        val zenMode = arguments["zenMode"]?.jsonPrimitive?.booleanOrNull
-        val rawOverlay = arguments["startupOverlay"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase()
+        val rawTab = arguments.argUpperOrNull("tab")
+        val rawMore = arguments.argUpperOrNull("moreScreen")
+        val rawTool = arguments.argUpperOrNull("worldTool")
+        val zenMode = arguments.argBoolean("zenMode")
+        val rawOverlay = arguments.argUpperOrNull("startupOverlay")
 
         val validTabs = setOf("CHAT", "PEOPLE", "RADAR", "MAP", "WORLD", "MORE")
         if (rawTab != null && rawTab !in validTabs) {
@@ -388,12 +394,12 @@ class McpSessionBridgeImpl(
     }
 
     private suspend fun manageSession(arguments: JsonObject): McpExecutionResult {
-        val action = arguments["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-        val gridKeyArg = arguments["gridKey"]?.jsonPrimitive?.contentOrNull?.trim()
-        val residentNameArg = arguments["residentName"]?.jsonPrimitive?.contentOrNull?.trim()
-        val passwordArg = arguments["password"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val startLocationArg = arguments["startLocation"]?.jsonPrimitive?.contentOrNull?.trim()
-        val shareableArg = arguments["shareable"]?.jsonPrimitive?.booleanOrNull ?: false
+        val action = arguments.argLower("action")
+        val gridKeyArg = arguments.argTrimmedOrNull("gridKey")
+        val residentNameArg = arguments.argTrimmedOrNull("residentName")
+        val passwordArg = arguments.argString("password").orEmpty()
+        val startLocationArg = arguments.argTrimmedOrNull("startLocation")
+        val shareableArg = arguments.argBoolean("shareable") ?: false
 
         return when (action) {
             "start_local_grid" -> {
@@ -511,7 +517,7 @@ class McpSessionBridgeImpl(
     private fun configureViewerSettings(arguments: JsonObject): McpExecutionResult {
         val applied = ArrayList<String>()
 
-        arguments["renderBackend"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        arguments.argNonBlank("renderBackend")?.let { raw ->
             val backend = when (raw.lowercase()) {
                 "filament", "pbr" -> RenderEngineBackend.FILAMENT
 
@@ -525,7 +531,7 @@ class McpSessionBridgeImpl(
             applied += "renderBackend=${backend.shortLabel}"
         }
 
-        arguments["graphicsPreset"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+        arguments.argNonBlank("graphicsPreset")?.let { raw ->
             val preset = GraphicsPreset.entries.firstOrNull {
                 it.key.equals(raw, true) || it.name.equals(raw, true) || it.label.equals(raw, true)
             } ?: return McpExecutionResult(isError = true, text = "Unknown graphicsPreset '$raw'. Use low, medium, high, ultra, or recommended.")
@@ -533,48 +539,48 @@ class McpSessionBridgeImpl(
             applied += "graphicsPreset=${preset.label}"
         }
 
-        arguments["showRenderStats"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("showRenderStats")?.let { v ->
             host.setShowRenderStats(v)
             applied += "showRenderStats=$v"
         }
-        arguments["developerMode"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("developerMode")?.let { v ->
             host.setDeveloperModeEnabled(v)
             applied += "developerMode=$v"
         }
-        arguments["performanceMonitor"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("performanceMonitor")?.let { v ->
             host.setPerformanceMonitorEnabled(v)
             applied += "performanceMonitor=$v"
         }
-        arguments["drawDistanceMeters"]?.jsonPrimitive?.doubleOrNull?.toFloat()?.let { meters ->
+        arguments.argFloat("drawDistanceMeters")?.let { meters ->
             val clamped = meters.coerceIn(32f, 512f)
             host.setDrawDistanceMeters(clamped)
             applied += "drawDistanceMeters=${clamped.toInt()}"
         }
-        arguments["palette"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { key ->
+        arguments.argNonBlank("palette")?.let { key ->
             host.setPalette(key)
             applied += "palette=${host.palette.value}"
         }
-        arguments["layout"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { key ->
+        arguments.argNonBlank("layout")?.let { key ->
             host.setLayout(key)
             applied += "layout=${host.layout.value}"
         }
-        arguments["rlvaEnabled"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("rlvaEnabled")?.let { v ->
             host.setRlvaEnabled(v)
             applied += "rlvaEnabled=$v"
         }
-        arguments["miniMapVisible"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("miniMapVisible")?.let { v ->
             host.setMiniMapVisible(v)
             applied += "miniMapVisible=$v"
         }
-        arguments["aoEnabled"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("aoEnabled")?.let { v ->
             host.setAoEnabled(v)
             applied += "aoEnabled=$v"
         }
-        arguments["localHoverHeight"]?.jsonPrimitive?.doubleOrNull?.toFloat()?.let { z ->
+        arguments.argFloat("localHoverHeight")?.let { z ->
             host.setLocalHoverHeight(z, syncImmediately = true)
             applied += "localHoverHeight=${host.localHoverHeight.value}"
         }
-        arguments["privacyShieldEnabled"]?.jsonPrimitive?.booleanOrNull?.let { v ->
+        arguments.argBoolean("privacyShieldEnabled")?.let { v ->
             host.setPrivacyShieldManualEnabled(v)
             applied += "privacyShieldEnabled=$v"
         }
@@ -586,9 +592,9 @@ class McpSessionBridgeImpl(
     }
 
     private suspend fun captureViewportAndScene(arguments: JsonObject): McpExecutionResult {
-        val includeScene = arguments["includeScene"]?.jsonPrimitive?.booleanOrNull ?: true
-        val includeSnapshot = arguments["includeSnapshot"]?.jsonPrimitive?.booleanOrNull ?: true
-        val resolveMissingNames = arguments["resolveMissingNames"]?.jsonPrimitive?.booleanOrNull ?: false
+        val includeScene = arguments.argBoolean("includeScene") ?: true
+        val includeSnapshot = arguments.argBoolean("includeSnapshot") ?: true
+        val resolveMissingNames = arguments.argBoolean("resolveMissingNames") ?: false
 
         val bundle = host.captureFullSceneForBugReport(
             includeScene = includeScene,
@@ -597,7 +603,7 @@ class McpSessionBridgeImpl(
         )
         val snap = bundle.snapshot
         val b64 = if (includeSnapshot && snap != null && snap.jpegBytes.isNotEmpty()) {
-            Base64.getEncoder().encodeToString(snap.jpegBytes)
+            Base64.Default.encode(snap.jpegBytes)
         } else {
             null
         }
@@ -628,27 +634,27 @@ class McpSessionBridgeImpl(
         val actualRegion = host.session.region.value?.name ?: "—"
         val actualBackend = host.renderBackendStatus.value.activeBackend.shortLabel
 
-        arguments["expectedConnectionState"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
+        arguments.argNonBlank("expectedConnectionState")?.let { exp ->
             if (!actualConn.equals(exp, ignoreCase = true)) {
                 failures += "Expected connectionState=$exp but was $actualConn"
             }
         }
-        arguments["expectedTab"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
+        arguments.argNonBlank("expectedTab")?.let { exp ->
             if (!actualTab.equals(exp, ignoreCase = true)) {
                 failures += "Expected activeTab=$exp but was $actualTab"
             }
         }
-        arguments["expectedMoreScreen"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
+        arguments.argNonBlank("expectedMoreScreen")?.let { exp ->
             if (!actualMore.equals(exp, ignoreCase = true)) {
                 failures += "Expected activeMoreScreen=$exp but was $actualMore"
             }
         }
-        arguments["expectedRegionContains"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
+        arguments.argNonBlank("expectedRegionContains")?.let { exp ->
             if (!actualRegion.contains(exp, ignoreCase = true)) {
                 failures += "Expected regionName containing '$exp' but was '$actualRegion'"
             }
         }
-        arguments["expectedRenderBackend"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { exp ->
+        arguments.argNonBlank("expectedRenderBackend")?.let { exp ->
             val backendObj = host.renderBackendStatus.value.activeBackend
             val matches = backendObj.key.equals(exp, true) ||
                 backendObj.shortLabel.equals(exp, true) ||
@@ -657,13 +663,13 @@ class McpSessionBridgeImpl(
                 failures += "Expected renderBackend=$exp but was $actualBackend"
             }
         }
-        if (arguments["requireZeroShaderErrors"]?.jsonPrimitive?.booleanOrNull == true) {
+        if (arguments.argBoolean("requireZeroShaderErrors") == true) {
             val failedShaders = MobileMaterialCompiler.records.value.filter { !it.error.isNullOrBlank() }
             if (failedShaders.isNotEmpty()) {
                 failures += "Found ${failedShaders.size} failed shader(s): ${failedShaders.joinToString { it.name }}"
             }
         }
-        if (arguments["requireNoActiveRecoveryError"]?.jsonPrimitive?.booleanOrNull == true) {
+        if (arguments.argBoolean("requireNoActiveRecoveryError") == true) {
             host.errorRecoveryManager.activeError.value?.let { err ->
                 failures += "Active recovery error [${err.code}]: ${err.message}"
             }
@@ -704,10 +710,10 @@ class McpSessionBridgeImpl(
             if (session.state.value != ConnectionState.CONNECTED) {
                 return McpExecutionResult(isError = true, text = "Not connected to a region.")
             }
-            arguments["hoverHeightMeters"]?.jsonPrimitive?.doubleOrNull?.toFloat()?.let(onSetHoverHeight)
-            val action = arguments["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-            val flyRequested = arguments["fly"]?.jsonPrimitive?.booleanOrNull ?: session.isFlying.value
-            val durationMs = arguments["durationMs"]?.jsonPrimitive?.longOrNull?.coerceIn(50L, 3000L)
+            arguments.argFloat("hoverHeightMeters")?.let(onSetHoverHeight)
+            val action = arguments.argLower("action")
+            val flyRequested = arguments.argBoolean("fly") ?: session.isFlying.value
+            val durationMs = arguments.argLong("durationMs")?.coerceIn(50L, 3000L)
 
             var forward = 0
             var strafe = 0
@@ -772,16 +778,244 @@ class McpSessionBridgeImpl(
             }
             return McpExecutionResult(text = "Applied locomotion '$action' (fly=$fly).")
         }
+
+        internal fun isTrashFolderOrDescendant(
+            inv: InventoryState,
+            folderId: UUID,
+        ): Boolean {
+            val trashId = inv.trashFolderId()
+            return inv.folders[folderId]?.typeDefault == 14 ||
+                folderId == trashId ||
+                inv.isFolderInTrash(folderId) ||
+                (trashId != null && inv.isInSubtree(folderId, trashId))
+        }
+
+        internal fun isCurrentOutfitFolderOrDescendant(
+            inv: InventoryState,
+            folderId: UUID,
+        ): Boolean {
+            val cofId = inv.currentOutfitFolderId()
+            return folderId == cofId || inv.isCurrentOutfitFolder(folderId)
+        }
+
+        internal fun resolveOutfitFolderByQuery(
+            inv: InventoryState,
+            myOutfitsId: UUID?,
+            query: String,
+        ): InventoryFolder? {
+            val trimmed = query.trim()
+            if (myOutfitsId == null || trimmed.isEmpty()) return null
+            val candidates = inv.folders.values.filter { folder ->
+                folder.id != myOutfitsId &&
+                    inv.isInSubtree(folder.id, myOutfitsId) &&
+                    !isTrashFolderOrDescendant(inv, folder.id) &&
+                    !isCurrentOutfitFolderOrDescendant(inv, folder.id) &&
+                    !inv.isLibraryFolder(folder.id) &&
+                    folder.name.contains(trimmed, ignoreCase = true)
+            }
+            if (candidates.isEmpty()) return null
+            return candidates.minWith(
+                compareBy<InventoryFolder>(
+                    { if (it.name.trim().equals(trimmed, ignoreCase = true)) 0 else 1 },
+                    { it.name.lowercase(Locale.ROOT) },
+                    { it.name },
+                    { it.id.toString() },
+                ),
+            )
+        }
+
+        internal fun resolvePersonalItemByQuery(
+            inv: InventoryState,
+            query: String,
+            preferredWornItemIds: Set<UUID> = emptySet(),
+        ): InventoryItem? {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return null
+            val candidates = ArrayList<InventoryItem>()
+            for ((folderId, folderItems) in inv.items) {
+                if (inv.isLibraryFolder(folderId)) continue
+                if (isTrashFolderOrDescendant(inv, folderId)) continue
+                if (isCurrentOutfitFolderOrDescendant(inv, folderId)) continue
+                for (item in folderItems) {
+                    if (inv.isLibraryItem(item)) continue
+                    if (inv.isItemOrTargetInTrash(item)) continue
+                    if (inv.isItemInCurrentOutfit(item)) continue
+                    if (item.name.contains(trimmed, ignoreCase = true)) {
+                        candidates.add(item)
+                    }
+                }
+            }
+            if (candidates.isEmpty()) return null
+            return candidates.minWith(
+                compareBy<InventoryItem>(
+                    { item ->
+                        if (preferredWornItemIds.isEmpty()) {
+                            0
+                        } else {
+                            val targetId = inv.linkTargetId(item)
+                            if (item.id in preferredWornItemIds || targetId in preferredWornItemIds) 0 else 1
+                        }
+                    },
+                    { if (it.name.trim().equals(trimmed, ignoreCase = true)) 0 else 1 },
+                    { it.name.lowercase(Locale.ROOT) },
+                    { it.name },
+                    { it.id.toString() },
+                ),
+            )
+        }
+
+        internal suspend fun executeWearOrDetachInventory(
+            arguments: JsonObject,
+            isConnected: () -> Boolean,
+            inventory: () -> InventoryState,
+            myOutfitsFolderId: () -> UUID?,
+            wornItemIds: () -> Set<UUID>,
+            fetchFolder: suspend (UUID) -> Unit,
+            wearOutfitFolder: suspend (UUID, Boolean) -> OutfitActionResult,
+            attachItem: (InventoryItem) -> OutfitActionResult,
+            takeOffOrDetachItem: (InventoryItem) -> OutfitActionResult,
+            resolveAttachmentPointName: (UUID) -> String?,
+            detachItemById: (UUID, String) -> OutfitActionResult,
+        ): McpExecutionResult {
+            if (!isConnected()) {
+                return McpExecutionResult(isError = true, text = "Not connected to a region.")
+            }
+            val action = arguments.argLower("action")
+            val itemUuid = arguments.argTrimmedOrNull("itemUuid")?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+            val folderUuid = arguments.argTrimmedOrNull("folderUuid")?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+            val query = arguments.argTrimmed("query")
+            val replaceOutfit = arguments.argBoolean("replaceOutfit") ?: true
+
+            return when (action) {
+                "wear_item" -> {
+                    val inv = inventory()
+                    val item = itemUuid?.let { inv.findItem(it) }
+                        ?: resolvePersonalItemByQuery(inv, query)
+                        ?: return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
+                    val result = attachItem(item)
+                    if (result.isSuccess) {
+                        McpExecutionResult(text = "Applied '${item.name}' to avatar.")
+                    } else {
+                        McpExecutionResult(isError = true, text = result.toUserMessage())
+                    }
+                }
+
+                "detach_item" -> {
+                    val inv = inventory()
+                    val item = itemUuid?.let { inv.findItem(it) }
+                        ?: resolvePersonalItemByQuery(inv, query, preferredWornItemIds = wornItemIds())
+                    val result = if (item != null) {
+                        takeOffOrDetachItem(item)
+                    } else if (itemUuid != null) {
+                        val pointName = resolveAttachmentPointName(itemUuid).orEmpty()
+                        detachItemById(itemUuid, pointName)
+                    } else {
+                        return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
+                    }
+                    if (result.isSuccess) {
+                        McpExecutionResult(text = "Removed/detached '${item?.name ?: itemUuid}'.")
+                    } else {
+                        McpExecutionResult(isError = true, text = result.toUserMessage())
+                    }
+                }
+
+                "wear_outfit" -> {
+                    var inv = inventory()
+                    if (folderUuid != null) {
+                        if (isCurrentOutfitFolderOrDescendant(inv, folderUuid)) {
+                            return McpExecutionResult(isError = true, text = "Current Outfit cannot be worn as an outfit folder.")
+                        }
+                        if (isTrashFolderOrDescendant(inv, folderUuid)) {
+                            return McpExecutionResult(isError = true, text = "Restore this folder from Trash before wearing it as an outfit.")
+                        }
+                        if (inv.folders[folderUuid] == null) {
+                            val myOutfitsId = myOutfitsFolderId()
+                            if (myOutfitsId != null && myOutfitsId !in inv.loaded) {
+                                try {
+                                    fetchFolder(myOutfitsId)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    // Best-effort prefetch of My Outfits; fall back to wearOutfitFolderResult(folderUuid).
+                                }
+                                inv = inventory()
+                                if (isCurrentOutfitFolderOrDescendant(inv, folderUuid)) {
+                                    return McpExecutionResult(isError = true, text = "Current Outfit cannot be worn as an outfit folder.")
+                                }
+                                if (isTrashFolderOrDescendant(inv, folderUuid)) {
+                                    return McpExecutionResult(isError = true, text = "Restore this folder from Trash before wearing it as an outfit.")
+                                }
+                            }
+                        }
+                        val folderLabel = inv.folders[folderUuid]?.name?.takeIf { it.isNotBlank() }
+                            ?: query.takeIf { it.isNotBlank() }
+                            ?: folderUuid.toString()
+                        val result = try {
+                            wearOutfitFolder(folderUuid, replaceOutfit)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            return McpExecutionResult(
+                                isError = true,
+                                text = e.message?.takeIf { it.isNotBlank() } ?: "Could not wear outfit '$folderLabel'.",
+                            )
+                        }
+                        return if (result.isSuccess) {
+                            McpExecutionResult(text = "Wearing outfit folder '$folderLabel' (replace=$replaceOutfit).")
+                        } else {
+                            McpExecutionResult(isError = true, text = result.toUserMessage())
+                        }
+                    }
+
+                    if (query.isEmpty()) {
+                        return McpExecutionResult(isError = true, text = "Matching outfit folder not found.")
+                    }
+
+                    var fetchErrorMessage: String? = null
+                    val myOutfitsIdBefore = myOutfitsFolderId()
+                    if (myOutfitsIdBefore != null && myOutfitsIdBefore !in inv.loaded) {
+                        try {
+                            fetchFolder(myOutfitsIdBefore)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            fetchErrorMessage = e.message?.takeIf { it.isNotBlank() } ?: "Could not load My Outfits folder."
+                        }
+                        inv = inventory()
+                    }
+
+                    val folder = resolveOutfitFolderByQuery(inv, myOutfitsFolderId(), query)
+                        ?: return McpExecutionResult(isError = true, text = fetchErrorMessage ?: "Matching outfit folder not found.")
+                    val result = try {
+                        wearOutfitFolder(folder.id, replaceOutfit)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        return McpExecutionResult(
+                            isError = true,
+                            text = e.message?.takeIf { it.isNotBlank() } ?: "Could not wear outfit '${folder.name}'.",
+                        )
+                    }
+                    if (result.isSuccess) {
+                        McpExecutionResult(text = "Wearing outfit folder '${folder.name}' (replace=$replaceOutfit).")
+                    } else {
+                        McpExecutionResult(isError = true, text = result.toUserMessage())
+                    }
+                }
+
+                else -> McpExecutionResult(isError = true, text = "Unsupported action '$action'. Use wear_item, detach_item, or wear_outfit.")
+            }
+        }
     }
 
     private fun teleportHistoryAction(arguments: JsonObject): McpExecutionResult {
         val session = host.session
-        val action = arguments["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val action = arguments.argLower("action")
         val recent = host.recentTeleportLocations.value
 
         return when (action) {
             "list" -> {
-                val query = arguments["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val query = arguments.argString("query").orEmpty()
                 val filtered = TeleportHistoryFilter.filter(recent, query)
                 McpExecutionResult(
                     text = buildJsonObject {
@@ -853,9 +1087,9 @@ class McpSessionBridgeImpl(
                 if (!session.rlva.canTeleportLocation()) {
                     return McpExecutionResult(isError = true, text = "Teleport blocked by active RLVa restriction.")
                 }
-                val idx = arguments["index"]?.jsonPrimitive?.intOrNull
-                val regionQuery = arguments["regionName"]?.jsonPrimitive?.contentOrNull?.trim()
-                    ?: arguments["query"]?.jsonPrimitive?.contentOrNull?.trim()
+                val idx = arguments.argInt("index")
+                val regionQuery = arguments.argTrimmedOrNull("regionName")
+                    ?: arguments.argTrimmedOrNull("query")
                 val target = when {
                     idx != null -> recent.getOrNull(idx)
                     !regionQuery.isNullOrBlank() -> TeleportHistoryFilter.filter(recent, regionQuery).firstOrNull()
@@ -874,10 +1108,10 @@ class McpSessionBridgeImpl(
 
     private fun sendSocialMessage(arguments: JsonObject): McpExecutionResult {
         val session = host.session
-        val mode = arguments["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val mode = arguments.argLower("mode")
         return when (mode) {
             "presence" -> {
-                val pRaw = arguments["presence"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val pRaw = arguments.argTrimmed("presence")
                 val status = PresenceStatus.entries.firstOrNull {
                     it.name.equals(pRaw, true) || it.label.equals(pRaw, true)
                 } ?: return McpExecutionResult(isError = true, text = "Unknown presence '$pRaw'. Use online, away, or busy.")
@@ -889,12 +1123,12 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val msg = arguments["message"]?.jsonPrimitive?.contentOrNull?.trim()?.take(1024).orEmpty()
+                val msg = arguments.argTrimmedOrNull("message")?.take(1024).orEmpty()
                 if (msg.isEmpty()) {
                     return McpExecutionResult(isError = true, text = "Message cannot be empty.")
                 }
-                val rawUuid = arguments["targetUuid"]?.jsonPrimitive?.contentOrNull?.trim()
-                val recipientName = arguments["recipientName"]?.jsonPrimitive?.contentOrNull?.trim()
+                val rawUuid = arguments.argTrimmedOrNull("targetUuid")
+                val recipientName = arguments.argTrimmedOrNull("recipientName")
                 val targetId = rawUuid?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                     ?: recipientName?.let { q ->
                         session.friends.value.firstOrNull { it.name?.contains(q, ignoreCase = true) == true }?.id
@@ -912,12 +1146,12 @@ class McpSessionBridgeImpl(
                 if (session.state.value != ConnectionState.CONNECTED) {
                     return McpExecutionResult(isError = true, text = "Not connected to a region.")
                 }
-                val msg = arguments["message"]?.jsonPrimitive?.contentOrNull?.trim()?.take(1024).orEmpty()
+                val msg = arguments.argTrimmedOrNull("message")?.take(1024).orEmpty()
                 if (msg.isEmpty()) {
                     return McpExecutionResult(isError = true, text = "Message cannot be empty.")
                 }
-                val rawUuid = arguments["targetUuid"]?.jsonPrimitive?.contentOrNull?.trim()
-                val groupName = arguments["recipientName"]?.jsonPrimitive?.contentOrNull?.trim()
+                val rawUuid = arguments.argTrimmedOrNull("targetUuid")
+                val groupName = arguments.argTrimmedOrNull("recipientName")
                 val groupId = rawUuid?.let { runCatching { UUID.fromString(it) }.getOrNull() }
                     ?: groupName?.let { q ->
                         session.groups.value.firstOrNull { it.name.contains(q, ignoreCase = true) }?.id
@@ -936,82 +1170,33 @@ class McpSessionBridgeImpl(
 
     private suspend fun wearOrDetachInventory(arguments: JsonObject): McpExecutionResult {
         val session = host.session
-        if (session.state.value != ConnectionState.CONNECTED) {
-            return McpExecutionResult(isError = true, text = "Not connected to a region.")
-        }
-        val action = arguments["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
-        val itemUuid = arguments["itemUuid"]?.jsonPrimitive?.contentOrNull?.trim()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        val folderUuid = arguments["folderUuid"]?.jsonPrimitive?.contentOrNull?.trim()?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val replaceOutfit = arguments["replaceOutfit"]?.jsonPrimitive?.booleanOrNull ?: true
-        val inv = session.inventory.value
-
-        return when (action) {
-            "wear_item" -> {
-                val item = itemUuid?.let { inv.findItem(it) }
-                    ?: query.takeIf { it.isNotEmpty() }?.let { q ->
-                        inv.items.values.asSequence().flatten().firstOrNull { it.name.contains(q, ignoreCase = true) }
+        return executeWearOrDetachInventory(
+            arguments = arguments,
+            isConnected = { session.state.value == ConnectionState.CONNECTED },
+            inventory = { session.inventory.value },
+            myOutfitsFolderId = { session.myOutfitsFolderId() },
+            wornItemIds = {
+                val ids = HashSet<UUID>(session.wornAttachmentIds.value)
+                for (wearables in session.wornWearables.value.values) {
+                    for (wearable in wearables) {
+                        val _ = ids.add(wearable.itemId)
                     }
-                    ?: return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
-                val ok = session.attachInventoryItem(item)
-                if (ok) {
-                    McpExecutionResult(text = "Applied '${item.name}' to avatar.")
-                } else {
-                    McpExecutionResult(isError = true, text = "Could not wear/attach '${item.name}' (check RLVa locks).")
                 }
-            }
-
-            "detach_item" -> {
-                val item = itemUuid?.let { inv.findItem(it) }
-                    ?: query.takeIf { it.isNotEmpty() }?.let { q ->
-                        inv.items.values.asSequence().flatten().firstOrNull { it.name.contains(q, ignoreCase = true) }
-                    }
-                val ok = if (item != null) {
-                    session.takeOffOrDetachItem(item)
-                } else if (itemUuid != null) {
-                    val pointName = session.resolveAttachmentPointName(itemUuid).orEmpty()
-                    session.detachInventoryItem(itemUuid, pointName)
-                } else {
-                    return McpExecutionResult(isError = true, text = "Matching inventory item not found.")
-                }
-                if (ok) {
-                    McpExecutionResult(text = "Removed/detached '${item?.name ?: itemUuid}'.")
-                } else {
-                    McpExecutionResult(isError = true, text = "Could not detach item (check RLVa locks).")
-                }
-            }
-
-            "wear_outfit" -> {
-                val folder = folderUuid?.let { inv.folders[it] }
-                    ?: query.takeIf { it.isNotEmpty() }?.let { q ->
-                        inv.folders.values.firstOrNull { it.name.contains(q, ignoreCase = true) }
-                    }
-                    ?: return McpExecutionResult(isError = true, text = "Matching outfit folder not found.")
-                val ok = try {
-                    session.wearOutfitFolder(folder.id, replace = replaceOutfit)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    return McpExecutionResult(
-                        isError = true,
-                        text = e.message?.takeIf { it.isNotBlank() } ?: "Could not wear outfit '${folder.name}'.",
-                    )
-                }
-                if (ok) {
-                    McpExecutionResult(text = "Wearing outfit folder '${folder.name}' (replace=$replaceOutfit).")
-                } else {
-                    McpExecutionResult(isError = true, text = "Could not wear outfit '${folder.name}' (empty or RLVa restricted).")
-                }
-            }
-
-            else -> McpExecutionResult(isError = true, text = "Unsupported action '$action'. Use wear_item, detach_item, or wear_outfit.")
-        }
+                ids
+            },
+            fetchFolder = { folderId -> session.fetchInventoryFolder(folderId) },
+            wearOutfitFolder = { folderId, replace -> session.wearOutfitFolderResult(folderId, replace = replace) },
+            attachItem = { item -> session.attachInventoryItemResult(item) },
+            takeOffOrDetachItem = { item -> session.takeOffOrDetachItemResult(item) },
+            resolveAttachmentPointName = { itemId -> session.resolveAttachmentPointName(itemId) },
+            detachItemById = { itemId, pointName -> session.detachInventoryItemResult(itemId, pointName) },
+        )
     }
 
     private fun selectAoSetTool(arguments: JsonObject): McpExecutionResult {
-        val setIdArg = arguments["setId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val setNameArg = arguments["setName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val enabledArg = arguments["enabled"]?.jsonPrimitive?.booleanOrNull
+        val setIdArg = arguments.argTrimmed("setId")
+        val setNameArg = arguments.argTrimmed("setName")
+        val enabledArg = arguments.argBoolean("enabled")
 
         val profile = host.aoProfile.value
         val matchedSet = when {
@@ -1055,10 +1240,10 @@ class McpSessionBridgeImpl(
             )
         }
 
-        val mode = arguments["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+        val mode = arguments.argLower("mode")
             .ifEmpty { "preset" }
-        val presetArg = arguments["preset"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val itemUuidArg = arguments["itemUuid"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val presetArg = arguments.argTrimmed("preset")
+        val itemUuidArg = arguments.argTrimmed("itemUuid")
 
         return when (mode) {
             "shared", "region" -> {
@@ -1388,9 +1573,9 @@ class McpSessionBridgeImpl(
 
     private fun searchSceneObjects(arguments: JsonObject): McpExecutionResult {
         val s = host.session
-        val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val maxDist = (arguments["maxDistanceMeters"]?.jsonPrimitive?.doubleOrNull ?: 64.0).coerceIn(1.0, 256.0)
-        val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 25).coerceIn(1, 50)
+        val query = arguments.argTrimmed("query")
+        val maxDist = (arguments.argDouble("maxDistanceMeters") ?: 64.0).coerceIn(1.0, 256.0)
+        val limit = (arguments.argInt("limit") ?: 25).coerceIn(1, 50)
         val rp = s.agentPosition.value
         val myX = rp?.x ?: 128f
         val myY = rp?.y ?: 128f
@@ -1467,8 +1652,8 @@ class McpSessionBridgeImpl(
 
     private fun inventorySummary(arguments: JsonObject): McpExecutionResult {
         val inv = host.session.inventory.value
-        val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 20).coerceIn(1, 30)
+        val query = arguments.argTrimmed("query")
+        val limit = (arguments.argInt("limit") ?: 20).coerceIn(1, 30)
         val topFolders = inv.folders.values.filter { it.parentId == inv.rootId }.take(20)
         val allItems = inv.items.values.asSequence().flatten()
         val totalItemCount = inv.items.values.sumOf { it.size }
@@ -1559,3 +1744,16 @@ class McpSessionBridgeImpl(
         }.toString()
     }
 }
+
+private fun JsonObject.argString(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+private fun JsonObject.argTrimmedOrNull(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull?.trim()
+private fun JsonObject.argTrimmed(key: String): String = argTrimmedOrNull(key).orEmpty()
+private fun JsonObject.argNonBlank(key: String): String? = argTrimmedOrNull(key)?.ifEmpty { null }
+private fun JsonObject.argLowerOrNull(key: String): String? = argTrimmedOrNull(key)?.lowercase()
+private fun JsonObject.argLower(key: String): String = argLowerOrNull(key).orEmpty()
+private fun JsonObject.argUpperOrNull(key: String): String? = argTrimmedOrNull(key)?.uppercase()
+private fun JsonObject.argBoolean(key: String): Boolean? = this[key]?.jsonPrimitive?.booleanOrNull
+private fun JsonObject.argInt(key: String): Int? = this[key]?.jsonPrimitive?.intOrNull
+private fun JsonObject.argLong(key: String): Long? = this[key]?.jsonPrimitive?.longOrNull
+private fun JsonObject.argDouble(key: String): Double? = this[key]?.jsonPrimitive?.doubleOrNull
+private fun JsonObject.argFloat(key: String): Float? = this[key]?.jsonPrimitive?.doubleOrNull?.toFloat()

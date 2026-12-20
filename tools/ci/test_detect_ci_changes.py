@@ -18,11 +18,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import detect_ci_changes as detector  # noqa: E402
+from export_sync_branches import REQUIRED_IMPORT_BUILD_FILES  # noqa: E402
 
 
 class ClassifyChangedFilesTest(unittest.TestCase):
-    def test_empty_list_fails_open(self) -> None:
-        self.assertEqual(detector.classify_changed_files([]), detector.ALL_TRUE_FLAGS)
+    def test_empty_list_skips_all_jobs(self) -> None:
+        self.assertEqual(detector.classify_changed_files([]), detector.ALL_FALSE_FLAGS)
 
     def test_docs_only_skips_everything(self) -> None:
         flags = detector.classify_changed_files(["README.md", "docs/AUTO-PUBLISH.md", "AGENTS.md"])
@@ -38,15 +39,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": True,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": False,
                 "opensim": True,
             },
         )
@@ -57,15 +63,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -76,15 +87,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": True,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": False,
                 "opensim": True,
             },
         )
@@ -98,7 +114,29 @@ class ClassifyChangedFilesTest(unittest.TestCase):
 
     def test_opensim_flag_matches_expected_paths_only(self) -> None:
         opensim_paths = [
-            "core/src/test/kotlin/app/linkpoint/core/FooTest.kt",
+            "core/src/main/kotlin/app/linkpoint/core/ViewerSession.kt",
+            "core/src/main/kotlin/app/linkpoint/core/TransportRecoveryCoordinator.kt",
+            "core/src/main/kotlin/app/linkpoint/core/appearance/AppearanceManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/audio/AudioEngine.kt",
+            "core/src/main/kotlin/app/linkpoint/core/chat/ChatManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/env/EnvironmentManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/group/GroupManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/image/ImageFetcher.kt",
+            "core/src/main/kotlin/app/linkpoint/core/inventory/InventoryManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/llsd/LlsdCodec.kt",
+            "core/src/main/kotlin/app/linkpoint/core/login/LoginClient.kt",
+            "core/src/main/kotlin/app/linkpoint/core/model/PrimData.kt",
+            "core/src/main/kotlin/app/linkpoint/core/net/Circuit.kt",
+            "core/src/main/kotlin/app/linkpoint/core/parcel/ParcelManager.kt",
+            "core/src/main/kotlin/app/linkpoint/core/scene/SceneGraph.kt",
+            "core/src/main/kotlin/app/linkpoint/core/sim/RegionSession.kt",
+            "core/src/main/kotlin/app/linkpoint/core/terrain/TerrainPatchDecoder.kt",
+            "core/src/main/kotlin/app/linkpoint/core/util/ByteBufferExt.kt",
+            "core/src/main/kotlin/app/linkpoint/core/worlds/GridDirectory.kt",
+            "core/src/liveTest/kotlin/app/linkpoint/core/OpenSimLiveTest.kt",
+            "core/src/testFixtures/kotlin/app/linkpoint/core/FakeGrid.kt",
+            "core/build.gradle.kts",
+            "core/build.gradle",
             "mockgrid/src/main/kotlin/MockGridMain.kt",
             "tools/opensim/live.py",
             "tools/opensim/report_junit.py",
@@ -117,6 +155,18 @@ class ClassifyChangedFilesTest(unittest.TestCase):
                 self.assertTrue(flags["opensim"], f"Expected opensim=True for {path}")
 
         non_opensim_paths = [
+            "core/src/main/kotlin/app/linkpoint/core/mcp/McpServer.kt",
+            "core/src/main/kotlin/app/linkpoint/core/voice/VoiceClient.kt",
+            "core/src/main/kotlin/app/linkpoint/core/diagnostics/CrashReport.kt",
+            "core/src/main/kotlin/app/linkpoint/core/cache/DiskCache.kt",
+            "core/src/main/kotlin/app/linkpoint/core/tools/DumpTool.kt",
+            "core/mcp/McpBridge.kt",
+            "core/terrain/TerrainHeightmap.kt",
+            "core/wear/src/main/kotlin/app/linkpoint/wear/WearSync.kt",
+            "core/wear/build.gradle.kts",
+            "core/src/test/kotlin/app/linkpoint/core/FooTest.kt",
+            "core/src/test/resources/j2k/rev5.j2k",
+            "core/src/benchmarkTest/kotlin/app/linkpoint/core/BenchmarkTest.kt",
             "app/src/main/kotlin/app/linkpoint/viewer/ui/Hud.kt",
             ".github/workflows/ci.yml",
             ".github/workflows/reusable-verify.yml",
@@ -134,16 +184,21 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
-                "opensim": True,
+                "import_build": False,
+                "benchmarks": True,
+                "opensim": False,
             },
         )
 
@@ -153,16 +208,21 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
-                "opensim": True,
+                "import_build": False,
+                "benchmarks": True,
+                "opensim": False,
             },
         )
 
@@ -172,15 +232,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -189,36 +254,89 @@ class ClassifyChangedFilesTest(unittest.TestCase):
         flags = detector.classify_changed_files(["core/src/liveTest/kotlin/app/linkpoint/core/OpenSimLiveTest.kt"])
         self.assertTrue(flags["core"])
         self.assertTrue(flags["spotless"])
+        self.assertTrue(flags["opensim"])
         self.assertFalse(flags["mockgrid"])
         self.assertFalse(flags["app"])
+        self.assertFalse(flags["wear"])
         self.assertFalse(flags["filament_matc"])
         self.assertFalse(flags["app_build"])
         self.assertFalse(flags["app_instrumentation"])
 
-    def test_core_main_triggers_core_mockgrid_app_app_build_and_instrumentation_without_matc(self) -> None:
+    def test_routine_core_main_triggers_core_mockgrid_app_and_app_build_without_matc_or_instrumentation(self) -> None:
         flags = detector.classify_changed_files(["core/src/main/kotlin/app/linkpoint/core/Protocol.kt"])
         self.assertEqual(
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": True,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": True,
+                "wear": True,
                 "filament_matc": False,
                 "app_build": True,
-                "app_instrumentation": True,
+                "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": True,
             },
         )
+
+    def test_android_test_referenced_core_main_paths_trigger_instrumentation(self) -> None:
+        core_instrumentation_paths = (
+            "core/src/main/kotlin/app/linkpoint/core/DeviceTier.kt",
+            "core/src/main/kotlin/app/linkpoint/core/diagnostics/SceneDiagnostics.kt",
+            "core/src/main/kotlin/app/linkpoint/core/image/J2kDecoder.kt",
+            "core/src/main/kotlin/app/linkpoint/core/image/J2kEncoder.kt",
+            "core/src/main/kotlin/app/linkpoint/core/image/J2kEntropy.kt",
+            "core/src/main/kotlin/app/linkpoint/core/image/TextureCompression.kt",
+            "core/src/main/kotlin/app/linkpoint/core/scene/AvatarBodyMesh.kt",
+            "core/src/main/kotlin/app/linkpoint/core/voice/VoiceProcessingSettings.kt",
+        )
+        for path in core_instrumentation_paths:
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["core"], flags)
+                self.assertTrue(flags["app"], flags)
+                self.assertTrue(flags["app_build"], flags)
+                self.assertTrue(flags["app_instrumentation"], flags)
+                self.assertFalse(flags["ci_helpers"], flags)
+
+    def test_ci_helpers_flag_matches_tools_ci_opensim_and_github_only(self) -> None:
+        for path in (
+            "tools/ci/check_pinned_actions.sh",
+            "tools/opensim/live.py",
+            ".github/workflows/pr-audit.yml",
+            ".github/CODEOWNERS",
+            ".githooks/pre-commit",
+            ".githooks/pre-push",
+        ):
+            with self.subTest(ci_helper_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["ci_helpers"], flags)
+                if path.startswith(".githooks/"):
+                    self.assertFalse(flags["jvm_gradle"], flags)
+        for path in (
+            "app/src/main/kotlin/app/linkpoint/viewer/ui/Hud.kt",
+            "core/src/main/kotlin/app/linkpoint/core/Protocol.kt",
+            "mockgrid/src/main/kotlin/MockGridMain.kt",
+            "docs/AUTO-PUBLISH.md",
+        ):
+            with self.subTest(non_ci_helper_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertFalse(flags["ci_helpers"], flags)
 
     def test_core_test_fixtures_triggers_core_mockgrid_and_app_tests_but_not_release_build_or_instrumentation(self) -> None:
         flags = detector.classify_changed_files(["core/src/testFixtures/kotlin/app/linkpoint/core/FakeGrid.kt"])
         self.assertTrue(flags["core"])
         self.assertTrue(flags["mockgrid"])
         self.assertTrue(flags["app"])
+        self.assertTrue(flags["wear"])
+        self.assertTrue(flags["opensim"])
         self.assertFalse(flags["app_build"])
         self.assertFalse(flags["app_instrumentation"])
         self.assertFalse(flags["filament_matc"])
@@ -229,15 +347,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": True,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": False,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": False,
                 "opensim": True,
             },
         )
@@ -248,15 +371,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -267,15 +395,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -286,15 +419,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": True,
                 "app_instrumentation": True,
+                "import_build": True,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -305,15 +443,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": True,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -324,15 +467,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": True,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": True,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": True,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -343,15 +491,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": True,
                 "app_instrumentation": False,
+                "import_build": True,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -362,25 +515,44 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": False,
                 "spotless": False,
+                "spotless_full": False,
                 "core": False,
                 "mockgrid": False,
                 "jvm_gradle": False,
                 "jvm_tests": False,
                 "app": True,
+                "wear": False,
                 "filament_matc": True,
                 "app_build": True,
                 "app_instrumentation": False,
+                "import_build": True,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
 
-    def test_compiled_filamat_asset_triggers_matc_without_instrumentation(self) -> None:
+    def test_untracked_filamat_asset_path_no_longer_triggers_matc_flag(self) -> None:
         flags = detector.classify_changed_files(["app/src/main/assets/materials/prim_lit.filamat"])
         self.assertTrue(flags["app"])
-        self.assertTrue(flags["filament_matc"])
+        self.assertFalse(flags["filament_matc"])
         self.assertTrue(flags["app_build"])
         self.assertFalse(flags["app_instrumentation"])
+
+    def test_material_compiler_tooling_triggers_app_matc_and_build(self) -> None:
+        for path in (
+            "tools/compile_materials.sh",
+            "tools/ci/setup_filament_matc.sh",
+            "tools/ci/filament_matc.sha256",
+        ):
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["app"], flags)
+                self.assertTrue(flags["filament_matc"], flags)
+                self.assertTrue(flags["app_build"], flags)
+                self.assertTrue(flags["import_build"], flags)
+                self.assertFalse(flags["app_instrumentation"], flags)
 
     def test_manifest_jni_and_component_paths_trigger_instrumentation(self) -> None:
         instrumentation_paths = [
@@ -424,6 +596,44 @@ class ClassifyChangedFilesTest(unittest.TestCase):
                 self.assertFalse(flags["mockgrid"], flags)
                 self.assertFalse(flags["filament_matc"], flags)
 
+    def test_macrobenchmark_paths_trigger_app_instrumentation(self) -> None:
+        for path in (
+            "macrobenchmark/build.gradle.kts",
+            "macrobenchmark/src/main/kotlin/app/linkpoint/macrobenchmark/StartupBenchmark.kt",
+            "macrobenchmark/src/main/kotlin/app/linkpoint/macrobenchmark/BaselineProfileGenerator.kt",
+            "app/src/benchmark/res/xml/network_security_config.xml",
+            "tools/ci/macrobenchmark_baseline.json",
+            "tools/ci/pss_soak_baseline.json",
+            "tools/ci/report_pss_soak.py",
+            "tools/ci/verify_thermal_stability_report.py",
+            "tools/ci/report_benchmarks.py",
+        ):
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["app_instrumentation"], flags)
+                self.assertFalse(flags["core"], flags)
+                self.assertFalse(flags["mockgrid"], flags)
+                self.assertFalse(flags["import_build"], flags)
+
+    def test_world_renderer_and_core_viewport_ui_paths_trigger_app_instrumentation(self) -> None:
+        for path in (
+            "app/src/main/baseline-prof.txt",
+            "app/src/main/kotlin/app/linkpoint/viewer/world/AvatarRenderer.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/world/EnvironmentRenderer.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/world/gles/GlesShaderLibrary.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/world/shared/WorldRenderTelemetry.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/ui/Root.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/ui/WorldScreen.kt",
+            "app/src/main/kotlin/app/linkpoint/viewer/ui/WorldHudCoordinator.kt",
+        ):
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["app"], flags)
+                self.assertTrue(flags["app_build"], flags)
+                self.assertTrue(flags["app_instrumentation"], flags)
+                self.assertFalse(flags["core"], flags)
+                self.assertFalse(flags["mockgrid"], flags)
+
     def test_core_build_gradle_triggers_app_build_and_instrumentation(self) -> None:
         for path in ("core/build.gradle.kts", "core/build.gradle"):
             with self.subTest(path=path):
@@ -431,8 +641,10 @@ class ClassifyChangedFilesTest(unittest.TestCase):
                 self.assertTrue(flags["core"], flags)
                 self.assertTrue(flags["mockgrid"], flags)
                 self.assertTrue(flags["app"], flags)
+                self.assertTrue(flags["wear"], flags)
                 self.assertTrue(flags["app_build"], flags)
                 self.assertTrue(flags["app_instrumentation"], flags)
+                self.assertTrue(flags["import_build"], flags)
                 self.assertFalse(flags["filament_matc"], flags)
 
     def test_wall_clock_polling_baseline_triggers_core_mockgrid_and_app_only(self) -> None:
@@ -452,15 +664,20 @@ class ClassifyChangedFilesTest(unittest.TestCase):
             flags,
             {
                 "code": True,
+                "ci_helpers": True,
                 "spotless": False,
+                "spotless_full": False,
                 "core": True,
                 "mockgrid": True,
                 "jvm_gradle": True,
                 "jvm_tests": True,
                 "app": True,
+                "wear": False,
                 "filament_matc": False,
                 "app_build": False,
                 "app_instrumentation": False,
+                "import_build": False,
+                "benchmarks": True,
                 "opensim": False,
             },
         )
@@ -483,9 +700,16 @@ class ClassifyChangedFilesTest(unittest.TestCase):
                 self.assertTrue(flags["core"])
                 self.assertTrue(flags["mockgrid"])
                 self.assertTrue(flags["spotless"])
+                if path in ("gradle/libs.versions.toml", "build.gradle.kts"):
+                    self.assertTrue(flags["spotless_full"])
+                else:
+                    self.assertFalse(flags["spotless_full"])
                 self.assertTrue(flags["app"])
+                self.assertTrue(flags["wear"])
                 self.assertTrue(flags["app_build"])
                 self.assertTrue(flags["app_instrumentation"])
+                self.assertTrue(flags["import_build"])
+                self.assertTrue(flags["benchmarks"])
                 if path in (
                     "gradle/libs.versions.toml",
                     ".github/workflows/ci.yml",
@@ -496,27 +720,315 @@ class ClassifyChangedFilesTest(unittest.TestCase):
                 else:
                     self.assertFalse(flags["filament_matc"])
 
+    def test_spotless_full_flag_matches_formatter_config_only(self) -> None:
+        for path in (
+            ".editorconfig",
+            "build.gradle",
+            "build.gradle.kts",
+            "gradle/libs.versions.toml",
+        ):
+            with self.subTest(formatter_config_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["spotless"], flags)
+                self.assertTrue(flags["spotless_full"], flags)
+                self.assertTrue(flags["jvm_gradle"], flags)
+
+        for path in (
+            "app/build.gradle.kts",
+            "core/build.gradle.kts",
+            "wear/build.gradle.kts",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradle/verification-metadata.xml",
+            "app/src/main/kotlin/app/linkpoint/viewer/ui/Hud.kt",
+            "core/src/test/kotlin/app/linkpoint/core/FooTest.kt",
+            "docs/editorconfig.md",
+        ):
+            with self.subTest(non_formatter_config_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertFalse(flags["spotless_full"], flags)
+
     def test_setup_actions_trigger_expected_jobs(self) -> None:
         sdk_flags = detector.classify_changed_files([".github/actions/setup-android-sdk/action.yml"])
         self.assertTrue(sdk_flags["app"])
+        self.assertTrue(sdk_flags["wear"])
         self.assertTrue(sdk_flags["app_build"])
         self.assertTrue(sdk_flags["app_instrumentation"])
+        self.assertTrue(sdk_flags["import_build"])
         self.assertFalse(sdk_flags["filament_matc"])
         self.assertFalse(sdk_flags["jvm_gradle"])
 
         matc_flags = detector.classify_changed_files([".github/actions/setup-filament-matc/action.yml"])
         self.assertTrue(matc_flags["app"])
+        self.assertFalse(matc_flags["wear"])
         self.assertTrue(matc_flags["filament_matc"])
-        self.assertFalse(matc_flags["app_build"])
+        self.assertTrue(matc_flags["app_build"])
         self.assertFalse(matc_flags["app_instrumentation"])
+        self.assertTrue(matc_flags["import_build"])
         self.assertFalse(matc_flags["jvm_gradle"])
 
         gmd_flags = detector.classify_changed_files([".github/actions/setup-android-gmd/action.yml"])
         self.assertTrue(gmd_flags["app_instrumentation"])
         self.assertFalse(gmd_flags["app"])
+        self.assertFalse(gmd_flags["wear"])
         self.assertFalse(gmd_flags["app_build"])
+        self.assertFalse(gmd_flags["import_build"])
         self.assertFalse(gmd_flags["filament_matc"])
         self.assertFalse(gmd_flags["jvm_gradle"])
+
+    def test_wear_paths_trigger_wear_without_app_or_matc(self) -> None:
+        for path in (
+            "wear/src/main/AndroidManifest.xml",
+            "wear/src/main/res/values/strings.xml",
+        ):
+            with self.subTest(wear_xml_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertEqual(
+                    flags,
+                    {
+                        "code": True,
+                        "ci_helpers": False,
+                        "spotless": False,
+                        "spotless_full": False,
+                        "core": False,
+                        "mockgrid": False,
+                        "jvm_gradle": False,
+                        "jvm_tests": False,
+                        "app": False,
+                        "wear": True,
+                        "filament_matc": False,
+                        "app_build": False,
+                        "app_instrumentation": False,
+                        "import_build": False,
+                        "benchmarks": False,
+                        "opensim": False,
+                    },
+                )
+
+        for path in (
+            "wear/build.gradle.kts",
+            "wear/src/main/kotlin/app/linkpoint/wear/WearCompanionScreen.kt",
+            "wear/src/test/kotlin/app/linkpoint/wear/WearTileAndComplicationTest.kt",
+        ):
+            with self.subTest(wear_kt_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertEqual(
+                    flags,
+                    {
+                        "code": True,
+                        "ci_helpers": False,
+                        "spotless": True,
+                        "spotless_full": False,
+                        "core": False,
+                        "mockgrid": False,
+                        "jvm_gradle": True,
+                        "jvm_tests": False,
+                        "app": False,
+                        "wear": True,
+                        "filament_matc": False,
+                        "app_build": False,
+                        "app_instrumentation": False,
+                        "import_build": False,
+                        "benchmarks": False,
+                        "opensim": False,
+                    },
+                )
+
+        doc_flags = detector.classify_changed_files(["wear/README.md"])
+        self.assertEqual(doc_flags, detector.ALL_FALSE_FLAGS)
+
+    def test_format_job_summary_for_wear_test_and_lint(self) -> None:
+        enabled_flags = detector.classify_changed_files(["wear/src/main/AndroidManifest.xml"])
+        enabled_msg = detector.format_job_summary("wear-test-and-lint", enabled_flags, "Detected 1 changed file(s).")
+        self.assertIn("Wear OS unit tests", enabled_msg)
+
+        skipped_flags = detector.classify_changed_files(["app/src/main/kotlin/app/linkpoint/viewer/ui/Hud.kt"])
+        skipped_msg = detector.format_job_summary("wear-test-and-lint", skipped_flags, "Detected 1 changed file(s).")
+        self.assertIn("skipping Android SDK and Wear OS Gradle checks", skipped_msg)
+
+    def test_import_build_manifest_exporter_and_sync_workflow_trigger_import_build_only(self) -> None:
+        for path in (
+            "tools/ci/import_build_manifest.py",
+            "tools/ci/check_import_build_budget.py",
+            "tools/ci/export_sync_branches.py",
+            ".github/workflows/sync-branches.yml",
+        ):
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertEqual(
+                    flags,
+                    {
+                        "code": True,
+                        "ci_helpers": True,
+                        "spotless": False,
+                        "spotless_full": False,
+                        "core": False,
+                        "mockgrid": False,
+                        "jvm_gradle": False,
+                        "jvm_tests": False,
+                        "app": False,
+                        "wear": False,
+                        "filament_matc": False,
+                        "app_build": False,
+                        "app_instrumentation": False,
+                        "import_build": True,
+                        "benchmarks": False,
+                        "opensim": False,
+                    },
+                )
+
+    def test_benchmark_files_trigger_benchmarks_only_without_core_or_app_jobs(self) -> None:
+        for path, expects_instrumentation in (
+            ("tools/ci/benchmark_baseline.json", False),
+            ("tools/ci/report_benchmarks.py", True),
+            (".github/workflows/benchmark-baseline-refresh.yml", False),
+        ):
+            with self.subTest(path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertEqual(
+                    flags,
+                    {
+                        "code": True,
+                        "ci_helpers": True,
+                        "spotless": False,
+                        "spotless_full": False,
+                        "core": False,
+                        "mockgrid": False,
+                        "jvm_gradle": False,
+                        "jvm_tests": False,
+                        "app": False,
+                        "wear": False,
+                        "filament_matc": False,
+                        "app_build": False,
+                        "app_instrumentation": expects_instrumentation,
+                        "import_build": False,
+                        "benchmarks": True,
+                        "opensim": False,
+                    },
+                )
+
+    def test_format_job_summary_for_benchmarks(self) -> None:
+        enabled_flags = detector.classify_changed_files(["tools/ci/benchmark_baseline.json"])
+        enabled_msg = detector.format_job_summary("benchmarks", enabled_flags, "Detected 1 changed file(s).")
+        self.assertIn("JVM benchmark suites", enabled_msg)
+
+        skipped_flags = detector.classify_changed_files(["tools/ci/check_pinned_actions.sh"])
+        skipped_msg = detector.format_job_summary("benchmarks", skipped_flags, "Detected 1 changed file(s).")
+        self.assertIn("skipping JVM Benchmarks", skipped_msg)
+
+    def test_import_build_flag_matches_gradle_config_and_skips_unrelated_paths(self) -> None:
+        import_build_paths = [
+            "settings.gradle.kts",
+            "build.gradle.kts",
+            "core/build.gradle.kts",
+            "app/build.gradle.kts",
+            "app/src/main/cpp/CMakeLists.txt",
+            "app/src/main/cpp/linkpoint_texcomp.cpp",
+            "app/src/debug/res/xml/network_security_config.xml",
+            "app/src/main/AndroidManifest.xml",
+            "app/src/main/res/values/strings.xml",
+            "core/src/main/resources/message_template.msg",
+            "gradle/libs.versions.toml",
+            "gradlew",
+            "gradle.properties",
+            "materials/prim_lit.mat",
+            "materials/include/common_lighting.glsl",
+            "tools/compile_materials.sh",
+            "tools/ci/setup_filament_matc.sh",
+            "tools/ci/filament_matc.sha256",
+            "tools/ci/import_build_manifest.py",
+            "tools/ci/check_import_build_budget.py",
+            "tools/ci/export_sync_branches.py",
+            ".github/workflows/sync-branches.yml",
+            ".github/actions/setup-android-sdk/action.yml",
+            ".github/actions/setup-filament-matc/action.yml",
+            ".github/workflows/ci.yml",
+            ".github/workflows/reusable-verify.yml",
+            "tools/ci/detect_ci_changes.py",
+        ]
+        for path in import_build_paths:
+            with self.subTest(import_build_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertTrue(flags["import_build"], f"Expected import_build=True for {path}")
+
+        non_import_build_paths = [
+            "docs/IMPORT-BUILD.md",
+            "core/src/test/kotlin/app/linkpoint/core/FooTest.kt",
+            "app/src/test/kotlin/app/linkpoint/viewer/UiTest.kt",
+            "tools/ci/report_junit.py",
+            "tools/ci/check_pinned_actions.sh",
+        ]
+        for path in non_import_build_paths:
+            with self.subTest(non_import_build_path=path):
+                flags = detector.classify_changed_files([path])
+                self.assertFalse(flags["import_build"], f"Expected import_build=False for {path}")
+
+    def test_format_job_summary_for_import_build_compile(self) -> None:
+        enabled_flags = detector.classify_changed_files(["tools/ci/import_build_manifest.py"])
+        enabled_msg = detector.format_job_summary("import-build-compile", enabled_flags, "Detected 1 changed file(s).")
+        self.assertIn("Exporting slim import-build tree", enabled_msg)
+        self.assertIn("assembling the debug APK", enabled_msg)
+        self.assertIn("packaged Filament shader verification", enabled_msg)
+
+        skipped_flags = detector.classify_changed_files(["app/src/test/kotlin/app/linkpoint/viewer/UiTest.kt"])
+        skipped_msg = detector.format_job_summary("import-build-compile", skipped_flags, "Detected 1 changed file(s).")
+        self.assertIn("native C++, debug source, Android manifest/resource", skipped_msg)
+        self.assertIn("shader source, material tooling", skipped_msg)
+        self.assertIn("skipping slim import-build debug APK check", skipped_msg)
+
+    def test_compose_stability_conf_triggers_app_wear_app_build_and_import_build(self) -> None:
+        flags = detector.classify_changed_files(["compose_stability.conf"])
+        self.assertEqual(
+            flags,
+            {
+                "code": True,
+                "ci_helpers": False,
+                "spotless": False,
+                "spotless_full": False,
+                "core": False,
+                "mockgrid": False,
+                "jvm_gradle": False,
+                "jvm_tests": False,
+                "app": True,
+                "wear": True,
+                "filament_matc": False,
+                "app_build": True,
+                "app_instrumentation": True,
+                "import_build": True,
+                "benchmarks": True,
+                "opensim": False,
+            },
+        )
+
+        for non_matching_path in (
+            "other/compose_stability.conf",
+            "compose_stability.conf.bak",
+            "my_compose_stability.conf",
+        ):
+            with self.subTest(non_matching_path=non_matching_path):
+                other_flags = detector.classify_changed_files([non_matching_path])
+                self.assertEqual(
+                    other_flags,
+                    {
+                        "code": True,
+                        "ci_helpers": False,
+                        "spotless": False,
+                        "spotless_full": False,
+                        "core": False,
+                        "mockgrid": False,
+                        "jvm_gradle": False,
+                        "jvm_tests": False,
+                        "app": False,
+                        "wear": False,
+                        "filament_matc": False,
+                        "app_build": False,
+                        "app_instrumentation": False,
+                        "import_build": False,
+                        "benchmarks": False,
+                        "opensim": False,
+                    },
+                )
 
 
 class DetectFlagsGitIntegrationTest(unittest.TestCase):
@@ -576,8 +1088,10 @@ class DetectFlagsGitIntegrationTest(unittest.TestCase):
         self.assertEqual(outputs["code"], "true")
         self.assertEqual(outputs["spotless"], "true")
         self.assertEqual(outputs["app"], "true")
+        self.assertEqual(outputs["wear"], "false")
         self.assertEqual(outputs["app_build"], "false")
         self.assertEqual(outputs["app_instrumentation"], "false")
+        self.assertEqual(outputs["import_build"], "false")
         self.assertEqual(outputs["core"], "false")
         self.assertEqual(outputs["mockgrid"], "false")
         self.assertEqual(outputs["filament_matc"], "false")
@@ -824,6 +1338,71 @@ class DetectFlagsGitIntegrationTest(unittest.TestCase):
                 self.assertEqual(outputs["sensitive_categories"], expected_categories)
                 self.assertEqual(outputs["automerge_eligible"], expected_automerge)
 
+    def test_zero_file_pr_merge_commit_skips_code_jobs_and_passes_sensitive_gate(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        origin = base / "origin"
+        origin.mkdir()
+        self._git(origin, "init", "-b", "main")
+        self._git(origin, "config", "user.email", "ci@example.com")
+        self._git(origin, "config", "user.name", "CI")
+
+        (origin / "README.md").write_text("base\n", encoding="utf-8")
+        self._git(origin, "add", ".")
+        self._git(origin, "commit", "-m", "initial")
+
+        # Feature branch makes a change that also lands identically on main.
+        self._git(origin, "checkout", "-b", "feature")
+        (origin / "app_note.txt").write_text("already landed\n", encoding="utf-8")
+        self._git(origin, "add", ".")
+        self._git(origin, "commit", "-m", "feature change")
+
+        self._git(origin, "checkout", "main")
+        (origin / "app_note.txt").write_text("already landed\n", encoding="utf-8")
+        self._git(origin, "add", ".")
+        self._git(origin, "commit", "-m", "landed on main")
+        self._git(origin, "merge", "--no-ff", "feature", "-m", "Merge already-landed PR")
+
+        shallow = base / "shallow"
+        subprocess.check_call(
+            ["git", "clone", "--depth=2", f"file://{origin}", str(shallow)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        self.assertEqual(detector.get_pr_changed_files(str(shallow)), [])
+        flags, reason = detector.detect_flags("pull_request", repo_root=str(shallow))
+        self.assertEqual(flags, detector.ALL_FALSE_FLAGS)
+        self.assertIn("Empty diff (0 changed files)", reason)
+
+        sensitive_result, _ = detector.detect_sensitive_classification("pull_request", repo_root=str(shallow))
+        self.assertFalse(sensitive_result["sensitive"])
+        self.assertEqual(sensitive_result["sensitive_categories"], [])
+        self.assertTrue(sensitive_result["automerge_eligible"])
+
+        out_file = shallow / "github_output.txt"
+        rc = detector.main([
+            "--event",
+            "pull_request",
+            "--repo-root",
+            str(shallow),
+            "--github-output",
+            str(out_file),
+        ])
+        self.assertEqual(rc, 0)
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        for key in detector.ALL_FALSE_FLAGS:
+            self.assertEqual(outputs[key], "false", key)
+        self.assertEqual(outputs["sensitive"], "false")
+        self.assertEqual(outputs["sensitive_categories"], "")
+        self.assertEqual(outputs["automerge_eligible"], "true")
+
+        gate_passed, _ = detector.evaluate_sensitive_gate(
+            event_name="pull_request",
+            sensitive=outputs["sensitive"] != "false",
+            sensitive_categories=outputs["sensitive_categories"],
+        )
+        self.assertTrue(gate_passed)
+
 
 class SensitivePathClassificationTest(unittest.TestCase):
     def test_core_protocol_paths(self) -> None:
@@ -865,7 +1444,10 @@ class SensitivePathClassificationTest(unittest.TestCase):
             ".github/actions/setup-android-gmd/action.yml",
             ".github/actions/setup-filament-matc/action.yml",
             ".github/rulesets/main-protection.json",
+            ".github/dependabot.yml",
             ".revyl/config.yaml",
+            ".githooks/pre-commit",
+            ".githooks/pre-push",
             "tools/ci/check_repo_guardrails.sh",
             "tools/opensim/install_libgdiplus.sh",
             "tools/opensim/live.py",
@@ -878,8 +1460,10 @@ class SensitivePathClassificationTest(unittest.TestCase):
             "gradle/wrapper/gradle-wrapper.jar",
             "gradle/verification-metadata.xml",
             "gradle/verification-keyring.keys",
+            "gradle/signing.gradle.kts",
             "core/build.gradle.kts",
             "mockgrid/build.gradle.kts",
+            "macrobenchmark/build.gradle.kts",
             ".github/CODEOWNERS",
             ".github/sensitive-paths.json",
             "app/src/main/AndroidManifest.xml",
@@ -903,6 +1487,22 @@ class SensitivePathClassificationTest(unittest.TestCase):
                 result = detector.classify_sensitive_paths([path])
                 self.assertTrue(result["sensitive"])
                 self.assertIn("security", result["sensitive_categories"])
+                self.assertFalse(result["automerge_eligible"])
+
+    def test_all_tracked_gradle_scripts_are_classified_as_security(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        tracked_output = subprocess.check_output(
+            ["git", "ls-files", "--", "*.gradle", "*.gradle.kts"],
+            cwd=repo_root,
+            text=True,
+        )
+        gradle_scripts = [line.strip() for line in tracked_output.splitlines() if line.strip()]
+        self.assertIn("gradle/signing.gradle.kts", gradle_scripts)
+        for path in gradle_scripts:
+            with self.subTest(gradle_script=path):
+                result = detector.classify_sensitive_paths([path])
+                self.assertTrue(result["sensitive"])
+                self.assertEqual(result["sensitive_categories"], ["security"])
                 self.assertFalse(result["automerge_eligible"])
 
     def test_multi_category_overlap_and_combined_pr(self) -> None:
@@ -942,9 +1542,17 @@ class SensitivePathClassificationTest(unittest.TestCase):
         self.assertFalse(missing_diff["automerge_eligible"])
 
         empty_diff = detector.classify_sensitive_paths([])
-        self.assertTrue(empty_diff["sensitive"])
-        self.assertEqual(empty_diff["sensitive_categories"], ["diff_unavailable"])
-        self.assertFalse(empty_diff["automerge_eligible"])
+        self.assertFalse(empty_diff["sensitive"])
+        self.assertEqual(empty_diff["sensitive_categories"], [])
+        self.assertTrue(empty_diff["automerge_eligible"])
+
+        empty_diff_bad_policy = detector.classify_sensitive_paths(
+            [],
+            policy_path="/nonexistent/sensitive-paths.json",
+        )
+        self.assertTrue(empty_diff_bad_policy["sensitive"])
+        self.assertEqual(empty_diff_bad_policy["sensitive_categories"], ["policy_unavailable"])
+        self.assertFalse(empty_diff_bad_policy["automerge_eligible"])
 
         bad_policy = detector.classify_sensitive_paths(
             ["README.md"],
@@ -1233,15 +1841,110 @@ class SensitivePathGateTest(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("failed closed", msg)
 
-    def test_reusable_verify_sensitive_path_gate_fails_closed_on_non_false_output(self) -> None:
-        workflow_path = Path(__file__).resolve().parents[2] / ".github/workflows/reusable-verify.yml"
-        workflow_text = workflow_path.read_text(encoding="utf-8")
-        self.assertIn("if: needs.preflight.outputs.sensitive == 'false'", workflow_text)
+    def test_sensitive_path_gate_workflow_is_standalone_and_fails_closed(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        gate_workflow_path = repo_root / ".github/workflows/sensitive-path-gate.yml"
+        self.assertTrue(gate_workflow_path.is_file(), "Expected dedicated .github/workflows/sensitive-path-gate.yml")
+        gate_text = gate_workflow_path.read_text(encoding="utf-8")
+        self.assertIn("pull_request:", gate_text)
+        self.assertIn("pull_request_review:", gate_text)
+        self.assertIn("types: [submitted, dismissed]", gate_text)
+        self.assertIn("merge_group:", gate_text)
+        self.assertIn("group: sensitive-path-gate-${{ github.event.pull_request.number || github.ref }}", gate_text)
+        self.assertIn("if: steps.changes.outputs.sensitive == 'false'", gate_text)
         self.assertIn(
-            "if: needs.preflight.outputs.sensitive != 'false' && github.event_name == 'pull_request'",
-            workflow_text,
+            "if: steps.changes.outputs.sensitive != 'false' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_review')",
+            gate_text,
         )
-        self.assertNotIn("needs.preflight.outputs.sensitive != 'true'", workflow_text)
+        self.assertNotIn("steps.changes.outputs.sensitive != 'true'", gate_text)
+
+        reusable_verify_text = (repo_root / ".github/workflows/reusable-verify.yml").read_text(encoding="utf-8")
+        self.assertNotIn("sensitive-path-gate:", reusable_verify_text)
+
+    def test_pull_request_review_event_evaluates_sensitive_gate_and_classification(self) -> None:
+        head_sha = "abcdef1234567890"
+        # Approved code owner review on current head passes
+        passed, msg = detector.evaluate_sensitive_gate(
+            event_name="pull_request_review",
+            sensitive=True,
+            sensitive_categories="security",
+            repo="Kaleaon/Linkpoint-Android",
+            pr_number="42",
+            head_sha=head_sha,
+            reviews_fetcher=lambda _r, _p, _t: [
+                {"state": "APPROVED", "commit_id": head_sha, "user": {"login": "Kaleaon"}},
+            ],
+        )
+        self.assertTrue(passed, msg)
+
+        # Dismissed approval on same commit SHA fails closed
+        dismissed_passed, dismissed_msg = detector.evaluate_sensitive_gate(
+            event_name="pull_request_review",
+            sensitive=True,
+            sensitive_categories="security",
+            repo="Kaleaon/Linkpoint-Android",
+            pr_number="42",
+            head_sha=head_sha,
+            reviews_fetcher=lambda _r, _p, _t: [
+                {"state": "APPROVED", "commit_id": head_sha, "user": {"login": "Kaleaon"}},
+                {"state": "DISMISSED", "commit_id": head_sha, "user": {"login": "Kaleaon"}},
+            ],
+        )
+        self.assertFalse(dismissed_passed)
+        self.assertIn("blocked merge", dismissed_msg)
+
+        # CHANGES_REQUESTED on same commit SHA blocks merge
+        cr_passed, cr_msg = detector.evaluate_sensitive_gate(
+            event_name="pull_request_review",
+            sensitive=True,
+            sensitive_categories="security",
+            repo="Kaleaon/Linkpoint-Android",
+            pr_number="42",
+            head_sha=head_sha,
+            reviews_fetcher=lambda _r, _p, _t: [
+                {"state": "APPROVED", "commit_id": head_sha, "user": {"login": "Kaleaon"}},
+                {"state": "CHANGES_REQUESTED", "commit_id": head_sha, "user": {"login": "Kaleaon"}},
+            ],
+        )
+        self.assertFalse(cr_passed)
+        self.assertIn("requested changes", cr_msg)
+
+        # Missing metadata on pull_request_review still fails closed
+        missing_passed, missing_msg = detector.evaluate_sensitive_gate(
+            event_name="pull_request_review",
+            sensitive=True,
+            sensitive_categories="security",
+            repo="Kaleaon/Linkpoint-Android",
+            pr_number="42",
+            head_sha="",
+        )
+        self.assertFalse(missing_passed)
+        self.assertIn("failed closed", missing_msg)
+
+        # Changed-file classification treats pull_request_review as a PR event
+        non_sensitive_info, _ = detector.detect_sensitive_classification(
+            "pull_request_review",
+            changed_files=["docs/README.md"],
+        )
+        self.assertFalse(non_sensitive_info["sensitive"])
+        self.assertTrue(non_sensitive_info["automerge_eligible"])
+
+        sensitive_info, _ = detector.detect_sensitive_classification(
+            "pull_request_review",
+            changed_files=[".github/workflows/sensitive-path-gate.yml"],
+        )
+        self.assertTrue(sensitive_info["sensitive"])
+        self.assertIn("security", sensitive_info["sensitive_categories"])
+
+        flags, reason = detector.detect_flags(
+            "pull_request_review",
+            use_github_api=True,
+            repo="Kaleaon/Linkpoint-Android",
+            pr_number="42",
+            files_fetcher=lambda _r, _p, _t: ["docs/README.md"],
+        )
+        self.assertFalse(flags["code"])
+        self.assertIn("Docs-only", reason)
 
 
 class _StubPrFilesServerMixin:
@@ -1288,6 +1991,122 @@ class _StubPrFilesServerMixin:
         return f"http://{host}:{port}", recorded
 
 
+class PrReviewsApiUrlTest(_StubPrFilesServerMixin, unittest.TestCase):
+    def test_fetch_pr_reviews_honors_custom_api_url_and_pagination(self) -> None:
+        page1_path = "/repos/Kaleaon/Linkpoint-Android/pulls/88/reviews?per_page=100"
+        page2_path = "/repos/Kaleaon/Linkpoint-Android/pulls/88/reviews?per_page=100&page=2"
+        live_pages: dict[str, tuple[int, object, dict[str, str] | None]] = {}
+        api_url, recorded = self._start_pr_files_server(live_pages)
+        live_pages[page1_path] = (
+            200,
+            [{"state": "COMMENTED", "commit_id": "aaa", "user": {"login": "reviewer1"}}],
+            {"Link": f'<{api_url}{page2_path}>; rel="next"'},
+        )
+        live_pages[page2_path] = (
+            200,
+            [{"state": "APPROVED", "commit_id": "bbb", "user": {"login": "Kaleaon"}}],
+            None,
+        )
+
+        reviews = detector._fetch_pr_reviews(
+            "Kaleaon/Linkpoint-Android",
+            "88",
+            "test-token",
+            api_url=f"{api_url}/",
+        )
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(reviews[1]["state"], "APPROVED")
+        self.assertEqual([entry["path"] for entry in recorded], [page1_path, page2_path])
+        self.assertEqual(recorded[0]["authorization"], "Bearer test-token")
+
+    def test_main_check_gate_routes_reviews_via_cli_api_url_and_env_github_api_url(self) -> None:
+        head_sha = "1234567890abcdef"
+        reviews_path = "/repos/Kaleaon/Linkpoint-Android/pulls/99/reviews?per_page=100"
+        pages: dict[str, tuple[int, object, dict[str, str] | None]] = {
+            reviews_path: (
+                200,
+                [{"state": "APPROVED", "commit_id": head_sha, "user": {"login": "Kaleaon"}}],
+                None,
+            ),
+        }
+        api_url, recorded = self._start_pr_files_server(pages)
+
+        # Explicit --api-url flag on pull_request_review
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok-cli"}, clear=False):
+            rc = detector.main([
+                "--check-gate",
+                "--event",
+                "pull_request_review",
+                "--sensitive",
+                "true",
+                "--sensitive-categories",
+                "security",
+                "--repo",
+                "Kaleaon/Linkpoint-Android",
+                "--pr-number",
+                "99",
+                "--head-sha",
+                head_sha,
+                "--api-url",
+                api_url,
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["path"], reviews_path)
+        self.assertEqual(recorded[0]["authorization"], "Bearer tok-cli")
+
+        # GITHUB_API_URL environment variable when --api-url is omitted
+        with mock.patch.dict(
+            os.environ,
+            {"GITHUB_API_URL": api_url, "GITHUB_TOKEN": "tok-env"},
+            clear=False,
+        ):
+            rc_env = detector.main([
+                "--check-gate",
+                "--event",
+                "pull_request_review",
+                "--sensitive",
+                "true",
+                "--sensitive-categories",
+                "security",
+                "--repo",
+                "Kaleaon/Linkpoint-Android",
+                "--pr-number",
+                "99",
+                "--head-sha",
+                head_sha,
+            ])
+        self.assertEqual(rc_env, 0)
+        self.assertEqual(len(recorded), 2)
+        self.assertEqual(recorded[1]["authorization"], "Bearer tok-env")
+
+        # Main CLI non-gate mode on pull_request_review with --use-pr-files-api
+        files_path = "/repos/Kaleaon/Linkpoint-Android/pulls/99/files?per_page=100"
+        pages[files_path] = (
+            200,
+            [{"filename": ".github/workflows/sensitive-path-gate.yml"}],
+            None,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_file = Path(tmpdir) / "github_output.txt"
+            with mock.patch.dict(os.environ, {"GITHUB_API_URL": api_url}, clear=False):
+                rc_detect = detector.main([
+                    "--event",
+                    "pull_request_review",
+                    "--use-pr-files-api",
+                    "--repo",
+                    "Kaleaon/Linkpoint-Android",
+                    "--pr-number",
+                    "99",
+                    "--github-output",
+                    str(output_file),
+                ])
+            self.assertEqual(rc_detect, 0)
+            out_text = output_file.read_text(encoding="utf-8")
+            self.assertIn("sensitive=true\n", out_text)
+            self.assertIn("sensitive_categories=security\n", out_text)
+
+
 class PrFilesApiDetectionTest(_StubPrFilesServerMixin, unittest.TestCase):
     def test_fetch_pr_changed_files_from_api_paginates_and_includes_previous_filename(self) -> None:
         page1_path = "/repos/Kaleaon/Linkpoint-Android/pulls/77/files?per_page=100"
@@ -1317,6 +2136,45 @@ class PrFilesApiDetectionTest(_StubPrFilesServerMixin, unittest.TestCase):
         )
         self.assertEqual(len(recorded), 2)
         self.assertEqual(recorded[0]["authorization"], "Bearer test-token")
+
+    def test_fetch_pr_changed_files_from_api_preserves_http_200_empty_list(self) -> None:
+        page_path = "/repos/Kaleaon/Linkpoint-Android/pulls/1565/files?per_page=100"
+        api_url, _ = self._start_pr_files_server({
+            page_path: (200, [], None),
+        })
+
+        files = detector.fetch_pr_changed_files_from_api(
+            "Kaleaon/Linkpoint-Android",
+            "1565",
+            token="test-token",
+            api_url=api_url,
+        )
+        self.assertEqual(files, [])
+
+        repo = self._create_single_commit_repo()
+        out_file = repo / "github_output.txt"
+        rc = detector.main([
+            "--event",
+            "pull_request",
+            "--repo-root",
+            str(repo),
+            "--use-pr-files-api",
+            "--repo",
+            "Kaleaon/Linkpoint-Android",
+            "--pr-number",
+            "1565",
+            "--api-url",
+            api_url,
+            "--github-output",
+            str(out_file),
+        ])
+        self.assertEqual(rc, 0)
+        outputs = dict(line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines())
+        for key in detector.ALL_FALSE_FLAGS:
+            self.assertEqual(outputs[key], "false", key)
+        self.assertEqual(outputs["sensitive"], "false")
+        self.assertEqual(outputs["sensitive_categories"], "")
+        self.assertEqual(outputs["automerge_eligible"], "true")
 
     def test_fetch_pr_changed_files_from_api_returns_none_on_error_or_missing_args(self) -> None:
         self.assertIsNone(detector.fetch_pr_changed_files_from_api("", "42"))
@@ -1502,23 +2360,52 @@ class PrFilesApiDetectionTest(_StubPrFilesServerMixin, unittest.TestCase):
 class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
-    def _extract_opensim_preflight_script(self) -> str:
-        wf_text = (self.REPO_ROOT / ".github/workflows/opensim-live.yml").read_text(encoding="utf-8")
-        match = re.search(r"python3 - <<'PY'\n(.*?)\n\s+PY", wf_text, re.DOTALL)
-        self.assertIsNotNone(match, "Expected inline python3 preflight script in opensim-live.yml")
-        return textwrap.dedent(match.group(1))
+    def _load_workflow_yaml(self, rel_path: str) -> dict[str, object]:
+        wf_path = self.REPO_ROOT / rel_path
+        ruby_extract = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                (
+                    'wf = YAML.safe_load(File.read(ARGV[0], encoding: "UTF-8"), '
+                    "permitted_classes: [Symbol], aliases: true); "
+                    "puts JSON.generate(wf)"
+                ),
+                str(wf_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(ruby_extract.stdout)
 
-    def _run_preflight_script(self, env_overrides: dict[str, str]) -> dict[str, str]:
-        script = self._extract_opensim_preflight_script()
+    def _run_opensim_decision_step(self, env_overrides: dict[str, str], *, cwd: Path | None = None) -> dict[str, str]:
+        workflow = self._load_workflow_yaml(".github/workflows/opensim-live.yml")
+        jobs = workflow.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        gate_job = jobs["opensim-live-gate"]
+        decision_steps = [step for step in gate_job.get("steps", []) if step.get("id") == "decision"]
+        self.assertEqual(len(decision_steps), 1, "Expected a single 'decision' step in opensim-live-gate")
+        script = str(decision_steps[0].get("run") or "")
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         out_file = tmpdir / "github_output.txt"
         env = {
             "PATH": os.environ.get("PATH", ""),
             "GITHUB_OUTPUT": str(out_file),
+            "EVENT_NAME": "",
+            "INPUT_BIG_OAR": "",
+            "GITHUB_TOKEN": "",
+            "GITHUB_API_URL": "",
+            "GITHUB_REPOSITORY": "",
+            "PR_NUMBER": "",
+            "MERGE_GROUP_BASE_SHA": "",
             **env_overrides,
         }
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=str(cwd or self.REPO_ROOT),
             env=env,
             capture_output=True,
             text=True,
@@ -1540,85 +2427,174 @@ class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCa
         self.assertNotIn("\n    paths:\n", wf_text)
         self.assertIn("pull-requests: read", wf_text)
 
-        # Keep inline DOC_ONLY_RE and OPENSIM_RE in sync with detect_ci_changes.py
-        script = self._extract_opensim_preflight_script()
-        ns: dict[str, object] = {}
-        # Compile just the regex declarations by executing up to MAX_PAGES
-        header_code = script.split("MAX_PAGES", 1)[0]
-        exec(header_code, ns)  # noqa: S102
-        self.assertEqual(ns["DOC_ONLY_RE"].pattern, detector.DOC_ONLY_RE.pattern)  # type: ignore[union-attr]
-        self.assertEqual(ns["OPENSIM_RE"].pattern, detector.OPENSIM_RE.pattern)  # type: ignore[union-attr]
+        # Workflow must delegate path classification to tools/ci/detect_ci_changes.py
+        # with no duplicated inline OPENSIM_RE / DOC_ONLY_RE regexes.
+        self.assertNotIn("OPENSIM_RE", wf_text)
+        self.assertNotIn("DOC_ONLY_RE", wf_text)
+        self.assertNotIn("needs_fallback_detect", wf_text)
 
-    def test_opensim_preflight_inline_script_handles_api_skip_run_fallback_and_events(self) -> None:
+        workflow = self._load_workflow_yaml(".github/workflows/opensim-live.yml")
+        gate_steps = workflow["jobs"]["opensim-live-gate"]["steps"]
+        checkout_steps = [
+            step for step in gate_steps if str(step.get("uses") or "").startswith("actions/checkout@")
+        ]
+        self.assertEqual(
+            len(checkout_steps),
+            1,
+            f"Expected a single shallow actions/checkout step in opensim-live-gate, found {len(checkout_steps)}",
+        )
+        self.assertEqual(checkout_steps[0].get("with", {}).get("fetch-depth"), 2)
+
+        decision_steps = [step for step in gate_steps if step.get("id") == "decision"]
+        self.assertEqual(len(decision_steps), 1)
+        decision_run = str(decision_steps[0].get("run") or "")
+        self.assertIn("tools/ci/detect_ci_changes.py", decision_run)
+        self.assertIn("--use-pr-files-api", decision_run)
+        self.assertIn("--merge-group-base-sha", decision_run)
+        self.assertIn("--job opensim-live", decision_run)
+
+    def test_opensim_decision_step_handles_api_skip_run_fallback_and_events(self) -> None:
         live_pages: dict[str, tuple[int, object, dict[str, str] | None]] = {}
         api_url, _ = self._start_pr_files_server(live_pages)
 
-        # App-only PR -> skip checkout and simulator
+        # App-only PR -> skip simulator
         live_pages["/repos/Kaleaon/Linkpoint-Android/pulls/101/files?per_page=100"] = (
             200,
             [{"filename": "app/src/main/kotlin/app/linkpoint/viewer/ui/Hud.kt"}],
             None,
         )
-        out = self._run_preflight_script({
+        out = self._run_opensim_decision_step({
             "EVENT_NAME": "pull_request",
             "GITHUB_API_URL": api_url,
             "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
             "PR_NUMBER": "101",
             "GITHUB_TOKEN": "tok",
         })
-        self.assertEqual(out, {"run_opensim": "false", "needs_fallback_detect": "false", "big_oar": "false"})
+        self.assertEqual(out, {"run_opensim": "false", "big_oar": "false"})
 
-        # Core PR -> run checkout and simulator
-        live_pages["/repos/Kaleaon/Linkpoint-Android/pulls/102/files?per_page=100"] = (
-            200,
-            [{"filename": "core/src/main/kotlin/app/linkpoint/core/ViewerSession.kt"}],
-            None,
-        )
-        out = self._run_preflight_script({
-            "EVENT_NAME": "pull_request",
-            "GITHUB_API_URL": api_url,
-            "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
-            "PR_NUMBER": "102",
-            "GITHUB_TOKEN": "tok",
-        })
-        self.assertEqual(out, {"run_opensim": "true", "needs_fallback_detect": "false", "big_oar": "false"})
+        # Core root, protocol, audio, and terrain PRs -> run simulator
+        for pr_num, filename in (
+            ("102", "core/src/main/kotlin/app/linkpoint/core/ViewerSession.kt"),
+            ("108", "core/src/main/kotlin/app/linkpoint/core/net/Circuit.kt"),
+            ("109", "core/src/main/kotlin/app/linkpoint/core/audio/AudioEngine.kt"),
+            ("110", "core/src/main/kotlin/app/linkpoint/core/terrain/TerrainPatchDecoder.kt"),
+        ):
+            with self.subTest(opensim_core_pr=filename):
+                live_pages[f"/repos/Kaleaon/Linkpoint-Android/pulls/{pr_num}/files?per_page=100"] = (
+                    200,
+                    [{"filename": filename}],
+                    None,
+                )
+                out = self._run_opensim_decision_step({
+                    "EVENT_NAME": "pull_request",
+                    "GITHUB_API_URL": api_url,
+                    "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
+                    "PR_NUMBER": pr_num,
+                    "GITHUB_TOKEN": "tok",
+                })
+                self.assertEqual(out, {"run_opensim": "true", "big_oar": "false"})
 
-        # API error -> fallback to shallow checkout + detect_ci_changes.py
+        # Non-protocol core PRs (mcp, wear, unit tests) -> skip simulator
+        for pr_num, filename in (
+            ("104", "core/src/main/kotlin/app/linkpoint/core/mcp/McpServer.kt"),
+            ("106", "core/wear/src/main/kotlin/app/linkpoint/wear/WearSync.kt"),
+            ("107", "core/src/test/kotlin/app/linkpoint/core/FooTest.kt"),
+        ):
+            with self.subTest(non_protocol_core_pr=filename):
+                live_pages[f"/repos/Kaleaon/Linkpoint-Android/pulls/{pr_num}/files?per_page=100"] = (
+                    200,
+                    [{"filename": filename}],
+                    None,
+                )
+                out = self._run_opensim_decision_step({
+                    "EVENT_NAME": "pull_request",
+                    "GITHUB_API_URL": api_url,
+                    "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
+                    "PR_NUMBER": pr_num,
+                    "GITHUB_TOKEN": "tok",
+                })
+                self.assertEqual(out, {"run_opensim": "false", "big_oar": "false"})
+
+        # API error -> fallback to git diff / fail open to run simulator when HEAD^2 is absent
+        single_commit_repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(single_commit_repo), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(single_commit_repo), check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(single_commit_repo), check=True)
+        (single_commit_repo / "README.md").write_text("seed\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(single_commit_repo), check=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=str(single_commit_repo), check=True, capture_output=True)
+        os.symlink(self.REPO_ROOT / "tools", single_commit_repo / "tools")
+
         live_pages["/repos/Kaleaon/Linkpoint-Android/pulls/103/files?per_page=100"] = (
             503,
             {"message": "unavailable"},
             None,
         )
-        out = self._run_preflight_script({
-            "EVENT_NAME": "pull_request",
-            "GITHUB_API_URL": api_url,
-            "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
-            "PR_NUMBER": "103",
-            "GITHUB_TOKEN": "tok",
-        })
-        self.assertEqual(out, {"run_opensim": "unknown", "needs_fallback_detect": "true", "big_oar": "false"})
+        out = self._run_opensim_decision_step(
+            {
+                "EVENT_NAME": "pull_request",
+                "GITHUB_API_URL": api_url,
+                "GITHUB_REPOSITORY": "Kaleaon/Linkpoint-Android",
+                "PR_NUMBER": "103",
+                "GITHUB_TOKEN": "tok",
+            },
+            cwd=single_commit_repo,
+        )
+        self.assertEqual(out, {"run_opensim": "true", "big_oar": "false"})
 
-        # merge_group -> shallow checkout + detect_ci_changes.py
-        out = self._run_preflight_script({"EVENT_NAME": "merge_group"})
-        self.assertEqual(out, {"run_opensim": "unknown", "needs_fallback_detect": "true", "big_oar": "false"})
+        # merge_group without base sha -> fail open to run simulator
+        out = self._run_opensim_decision_step({"EVENT_NAME": "merge_group"})
+        self.assertEqual(out, {"run_opensim": "true", "big_oar": "false"})
 
-        # schedule -> run with big_oar=true
-        out = self._run_preflight_script({"EVENT_NAME": "schedule"})
-        self.assertEqual(out, {"run_opensim": "true", "needs_fallback_detect": "false", "big_oar": "true"})
+        # merge_group with explicit MERGE_GROUP_BASE_SHA -> diff against base sha
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(single_commit_repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        audio_file = single_commit_repo / "core/src/main/kotlin/app/linkpoint/core/audio/AudioEngine.kt"
+        audio_file.parent.mkdir(parents=True, exist_ok=True)
+        audio_file.write_text("package app.linkpoint.core.audio\n", encoding="utf-8")
+        subprocess.run(["git", "add", str(audio_file.relative_to(single_commit_repo))], cwd=str(single_commit_repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "touch audio"], cwd=str(single_commit_repo), check=True)
+        out = self._run_opensim_decision_step(
+            {
+                "EVENT_NAME": "merge_group",
+                "MERGE_GROUP_BASE_SHA": base_sha,
+            },
+            cwd=single_commit_repo,
+        )
+        self.assertEqual(out, {"run_opensim": "true", "big_oar": "false"})
+
+        # schedule -> run live gate without mandatory multi-GB big_oar download (nightly workload profiles run in matrix)
+        out = self._run_opensim_decision_step({"EVENT_NAME": "schedule", "INPUT_BIG_OAR": "true"})
+        self.assertEqual(out, {"run_opensim": "true", "big_oar": "false"})
 
         # workflow_dispatch with big_oar=true and false
-        out_big = self._run_preflight_script({"EVENT_NAME": "workflow_dispatch", "INPUT_BIG_OAR": "true"})
-        self.assertEqual(out_big, {"run_opensim": "true", "needs_fallback_detect": "false", "big_oar": "true"})
-        out_small = self._run_preflight_script({"EVENT_NAME": "workflow_dispatch", "INPUT_BIG_OAR": "false"})
-        self.assertEqual(out_small, {"run_opensim": "true", "needs_fallback_detect": "false", "big_oar": "false"})
+        out_big = self._run_opensim_decision_step({"EVENT_NAME": "workflow_dispatch", "INPUT_BIG_OAR": "true"})
+        self.assertEqual(out_big, {"run_opensim": "true", "big_oar": "true"})
+        out_small = self._run_opensim_decision_step({"EVENT_NAME": "workflow_dispatch", "INPUT_BIG_OAR": "false"})
+        self.assertEqual(out_small, {"run_opensim": "true", "big_oar": "false"})
 
     def test_ci_and_pr_audit_workflow_contracts(self) -> None:
         ci_text = (self.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review, closed]", ci_text)
         self.assertIn(
+            "group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+            ci_text,
+        )
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            ci_text,
+        )
+        self.assertNotIn("cancel-in-progress: true", ci_text)
+        self.assertIn(
             "if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action != 'closed')",
             ci_text,
         )
+        self.assertIn("assemble_apks: ${{ github.event_name != 'pull_request' }}", ci_text)
         self.assertNotIn("\n    paths:\n", ci_text)
 
         audit_text = (self.REPO_ROOT / ".github/workflows/pr-audit.yml").read_text(encoding="utf-8")
@@ -1651,7 +2627,9 @@ class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCa
         self.assertIsInstance(jobs, dict)
 
         gradle_steps: list[tuple[str, str, str]] = []
+        gradle_no_daemon_by_job: dict[str, int] = {}
         junit_steps: list[tuple[str, str, str]] = []
+        debug_lint_step: dict[str, object] | None = None
         release_lint_step: dict[str, object] | None = None
 
         for job_id, job in jobs.items():
@@ -1666,21 +2644,156 @@ class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCa
                         step_if,
                         f"Gradle step {job_id!r} / {step_name!r} must not use always() in its if condition",
                     )
+                    if "--no-daemon" in step_run:
+                        gradle_no_daemon_by_job[job_id] = gradle_no_daemon_by_job.get(job_id, 0) + step_run.count("./gradlew")
                 if "report_junit.py" in step_run:
                     junit_steps.append((job_id, step_name, step_if))
-                if job_id == "app-test-and-lint" and step_name == "Run Android Release Lint":
+                if job_id == "app-lint-debug" and step_name == "Run Android Debug Lint":
+                    debug_lint_step = step
+                if job_id == "app-lint-release" and step_name == "Run Android Release Lint":
                     release_lint_step = step
 
         self.assertGreater(len(gradle_steps), 0, "Expected at least one ./gradlew step in reusable-verify.yml")
-        self.assertIsNotNone(release_lint_step, "Expected 'Run Android Release Lint' step in app-test-and-lint")
+        for job_id, count in gradle_no_daemon_by_job.items():
+            self.assertEqual(
+                count,
+                1,
+                f"Job {job_id!r} must invoke ./gradlew with --no-daemon 1 time(s) (found {count})",
+            )
+
+        app_test_runs = "\n".join(str(step.get("run") or "") for step in jobs["app-test-and-lint"].get("steps", []))
+        self.assertIn(":app:testDebugUnitTest", app_test_runs)
+        self.assertNotIn(":app:lintDebug", app_test_runs)
+        self.assertNotIn(":app:lintRelease", app_test_runs)
+
+        core_runs = "\n".join(str(step.get("run") or "") for step in jobs["core-and-mockgrid"].get("steps", []))
+        self.assertIn("spotlessCheck", core_runs)
+        self.assertIn(":core:test", core_runs)
+        self.assertIn(":mockgrid:test", core_runs)
+        self.assertNotIn("--no-configuration-cache", core_runs)
+
+        self.assertIn(
+            "ci-helper-tests",
+            jobs,
+            "Expected dedicated parallel 'ci-helper-tests' job in reusable-verify.yml",
+        )
+        self.assertNotIn(
+            "sensitive-path-gate",
+            jobs,
+            "sensitive-path-gate must live in dedicated .github/workflows/sensitive-path-gate.yml so unapproved sensitive PRs still run downstream verification and review events re-evaluate in seconds",
+        )
+        preflight_job = jobs.get("preflight", {})
+        self.assertEqual(preflight_job.get("name"), "Preflight & Repo Guardrails")
+        self.assertNotIn("if", preflight_job)
+        preflight_steps = preflight_job.get("steps", [])
+        preflight_helper_steps = [
+            step
+            for step in preflight_steps
+            if "unittest discover" in str(step.get("run") or "")
+        ]
+        self.assertEqual(preflight_helper_steps, [])
+
+        helper_job = jobs.get("ci-helper-tests", {})
+        self.assertEqual(helper_job.get("needs"), ["preflight"])
+        self.assertEqual(
+            helper_job.get("if"),
+            "needs.preflight.outputs.ci_helpers == 'true' || github.event_name != 'pull_request'",
+        )
+        helper_steps = [
+            step
+            for step in helper_job.get("steps", [])
+            if "unittest discover -s tools/ci" in str(step.get("run") or "")
+        ]
+        self.assertEqual(len(helper_steps), 1)
+        self.assertIn("unittest discover -s tools/opensim", str(helper_steps[0].get("run") or ""))
+        sensitive_gate_wf = json.loads(
+            subprocess.check_output(
+                [
+                    "ruby",
+                    "-ryaml",
+                    "-rjson",
+                    "-e",
+                    'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), permitted_classes: [Symbol], aliases: true))',
+                    str(self.REPO_ROOT / ".github/workflows/sensitive-path-gate.yml"),
+                ],
+                text=True,
+            )
+        )
+        sensitive_gate_job = sensitive_gate_wf.get("jobs", {}).get("sensitive-path-gate", {})
+        self.assertEqual(sensitive_gate_job.get("name"), "Sensitive Path Gate")
+
+        self.assertIn("app-lint-debug", jobs, "Expected dedicated parallel 'app-lint-debug' job in reusable-verify.yml")
+        self.assertEqual(jobs["app-lint-debug"].get("needs"), ["preflight"])
+        self.assertEqual(
+            jobs["app-lint-debug"].get("if"),
+            "needs.preflight.outputs.app == 'true'",
+        )
+        self.assertIsNotNone(debug_lint_step, "Expected 'Run Android Debug Lint' step in app-lint-debug")
+        assert debug_lint_step is not None
+        self.assertIn(":app:lintDebug", str(debug_lint_step.get("run") or ""))
+
+        self.assertIn("app-lint-release", jobs, "Expected dedicated parallel 'app-lint-release' job in reusable-verify.yml")
+        self.assertEqual(
+            jobs["app-lint-release"].get("if"),
+            "github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true'",
+        )
+        self.assertEqual(
+            jobs["app-instrumentation"].get("if"),
+            "needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true')",
+        )
+        self.assertIn("app-macrobenchmark", jobs, "Expected dedicated parallel 'app-macrobenchmark' job in reusable-verify.yml")
+        self.assertEqual(jobs["app-macrobenchmark"].get("needs"), ["preflight"])
+        self.assertEqual(
+            jobs["app-macrobenchmark"].get("if"),
+            "needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true')",
+        )
+        self.assertIsNotNone(release_lint_step, "Expected 'Run Android Release Lint' step in app-lint-release")
         assert release_lint_step is not None
         self.assertIn(":app:lintRelease", str(release_lint_step.get("run") or ""))
-        release_lint_if = str(release_lint_step.get("if") or "")
-        self.assertIn("!cancelled()", release_lint_if)
-        self.assertNotIn("always()", release_lint_if)
-        self.assertIn("steps.app-tests.outcome != 'skipped'", release_lint_if)
 
-        self.assertEqual(len(junit_steps), 3, f"Expected 3 JUnit report steps in reusable-verify.yml, got {junit_steps}")
+        verify_gate_needs = jobs.get("verify-gate", {}).get("needs", [])
+        self.assertIn("ci-helper-tests", verify_gate_needs)
+        self.assertNotIn("sensitive-path-gate", verify_gate_needs)
+        self.assertIn("app-lint-debug", verify_gate_needs)
+        self.assertIn("app-lint-release", verify_gate_needs)
+        self.assertIn("app-macrobenchmark", verify_gate_needs)
+        verify_gate_runs = "\n".join(str(step.get("run") or "") for step in jobs["verify-gate"].get("steps", []))
+        self.assertIn('check_job "app-lint-debug"', verify_gate_runs)
+        self.assertIn('check_job "app-lint-release"', verify_gate_runs)
+        self.assertIn('check_job "app-macrobenchmark"', verify_gate_runs)
+        self.assertIn('check_job "ci-helper-tests"', verify_gate_runs)
+
+        self.assertEqual(len(junit_steps), 5, f"Expected 5 JUnit report steps in reusable-verify.yml, got {junit_steps}")
+        self.assertEqual(
+            junit_steps,
+            [
+                (
+                    "core-and-mockgrid",
+                    "Publish core & mockgrid JUnit test report",
+                    "${{ !cancelled() && needs.preflight.outputs.jvm_tests == 'true' && steps.core-mockgrid-tests.outcome != 'skipped' }}",
+                ),
+                (
+                    "app-test-and-lint",
+                    "Publish app JUnit test report",
+                    "${{ !cancelled() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped' }}",
+                ),
+                (
+                    "app-instrumentation",
+                    "Publish instrumentation JUnit test report",
+                    "${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}",
+                ),
+                (
+                    "app-macrobenchmark",
+                    "Publish macrobenchmark JUnit test report",
+                    "${{ !cancelled() && steps.app-macrobenchmark-tests.outcome != 'skipped' }}",
+                ),
+                (
+                    "wear-test-and-lint",
+                    "Publish wear JUnit test report",
+                    "${{ !cancelled() && steps.wear-tests.outcome != 'skipped' }}",
+                ),
+            ],
+        )
         for job_id, step_name, step_if in junit_steps:
             self.assertIn(
                 "!cancelled()",
@@ -1693,6 +2806,39 @@ class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCa
                 f"JUnit report step {job_id!r} / {step_name!r} must not use always()",
             )
 
+        app_upload_steps = [
+            step
+            for step in jobs["app-test-and-lint"].get("steps", [])
+            if step.get("name") == "Upload app JUnit XML and Android Lint reports"
+        ]
+        self.assertEqual(len(app_upload_steps), 1)
+        self.assertEqual(
+            str(app_upload_steps[0].get("if") or ""),
+            "(failure() || cancelled()) && needs.preflight.outputs.app == 'true'",
+        )
+
+        debug_lint_upload_steps = [
+            step
+            for step in jobs["app-lint-debug"].get("steps", [])
+            if step.get("name") == "Upload Android Debug Lint reports"
+        ]
+        self.assertEqual(len(debug_lint_upload_steps), 1)
+        self.assertEqual(
+            str(debug_lint_upload_steps[0].get("if") or ""),
+            "failure() || cancelled()",
+        )
+
+        release_lint_upload_steps = [
+            step
+            for step in jobs["app-lint-release"].get("steps", [])
+            if step.get("name") == "Upload Android Release Lint reports"
+        ]
+        self.assertEqual(len(release_lint_upload_steps), 1)
+        self.assertEqual(
+            str(release_lint_upload_steps[0].get("if") or ""),
+            "failure() || cancelled()",
+        )
+
         verify_gate_if = str(jobs.get("verify-gate", {}).get("if") or "")
         self.assertIn(
             "!cancelled()",
@@ -1704,6 +2850,334 @@ class WorkflowOptimizationContractsTest(_StubPrFilesServerMixin, unittest.TestCa
             verify_gate_if,
             "verify-gate job must not use always()",
         )
+
+        preflight_outputs = jobs.get("preflight", {}).get("outputs", {})
+        self.assertEqual(
+            preflight_outputs.get("wear"),
+            "${{ steps.changes.outputs.wear }}",
+        )
+        wear_job = jobs.get("wear-test-and-lint")
+        self.assertIsInstance(wear_job, dict)
+        assert isinstance(wear_job, dict)
+        self.assertEqual(wear_job.get("needs"), ["preflight"])
+        self.assertEqual(
+            wear_job.get("if"),
+            "needs.preflight.outputs.wear == 'true'",
+        )
+        wear_steps = wear_job.get("steps", [])
+        wear_uses = [str(step.get("uses") or "") for step in wear_steps]
+        self.assertIn("./.github/actions/setup-android-sdk", wear_uses)
+        self.assertNotIn("./.github/actions/setup-filament-matc", wear_uses)
+        wear_runs = "\n".join(str(step.get("run") or "") for step in wear_steps)
+        self.assertIn(":wear:testDebugUnitTest", wear_runs)
+        self.assertIn(":wear:checkDebugAarMetadata", wear_runs)
+        self.assertIn(":wear:lintDebug", wear_runs)
+        self.assertIn(":wear:checkReleaseAarMetadata", wear_runs)
+        self.assertIn(":wear:lintRelease", wear_runs)
+        self.assertIn(":wear:assembleRelease", wear_runs)
+        self.assertIn("--dependency-verification=strict", wear_runs)
+        self.assertIn("wear/build/test-results/testDebugUnitTest", wear_runs)
+        wear_upload_steps = [
+            step
+            for step in wear_steps
+            if step.get("name") == "Upload wear JUnit XML and Android Lint reports"
+        ]
+        self.assertEqual(len(wear_upload_steps), 1)
+        self.assertEqual(
+            str(wear_upload_steps[0].get("if") or ""),
+            "failure() || cancelled()",
+        )
+
+        self.assertEqual(
+            preflight_outputs.get("import_build"),
+            "${{ steps.changes.outputs.import_build }}",
+        )
+        import_build_job = jobs.get("import-build-compile")
+        self.assertIsInstance(import_build_job, dict)
+        assert isinstance(import_build_job, dict)
+        self.assertEqual(import_build_job.get("needs"), ["preflight"])
+        self.assertEqual(
+            import_build_job.get("if"),
+            "needs.preflight.outputs.import_build == 'true'",
+        )
+        import_steps = import_build_job.get("steps", [])
+        import_runs = "\n".join(str(step.get("run") or "") for step in import_steps)
+        self.assertIn("tools/ci/export_sync_branches.py", import_runs)
+        self.assertIn("--max-import-files 999", import_runs)
+        self.assertIn(":app:assembleDebug", import_runs)
+        self.assertIn("app/build/outputs/apk/debug/app-debug.apk", import_runs)
+        self.assertIn("zipfile.ZipFile", import_runs)
+        self.assertIn("--dependency-verification=strict", import_runs)
+
+        verify_gate_needs = jobs.get("verify-gate", {}).get("needs", [])
+        self.assertIn("wear-test-and-lint", verify_gate_needs)
+        self.assertIn("import-build-compile", verify_gate_needs)
+        verify_gate_run = "\n".join(
+            str(step.get("run") or "") for step in jobs.get("verify-gate", {}).get("steps", [])
+        )
+        self.assertIn('check_job "wear-test-and-lint"', verify_gate_run)
+        self.assertIn('check_job "import-build-compile"', verify_gate_run)
+
+    def test_reusable_verify_runs_unratcheted_spotless_on_merge_group_and_main_push(self) -> None:
+        wf_path = self.REPO_ROOT / ".github/workflows/reusable-verify.yml"
+        ruby_extract = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                (
+                    'wf = YAML.safe_load(File.read(ARGV[0], encoding: "UTF-8"), '
+                    "permitted_classes: [Symbol], aliases: true); "
+                    "puts JSON.generate(wf)"
+                ),
+                str(wf_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        workflow = json.loads(ruby_extract.stdout)
+        preflight_outputs = workflow["jobs"]["preflight"]["outputs"]
+        self.assertEqual(
+            preflight_outputs.get("spotless_full"),
+            "${{ steps.changes.outputs.spotless_full }}",
+        )
+        core_steps = workflow["jobs"]["core-and-mockgrid"]["steps"]
+        spotless_step = next(
+            step for step in core_steps if step.get("id") == "core-mockgrid-tests"
+        )
+        self.assertEqual(
+            spotless_step.get("env", {}).get("SPOTLESS_FULL"),
+            "${{ needs.preflight.outputs.spotless_full }}",
+        )
+        script = str(spotless_step["run"])
+        marker = 'if [ "${RUN_CORE}" = "true" ]; then'
+        self.assertIn(marker, script)
+        spotless_prefix = script.split(marker, 1)[0] + '\nprintf "RATCHET_FROM=%s\\nARGS=%s\\n" "${RATCHET_FROM}" "${GRADLE_ARGS[*]}"\n'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.check_call(["git", "init", "-b", "main"], cwd=repo, stdout=subprocess.DEVNULL)
+            (repo / "a.txt").write_text("base\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "a.txt"], cwd=repo, stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "commit", "-m", "base"], cwd=repo, env=git_env, stdout=subprocess.DEVNULL)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            subprocess.check_call(["git", "checkout", "-b", "feature"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (repo / "b.txt").write_text("feature\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "b.txt"], cwd=repo, stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "commit", "-m", "feature"], cwd=repo, env=git_env, stdout=subprocess.DEVNULL)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            subprocess.check_call(["git", "checkout", "main"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.check_call(["git", "merge", "--no-ff", "feature", "-m", "merge pr"], cwd=repo, env=git_env, stdout=subprocess.DEVNULL)
+
+            def run_case(extra_env: dict[str, str]) -> str:
+                env = {
+                    **os.environ,
+                    "RUN_SPOTLESS": "true",
+                    "PR_BASE_SHA": "",
+                    "PR_HEAD_SHA": "",
+                    "PUSH_BEFORE": "",
+                    "GITHUB_REF": "",
+                    **extra_env,
+                }
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", spotless_prefix],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout
+
+            for event_name, ref in (
+                ("schedule", "refs/heads/main"),
+                ("workflow_dispatch", "refs/heads/main"),
+                ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1-abc"),
+                ("push", "refs/heads/main"),
+            ):
+                with self.subTest(unratcheted_event=event_name, ref=ref):
+                    out = run_case({
+                        "GITHUB_EVENT_NAME": event_name,
+                        "GITHUB_REF": ref,
+                        "PUSH_BEFORE": base_sha,
+                    })
+                    self.assertIn("Running Spotless in full-repository mode (unratcheted)", out)
+                    self.assertIn("RATCHET_FROM=none", out)
+                    self.assertIn("ARGS=spotlessCheck -PspotlessRatchetFrom=none", out)
+
+            pr_merge_out = run_case({
+                "GITHUB_EVENT_NAME": "pull_request",
+                "PR_BASE_SHA": base_sha,
+                "PR_HEAD_SHA": head_sha,
+                "SPOTLESS_FULL": "false",
+            })
+            self.assertIn(f"Running Spotless (ratcheted from {base_sha})", pr_merge_out)
+            self.assertIn(f"RATCHET_FROM={base_sha}", pr_merge_out)
+
+            pr_formatter_config_out = run_case({
+                "GITHUB_EVENT_NAME": "pull_request",
+                "PR_BASE_SHA": base_sha,
+                "PR_HEAD_SHA": head_sha,
+                "SPOTLESS_FULL": "true",
+            })
+            self.assertIn("Running Spotless in full-repository mode (unratcheted)", pr_formatter_config_out)
+            self.assertIn("RATCHET_FROM=none", pr_formatter_config_out)
+            self.assertIn("ARGS=spotlessCheck -PspotlessRatchetFrom=none", pr_formatter_config_out)
+
+            non_main_push_out = run_case({
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/feature",
+                "PUSH_BEFORE": base_sha,
+            })
+            self.assertIn(f"Running Spotless (ratcheted from {base_sha})", non_main_push_out)
+            self.assertIn(f"RATCHET_FROM={base_sha}", non_main_push_out)
+
+    def test_app_build_excludes_lint_vital_release_while_app_lint_release_runs_full_lint(self) -> None:
+        wf_path = self.REPO_ROOT / ".github/workflows/reusable-verify.yml"
+        ci_path = self.REPO_ROOT / ".github/workflows/ci.yml"
+        ruby_extract = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                (
+                    'out = ARGV.map { |p| YAML.safe_load(File.read(p, encoding: "UTF-8"), '
+                    "permitted_classes: [Symbol], aliases: true) }; "
+                    "puts JSON.generate(out)"
+                ),
+                str(wf_path),
+                str(ci_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        workflow, ci_workflow = json.loads(ruby_extract.stdout)
+        jobs = workflow["jobs"]
+
+        app_build_runs = [
+            str(step.get("run") or "")
+            for step in jobs["app-build"]["steps"]
+            if isinstance(step, dict) and "./gradlew" in str(step.get("run") or "")
+        ]
+        self.assertTrue(app_build_runs, "Expected a ./gradlew step in app-build")
+        app_build_cmd = " ".join(app_build_runs)
+        self.assertIn(":app:checkReleaseAarMetadata", app_build_cmd)
+        self.assertIn(":app:assembleRelease", app_build_cmd)
+        self.assertRegex(app_build_cmd, r"(?:^|\s)-x\s+lintVitalRelease(?:\s|$)")
+        self.assertNotIn("-x :app:lintVitalRelease", app_build_cmd)
+
+        app_lint_runs = [
+            str(step.get("run") or "")
+            for step in jobs["app-lint-release"]["steps"]
+            if isinstance(step, dict) and "./gradlew" in str(step.get("run") or "")
+        ]
+        self.assertTrue(app_lint_runs, "Expected a ./gradlew step in app-lint-release")
+        app_lint_cmd = " ".join(app_lint_runs)
+        self.assertIn(":app:lintRelease", app_lint_cmd)
+
+        self.assertIn("app-lint-release", jobs["verify-gate"]["needs"])
+        ci_assemble_apks = str(ci_workflow["jobs"]["verify"]["with"]["assemble_apks"])
+        self.assertIn("github.event_name != 'pull_request'", ci_assemble_apks)
+
+    def _collect_gmd_workflow_inputs(self) -> tuple[set[str], set[str]]:
+        workflow = self._load_workflow_yaml(".github/workflows/reusable-verify.yml")
+        jobs = workflow["jobs"]
+        script_re = re.compile(r"\b(tools/ci/[A-Za-z0-9_.-]+\.py)\b")
+        baseline_re = re.compile(r"--baseline(?:=|\s+)['\"]?(tools/ci/[A-Za-z0-9_.-]+\.json)['\"]?")
+
+        discovered_scripts: set[str] = set()
+        discovered_baselines: set[str] = set()
+        for job_name in ("app-instrumentation", "app-macrobenchmark"):
+            steps = jobs[job_name]["steps"]
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                run_script = str(step.get("run") or "")
+                discovered_scripts.update(script_re.findall(run_script))
+                discovered_baselines.update(baseline_re.findall(run_script))
+        return discovered_scripts, discovered_baselines
+
+    def _find_uncovered_gmd_workflow_inputs(self) -> list[str]:
+        allowlist = frozenset({"tools/ci/report_junit.py"})
+        scripts, baselines = self._collect_gmd_workflow_inputs()
+        all_inputs = scripts | baselines
+        self.assertTrue(
+            all_inputs - allowlist,
+            "Expected app-instrumentation and app-macrobenchmark to invoke at least one blocking tools/ci script or baseline",
+        )
+        uncovered: list[str] = []
+        for rel_path in sorted(all_inputs - allowlist):
+            flags = detector.classify_changed_files([rel_path])
+            if not flags["app_instrumentation"]:
+                uncovered.append(rel_path)
+        return uncovered
+
+    def test_gmd_workflow_scripts_and_baselines_trigger_app_instrumentation(self) -> None:
+        allowlist = frozenset({"tools/ci/report_junit.py"})
+        scripts, baselines = self._collect_gmd_workflow_inputs()
+        all_inputs = scripts | baselines
+
+        for rel_path in sorted(all_inputs):
+            self.assertTrue(
+                (self.REPO_ROOT / rel_path).is_file(),
+                f"GMD workflow input referenced by reusable-verify.yml does not exist: {rel_path}",
+            )
+
+        for allowlisted_path in sorted(allowlist):
+            self.assertIn(
+                allowlisted_path,
+                all_inputs,
+                f"Stale allowlist entry not referenced by GMD jobs in reusable-verify.yml: {allowlisted_path}",
+            )
+            self.assertFalse(
+                detector.classify_changed_files([allowlisted_path])["app_instrumentation"],
+                f"Expected allowlisted helper {allowlisted_path} to keep app_instrumentation=False",
+            )
+        uncovered = self._find_uncovered_gmd_workflow_inputs()
+        self.assertEqual(
+            uncovered,
+            [],
+            "Blocking tools/ci scripts and --baseline files used by app-instrumentation / app-macrobenchmark "
+            f"must trigger app_instrumentation=True (update APP_INSTRUMENTATION_RE): {uncovered}",
+        )
+
+    def test_gmd_workflow_input_parity_fails_when_blocking_input_omitted(self) -> None:
+        blocking_rules = (
+            ("tools/ci/macrobenchmark_baseline.json", r"|tools/ci/macrobenchmark_baseline\.json$"),
+            ("tools/ci/pss_soak_baseline.json", r"|tools/ci/pss_soak_baseline\.json$"),
+            ("tools/ci/report_pss_soak.py", r"|tools/ci/report_pss_soak\.py$"),
+            ("tools/ci/verify_thermal_stability_report.py", r"|tools/ci/verify_thermal_stability_report\.py$"),
+            ("tools/ci/report_benchmarks.py", r"|tools/ci/report_benchmarks\.py$"),
+        )
+        for rel_path, rule_fragment in blocking_rules:
+            with self.subTest(omitted_input=rel_path):
+                narrowed_pattern = detector.APP_INSTRUMENTATION_RE.pattern.replace(rule_fragment, "")
+                self.assertNotEqual(
+                    narrowed_pattern,
+                    detector.APP_INSTRUMENTATION_RE.pattern,
+                    f"Expected APP_INSTRUMENTATION_RE to include {rule_fragment}",
+                )
+                with mock.patch.object(detector, "APP_INSTRUMENTATION_RE", re.compile(narrowed_pattern)):
+                    uncovered = self._find_uncovered_gmd_workflow_inputs()
+                self.assertIn(
+                    rel_path,
+                    uncovered,
+                    f"Expected parity check to report {rel_path} as uncovered when omitted, got: {uncovered}",
+                )
 
 
 class AndroidTestInstrumentationParityTest(unittest.TestCase):
@@ -1839,11 +3313,14 @@ class AndroidTestInstrumentationParityTest(unittest.TestCase):
         )
 
     def test_parity_check_fails_when_allowlist_rule_omits_referenced_production_file(self) -> None:
-        narrowed_pattern = detector.APP_INSTRUMENTATION_RE.pattern.replace("|NativeJ2kDecoder", "")
+        narrowed_pattern = detector.APP_INSTRUMENTATION_RE.pattern.replace(
+            "|app/src/main/kotlin/app/linkpoint/viewer/world/",
+            "",
+        )
         self.assertNotEqual(
             narrowed_pattern,
             detector.APP_INSTRUMENTATION_RE.pattern,
-            "Expected APP_INSTRUMENTATION_RE to include NativeJ2kDecoder",
+            "Expected APP_INSTRUMENTATION_RE to include app/src/main/kotlin/app/linkpoint/viewer/world/",
         )
         with mock.patch.object(detector, "APP_INSTRUMENTATION_RE", re.compile(narrowed_pattern)):
             uncovered = self._find_uncovered_android_test_files()
@@ -1851,6 +3328,94 @@ class AndroidTestInstrumentationParityTest(unittest.TestCase):
             any("app/src/main/kotlin/app/linkpoint/viewer/world/NativeJ2kDecoder.kt" in item for item in uncovered),
             f"Expected NativeJ2kDecoder.kt to be reported as uncovered, got: {uncovered}",
         )
+
+
+class BuildConfigCiRoutingParityTest(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+    _STABILITY_CALL_START_RE = re.compile(
+        r"stabilityConfigurationFiles?\s*\.\s*(?:add|addAll|set)\s*\(",
+        re.M,
+    )
+    _STABILITY_FILE_ARG_RE = re.compile(
+        r"(rootProject\s*\.\s*)?(?:layout\s*\.\s*projectDirectory\s*\.\s*)?file\s*\(\s*\"([^\"]+)\"\s*\)",
+    )
+
+    @classmethod
+    def _extract_balanced_call_body(cls, text: str, open_paren_index: int) -> str:
+        depth = 0
+        in_string = False
+        escaped = False
+        for idx in range(open_paren_index, len(text)):
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_paren_index + 1 : idx]
+        return text[open_paren_index + 1 :]
+
+    @classmethod
+    def _parse_stability_config_files(cls, gradle_rel_path: str) -> list[str]:
+        gradle_path = cls.REPO_ROOT / gradle_rel_path
+        text = gradle_path.read_text(encoding="utf-8")
+        module_dir = Path(gradle_rel_path).parent
+        discovered: list[str] = []
+        for call_match in cls._STABILITY_CALL_START_RE.finditer(text):
+            call_body = cls._extract_balanced_call_body(text, call_match.end() - 1)
+            for file_match in cls._STABILITY_FILE_ARG_RE.finditer(call_body):
+                is_root_project = bool(file_match.group(1))
+                raw_path = file_match.group(2)
+                resolved = Path(raw_path) if is_root_project else (module_dir / raw_path)
+                rel_path = resolved.as_posix()
+                if rel_path not in discovered:
+                    discovered.append(rel_path)
+        return discovered
+
+    def test_compose_stability_config_files_trigger_module_ci_flags(self) -> None:
+        module_expectations = (
+            ("app/build.gradle.kts", ("app", "app_build", "app_instrumentation")),
+            ("wear/build.gradle.kts", ("wear",)),
+        )
+        for gradle_rel_path, required_flags in module_expectations:
+            with self.subTest(gradle_file=gradle_rel_path):
+                stability_files = self._parse_stability_config_files(gradle_rel_path)
+                self.assertTrue(
+                    stability_files,
+                    f"Expected at least one stabilityConfigurationFiles entry in {gradle_rel_path}",
+                )
+                for rel_path in stability_files:
+                    with self.subTest(gradle_file=gradle_rel_path, stability_file=rel_path):
+                        self.assertTrue(
+                            (self.REPO_ROOT / rel_path).is_file(),
+                            f"Stability config file referenced by {gradle_rel_path} does not exist: {rel_path}",
+                        )
+                        flags = detector.classify_changed_files([rel_path])
+                        for flag_name in required_flags:
+                            self.assertTrue(
+                                flags[flag_name],
+                                f"Expected {rel_path} (from {gradle_rel_path}) to set {flag_name}=True; got {flags}",
+                            )
+
+    def test_required_import_build_files_trigger_import_build_flag(self) -> None:
+        self.assertTrue(REQUIRED_IMPORT_BUILD_FILES, "Expected REQUIRED_IMPORT_BUILD_FILES to be non-empty")
+        for rel_path in REQUIRED_IMPORT_BUILD_FILES:
+            with self.subTest(required_import_build_file=rel_path):
+                flags = detector.classify_changed_files([rel_path])
+                self.assertTrue(
+                    flags["import_build"],
+                    f"Expected REQUIRED_IMPORT_BUILD_FILES entry {rel_path} to set import_build=True; got {flags}",
+                )
 
 
 if __name__ == "__main__":

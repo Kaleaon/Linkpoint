@@ -14,10 +14,73 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Metadata for a connected external Android presentation display (USB-C monitor, HDMI/DP output,
+ * or wired display glasses) returned by `DisplayManager.DISPLAY_CATEGORY_PRESENTATION`.
+ */
+data class ExternalPresentationDisplay(
+    val displayId: Int,
+    val name: String,
+    val widthPx: Int,
+    val heightPx: Int,
+    val refreshRateHz: Float,
+    val isValid: Boolean = true,
+) {
+    val resolutionLabel: String
+        get() = if (widthPx > 0 && heightPx > 0) "$widthPx×$heightPx" else ""
+}
+
+/**
+ * Pure-Kotlin tracker for connected external presentation displays, injectable for unit testing.
+ * Filters out `Display.DEFAULT_DISPLAY` and invalid displays, deduplicates by `displayId`, and
+ * emits updated lists on display add/remove/change events.
+ */
+class PresentationDisplayTracker(
+    private val queryPresentationDisplays: () -> List<ExternalPresentationDisplay>,
+) {
+    private val _displays = MutableStateFlow(sanitizeDisplays(queryPresentationDisplays()))
+    val displays: StateFlow<List<ExternalPresentationDisplay>> = _displays.asStateFlow()
+
+    fun refresh(): List<ExternalPresentationDisplay> {
+        val next = sanitizeDisplays(runCatching { queryPresentationDisplays() }.getOrDefault(emptyList()))
+        if (_displays.value != next) {
+            _displays.value = next
+        }
+        return next
+    }
+
+    fun onDisplayAdded(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY) return
+        val _ = refresh()
+    }
+
+    fun onDisplayRemoved(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY) return
+        val _ = refresh()
+    }
+
+    fun onDisplayChanged(displayId: Int) {
+        if (displayId == Display.DEFAULT_DISPLAY) return
+        val _ = refresh()
+    }
+
+    companion object {
+        internal fun sanitizeDisplays(
+            raw: List<ExternalPresentationDisplay>,
+        ): List<ExternalPresentationDisplay> = raw
+            .asSequence()
+            .filter { it.isValid && it.displayId != Display.DEFAULT_DISPLAY }
+            .distinctBy { it.displayId }
+            .sortedBy { it.displayId }
+            .toList()
+    }
+}
 
 /**
  * Live hardware snapshot of display refresh timing and power/thermal state.
@@ -120,9 +183,9 @@ class DevicePowerDisplayMonitor(
     context: Context,
 ) {
     private val appContext = context.applicationContext
-    private val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-    private val batteryManager = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+    private val displayManager = appContext.getSystemService(DisplayManager::class.java)
+    private val powerManager = appContext.getSystemService(PowerManager::class.java)
+    private val batteryManager = appContext.getSystemService(BatteryManager::class.java)
     private val gameManager: GameManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         runCatching { appContext.getSystemService(GameManager::class.java) }.getOrNull()
     } else {
@@ -160,8 +223,25 @@ class DevicePowerDisplayMonitor(
         },
     )
 
+    private val presentationDisplayTracker = PresentationDisplayTracker(
+        queryPresentationDisplays = ::queryPresentationDisplays,
+    )
+
     private val _telemetry = MutableStateFlow(readCurrentSnapshot(displayOverride = null, appBatterySaver = false))
     val telemetry: StateFlow<DisplayPowerTelemetry> = _telemetry.asStateFlow()
+
+    /** Live list of connected external presentation displays (USB-C monitors, HDMI, display glasses). */
+    val externalDisplays: StateFlow<List<ExternalPresentationDisplay>> = presentationDisplayTracker.displays
+
+    /**
+     * Test-only thermal sensor override for GMD emulators where hardware thermal sensors report
+     * nominal or `NaN` values.
+     */
+    data class ThermalSensorOverride(
+        val thermalHeadroom: Float? = null,
+        val thermalThrottling: Boolean = false,
+        val isSevereThermal: Boolean = false,
+    )
 
     @Volatile private var started = false
 
@@ -170,6 +250,8 @@ class DevicePowerDisplayMonitor(
     @Volatile private var pictureInPictureFlag = false
 
     @Volatile private var trackedDisplayId: Int = Display.DEFAULT_DISPLAY
+
+    @Volatile private var thermalOverrideForTesting: ThermalSensorOverride? = null
 
     private val thermalHeadroomPollRunnable = object : Runnable {
         override fun run() {
@@ -180,9 +262,16 @@ class DevicePowerDisplayMonitor(
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(displayId: Int) = Unit
-        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayAdded(displayId: Int) {
+            presentationDisplayTracker.onDisplayAdded(displayId)
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            presentationDisplayTracker.onDisplayRemoved(displayId)
+        }
+
         override fun onDisplayChanged(displayId: Int) {
+            presentationDisplayTracker.onDisplayChanged(displayId)
             if (displayId == trackedDisplayId) {
                 refresh(displayOverride = displayManager?.getDisplay(displayId))
             }
@@ -268,12 +357,58 @@ class DevicePowerDisplayMonitor(
         }
     }
 
+    /**
+     * Test-only hook to inject deterministic thermal headroom and throttling transitions on
+     * emulators where hardware thermal sensors report nominal or `NaN` values. Pass `null` to
+     * restore live `PowerManager.currentThermalStatus` and `PowerManager.getThermalHeadroom` reads.
+     */
+    @VisibleForTesting
+    fun setThermalOverrideForTesting(override: ThermalSensorOverride?) {
+        thermalOverrideForTesting = override
+        refresh(displayOverride = null)
+    }
+
     fun refresh(displayOverride: Display? = null, batteryIntent: Intent? = null) {
         _telemetry.value = readCurrentSnapshot(
             displayOverride = displayOverride,
             appBatterySaver = appBatterySaverFlag,
             batteryIntent = batteryIntent,
         )
+        val _ = presentationDisplayTracker.refresh()
+    }
+
+    /** Explicitly re-query `DisplayManager.DISPLAY_CATEGORY_PRESENTATION` and return connected displays. */
+    fun refreshExternalDisplays(): List<ExternalPresentationDisplay> = presentationDisplayTracker.refresh()
+
+    /** Returns the live Android [Display] for an external presentation display ID, or null if detached. */
+    fun getPresentationDisplay(displayId: Int): Display? {
+        if (displayId == Display.DEFAULT_DISPLAY) return null
+        val dm = displayManager ?: return null
+        val presentationDisplays = runCatching {
+            dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+        }.getOrNull().orEmpty()
+        return presentationDisplays.firstOrNull { it.displayId == displayId && it.isValid }
+            ?: runCatching { dm.getDisplay(displayId) }.getOrNull()?.takeIf { it.isValid && it.displayId != Display.DEFAULT_DISPLAY }
+    }
+
+    private fun queryPresentationDisplays(): List<ExternalPresentationDisplay> {
+        val dm = displayManager ?: return emptyList()
+        val rawDisplays = runCatching {
+            dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+        }.getOrNull().orEmpty()
+        return rawDisplays.mapNotNull { display ->
+            runCatching {
+                val mode = display.mode
+                ExternalPresentationDisplay(
+                    displayId = display.displayId,
+                    name = display.name?.takeIf { it.isNotBlank() } ?: "Display #${display.displayId}",
+                    widthPx = mode?.physicalWidth ?: 0,
+                    heightPx = mode?.physicalHeight ?: 0,
+                    refreshRateHz = AdaptiveVSyncController.sanitizeRefreshHz(display.refreshRate),
+                    isValid = display.isValid,
+                )
+            }.getOrNull()
+        }
     }
 
     /**
@@ -326,9 +461,16 @@ class DevicePowerDisplayMonitor(
         val currentThermalStatus = runCatching {
             powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
         }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
-        val osThermalThrottling = currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
-        val isSevereThermal = currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
-        val thermalHeadroom = thermalHeadroomPoller.poll()
+        val sensorOverride = thermalOverrideForTesting
+        val osThermalThrottling = sensorOverride?.thermalThrottling
+            ?: (currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE)
+        val isSevereThermal = sensorOverride?.isSevereThermal
+            ?: (currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE)
+        val thermalHeadroom = if (sensorOverride != null) {
+            DevicePowerState.sanitizeThermalHeadroom(sensorOverride.thermalHeadroom)
+        } else {
+            thermalHeadroomPoller.poll()
+        }
         val thermalThrottling = osThermalThrottling ||
             (thermalHeadroom != null && thermalHeadroom >= DevicePowerState.THERMAL_HEADROOM_CRITICAL_THRESHOLD)
         val isWideColorGamut = runCatching { display?.isWideColorGamut == true }.getOrDefault(false)

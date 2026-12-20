@@ -112,4 +112,34 @@ class ObjectCodecTest {
         assertEquals(ClickAction.SIT, afterTerse.clickAction)
         assertEquals(13f, afterTerse.position.x, 1e-3f)
     }
+
+    @Test fun terseStateByteDecodesAttachmentPoint() {
+        fun encodeState(pointId: Int): Int = ((pointId and 0x0F) shl 4) or ((pointId and 0xF0) shr 4)
+
+        val hudCenterState = encodeState(AttachmentPoint.HUD_CENTER) // 35 = 0x23 -> 0x32
+        val hudMotion = ObjectDecoder.decode(
+            Msg.ImprovedTerseObjectUpdate,
+            ObjectPackets.terse(localId = 202L, pos = Vec3(1f, 2f, 3f), state = hudCenterState),
+        ).single() as ObjectChange.Motion
+        assertEquals(AttachmentPoint.HUD_CENTER, hudMotion.attachmentPoint)
+
+        // Bit 7 after nibble swap (0x08 in State byte) is masked off by AttachmentPoint.fromState.
+        val maskedMotion = ObjectDecoder.decode(
+            Msg.ImprovedTerseObjectUpdate,
+            ObjectPackets.terse(localId = 202L, pos = Vec3(1f, 2f, 3f), state = hudCenterState or 0x08),
+        ).single() as ObjectChange.Motion
+        assertEquals(AttachmentPoint.HUD_CENTER, maskedMotion.attachmentPoint)
+
+        val chestMotion = ObjectDecoder.decode(
+            Msg.ImprovedTerseObjectUpdate,
+            ObjectPackets.terse(localId = 202L, pos = Vec3(1f, 2f, 3f), state = encodeState(1)),
+        ).single() as ObjectChange.Motion
+        assertEquals(1, chestMotion.attachmentPoint)
+
+        val zeroMotion = ObjectDecoder.decode(
+            Msg.ImprovedTerseObjectUpdate,
+            ObjectPackets.terse(localId = 202L, pos = Vec3(1f, 2f, 3f), state = 0),
+        ).single() as ObjectChange.Motion
+        assertEquals(0, zeroMotion.attachmentPoint)
+    }
 }

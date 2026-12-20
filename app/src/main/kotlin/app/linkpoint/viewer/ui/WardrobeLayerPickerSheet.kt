@@ -29,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -48,6 +50,8 @@ import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
@@ -59,8 +63,15 @@ import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
 import app.linkpoint.viewer.ui.crystal.CrystalLoaderVariant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Filterable modal sheet allowing the resident to browse inventory wearables, BoM layers, and
@@ -76,8 +87,11 @@ fun WardrobeLayerPickerSheet(
     attachedIds: Set<UUID>,
     onWearItem: (InventoryItem, Boolean) -> Unit,
     onDismiss: () -> Unit,
+    wearEnabled: Boolean = true,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val inv by host.session.inventory.collectAsState()
+    val crawlProgress by host.session.inventoryCrawlProgress.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
@@ -97,16 +111,64 @@ fun WardrobeLayerPickerSheet(
         BomLayerManagerLogic.unloadedWardrobeFolderIds(inv)
     }
 
-    val candidates = remember(inv, wornWearableIds, attachedIds, selectedSlot, selectedCategory, searchQuery) {
-        BomLayerManagerLogic.collectWardrobeCandidates(
-            inv = inv,
-            wornWearableIds = wornWearableIds,
-            attachedIds = attachedIds,
-            filterSlot = selectedSlot,
-            category = selectedCategory,
-            query = searchQuery,
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    var candidates by remember { mutableStateOf<List<InventoryWardrobeCandidate>>(emptyList()) }
+    var hasLoadedCandidates by remember { mutableStateOf(false) }
+    var lastAsyncQuery by remember { mutableStateOf(searchQuery) }
+    val filterGeneration = remember { AtomicInteger(0) }
+    LaunchedEffect(
+        inv,
+        wornWearableIds,
+        attachedIds,
+        selectedSlot,
+        selectedCategory,
+        searchQuery,
+        activeLocaleTags,
+        defaultLocale,
+        filterDispatcher,
+    ) {
+        // Claim the generation up front so an older in-flight filter can
+        // never publish after this effect has started.
+        val generation = filterGeneration.incrementAndGet()
+        val queryChanged = searchQuery != lastAsyncQuery
+        lastAsyncQuery = searchQuery
+        val debounceMs = InventoryActionLogic.queryCoalescingDelayMs(
+            queryChanged = queryChanged,
+            isCrawling = crawlProgress.isCrawling,
+            hasPreviousResult = hasLoadedCandidates,
         )
+        if (debounceMs > 0L) {
+            delay(debounceMs)
+        }
+        // Run the filter to completion even if this effect is restarted by
+        // a fresh inventory/worn-state emission while it is in flight:
+        // cancelling and re-queueing on every emission can starve the
+        // first result indefinitely under a busy inventory crawl. The
+        // generation guard keeps a superseded result from overwriting a
+        // newer one.
+        val filtered = withContext(NonCancellable) {
+            BomLayerManagerLogic.collectWardrobeCandidatesOffMainThread(
+                inv = inv,
+                wornWearableIds = wornWearableIds,
+                attachedIds = attachedIds,
+                filterSlot = selectedSlot,
+                category = selectedCategory,
+                query = searchQuery,
+                dispatcher = filterDispatcher,
+                locale = defaultLocale,
+            )
+        }
+        if (filterGeneration.get() == generation) {
+            candidates = filtered
+            hasLoadedCandidates = true
+        }
     }
+
+    // Read candidates in the outer composition scope so this composable subscribes
+    // before LaunchedEffect runs; otherwise ModalBottomSheet's initial subcomposition
+    // can miss an async update that finishes before the dialog window first composes.
+    val currentCandidates = candidates
 
     ThemedBottomSheet(
         onDismissRequest = onDismiss,
@@ -129,7 +191,7 @@ fun WardrobeLayerPickerSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = selectedSlot?.let { slot ->
-                            stringResource(R.string.bom_wardrobe_picker_add_slot, slot.label)
+                            stringResource(R.string.bom_wardrobe_picker_add_slot, stringResource(slot.labelRes()))
                         } ?: stringResource(R.string.bom_wardrobe_picker_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
@@ -137,8 +199,8 @@ fun WardrobeLayerPickerSheet(
                     Text(
                         text = pluralStringResource(
                             R.plurals.bom_wardrobe_compatible_items,
-                            candidates.size,
-                            candidates.size,
+                            currentCandidates.size,
+                            currentCandidates.size,
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
@@ -191,7 +253,7 @@ fun WardrobeLayerPickerSheet(
                 }
                 items(BomLayerManagerLogic.displaySlotOrder(), key = { "slot_${it.name}" }) { slot ->
                     ThemedHudChip(
-                        label = slot.label,
+                        label = stringResource(slot.labelRes()),
                         selected = selectedSlot == slot,
                         onClick = {
                             if (selectedSlot == slot) {
@@ -209,7 +271,7 @@ fun WardrobeLayerPickerSheet(
             if (unloadedFolders.isNotEmpty()) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = cs.secondaryContainer.copy(alpha = 0.45f),
+                    color = cs.subtleContainerTint(ContainerTone.SECONDARY),
                     border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
                 ) {
                     Row(
@@ -279,7 +341,7 @@ fun WardrobeLayerPickerSheet(
                 )
             }
 
-            if (candidates.isEmpty()) {
+            if (currentCandidates.isEmpty()) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = cs.surfaceContainerLow,
@@ -304,9 +366,10 @@ fun WardrobeLayerPickerSheet(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(candidates, key = { "pick_${it.item.id}" }) { candidate ->
+                    items(currentCandidates, key = { "pick_${it.item.id}" }) { candidate ->
                         WardrobeCandidateRow(
                             candidate = candidate,
+                            actionsEnabled = wearEnabled,
                             onAddLayer = { onWearItem(candidate.item, false) },
                             onReplaceSlot = { onWearItem(candidate.item, true) },
                         )
@@ -322,12 +385,13 @@ private fun WardrobeCandidateRow(
     candidate: InventoryWardrobeCandidate,
     onAddLayer: () -> Unit,
     onReplaceSlot: () -> Unit,
+    actionsEnabled: Boolean = true,
 ) {
     val cs = MaterialTheme.colorScheme
     val canStack = candidate.wearableType?.allowsMultipleLayers == true
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = if (candidate.isAlreadyWorn) cs.primaryContainer.copy(alpha = 0.25f) else cs.surfaceContainerLow,
+        color = if (candidate.isAlreadyWorn) cs.subtleContainerTint(ContainerTone.PRIMARY) else cs.surfaceContainerLow,
         border = BorderStroke(
             width = 1.dp,
             color = if (candidate.isAlreadyWorn) cs.primary.copy(alpha = 0.55f) else cs.outlineVariant.copy(alpha = 0.45f),
@@ -386,6 +450,7 @@ private fun WardrobeCandidateRow(
                 if (canStack) {
                     ThemedButton(
                         variant = ThemedButtonVariant.OUTLINED,
+                        enabled = actionsEnabled,
                         onClick = onReplaceSlot,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_replace_${candidate.item.id}"),
                     ) {
@@ -395,7 +460,7 @@ private fun WardrobeCandidateRow(
                     }
                     ThemedButton(
                         onClick = onAddLayer,
-                        enabled = !candidate.isAlreadyWorn,
+                        enabled = actionsEnabled && !candidate.isAlreadyWorn,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_add_${candidate.item.id}"),
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -409,7 +474,7 @@ private fun WardrobeCandidateRow(
                 } else {
                     ThemedButton(
                         onClick = if (candidate.isAttachableObject) onAddLayer else onReplaceSlot,
-                        enabled = !candidate.isAlreadyWorn,
+                        enabled = actionsEnabled && !candidate.isAlreadyWorn,
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("bom_pick_wear_${candidate.item.id}"),
                     ) {
                         Icon(Icons.Filled.Checkroom, contentDescription = null, modifier = Modifier.size(16.dp))

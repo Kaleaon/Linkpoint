@@ -1,8 +1,9 @@
-        // Metallic-roughness map (design §6, step 5; pinned pbropaqueF.glsl:93-101):
-        // G is roughness, B is metallic, each MULTIPLIED by its resolved factor;
-        // R is occlusion, blended with 1.0 by glTF occlusionTexture.strength
-        // (uOcclusionStrength) into Filament's material.ambientOcclusion.
-        // Without the map occlusion stays 1.0.
+        // Metallic-roughness and ambient occlusion (glTF 2.0 §3.9.2; design §6, step 5):
+        // G is roughness, B is metallic, each MULTIPLIED by its resolved factor.
+        // uUseOcclusionMap selects occlusion mode:
+        //   0 = none (material.ambientOcclusion = 1.0, preventing blackened non-ORM assets)
+        //   1 = packed ORM fast path (reuses mr.r from uMetallicRoughnessMap with zero extra fetches)
+        //   2 = separate/standalone uOcclusionMap with uKhrOcclusionXform/uKhrOcclusionRotation.
         // When uLegacySpecularMode > 0.5 (legacy RenderMaterials without a glTF
         // PBR override), reuse uMetallicRoughnessMap + uKhrMrXform/Rotation for
         // SpecMap (sampled with Second Life teUv math) and derive per-texel
@@ -22,16 +23,27 @@
             material.metallic = 0.0;
             material.reflectance = clamp(0.5 * specPeak + 0.5 * env, 0.0, 1.0);
             material.ambientOcclusion = 1.0;
-        } else if (materialParams.uUseMetallicRoughnessMap > 0.5) {
-            vec2 mruv = khrUv(uv, materialParams.uKhrMrXform, materialParams.uKhrMrRotation);
-            vec4 mr = texture(materialParams_uMetallicRoughnessMap, mruv);
-            material.roughness = mr.g * materialParams.uRoughness;
-            material.metallic = mr.b * materialParams.uMetallic;
-            material.ambientOcclusion = mix(1.0, mr.r, materialParams.uOcclusionStrength);
         } else {
-            material.roughness = materialParams.uRoughness;
-            material.metallic = materialParams.uMetallic;
-            material.ambientOcclusion = 1.0;
+            float packedOcc = 1.0;
+            if (materialParams.uUseMetallicRoughnessMap > 0.5) {
+                vec2 mruv = khrUv(uv, materialParams.uKhrMrXform, materialParams.uKhrMrRotation);
+                vec4 mr = texture(materialParams_uMetallicRoughnessMap, mruv);
+                material.roughness = mr.g * materialParams.uRoughness;
+                material.metallic = mr.b * materialParams.uMetallic;
+                packedOcc = mr.r;
+            } else {
+                material.roughness = materialParams.uRoughness;
+                material.metallic = materialParams.uMetallic;
+            }
+            if (materialParams.uUseOcclusionMap > 1.5) {
+                vec2 occUv = khrUv(uv, materialParams.uKhrOcclusionXform, materialParams.uKhrOcclusionRotation);
+                float occSample = texture(materialParams_uOcclusionMap, occUv).r;
+                material.ambientOcclusion = mix(1.0, occSample, materialParams.uOcclusionStrength);
+            } else if (materialParams.uUseOcclusionMap > 0.5 && materialParams.uUseMetallicRoughnessMap > 0.5) {
+                material.ambientOcclusion = mix(1.0, packedOcc, materialParams.uOcclusionStrength);
+            } else {
+                material.ambientOcclusion = 1.0;
+            }
         }
         // Emissive (design §6, step 5): the resolved emissive factor times the
         // sRGB emissive texture sample (hardware-decoded via SRGB8_A8 when

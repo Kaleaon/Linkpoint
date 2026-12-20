@@ -192,6 +192,7 @@ class LinkpointFocusIndicationTest {
         assertNull(tinyResult)
     }
 
+    @Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
     @Test
     fun coreThemedControlsFocusAndRespondToTouchClicks() {
         val buttonFocus = FocusRequester()

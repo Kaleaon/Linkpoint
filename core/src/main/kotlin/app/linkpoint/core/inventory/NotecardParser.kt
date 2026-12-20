@@ -1,5 +1,9 @@
 package app.linkpoint.core.inventory
 
+import app.linkpoint.core.model.InventoryItem
+import app.linkpoint.core.model.InventorySaleType
+import app.linkpoint.core.model.InventoryState
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -13,6 +17,8 @@ data class NotecardEmbeddedItem(
     val description: String = "",
     val assetType: Int = -1,
     val invType: Int = -1,
+    val assetId: UUID? = null,
+    val rawInvItemBlock: String? = null,
 )
 
 /**
@@ -68,6 +74,9 @@ data class ParsedNotecard(
  * text asset), the full UTF-8 string is returned directly.
  */
 object NotecardParser {
+    /** Second Life maximum UTF-8 byte length for a notecard body (`MAX_NOTECARD_TEXT_LENGTH` = 65,536). */
+    const val MAX_NOTECARD_BODY_BYTES = 65_536
+
     private val HEADER_PREFIX = "Linden text version ".toByteArray(Charsets.US_ASCII)
     private val EMBEDDED_ITEMS_PREFIX = "LLEmbeddedItems ".toByteArray(Charsets.US_ASCII)
     private val COUNT_PREFIX = "count ".toByteArray(Charsets.US_ASCII)
@@ -76,6 +85,22 @@ object NotecardParser {
     private val DESC_FIELD = "desc".toByteArray(Charsets.US_ASCII)
 
     private const val EMBEDDED_ITEM_CODEPOINT_BASE = 0x100000
+
+    /** Returns the UTF-8 encoded byte length of [bodyText], matching Second Life's `Text length` field. */
+    fun utf8ByteCount(bodyText: String): Int = bodyText.toByteArray(Charsets.UTF_8).size
+
+    /**
+     * Validates that [bodyText] fits within Second Life's [MAX_NOTECARD_BODY_BYTES] (65,536-byte)
+     * UTF-8 body limit before uploading to the simulator.
+     */
+    fun requireValidBodyByteLength(bodyText: String) {
+        val byteCount = utf8ByteCount(bodyText)
+        if (byteCount > MAX_NOTECARD_BODY_BYTES) {
+            throw IllegalArgumentException(
+                "Notecard body is $byteCount bytes, exceeding the $MAX_NOTECARD_BODY_BYTES-byte Second Life limit.",
+            )
+        }
+    }
 
     private val ASSET_TYPE_MAP = mapOf(
         "texture" to 0,
@@ -348,6 +373,291 @@ object NotecardParser {
         return sb.toString()
     }
 
+    private val ASSET_TYPE_NAME_BY_ID = mapOf(
+        0 to "texture",
+        1 to "sound",
+        2 to "callcard",
+        3 to "landmark",
+        4 to "script",
+        5 to "clothing",
+        6 to "object",
+        7 to "notecard",
+        8 to "category",
+        10 to "lsltext",
+        11 to "lslbyte",
+        12 to "txtr_tga",
+        13 to "bodypart",
+        17 to "snd_wav",
+        18 to "img_tga",
+        19 to "jpeg",
+        20 to "animatn",
+        21 to "gesture",
+        22 to "simstate",
+        24 to "link",
+        25 to "link_f",
+        49 to "mesh",
+        56 to "settings",
+        57 to "material",
+    )
+
+    private val INV_TYPE_NAME_BY_ID = mapOf(
+        0 to "texture",
+        1 to "sound",
+        2 to "callcard",
+        3 to "landmark",
+        6 to "object",
+        7 to "notecard",
+        8 to "category",
+        9 to "root",
+        10 to "lsl",
+        15 to "snapshot",
+        17 to "attach",
+        18 to "wearable",
+        19 to "animatn",
+        20 to "gesture",
+        22 to "mesh",
+        25 to "settings",
+        26 to "material",
+    )
+
+    private fun saleTypeName(saleType: Int): String = when (saleType) {
+        InventorySaleType.ORIGINAL -> "orig"
+        InventorySaleType.COPY -> "copy"
+        InventorySaleType.CONTENTS -> "cntn"
+        else -> "not"
+    }
+
+    /**
+     * Returns the UTF-16 surrogate pair representing Second Life's private-use embedded item
+     * marker (`U+100000 + extCharIndex`, e.g. `\uDBC0\uDC00` for index 0).
+     */
+    fun markerForIndex(extCharIndex: Int): String {
+        require(extCharIndex >= 0) { "extCharIndex must be non-negative: $extCharIndex" }
+        return String(Character.toChars(EMBEDDED_ITEM_CODEPOINT_BASE + extCharIndex))
+    }
+
+    /**
+     * Sanitizes pipe (`|`), newline (`\r`, `\n`), and NUL characters from `name` and `desc` fields
+     * before emitting pipe-terminated `inv_item` lines.
+     */
+    fun sanitizeMetadataField(value: String): String {
+        if (value.isEmpty()) return ""
+        val sb = StringBuilder(value.length)
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            when (ch) {
+                '|', '\u0000' -> sb.append(' ')
+
+                '\r' -> {
+                    sb.append(' ')
+                    if (i + 1 < value.length && value[i + 1] == '\n') i++
+                }
+
+                '\n' -> sb.append(' ')
+
+                else -> sb.append(ch)
+            }
+            i++
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Enforces Second Life notecard embedding eligibility: allows only non-link, non-Library,
+     * non-Trash items where `ownerMask` includes both `PERM_COPY` (`0x8000L`) and
+     * `PERM_TRANSFER` (`0x2000L`). Returns `null` when eligible, or a human-readable reason.
+     */
+    fun embedEligibilityError(
+        state: InventoryState,
+        item: InventoryItem,
+    ): String? = when {
+        item.isLink -> "Inventory links cannot be embedded in notecards."
+        state.isLibraryItem(item) -> "Library items cannot be embedded in notecards."
+        state.isItemInTrash(item) -> "Items in Trash cannot be embedded in notecards."
+        !item.canCopy && !item.canTransfer -> "Item requires Copy and Transfer permissions to embed."
+        !item.canCopy -> "No-copy items cannot be embedded in notecards."
+        !item.canTransfer -> "No-transfer items cannot be embedded in notecards."
+        else -> null
+    }
+
+    /**
+     * Serializes a single [InventoryItem] into Second Life's legacy `inv_item 0` block format
+     * matching `LLInventoryItem::exportLegacyStream`.
+     */
+    fun serializeInvItem(item: InventoryItem): String {
+        val assetId = item.assetId ?: UUID(0L, 0L)
+        val typeName = ASSET_TYPE_NAME_BY_ID[item.assetType] ?: item.assetType.toString()
+        val invTypeName = INV_TYPE_NAME_BY_ID[item.invType] ?: item.invType.toString()
+        val safeName = sanitizeMetadataField(item.name)
+        val safeDesc = sanitizeMetadataField(item.description)
+        return buildString {
+            append("\tinv_item\t0\n")
+            append("\t{\n")
+            append("\t\titem_id\t").append(item.id).append('\n')
+            append("\t\tparent_id\t").append(item.parentId).append('\n')
+            append("\tpermissions 0\n")
+            append("\t{\n")
+            append("\t\tbase_mask\t").append(formatHexMask(item.baseMask)).append('\n')
+            append("\t\towner_mask\t").append(formatHexMask(item.ownerMask)).append('\n')
+            append("\t\tgroup_mask\t").append(formatHexMask(item.groupMask)).append('\n')
+            append("\t\teveryone_mask\t").append(formatHexMask(item.everyoneMask)).append('\n')
+            append("\t\tnext_owner_mask\t").append(formatHexMask(item.nextOwnerMask)).append('\n')
+            append("\t\tcreator_id\t").append(item.creatorId).append('\n')
+            append("\t\towner_id\t").append(item.ownerId).append('\n')
+            append("\t\tlast_owner_id\t").append(item.lastOwnerId).append('\n')
+            append("\t\tgroup_id\t").append(item.groupId).append('\n')
+            append("\t}\n")
+            append("\t\tasset_id\t").append(assetId).append('\n')
+            append("\t\ttype\t").append(typeName).append('\n')
+            append("\t\tinv_type\t").append(invTypeName).append('\n')
+            append("\t\tflags\t").append(formatHexMask(item.flags.toLong())).append('\n')
+            append("\tsale_info\t0\n")
+            append("\t{\n")
+            append("\t\tsale_type\t").append(saleTypeName(item.saleType)).append('\n')
+            append("\t\tsale_price\t").append(item.salePrice.coerceAtLeast(0)).append('\n')
+            append("\t}\n")
+            append("\t\tname\t").append(safeName).append("|\n")
+            append("\t\tdesc\t").append(safeDesc).append("|\n")
+            append("\t\tcreation_date\t").append(item.creationDate).append('\n')
+            append("\t}")
+        }
+    }
+
+    /** Creates a [NotecardEmbeddedItem] backed by a serialized `inv_item 0` block from [item]. */
+    fun fromInventoryItem(
+        item: InventoryItem,
+        extCharIndex: Int,
+    ): NotecardEmbeddedItem = NotecardEmbeddedItem(
+        extCharIndex = extCharIndex,
+        itemId = item.id,
+        name = sanitizeMetadataField(item.name).ifBlank { "Unnamed Item" },
+        description = sanitizeMetadataField(item.description),
+        assetType = item.assetType,
+        invType = item.invType,
+        assetId = item.assetId,
+        rawInvItemBlock = serializeInvItem(item),
+    )
+
+    /**
+     * Serializes [items] into an `LLEmbeddedItems version 1` block matching
+     * `LLNotecard::exportEmbeddedItemsStream`. Unmodified entries that carry a
+     * [NotecardEmbeddedItem.rawInvItemBlock] are emitted verbatim so simulator-specific
+     * metadata is never lost.
+     */
+    fun serializeEmbeddedItems(items: List<NotecardEmbeddedItem>): ByteArray {
+        if (items.isEmpty()) {
+            return "LLEmbeddedItems version 1\n{\ncount 0\n}".toByteArray(Charsets.US_ASCII)
+        }
+        val text = buildString {
+            append("LLEmbeddedItems version 1\n{\ncount ")
+            append(items.size)
+            append('\n')
+            for (item in items) {
+                append("{\n")
+                append("ext char index ").append(item.extCharIndex).append('\n')
+                val rawBlock = item.rawInvItemBlock
+                if (!rawBlock.isNullOrBlank()) {
+                    append(rawBlock.trimEnd('\n', '\r'))
+                } else {
+                    append(serializeFallbackInvItem(item))
+                }
+                append("\n}\n")
+            }
+            append('}')
+        }
+        return text.toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * Appends [item] to [embeddedItems] and appends its private-use marker character
+     * (`U+100000 + extCharIndex`) to [bodyText].
+     */
+    fun appendEmbeddedItem(
+        bodyText: String,
+        embeddedItems: List<NotecardEmbeddedItem>,
+        item: InventoryItem,
+    ): Pair<String, List<NotecardEmbeddedItem>> {
+        // A body can carry a marker whose embedded entry is missing (a
+        // partially parsed or hand-edited notecard). The new entry must
+        // not claim that marker's index, or the orphan position would
+        // silently resolve to the newly appended item.
+        val maxBodyMarkerIndex = collectEmbeddedMarkers(bodyText)
+            .maxOfOrNull { it - EMBEDDED_ITEM_CODEPOINT_BASE } ?: -1
+        val nextIndex = maxOf(
+            embeddedItems.size,
+            (embeddedItems.maxOfOrNull { it.extCharIndex } ?: -1) + 1,
+            maxBodyMarkerIndex + 1,
+        )
+        val entry = fromInventoryItem(item, extCharIndex = nextIndex)
+        val updatedBody = bodyText + markerForIndex(nextIndex)
+        return updatedBody to (embeddedItems + entry)
+    }
+
+    /**
+     * Removes the embedded item at [removeIndex], removes its private-use marker character
+     * from [bodyText], and sequentially re-indexes all remaining items and their markers to `0..n-1`.
+     */
+    fun removeEmbeddedItem(
+        bodyText: String,
+        embeddedItems: List<NotecardEmbeddedItem>,
+        removeIndex: Int,
+    ): Pair<String, List<NotecardEmbeddedItem>> {
+        if (removeIndex !in embeddedItems.indices) {
+            return bodyText to embeddedItems
+        }
+        val removedExtIndex = embeddedItems[removeIndex].extCharIndex
+        val remaining = embeddedItems.filterIndexed { idx, _ -> idx != removeIndex }
+        val oldToNew = HashMap<Int, Int>(remaining.size)
+        val reindexed = remaining.mapIndexed { newIdx, item ->
+            // Duplicate ext indices in a malformed block share one marker;
+            // the first survivor keeps it rather than the last overwriting.
+            oldToNew.putIfAbsent(item.extCharIndex, newIdx)
+            item.copy(extCharIndex = newIdx)
+        }
+        if (bodyText.isEmpty()) {
+            return bodyText to reindexed
+        }
+        val sb = StringBuilder(bodyText.length)
+        var i = 0
+        while (i < bodyText.length) {
+            val cp = bodyText.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (cp >= EMBEDDED_ITEM_CODEPOINT_BASE) {
+                val extIdx = cp - EMBEDDED_ITEM_CODEPOINT_BASE
+                when {
+                    // A surviving entry can share the removed entry's ext
+                    // index (duplicate indices in a malformed block); its
+                    // marker must follow the survivor, not be deleted.
+                    oldToNew.containsKey(extIdx) -> sb.append(markerForIndex(oldToNew.getValue(extIdx)))
+
+                    extIdx == removedExtIndex -> Unit
+
+                    else -> sb.append(bodyText, i, i + charCount)
+                }
+            } else {
+                sb.append(bodyText, i, i + charCount)
+            }
+            i += charCount
+        }
+        return sb.toString() to reindexed
+    }
+
+    private fun serializeFallbackInvItem(item: NotecardEmbeddedItem): String {
+        val synthetic = InventoryItem(
+            id = item.itemId,
+            parentId = UUID(0L, 0L),
+            name = item.name,
+            assetType = item.assetType,
+            invType = if (item.invType >= 0) item.invType else item.assetType,
+            description = item.description,
+            assetId = item.assetId,
+        )
+        return serializeInvItem(synthetic)
+    }
+
+    private fun formatHexMask(value: Long): String = "%08x".format(Locale.ROOT, value and 0xFFFFFFFFL)
+
     /**
      * Replaces Second Life private-use embedded item marker characters (`U+100000` and above,
      * where `extCharIndex = codePoint - 0x100000`) in [bodyText] with readable, unambiguous
@@ -489,23 +799,28 @@ object NotecardParser {
         var fallbackExtCharIndex = 0
 
         var itemId: UUID? = null
+        var assetId: UUID? = null
         var name = ""
         var description = ""
         var assetType = -1
         var invType = -1
+        var rawInvItemLines = ArrayList<String>()
 
         fun resetItemFields() {
             itemId = null
+            assetId = null
             name = ""
             description = ""
             assetType = -1
             invType = -1
+            rawInvItemLines = ArrayList()
         }
 
         fun flushItem() {
             val resolvedId = itemId
             if (resolvedId != null) {
                 val extIndex = if (pendingExtCharIndex >= 0) pendingExtCharIndex else fallbackExtCharIndex
+                val rawBlock = if (rawInvItemLines.isNotEmpty()) rawInvItemLines.joinToString("\n") else null
                 items += NotecardEmbeddedItem(
                     extCharIndex = extIndex,
                     itemId = resolvedId,
@@ -513,6 +828,8 @@ object NotecardParser {
                     description = description,
                     assetType = assetType,
                     invType = invType,
+                    assetId = assetId,
+                    rawInvItemBlock = rawBlock,
                 )
                 fallbackExtCharIndex = maxOf(fallbackExtCharIndex + 1, extIndex + 1)
             }
@@ -522,7 +839,10 @@ object NotecardParser {
 
         for (rawLine in text.lineSequence()) {
             val trimmed = rawLine.trim()
-            if (trimmed.isEmpty()) continue
+            if (trimmed.isEmpty()) {
+                if (inInvItem) rawInvItemLines += rawLine
+                continue
+            }
 
             if (!inInvItem) {
                 if (blockDepth == 2 && trimmed.startsWith("ext char index ")) {
@@ -531,6 +851,7 @@ object NotecardParser {
                     resetItemFields()
                     inInvItem = true
                     invItemDepth = 0
+                    rawInvItemLines += rawLine
                     for (ch in trimmed) {
                         if (ch == '{') {
                             blockDepth++
@@ -554,6 +875,7 @@ object NotecardParser {
                     }
                 }
             } else {
+                rawInvItemLines += rawLine
                 if (trimmed == "{") {
                     blockDepth++
                     invItemDepth++
@@ -576,10 +898,11 @@ object NotecardParser {
                         val value = trimmed.substring(sep + 1).trim()
                         when (key) {
                             "item_id" -> itemId = runCatching { UUID.fromString(value) }.getOrNull()
+                            "asset_id" -> assetId = runCatching { UUID.fromString(value) }.getOrNull()
                             "name" -> name = value.removeSuffix("|")
                             "desc" -> description = value.removeSuffix("|")
-                            "type" -> assetType = value.toIntOrNull() ?: (ASSET_TYPE_MAP[value.lowercase()] ?: -1)
-                            "inv_type" -> invType = value.toIntOrNull() ?: (INV_TYPE_MAP[value.lowercase()] ?: -1)
+                            "type" -> assetType = value.toIntOrNull() ?: (ASSET_TYPE_MAP[value.lowercase(Locale.ROOT)] ?: -1)
+                            "inv_type" -> invType = value.toIntOrNull() ?: (INV_TYPE_MAP[value.lowercase(Locale.ROOT)] ?: -1)
                         }
                     }
                 }

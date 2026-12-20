@@ -215,6 +215,36 @@ class AgentUpdateCoordinator(
         }
 
         /**
+         * Translate [snapshot]'s region-local `CameraCenter` from [rootRegionHandle] into
+         * [targetRegionHandle]'s local coordinate frame using 64-bit integer handle origin
+         * arithmetic so large grid coordinates retain full sub-meter precision.
+         *
+         * Returns [snapshot] unchanged when either handle is `0L` (unknown) or both handles match.
+         */
+        fun translateCameraForRegion(
+            snapshot: AgentCameraSnapshot,
+            rootRegionHandle: Long,
+            targetRegionHandle: Long,
+        ): AgentCameraSnapshot {
+            if (rootRegionHandle == 0L || targetRegionHandle == 0L || rootRegionHandle == targetRegionHandle) {
+                return snapshot
+            }
+            val rootOriginX = (rootRegionHandle ushr 32) and 0xFFFFFFFFL
+            val rootOriginY = rootRegionHandle and 0xFFFFFFFFL
+            val targetOriginX = (targetRegionHandle ushr 32) and 0xFFFFFFFFL
+            val targetOriginY = targetRegionHandle and 0xFFFFFFFFL
+            val deltaX = (rootOriginX - targetOriginX).toFloat()
+            val deltaY = (rootOriginY - targetOriginY).toFloat()
+            return snapshot.copy(
+                center = Vec3(
+                    x = snapshot.center.x + deltaX,
+                    y = snapshot.center.y + deltaY,
+                    z = snapshot.center.z,
+                ),
+            )
+        }
+
+        /**
          * Convert a non-zero horizontal `LookAt` direction vector into a wrapped yaw angle in
          * radians (`0` faces +X east, `pi/2` faces +Y north). Returns `null` for null, short,
          * non-finite, or zero-horizontal vectors.

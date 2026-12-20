@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.ui
 
+import androidx.annotation.StringRes
 import app.linkpoint.core.model.AttachmentPoints
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
@@ -14,14 +15,20 @@ import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureEntry
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ui.components.LocaleFormatters
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
 
-enum class LayerManagerCategory(val label: String) {
-    ALL("All"),
-    BOM("BoM Layers"),
-    CLOTHING("Clothing"),
-    BODY_PARTS("Body Parts"),
-    ATTACHMENTS("Attachments"),
+enum class LayerManagerCategory(val label: String, @param:StringRes val labelRes: Int) {
+    ALL("All", labelRes = R.string.enum_layer_manager_category_all),
+    BOM("BoM Layers", labelRes = R.string.enum_layer_manager_category_bom),
+    CLOTHING("Clothing", labelRes = R.string.enum_layer_manager_category_clothing),
+    BODY_PARTS("Body Parts", labelRes = R.string.enum_layer_manager_category_body_parts),
+    ATTACHMENTS("Attachments", labelRes = R.string.enum_layer_manager_category_attachments),
 }
 
 data class BomChannelDiagnostic(
@@ -247,6 +254,7 @@ object BomLayerManagerLogic {
         hasPbrOverrides: ((SimObject) -> Boolean)? = null,
         wornAttachmentIds: Set<UUID> = emptySet(),
         resolveTrackedPointId: ((UUID) -> Int?)? = null,
+        context: android.content.Context? = null,
     ): List<WornAttachmentSummary> {
         val sceneSummaries = ArrayList<WornAttachmentSummary>()
         val sceneByAttachItemId = HashMap<UUID, MutableList<WornAttachmentSummary>>()
@@ -294,7 +302,9 @@ object BomLayerManagerLogic {
                 val summary = WornAttachmentSummary(
                     key = "scene_${obj.localId}",
                     detachItemId = attachId,
-                    name = propName ?: "$ptLabel Attachment",
+                    name = propName
+                        ?: context?.getString(app.linkpoint.viewer.R.string.world_attachment_point_fallback, ptLabel)
+                        ?: "$ptLabel Attachment",
                     attachmentPoint = pt,
                     attachmentPointLabel = ptLabel,
                     isHud = AttachmentPoints.isHud(pt),
@@ -508,8 +518,9 @@ object BomLayerManagerLogic {
         filterSlot: WearableType? = null,
         category: LayerManagerCategory = LayerManagerCategory.ALL,
         query: String = "",
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryWardrobeCandidate> {
-        val cofId = inv.folders.values.firstOrNull { it.typeDefault == 46 && !inv.isLibraryFolder(it.id) }?.id
+        val cofId = inv.currentOutfitFolderId()
         val normalizedQuery = query.trim()
         val seenTargets = HashSet<UUID>()
         val out = ArrayList<InventoryWardrobeCandidate>()
@@ -530,6 +541,7 @@ object BomLayerManagerLogic {
 
                 val resolved = inv.resolveItem(item)
                 if (inv.isLibraryItem(resolved)) continue
+                if (inv.isItemOrTargetInTrash(item, resolved)) continue
                 val resolvedName = resolved.name.ifBlank { item.name }.ifBlank { "Unnamed item" }
                 if (normalizedQuery.isNotEmpty() &&
                     !resolvedName.contains(normalizedQuery, ignoreCase = true) &&
@@ -560,7 +572,30 @@ object BomLayerManagerLogic {
         return out.sortedWith(
             compareBy<InventoryWardrobeCandidate> { if (it.isAlreadyWorn) 1 else 0 }
                 .thenBy { it.wearableType?.code ?: 99 }
-                .thenBy { it.resolvedName.lowercase() },
+                .thenBy(LocaleFormatters.stringComparator(locale = locale)) { it.resolvedName }
+                .thenBy { it.targetItemId },
+        )
+    }
+
+    /** Runs [collectWardrobeCandidates] off the main thread on [dispatcher] (defaults to [Dispatchers.Default]). */
+    suspend fun collectWardrobeCandidatesOffMainThread(
+        inv: InventoryState,
+        wornWearableIds: Set<UUID>,
+        attachedIds: Set<UUID>,
+        filterSlot: WearableType? = null,
+        category: LayerManagerCategory = LayerManagerCategory.ALL,
+        query: String = "",
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        locale: Locale = Locale.getDefault(),
+    ): List<InventoryWardrobeCandidate> = withContext(dispatcher) {
+        collectWardrobeCandidates(
+            inv = inv,
+            wornWearableIds = wornWearableIds,
+            attachedIds = attachedIds,
+            filterSlot = filterSlot,
+            category = category,
+            query = query,
+            locale = locale,
         )
     }
 
@@ -569,7 +604,7 @@ object BomLayerManagerLogic {
         val targets = listOf(5, 13, 48, 6, 46, 50)
         val ids = LinkedHashSet<UUID>()
         for (td in targets) {
-            inv.folders.values.filter { it.typeDefault == td && !inv.isLibraryFolder(it.id) }.forEach { folder ->
+            inv.personalSystemFolders(td).forEach { folder ->
                 if (folder.id !in inv.loaded) {
                     val _ = ids.add(folder.id)
                 }

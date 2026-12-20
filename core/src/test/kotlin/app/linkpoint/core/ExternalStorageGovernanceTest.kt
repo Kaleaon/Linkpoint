@@ -2,7 +2,9 @@ package app.linkpoint.core
 
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.cache.DiskSpacePolicy
+import app.linkpoint.core.cache.ExternalStorageClearLifecycle
 import app.linkpoint.core.cache.ExternalStorageContributor
+import app.linkpoint.core.cache.ExternalStorageSnapshot
 import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.cache.PurgeReason
 import app.linkpoint.core.cache.PurgeResult
@@ -16,6 +18,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class ExternalStorageGovernanceTest {
 
@@ -347,5 +350,263 @@ class ExternalStorageGovernanceTest {
         assertEquals(5L * AssetCacheManager.BYTES_PER_MIB, after.allGridsBytesUsed)
         assertEquals(70L * AssetCacheManager.BYTES_PER_MIB, after.sharedExternalBytesUsed)
         assertEquals(75L * AssetCacheManager.BYTES_PER_MIB, manager.allGridsTotalBytesUsed())
+    }
+
+    @Test
+    fun atomicSnapshotProviderReadsOncePerCallAndNeverDoubleCountsAcrossSwaps() {
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val constantTotal = 40L * AssetCacheManager.BYTES_PER_MIB
+        val beforeSwap = ExternalStorageSnapshot(
+            sharedBytes = 30L * AssetCacheManager.BYTES_PER_MIB,
+            perGridBytes = mapOf(agniKey to 10L * AssetCacheManager.BYTES_PER_MIB),
+        )
+        val afterSwap = ExternalStorageSnapshot(
+            sharedBytes = 10L * AssetCacheManager.BYTES_PER_MIB,
+            perGridBytes = mapOf(
+                agniKey to 10L * AssetCacheManager.BYTES_PER_MIB,
+                osgridKey to 20L * AssetCacheManager.BYTES_PER_MIB,
+            ),
+        )
+        val currentSnapshot = AtomicReference(beforeSwap)
+        val snapshotReads = AtomicInteger(0)
+        val legacyCalls = AtomicInteger(0)
+        val reclaimCalls = AtomicInteger(0)
+
+        val manager = AssetCacheManager(
+            initialRootDir = File(tempRoot, "atomic-snapshot"),
+            initialTotalLimitBytes = 50L * AssetCacheManager.BYTES_PER_MIB,
+            initialPolicy = DiskSpacePolicy(
+                minFreeDiskBytes = 0L,
+                highWaterRatio = 0.90f,
+                lowWaterRatio = 0.75f,
+                autoPurgeEnabled = true,
+                maxAssetAgeMs = 0L,
+            ),
+            freeSpaceProvider = { 4L * AssetCacheManager.BYTES_PER_GIB },
+            initialGridKey = agniKey,
+            eagerScan = false,
+            externalStorageContributors = listOf(
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_WEBVIEW_PROFILES,
+                    purgePriority = 0,
+                    bytesUsedProvider = {
+                        legacyCalls.incrementAndGet()
+                        999L * AssetCacheManager.BYTES_PER_MIB
+                    },
+                    perGridBytesProvider = {
+                        legacyCalls.incrementAndGet()
+                        mapOf(osgridKey to 999L * AssetCacheManager.BYTES_PER_MIB)
+                    },
+                    snapshotProvider = {
+                        // Flip snapshot on every read to verify each caller reads only once.
+                        val readIndex = snapshotReads.incrementAndGet()
+                        if (readIndex % 2 == 1) {
+                            currentSnapshot.getAndSet(afterSwap)
+                        } else {
+                            currentSnapshot.getAndSet(beforeSwap)
+                        }
+                    },
+                    reclaimer = {
+                        reclaimCalls.incrementAndGet()
+                        PurgeResult()
+                    },
+                ),
+            ),
+        )
+
+        // initialOverview() must remain zero-I/O and never invoke snapshotProvider.
+        val initial = manager.initialOverview()
+        assertEquals(0, snapshotReads.get())
+        assertEquals(0, legacyCalls.get())
+        assertEquals(0L, initial.externalContributorsTotalBytes)
+        assertEquals(0L, initial.sharedExternalBytesUsed)
+
+        // First overview() reads beforeSwap in a single snapshot call.
+        val firstOverview = manager.overview()
+        assertEquals(1, snapshotReads.get())
+        assertEquals(0, legacyCalls.get())
+        assertEquals(30L * AssetCacheManager.BYTES_PER_MIB, firstOverview.sharedExternalBytesUsed)
+        assertEquals(10L * AssetCacheManager.BYTES_PER_MIB, firstOverview.activeGridBytesUsed)
+        assertEquals(constantTotal, firstOverview.externalContributorsTotalBytes)
+        assertEquals(constantTotal, firstOverview.allGridsBytesUsed + firstOverview.sharedExternalBytesUsed)
+
+        // Second overview() reads afterSwap in a single snapshot call without mixing buckets.
+        val secondOverview = manager.overview()
+        assertEquals(2, snapshotReads.get())
+        assertEquals(0, legacyCalls.get())
+        assertEquals(10L * AssetCacheManager.BYTES_PER_MIB, secondOverview.sharedExternalBytesUsed)
+        assertEquals(10L * AssetCacheManager.BYTES_PER_MIB, secondOverview.activeGridBytesUsed)
+        assertEquals(30L * AssetCacheManager.BYTES_PER_MIB, secondOverview.allGridsBytesUsed)
+        assertEquals(constantTotal, secondOverview.externalContributorsTotalBytes)
+        assertEquals(constantTotal, secondOverview.allGridsBytesUsed + secondOverview.sharedExternalBytesUsed)
+
+        // allGridsTotalBytesUsed() reads once per call and never double-counts to 60 MiB.
+        assertEquals(constantTotal, manager.allGridsTotalBytesUsed())
+        assertEquals(3, snapshotReads.get())
+        assertEquals(constantTotal, manager.allGridsTotalBytesUsed())
+        assertEquals(4, snapshotReads.get())
+
+        // High-water mark is 45 MiB (90% of 50 MiB); 40 MiB must not trigger spurious eviction.
+        val purgeSummary = manager.autoPurgeIfNeeded(nowMs = 3_000_000L)
+        assertEquals(PurgeReason.NONE, purgeSummary.reason)
+        assertEquals(0, reclaimCalls.get())
+        assertEquals(0, legacyCalls.get())
+    }
+
+    @Test
+    fun failingAndNegativeAtomicSnapshotProvidersDegradeSafelyToZero() {
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val manager = AssetCacheManager(
+            initialRootDir = File(tempRoot, "atomic-snapshot-guards"),
+            initialTotalLimitBytes = 64L * AssetCacheManager.BYTES_PER_MIB,
+            freeSpaceProvider = { 4L * AssetCacheManager.BYTES_PER_GIB },
+            initialGridKey = agniKey,
+            externalStorageContributors = listOf(
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_WEBVIEW_PROFILES,
+                    purgePriority = 0,
+                    snapshotProvider = { error("boom") },
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_TRANSLATION_MODELS,
+                    purgePriority = 1,
+                    snapshotProvider = {
+                        ExternalStorageSnapshot(
+                            sharedBytes = -512L,
+                            perGridBytes = mapOf(agniKey to -1024L),
+                        )
+                    },
+                ),
+            ),
+        )
+
+        val ov = manager.overview()
+        assertEquals(0L, ov.externalContributorsTotalBytes)
+        assertEquals(0L, ov.sharedExternalBytesUsed)
+        assertEquals(0L, ov.activeGridBytesUsed)
+        assertEquals(0L, manager.allGridsTotalBytesUsed())
+    }
+
+    @Test
+    fun overviewSeparatesReclaimableAndPreservedBytesAcrossActiveInactiveAndSharedContributors() {
+        val agniKey = GridCacheKey.fromGrid(Grid.AGNI)
+        val osgridKey = GridCacheKey.fromGrid(Grid.OSGRID)
+        val kitelyKey = GridCacheKey.fromGrid(Grid.KITELY)
+        val mib = AssetCacheManager.BYTES_PER_MIB
+
+        val manager = AssetCacheManager(
+            initialRootDir = File(tempRoot, "clear-lifecycle-separation"),
+            initialTotalLimitBytes = 256L * mib,
+            freeSpaceProvider = { 4L * AssetCacheManager.BYTES_PER_GIB },
+            initialGridKey = agniKey,
+            externalStorageContributors = listOf(
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_WEBVIEW_PROFILES,
+                    purgePriority = 0,
+                    snapshotProvider = {
+                        ExternalStorageSnapshot(
+                            sharedBytes = 2L * mib,
+                            perGridBytes = mapOf(
+                                agniKey to 3L * mib,
+                                osgridKey to 4L * mib,
+                            ),
+                        )
+                    },
+                    clearLifecycle = ExternalStorageClearLifecycle.CLEARED_ON_GRID_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_TRANSLATION_MODELS,
+                    purgePriority = 1,
+                    bytesUsedProvider = { 30L * mib },
+                    clearLifecycle = ExternalStorageClearLifecycle.CLEARED_ON_ALL_GRIDS_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_FILAMAT_CACHE,
+                    purgePriority = 2,
+                    bytesUsedProvider = { 6L * mib },
+                    clearLifecycle = ExternalStorageClearLifecycle.PRESERVED_ON_MANUAL_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_OUTFIT_LOOKBOOK,
+                    purgePriority = 3,
+                    perGridBytesProvider = {
+                        mapOf(
+                            agniKey to 1L * mib,
+                            osgridKey to 2L * mib,
+                        )
+                    },
+                    clearLifecycle = ExternalStorageClearLifecycle.CLEARED_ON_GRID_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_BUG_REPORTS,
+                    purgePriority = 4,
+                    bytesUsedProvider = { 5L * mib },
+                    clearLifecycle = ExternalStorageClearLifecycle.PRESERVED_ON_MANUAL_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_CHAT_LOGS,
+                    purgePriority = 5,
+                    bytesUsedProvider = { 1L * mib },
+                    perGridBytesProvider = {
+                        mapOf(
+                            agniKey to 7L * mib,
+                            osgridKey to 8L * mib,
+                            kitelyKey to 9L * mib,
+                        )
+                    },
+                    clearLifecycle = ExternalStorageClearLifecycle.PRESERVED_ON_MANUAL_CLEAR,
+                ),
+                ExternalStorageContributor(
+                    id = AssetCacheManager.CONTRIBUTOR_APPSEARCH_INDEX,
+                    purgePriority = 6,
+                    bytesUsedProvider = { 3L * mib },
+                    clearLifecycle = ExternalStorageClearLifecycle.PRESERVED_ON_MANUAL_CLEAR,
+                ),
+            ),
+        )
+        manager.textures.putImmediate("agni-tex", ByteArray(4096) { 0x42 })
+
+        val ov = manager.overview()
+
+        // Active grid (agni): 4096 B bucket + 3 MiB webview + 1 MiB lookbook reclaimable; 7 MiB chat logs preserved.
+        val expectedAgniReclaimable = 4096L + 3L * mib + 1L * mib
+        val expectedAgniPreserved = 7L * mib
+        assertEquals(expectedAgniReclaimable + expectedAgniPreserved, ov.activeGridBytesUsed)
+        assertEquals(expectedAgniReclaimable, ov.activeGridReclaimableBytes)
+        assertEquals(expectedAgniPreserved, ov.activeGridPreservedBytes)
+
+        val agniEntry = ov.gridEntries.first { it.gridKey == agniKey }
+        assertTrue(agniEntry.isActive)
+        assertEquals(expectedAgniReclaimable + expectedAgniPreserved, agniEntry.bytesUsed)
+        assertEquals(expectedAgniReclaimable, agniEntry.reclaimableBytes)
+        assertEquals(expectedAgniPreserved, agniEntry.preservedBytes)
+
+        // Inactive grid (osgrid): 4 MiB webview + 2 MiB lookbook reclaimable; 8 MiB chat logs preserved.
+        val osgridEntry = ov.gridEntries.first { it.gridKey == osgridKey }
+        assertEquals(14L * mib, osgridEntry.bytesUsed)
+        assertEquals(6L * mib, osgridEntry.reclaimableBytes)
+        assertEquals(8L * mib, osgridEntry.preservedBytes)
+
+        // Chat-log-only inactive grid (kitely): 0 B reclaimable; 9 MiB preserved.
+        val kitelyEntry = ov.gridEntries.first { it.gridKey == kitelyKey }
+        assertEquals(9L * mib, kitelyEntry.bytesUsed)
+        assertEquals(0L, kitelyEntry.reclaimableBytes)
+        assertEquals(9L * mib, kitelyEntry.preservedBytes)
+
+        // Shared storage: webview (2 MiB) + translation (30 MiB) reclaimable; filamat (6) + bug reports (5) + legacy chat (1) + appsearch (3) = 15 MiB preserved.
+        assertEquals(47L * mib, ov.sharedExternalBytesUsed)
+        assertEquals(32L * mib, ov.sharedReclaimableExternalBytes)
+        assertEquals(15L * mib, ov.sharedPreservedExternalBytes)
+        assertEquals(7, ov.sharedExternalContributorBytes.size)
+        assertEquals(ov.sharedExternalBytesUsed, ov.sharedExternalContributorBytes.values.sum())
+
+        // All grids + clear-all reclaimable excludes all preserved per-grid and shared bytes.
+        val expectedAllGridsReclaimable = expectedAgniReclaimable + 6L * mib
+        val expectedAllGridsPreserved = (7L + 8L + 9L) * mib
+        assertEquals(expectedAllGridsReclaimable, ov.allGridsReclaimableBytes)
+        assertEquals(expectedAllGridsPreserved, ov.allGridsPreservedBytes)
+        assertEquals(expectedAllGridsReclaimable + expectedAllGridsPreserved, ov.allGridsBytesUsed)
+        assertEquals(expectedAllGridsReclaimable + 32L * mib, ov.clearAllReclaimableBytes)
     }
 }

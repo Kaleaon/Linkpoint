@@ -4,7 +4,8 @@
 // Draw the createWaterPlane quad (z = 0 in the mesh) with an identity transform; the vertex stage
 // moves it to uWaterHeight. Wave tables come from WATER_WAVES: uFrequency, uPhase and uAmplitude
 // are the four entries packed in a float4, uDirection01 / uDirection23 hold the (x, y) pairs of
-// waves 0,1 and 2,3. Camera position and time are material parameters, as in the old shader.
+// waves 0,1 and 2,3. Time is a material parameter; camera position comes from Filament's per-view
+// getWorldCameraPosition() so secondary views (mirrors, probes, stereo, panoramas) shade accurately.
 material {
     name : water,
     shadingModel : unlit,
@@ -12,7 +13,7 @@ material {
     culling : none,
     depthWrite : false,
     depthCulling : true,
-    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
+    variantFilter : [ shadowReceiver, skinning, vsm, stereo, motionVectors ],
     variables : [
         world
     ],
@@ -30,7 +31,6 @@ material {
         { type : float,  name : uCloudShadow },
         { type : float,  name : uSunUp },
         { type : float,  name : uSunMoonGlow },
-        { type : float3, name : uCameraPos },
         { type : float3, name : uFogColor },
         { type : float,  name : uFogDensity },
         { type : float,  name : uFresnelScale },
@@ -122,11 +122,25 @@ material {
         // analytic fog tint below remains the refracted colour — the
         // region water and a prim without a bind render exactly as before.
         { type : sampler2d, name : uRefractionMap },
+        { type : sampler2d, name : uRefractionDepthMap },
         { type : float,  name : uUseRefraction, default : 0.0 },
+        { type : float,  name : uUseRefractionDepth, default : 0.0 },
         { type : float,  name : uRefractionOffset, default : 0.0 },
         { type : float,  name : uRefractionEta, default : 0.0 },
         { type : float,  name : uRefractionDispersion, default : 0.0 },
-        { type : float,  name : uRefractionDepth, default : 1.0 }
+        { type : float,  name : uRefractionDepth, default : 1.0 },
+        // Interactive local 2D ripple/wake heightfield slope map (tier-gated).
+        // uRippleBounds = (centerX, centerY, invWorldSize, normalStrength).
+        // uUseRippleMap stays 0 when disabled, asleep, or on water prims.
+        { type : sampler2d, name : uRippleMap },
+        { type : float4, name : uRippleBounds },
+        { type : float,  name : uUseRippleMap, default : 0.0 },
+        // Smooth waterline meniscus transition factor [0..1] peaking as camera crosses uWaterHeight.
+        { type : float,  name : uMeniscusFactor, default : 0.0 },
+        // Depth-based shoreline feathering and procedural shallow-water foam (0 extra samplers).
+        { type : float,  name : uShoreFadeDepth, default : 0.35 },
+        { type : float,  name : uShoreFoamDepth, default : 0.65 },
+        { type : float,  name : uShoreFoamStrength, default : 0.55 }
     ]
 }
 
@@ -159,10 +173,17 @@ fragment {
         return false;
     }
 
+    // Linearize a Filament reversed-Z depth buffer sample into negative view-space Z (meters).
+    highp float linearizeRefractionDepth(highp float depth) {
+        const highp float preventDiv0 = 1.0 / 16777216.0;
+        highp mat4 p = getViewFromClipMatrix();
+        return (depth * p[2].z + p[3].z) / max(depth * p[2].w + p[3].w, preventDiv0);
+    }
+
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
         vec3 vWorld = variable_world.xyz;
-        vec3 toCamera = materialParams.uCameraPos - vWorld;
+        vec3 toCamera = getWorldCameraPosition() - vWorld;
         float distanceToCamera = length(toCamera);
         vec3 viewDir = toCamera / max(distanceToCamera, 0.0001);
 
@@ -295,6 +316,18 @@ fragment {
             reflectance = clamp(f1 * f1 * 4.0, 0.0, 1.0);
             radianceScale = 1.0;
         }
+        // Interactive local 2D ripple/wake slope field (tier-gated, zero-cost when asleep/disabled):
+        // smoothly fades at the sliding-window edge and adds into wakeSlope so surface normals,
+        // IBL reflections, GGX glints, refraction, and surface caustics all respond coherently.
+        if (materialParams.uUseRippleMap > 0.5) {
+            vec2 rippleUv = (vWorld.xy - materialParams.uRippleBounds.xy) * materialParams.uRippleBounds.z + vec2(0.5);
+            if (all(greaterThan(rippleUv, vec2(0.01))) && all(lessThan(rippleUv, vec2(0.99)))) {
+                vec2 localSlope = texture(materialParams_uRippleMap, rippleUv).rg * 2.0 - 1.0;
+                float edgeDist = length(rippleUv - vec2(0.5));
+                float edgeFade = smoothstep(0.5, 0.34, edgeDist);
+                wakeSlope -= localSlope * materialParams.uRippleBounds.w * edgeFade;
+            }
+        }
         // Wake ripple from nearby displacers (see displacerCut above):
         // the accumulated slope perturbs both the surface normal and the
         // IBL reflection normal.
@@ -365,25 +398,76 @@ fragment {
         // samples the scene from its own eye.
         float cameraExposure = getExposure();
         bool refractionActive = false;
+        float shoreFade = 1.0;
+        float shoreFoam = 0.0;
+        vec3 shoreSceneColor = vec3(0.0);
         if (materialParams.uUseRefraction > 0.5) {
             refractionActive = true;
-            vec2 refractUv = getNormalizedViewportCoord().xy;
-            vec2 offsetDir = normal.xy;
+            highp vec3 viewportCoord = getNormalizedViewportCoord();
+            vec2 refractUv = viewportCoord.xy;
+            highp float waterDepth = viewportCoord.z;
+            // Transform wave normal perturbation (SIMPLE) or Snell bending delta (IOR)
+            // into camera view space so refraction follows camera orientation cleanly
+            // without fixed-world-axis skew or grazing-angle shear.
+            vec3 worldOffset = vec3(normal.xy, 0.0);
             if (materialParams.uRefractionEta > 0.001) {
                 vec3 refr = refract(-viewDir, normal, materialParams.uRefractionEta);
-                if (dot(refr, refr) > 0.0001) offsetDir = refr.xy;
+                if (dot(refr, refr) > 0.0001) worldOffset = refr - (-viewDir);
             }
+            vec2 offsetDir = (mat3(getViewFromWorldMatrix()) * worldOffset).xy;
             float refractOff = materialParams.uRefractionOffset;
             float refractDisp = materialParams.uRefractionDispersion;
+            vec2 baseRtUv = uvToRenderTargetUV(clamp(refractUv, vec2(0.002), vec2(0.998)));
+            float columnDepth = max(materialParams.uRefractionDepth, 0.01);
+            if (materialParams.uUseRefractionDepth > 0.5) {
+                // Pre-sample un-offset depth to dampen refraction UV offset near the shore so
+                // ultra-shallow water does not pull distant dry terrain pixels into the water edge.
+                highp float baseDepth = texture(materialParams_uRefractionDepthMap, baseRtUv).r;
+                highp float baseWaterViewZ = linearizeRefractionDepth(waterDepth);
+                highp float baseSceneViewZ = linearizeRefractionDepth(baseDepth);
+                float baseColumnDepth = clamp(baseWaterViewZ - baseSceneViewZ, 0.0, 100.0);
+                refractOff *= smoothstep(0.0, max(materialParams.uShoreFadeDepth, 0.05), baseColumnDepth);
+            }
             vec2 uvR = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 + refractDisp), vec2(0.002), vec2(0.998)));
             vec2 uvG = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff, vec2(0.002), vec2(0.998)));
             vec2 uvB = uvToRenderTargetUV(clamp(refractUv + offsetDir * refractOff * (1.0 - refractDisp), vec2(0.002), vec2(0.998)));
+            if (materialParams.uUseRefractionDepth > 0.5) {
+                // Reversed-Z: near = 1.0, far = 0.0, so a foreground object in front of
+                // the water surface has sampled depth > waterDepth. Reject foreground
+                // samples per channel by falling back to the un-offset screen UV.
+                highp float depthR = texture(materialParams_uRefractionDepthMap, uvR).r;
+                highp float depthG = texture(materialParams_uRefractionDepthMap, uvG).r;
+                highp float depthB = texture(materialParams_uRefractionDepthMap, uvB).r;
+                if (depthR > waterDepth) uvR = baseRtUv;
+                if (depthG > waterDepth) {
+                    uvG = baseRtUv;
+                    depthG = texture(materialParams_uRefractionDepthMap, baseRtUv).r;
+                }
+                if (depthB > waterDepth) uvB = baseRtUv;
+                highp float waterViewZ = linearizeRefractionDepth(waterDepth);
+                highp float sceneViewZ = linearizeRefractionDepth(depthG);
+                columnDepth = clamp(waterViewZ - sceneViewZ, 0.0, 100.0);
+                shoreFade = smoothstep(0.0, max(materialParams.uShoreFadeDepth, 0.05), columnDepth);
+                float foamDepthBand = 1.0 - smoothstep(0.02, max(materialParams.uShoreFoamDepth, 0.05), columnDepth);
+                if (foamDepthBand > 0.001 && materialParams.uShoreFoamStrength > 0.001) {
+                    float foamTime = materialParams.uTime * 0.5;
+                    vec2 fUv1 = vWorld.xy * 1.15 + materialParams.uWaveDir1 * foamTime * 0.35 + normal.xy * 1.4;
+                    vec2 fUv2 = vWorld.xy * 2.45 - materialParams.uWaveDir2 * foamTime * 0.48 - normal.xy * 0.9;
+                    float ripple1 = sin(fUv1.x * 3.1 + sin(fUv1.y * 2.7)) * 0.5 + 0.5;
+                    float ripple2 = sin(fUv2.y * 4.3 + cos(fUv2.x * 3.7)) * 0.5 + 0.5;
+                    float crestMask = smoothstep(0.32, 0.82, ripple1 * 0.6 + ripple2 * 0.4);
+                    float slopeBoost = clamp(length(normal.xy) * 2.5 + length(wakeSlope) * 6.0, 0.0, 1.0);
+                    float lapBand = smoothstep(0.0, 0.14, columnDepth);
+                    shoreFoam = foamDepthBand * lapBand * clamp(crestMask * 0.75 + slopeBoost * 0.45, 0.0, 1.0) * materialParams.uShoreFoamStrength;
+                }
+            }
             vec3 sampled;
             sampled.r = texture(materialParams_uRefractionMap, uvR).r;
             sampled.g = texture(materialParams_uRefractionMap, uvG).g;
             sampled.b = texture(materialParams_uRefractionMap, uvB).b;
             sampled /= max(cameraExposure, 1e-4);
-            float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * max(materialParams.uRefractionDepth, 0.01));
+            shoreSceneColor = sampled;
+            float refractFog = 1.0 - exp(-materialParams.uFogDensity * 0.6 * columnDepth);
             refracted = mix(sampled, refracted, refractFog);
         }
         // Caustics (Killer Frost water prims, spec §3 `C`, 0-10; Phase 5
@@ -433,7 +517,11 @@ fragment {
         float distr = roughSq / (3.14159265 * fDen * fDen);
         vec3 specTerm = fresnel * (attL * attV) * distr / (4.0 * nDotL * nDotV);
         vec3 punctual = clamp(nDotL * specTerm, vec3(0.0), vec3(10.0)) * materialParams.uLightColor;
-        vec3 color = mix(refracted, skyReflection * radianceScale, reflectance) + punctual;
+        punctual *= shoreFade;
+        vec3 foamTint = clamp(materialParams.uSurfaceAmbient + materialParams.uLightColor * 0.85, vec3(0.0), vec3(1.5));
+        vec3 waterSurface = mix(refracted, skyReflection * radianceScale, reflectance * shoreFade);
+        waterSurface = mix(waterSurface, foamTint, clamp(shoreFoam, 0.0, 0.85));
+        vec3 color = (refractionActive ? mix(shoreSceneColor, waterSurface, shoreFade) : waterSurface) + punctual;
         color *= cameraExposure;
         // opacity from the fog density along the view path; reflections stay opaque.
         // When screen-space refraction is active, refracted already holds the behind-water
@@ -442,6 +530,10 @@ fragment {
         float facing = max(viewDir.z, 0.12);
         float opacity = clamp(1.0 - exp(-materialParams.uFogDensity * 0.6 / facing), 0.45, 0.97);
         float alpha = refractionActive ? 1.0 : clamp(max(opacity, reflectance), 0.0, 1.0);
+        if (!refractionActive && materialParams.uMeniscusFactor > 0.001) {
+            float meniscusSoft = clamp(materialParams.uMeniscusFactor, 0.0, 1.0);
+            alpha = mix(alpha, max(alpha * 0.82, 0.38), meniscusSoft * 0.5);
+        }
         // Premultiply RGB by alpha for Filament's transparent (ONE, ONE_MINUS_SRC_ALPHA) blend mode.
         material.baseColor = vec4(color * alpha, alpha);
     }

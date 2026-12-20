@@ -4,10 +4,14 @@ import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.RegionInfo
 import app.linkpoint.core.net.MapBlockInfo
 import app.linkpoint.core.net.Messages
+import app.linkpoint.core.tools.LandmarkAssetData
 import app.linkpoint.core.tools.MapTiles
 import app.linkpoint.core.tools.ResolvedLandmark
+import app.linkpoint.core.tools.SlurlDestination
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -147,9 +151,18 @@ class PlacesAndMapSearchTest {
         assertEquals(21, target.access)
         assertEquals(MapTiles.regionHandle(1000, 1001), target.regionHandle)
 
-        assertEquals("0 residents", MapScreenAccessibility.formatResidentCount(0))
-        assertEquals("1 resident", MapScreenAccessibility.formatResidentCount(1))
-        assertEquals("18 residents", MapScreenAccessibility.formatResidentCount(18))
+        assertEquals(
+            UiText.PluralResource(app.linkpoint.viewer.R.plurals.world_map_resident_count, 0, 0),
+            MapScreenAccessibility.formatResidentCount(0),
+        )
+        assertEquals(
+            UiText.PluralResource(app.linkpoint.viewer.R.plurals.world_map_resident_count, 1, 1),
+            MapScreenAccessibility.formatResidentCount(1),
+        )
+        assertEquals(
+            UiText.PluralResource(app.linkpoint.viewer.R.plurals.world_map_resident_count, 18, 18),
+            MapScreenAccessibility.formatResidentCount(18),
+        )
     }
 
     @Test
@@ -331,5 +344,204 @@ class PlacesAndMapSearchTest {
         assertTrue(PlacesUiLogic.isPendingResolution(pending))
         assertFalse(PlacesUiLogic.isPendingResolution(unresolved))
         assertFalse(PlacesUiLogic.isPendingResolution(null))
+    }
+
+    @Test
+    fun resolveLandmarkDestinationFollowsCachedAssetMapBlockRegionAndHintFallbackOrder() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val landmarksFolderId = UUID.randomUUID()
+        val assetId = UUID.randomUUID()
+        val itemId = UUID.randomUUID()
+        val item = InventoryItem(
+            id = itemId,
+            parentId = landmarksFolderId,
+            name = "Oxbridge Hub",
+            assetType = 3,
+            invType = 3,
+            description = "HintRegion (10, 20, 30)",
+            assetId = assetId,
+        )
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                landmarksFolderId to InventoryFolder(landmarksFolderId, rootId, "Landmarks", 3, 1),
+            ),
+            items = mapOf(landmarksFolderId to listOf(item)),
+        )
+
+        // 1. Cached resolvedLandmarks takes precedence and avoids asset fetch.
+        var fetchCalls = 0
+        val cached = ResolvedLandmark(
+            itemId = itemId,
+            assetId = assetId,
+            name = item.name,
+            description = item.description,
+            isFavorite = false,
+            regionHandle = MapTiles.regionHandle(1000, 1001),
+            regionName = "Caledon Oxbridge",
+            gridX = 1000,
+            gridY = 1001,
+            localX = 128.4f,
+            localY = 64.9f,
+            localZ = 26.2f,
+            status = ResolvedLandmark.Status.RESOLVED,
+        )
+        val fromCache = PlacesUiLogic.resolveLandmarkDestination(
+            item = item,
+            inv = inv,
+            resolvedLandmarks = mapOf(itemId to cached),
+            mapBlocks = emptyMap(),
+            currentRegion = null,
+            fetchLandmarkAsset = {
+                fetchCalls++
+                null
+            },
+        )
+        assertEquals(0, fetchCalls)
+        assertEquals(
+            ResolvedLandmarkDestination(
+                destination = SlurlDestination(region = "Caledon Oxbridge", x = 128, y = 64, z = 26),
+                slurl = "secondlife://Caledon%20Oxbridge/128/64/26",
+            ),
+            fromCache,
+        )
+
+        // 2. Live fetchLandmarkAsset matched against mapBlocks.
+        val handle = MapTiles.regionHandle(997, 1002)
+        val assetData = LandmarkAssetData(
+            version = 2,
+            regionId = UUID.randomUUID(),
+            regionHandle = handle,
+            gridX = 997,
+            gridY = 1002,
+            localX = 144.6f,
+            localY = 92.2f,
+            localZ = 24.8f,
+        )
+        val block = MapBlockInfo(997, 1002, "London City", 13, 0L, 20, 5, Messages.NULL_UUID)
+        val fromMapBlock = PlacesUiLogic.resolveLandmarkDestination(
+            item = item,
+            inv = inv,
+            resolvedLandmarks = emptyMap(),
+            mapBlocks = mapOf((997 to 1002) to block),
+            currentRegion = null,
+            fetchLandmarkAsset = { assetData },
+        )
+        assertEquals(
+            ResolvedLandmarkDestination(
+                destination = SlurlDestination(region = "London City", x = 144, y = 92, z = 24),
+                slurl = "secondlife://London%20City/144/92/24",
+            ),
+            fromMapBlock,
+        )
+
+        // 3. Live fetchLandmarkAsset matched against currentRegion when mapBlocks lacks entry.
+        val regionInfo = RegionInfo(
+            name = "Ahern",
+            access = 13,
+            handle = handle,
+            waterHeight = 20f,
+            regionId = UUID.randomUUID(),
+        )
+        val fromCurrentRegion = PlacesUiLogic.resolveLandmarkDestination(
+            item = item,
+            inv = inv,
+            resolvedLandmarks = emptyMap(),
+            mapBlocks = emptyMap(),
+            currentRegion = regionInfo,
+            fetchLandmarkAsset = { assetData },
+        )
+        assertEquals(
+            ResolvedLandmarkDestination(
+                destination = SlurlDestination(region = "Ahern", x = 144, y = 92, z = 24),
+                slurl = "secondlife://Ahern/144/92/24",
+            ),
+            fromCurrentRegion,
+        )
+
+        // 4. Live fetchLandmarkAsset uses hint region name with asset coordinates.
+        val fromAssetPlusHint = PlacesUiLogic.resolveLandmarkDestination(
+            item = item,
+            inv = inv,
+            resolvedLandmarks = emptyMap(),
+            mapBlocks = emptyMap(),
+            currentRegion = null,
+            fetchLandmarkAsset = { assetData },
+        )
+        assertEquals(
+            ResolvedLandmarkDestination(
+                destination = SlurlDestination(region = "HintRegion", x = 144, y = 92, z = 24),
+                slurl = "secondlife://HintRegion/144/92/24",
+            ),
+            fromAssetPlusHint,
+        )
+
+        // 5. Fallback to parseLocationHint when asset fetch fails.
+        val fromHintFallback = PlacesUiLogic.resolveLandmarkDestination(
+            item = item,
+            inv = inv,
+            resolvedLandmarks = emptyMap(),
+            mapBlocks = emptyMap(),
+            currentRegion = null,
+            fetchLandmarkAsset = { error("network failure") },
+        )
+        assertEquals(
+            ResolvedLandmarkDestination(
+                destination = SlurlDestination(region = "HintRegion", x = 10, y = 20, z = 30),
+                slurl = "secondlife://HintRegion/10/20/30",
+            ),
+            fromHintFallback,
+        )
+
+        // 6. Unresolved when both asset fetch and hint parsing fail.
+        val unresolvable = item.copy(name = "Mystery Landmark", description = "No coords", assetId = null)
+        val unresolvedDest = PlacesUiLogic.resolveLandmarkDestination(
+            item = unresolvable,
+            inv = inv,
+            resolvedLandmarks = emptyMap(),
+            mapBlocks = emptyMap(),
+            currentRegion = null,
+            fetchLandmarkAsset = { null },
+        )
+        assertNull(unresolvedDest)
+    }
+
+    @Test
+    fun canToggleLandmarkFavoriteRejectsEmbeddedNotecardAndMissingInventoryItems() {
+        val rootId = UUID.randomUUID()
+        val landmarksFolderId = UUID.randomUUID()
+        val storedItem = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = landmarksFolderId,
+            name = "Stored Landmark",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val embeddedItem = InventoryItem(
+            id = UUID.randomUUID(),
+            parentId = Messages.NULL_UUID,
+            name = "Notecard Embedded Landmark",
+            assetType = 3,
+            invType = 3,
+            description = "",
+            assetId = UUID.randomUUID(),
+        )
+        val missingItem = storedItem.copy(id = UUID.randomUUID())
+
+        val inv = InventoryState(
+            rootId = rootId,
+            folders = mapOf(
+                rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                landmarksFolderId to InventoryFolder(landmarksFolderId, rootId, "Landmarks", 3, 1),
+            ),
+            items = mapOf(landmarksFolderId to listOf(storedItem)),
+        )
+
+        assertTrue(PlacesUiLogic.canToggleLandmarkFavorite(storedItem, inv))
+        assertFalse(PlacesUiLogic.canToggleLandmarkFavorite(embeddedItem, inv))
+        assertFalse(PlacesUiLogic.canToggleLandmarkFavorite(missingItem, inv))
     }
 }

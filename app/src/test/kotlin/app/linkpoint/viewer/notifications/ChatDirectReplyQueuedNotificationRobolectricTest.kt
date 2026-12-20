@@ -8,6 +8,7 @@ import androidx.core.app.NotificationCompat
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.AndroidBackgroundNotificationPoster
 import app.linkpoint.viewer.BackgroundNotificationChannel
+import app.linkpoint.viewer.BackgroundNotificationChannelConfig
 import app.linkpoint.viewer.BackgroundNotificationManager
 import app.linkpoint.viewer.NotificationDeepLink
 import app.linkpoint.viewer.NotificationDestination
@@ -48,6 +49,7 @@ class ChatDirectReplyQueuedNotificationRobolectricTest {
         val notificationId = 6100
         val poster = AndroidBackgroundNotificationPoster(
             context = context,
+            channelConfigProvider = { BackgroundNotificationChannelConfig() },
             isChatBubblesEnabled = { true },
             sdkIntProvider = { Build.VERSION_CODES.VANILLA_ICE_CREAM },
         )
@@ -139,6 +141,7 @@ class ChatDirectReplyQueuedNotificationRobolectricTest {
         val notificationId = 6101
         val poster = AndroidBackgroundNotificationPoster(
             context = context,
+            channelConfigProvider = { BackgroundNotificationChannelConfig() },
             isChatBubblesEnabled = { true },
             sdkIntProvider = { Build.VERSION_CODES.VANILLA_ICE_CREAM },
         )
@@ -169,6 +172,7 @@ class ChatDirectReplyQueuedNotificationRobolectricTest {
         // When bubbles are disabled, bubbleMetadata and shortcutId are omitted.
         val noBubblePoster = AndroidBackgroundNotificationPoster(
             context = context,
+            channelConfigProvider = { BackgroundNotificationChannelConfig() },
             isChatBubblesEnabled = { false },
             sdkIntProvider = { Build.VERSION_CODES.VANILLA_ICE_CREAM },
         )

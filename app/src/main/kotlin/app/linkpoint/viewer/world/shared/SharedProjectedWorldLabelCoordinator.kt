@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.ScriptDebugObjectGroup
 import app.linkpoint.core.scene.AvatarPose
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.SceneStore
@@ -19,6 +20,9 @@ import java.util.UUID
 class SharedProjectedWorldLabelCoordinator {
     private val _projectedWorldLabels = MutableStateFlow<List<ProjectedWorldLabel>>(emptyList())
     val projectedWorldLabels: StateFlow<List<ProjectedWorldLabel>> = _projectedWorldLabels.asStateFlow()
+
+    private val _projectedScriptErrorBadges = MutableStateFlow<List<ProjectedScriptErrorBadge>>(emptyList())
+    val projectedScriptErrorBadges: StateFlow<List<ProjectedScriptErrorBadge>> = _projectedScriptErrorBadges.asStateFlow()
 
     @Volatile private var lastProjectedLabelsNanos = 0L
 
@@ -60,6 +64,9 @@ class SharedProjectedWorldLabelCoordinator {
         lastProjectedLabelsNanos = 0L
         if (_projectedWorldLabels.value.isNotEmpty()) {
             _projectedWorldLabels.value = emptyList()
+        }
+        if (_projectedScriptErrorBadges.value.isNotEmpty()) {
+            _projectedScriptErrorBadges.value = emptyList()
         }
     }
 
@@ -106,6 +113,7 @@ class SharedProjectedWorldLabelCoordinator {
             hudHoverLabelsProvider = hudHoverLabelsProvider,
             avatarPoseProvider = avatarPoseProvider,
             hideSelfAttachments = hideSelfAttachments,
+            scriptDebugGroups = session.scriptDebugState.value.groups,
         )
     }
 
@@ -133,16 +141,32 @@ class SharedProjectedWorldLabelCoordinator {
         hudHoverLabelsProvider: (() -> List<ProjectedWorldLabel>)? = null,
         avatarPoseProvider: (Long) -> AvatarPose? = { null },
         hideSelfAttachments: Boolean = false,
+        scriptDebugGroups: List<ScriptDebugObjectGroup> = emptyList(),
     ) {
         val allowHover = showHoverTextLabels
         val showAvatars = showAvatarNameplateLabels
         val allowAvatarNames = allowAvatarNameplateLabels
         val allowAvatars = showAvatars && allowAvatarNames
-        if (destroyed || cubemapPoseOverride != null || (!allowHover && !allowAvatars) || viewportWidth <= 0 || viewportHeight <= 0) {
+        val hasScriptErrors = scriptDebugGroups.isNotEmpty()
+        if (destroyed || cubemapPoseOverride != null || viewportWidth <= 0 || viewportHeight <= 0) {
             if (_projectedWorldLabels.value.isNotEmpty()) {
                 _projectedWorldLabels.value = emptyList()
             }
+            if (_projectedScriptErrorBadges.value.isNotEmpty()) {
+                _projectedScriptErrorBadges.value = emptyList()
+            }
             return
+        }
+        if (!allowHover && !allowAvatars) {
+            if (_projectedWorldLabels.value.isNotEmpty()) {
+                _projectedWorldLabels.value = emptyList()
+            }
+            if (!hasScriptErrors) {
+                if (_projectedScriptErrorBadges.value.isNotEmpty()) {
+                    _projectedScriptErrorBadges.value = emptyList()
+                }
+                return
+            }
         }
         if (lastProjectedLabelsNanos != 0L &&
             nowNanos - lastProjectedLabelsNanos < WorldLabelProjector.MIN_UPDATE_INTERVAL_NANOS
@@ -153,44 +177,71 @@ class SharedProjectedWorldLabelCoordinator {
         val isStereo = stereoPreviewEnabled && viewportWidth >= 2
         val activePose = if (isStereo) lastStereoEyes?.first ?: pose else pose
         val vpWidth = if (isStereo) (viewportWidth / 2).coerceAtLeast(1) else viewportWidth
-        val worldLabels = WorldLabelProjector.projectLabels(
-            scene = scene,
-            selfAvatarId = selfAvatarId,
-            knownNameProvider = knownNameProvider,
-            pose = activePose,
-            fovDegrees = fovDegrees,
-            nearPlane = nearPlane,
-            farPlane = farPlane,
-            selfLocalId = selfLocalId,
-            width = viewportWidth,
-            height = viewportHeight,
-            showHoverText = allowHover,
-            showAvatarNameplates = showAvatars,
-            allowAvatarNames = allowAvatarNames,
-            nowNanos = nowNanos,
-            derenderedIds = derenderedIds,
-            viewportOffsetX = 0,
-            viewportWidth = vpWidth,
-            avatarPoseProvider = avatarPoseProvider,
-            hideSelfAttachments = hideSelfAttachments,
-        )
-        val hudLabels = if (allowHover && !stereoPreviewEnabled && hudHoverLabelsProvider != null) {
-            hudHoverLabelsProvider()
+        if (allowHover || allowAvatars) {
+            val worldLabels = WorldLabelProjector.projectLabels(
+                scene = scene,
+                selfAvatarId = selfAvatarId,
+                knownNameProvider = knownNameProvider,
+                pose = activePose,
+                fovDegrees = fovDegrees,
+                nearPlane = nearPlane,
+                farPlane = farPlane,
+                selfLocalId = selfLocalId,
+                width = viewportWidth,
+                height = viewportHeight,
+                showHoverText = allowHover,
+                showAvatarNameplates = showAvatars,
+                allowAvatarNames = allowAvatarNames,
+                nowNanos = nowNanos,
+                derenderedIds = derenderedIds,
+                viewportOffsetX = 0,
+                viewportWidth = vpWidth,
+                avatarPoseProvider = avatarPoseProvider,
+                hideSelfAttachments = hideSelfAttachments,
+            )
+            val hudLabels = if (allowHover && !stereoPreviewEnabled && hudHoverLabelsProvider != null) {
+                hudHoverLabelsProvider()
+            } else {
+                emptyList()
+            }
+            val next = when {
+                hudLabels.isEmpty() -> worldLabels
+
+                worldLabels.isEmpty() -> hudLabels
+
+                else -> ArrayList<ProjectedWorldLabel>(hudLabels.size + worldLabels.size).apply {
+                    addAll(hudLabels)
+                    addAll(worldLabels)
+                }
+            }
+            if (WorldLabelProjector.labelsChanged(_projectedWorldLabels.value, next)) {
+                _projectedWorldLabels.value = next
+            }
+        }
+        val nextBadges = if (hasScriptErrors) {
+            WorldLabelProjector.projectScriptErrorBadges(
+                scene = scene,
+                groups = scriptDebugGroups,
+                selfAvatarId = selfAvatarId,
+                pose = activePose,
+                fovDegrees = fovDegrees,
+                nearPlane = nearPlane,
+                farPlane = farPlane,
+                selfLocalId = selfLocalId,
+                width = viewportWidth,
+                height = viewportHeight,
+                nowNanos = nowNanos,
+                derenderedIds = derenderedIds,
+                viewportOffsetX = 0,
+                viewportWidth = vpWidth,
+                avatarPoseProvider = avatarPoseProvider,
+                hideSelfAttachments = hideSelfAttachments,
+            )
         } else {
             emptyList()
         }
-        val next = when {
-            hudLabels.isEmpty() -> worldLabels
-
-            worldLabels.isEmpty() -> hudLabels
-
-            else -> ArrayList<ProjectedWorldLabel>(hudLabels.size + worldLabels.size).apply {
-                addAll(hudLabels)
-                addAll(worldLabels)
-            }
-        }
-        if (WorldLabelProjector.labelsChanged(_projectedWorldLabels.value, next)) {
-            _projectedWorldLabels.value = next
+        if (WorldLabelProjector.scriptErrorBadgesChanged(_projectedScriptErrorBadges.value, nextBadges)) {
+            _projectedScriptErrorBadges.value = nextBadges
         }
     }
 

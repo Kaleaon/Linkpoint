@@ -14,6 +14,7 @@ import android.speech.SpeechRecognizer
 import app.linkpoint.core.voice.VoiceController
 import app.linkpoint.core.voice.VoiceParticipant
 import app.linkpoint.core.voice.VoiceSessionState
+import app.linkpoint.viewer.LocalizedContextProvider
 import app.linkpoint.viewer.locale.AppLocaleController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -22,7 +23,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.IOException
-import java.util.Calendar
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -88,13 +92,10 @@ data class VoiceCaptionState(
     }
 
     companion object {
-        internal fun formatCaptionTimestamp(timestampMs: Long): String {
-            val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-            val hh = cal.get(Calendar.HOUR_OF_DAY).toString().padStart(2, '0')
-            val mm = cal.get(Calendar.MINUTE).toString().padStart(2, '0')
-            val ss = cal.get(Calendar.SECOND).toString().padStart(2, '0')
-            return "$hh:$mm:$ss"
-        }
+        private val CAPTION_TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+
+        internal fun formatCaptionTimestamp(timestampMs: Long): String = CAPTION_TIME_FORMATTER.format(Instant.ofEpochMilli(timestampMs).atZone(ZoneId.systemDefault()))
     }
 }
 
@@ -124,6 +125,13 @@ interface VoiceCaptionRecognizerCallback {
 /** Abstraction over the pipe-fed on-device [SpeechRecognizer] for JVM unit testing. */
 interface VoiceCaptionRecognizerClient {
     fun start(ringBuffer: VoiceCaptionPcmRingBuffer, callback: VoiceCaptionRecognizerCallback)
+    fun start(
+        ringBuffer: VoiceCaptionPcmRingBuffer,
+        callback: VoiceCaptionRecognizerCallback,
+        languageTagOverride: String?,
+    ) {
+        start(ringBuffer, callback)
+    }
     fun stop()
     fun release()
 }
@@ -143,6 +151,7 @@ class AndroidPipeVoiceCaptionRecognizer(
 
     private var activeRingBuffer: VoiceCaptionPcmRingBuffer? = null
     private var activeCallback: VoiceCaptionRecognizerCallback? = null
+    private var activeLanguageTagOverride: String? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var readPipeFd: ParcelFileDescriptor? = null
     private var writePipeFd: ParcelFileDescriptor? = null
@@ -150,12 +159,29 @@ class AndroidPipeVoiceCaptionRecognizer(
     private var sessionGeneration: Long = 0L
 
     override fun start(ringBuffer: VoiceCaptionPcmRingBuffer, callback: VoiceCaptionRecognizerCallback) {
+        startInternal(ringBuffer, callback, languageTagOverride = null)
+    }
+
+    override fun start(
+        ringBuffer: VoiceCaptionPcmRingBuffer,
+        callback: VoiceCaptionRecognizerCallback,
+        languageTagOverride: String?,
+    ) {
+        startInternal(ringBuffer, callback, languageTagOverride = languageTagOverride)
+    }
+
+    private fun startInternal(
+        ringBuffer: VoiceCaptionPcmRingBuffer,
+        callback: VoiceCaptionRecognizerCallback,
+        languageTagOverride: String?,
+    ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val gen: Long
         synchronized(stateLock) {
             if (running.getAndSet(true)) return
             activeRingBuffer = ringBuffer
             activeCallback = callback
+            activeLanguageTagOverride = languageTagOverride?.takeIf { it.isNotBlank() }
             gen = ++sessionGeneration
         }
         ringBuffer.reset()
@@ -171,6 +197,7 @@ class AndroidPipeVoiceCaptionRecognizer(
             prevBuffer = activeRingBuffer
             activeRingBuffer = null
             activeCallback = null
+            activeLanguageTagOverride = null
             prevThread = pumpThread
             pumpThread = null
         }
@@ -284,12 +311,13 @@ class AndroidPipeVoiceCaptionRecognizer(
             },
         )
 
+        val resolvedLanguageTag = synchronized(stateLock) { activeLanguageTagOverride } ?: languageTagProvider()
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTagProvider())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, resolvedLanguageTag)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, VoiceCaptionPcmRingBuffer.TARGET_SAMPLE_RATE_HZ)
@@ -406,6 +434,18 @@ class AndroidPipeVoiceCaptionRecognizer(
             val appContext = context.applicationContext ?: context
             val activeTag = AppLocaleController.readActiveTag(appContext)
             return activeTag.ifEmpty { AppLocaleController.resolveSystemLocale(appContext).toLanguageTag() }
+        }
+
+        internal fun resolveLanguageTagForRefresh(context: Context): String {
+            val localized = LocalizedContextProvider.wrap(context)
+            val configTag = runCatching {
+                val locales = localized.resources?.configuration?.locales
+                if (locales != null && !locales.isEmpty) locales[0]?.toLanguageTag().orEmpty() else ""
+            }.getOrDefault("")
+            if (configTag.isNotBlank() && configTag != "und") {
+                return configTag
+            }
+            return resolveLanguageTag(context)
         }
     }
 }
@@ -613,11 +653,14 @@ class VoiceLiveCaptionController(
      * Restarts an active on-device recognition session so the recognizer rebuilds its
      * `RecognizerIntent` with the latest active app locale while keeping finalized [VoiceCaptionState.segments].
      */
-    fun refreshLocale() {
+    fun refreshLocale(refreshContext: Context? = null) {
+        val languageTagOverride = refreshContext?.let {
+            AndroidPipeVoiceCaptionRecognizer.resolveLanguageTagForRefresh(it)
+        }
         synchronized(lock) {
             if (!pipelineActive) return
             stopPipelineLocked()
-            reconcilePipelineLocked()
+            reconcilePipelineLocked(languageTagOverride = languageTagOverride)
         }
     }
 
@@ -661,13 +704,17 @@ class VoiceLiveCaptionController(
         }
     }
 
-    private fun reconcilePipelineLocked() {
+    private fun reconcilePipelineLocked(languageTagOverride: String? = null) {
         val shouldRun = supported && enabled && voiceSessionState == VoiceSessionState.CONNECTED
         if (shouldRun && !pipelineActive) {
             pipelineActive = true
             ringBuffer.reset()
             setAudioTap(true, pcmSink)
-            recognizerClient.start(ringBuffer, recognizerCallback)
+            if (languageTagOverride != null) {
+                recognizerClient.start(ringBuffer, recognizerCallback, languageTagOverride)
+            } else {
+                recognizerClient.start(ringBuffer, recognizerCallback)
+            }
             _state.value = _state.value.copy(active = true, error = null)
         } else if (!shouldRun && pipelineActive) {
             stopPipelineLocked()

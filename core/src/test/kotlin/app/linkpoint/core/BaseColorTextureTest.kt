@@ -1,5 +1,7 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.scene.AlphaMode
+import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.GltfMaterial
 import app.linkpoint.core.scene.MaterialOverride
 import app.linkpoint.core.scene.ResolvedPbr
@@ -32,6 +34,46 @@ class BaseColorTextureTest {
     @Test fun faceTextureIsTheFallback() {
         val pbr = ResolvedPbr.resolve(GltfMaterial(), null)
         assertEquals(faceTex, effectiveBaseColorTexture(pbr, faceTex))
+    }
+
+    @Test fun opaquePbrSkipsLegacyInvisibleFallbackTextures() {
+        val opaquePbr = ResolvedPbr.resolve(GltfMaterial(alphaMode = AlphaMode.OPAQUE), null)
+        assertNull(effectiveBaseColorTexture(opaquePbr, AvatarTextureSlots.IMG_INVISIBLE))
+        assertNull(effectiveBaseColorTexture(opaquePbr, AvatarTextureSlots.IMG_TRANSPARENT))
+        // Visible legacy diffuse texture still falls back normally on untextured opaque PBR.
+        assertEquals(faceTex, effectiveBaseColorTexture(opaquePbr, faceTex))
+        // Media texture override still wins over everything.
+        val mediaTex = UUID.fromString("44444444-5555-6666-7777-888888888888")
+        assertEquals(mediaTex, effectiveBaseColorTexture(opaquePbr, AvatarTextureSlots.IMG_INVISIBLE, mediaTex))
+    }
+
+    @Test fun nonOpaqueAndLegacyFacesKeepInvisibleFallbackTextures() {
+        assertEquals(
+            AvatarTextureSlots.IMG_INVISIBLE,
+            effectiveBaseColorTexture(null, AvatarTextureSlots.IMG_INVISIBLE),
+        )
+        assertEquals(
+            AvatarTextureSlots.IMG_TRANSPARENT,
+            effectiveBaseColorTexture(null, AvatarTextureSlots.IMG_TRANSPARENT),
+        )
+        val blendPbr = ResolvedPbr.resolve(GltfMaterial(alphaMode = AlphaMode.BLEND), null)
+        assertEquals(
+            AvatarTextureSlots.IMG_INVISIBLE,
+            effectiveBaseColorTexture(blendPbr, AvatarTextureSlots.IMG_INVISIBLE),
+        )
+        assertEquals(
+            AvatarTextureSlots.IMG_TRANSPARENT,
+            effectiveBaseColorTexture(blendPbr, AvatarTextureSlots.IMG_TRANSPARENT),
+        )
+        val maskPbr = ResolvedPbr.resolve(GltfMaterial(alphaMode = AlphaMode.MASK), null)
+        assertEquals(
+            AvatarTextureSlots.IMG_INVISIBLE,
+            effectiveBaseColorTexture(maskPbr, AvatarTextureSlots.IMG_INVISIBLE),
+        )
+        assertEquals(
+            AvatarTextureSlots.IMG_TRANSPARENT,
+            effectiveBaseColorTexture(maskPbr, AvatarTextureSlots.IMG_TRANSPARENT),
+        )
     }
 
     @Test fun neitherTextureIsNull() {

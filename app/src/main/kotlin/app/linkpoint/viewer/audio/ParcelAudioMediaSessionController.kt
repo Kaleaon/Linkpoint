@@ -12,6 +12,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.viewer.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,11 +69,12 @@ internal object ParcelAudioMediaMetadataMapper {
         parcelName: String?,
         regionName: String?,
         fallbackTitle: String,
+        hideLocation: Boolean = false,
     ): ParcelMediaDisplayMetadata {
         val nowPlaying = meta.nowPlaying?.trim()?.takeIf { it.isNotEmpty() }
         val station = meta.station?.trim()?.takeIf { it.isNotEmpty() }
-        val parcel = parcelName?.trim()?.takeIf { it.isNotEmpty() }
-        val region = regionName?.trim()?.takeIf { it.isNotEmpty() }
+        val parcel = if (hideLocation) null else parcelName?.trim()?.takeIf { it.isNotEmpty() }
+        val region = if (hideLocation) null else regionName?.trim()?.takeIf { it.isNotEmpty() }
         val subtitle = formatLocationSubtitle(parcel, region)
 
         val title = nowPlaying ?: station ?: parcel ?: fallbackTitle
@@ -96,11 +98,13 @@ internal object ParcelAudioMediaMetadataMapper {
         parcelName: String?,
         regionName: String?,
         fallbackTitle: String,
+        hideLocation: Boolean = false,
     ): MediaMetadata = toDisplayMetadata(
         meta = meta,
         parcelName = parcelName,
         regionName = regionName,
         fallbackTitle = fallbackTitle,
+        hideLocation = hideLocation,
     ).toMediaMetadata()
 }
 
@@ -109,6 +113,8 @@ internal object ParcelAudioMediaMetadataMapper {
  * lock-screen notifications and Bluetooth AVRCP media buttons.
  */
 internal object ParcelAudioPlaybackControlLogic {
+    fun allowsParcelStreams(state: ConnectionState): Boolean = state == ConnectionState.CONNECTED || state == ConnectionState.RECONNECTING
+
     fun isMeteredGateBlocking(
         dataSaverActive: Boolean,
         meteredOverrideActive: Boolean,
@@ -130,6 +136,33 @@ internal object ParcelAudioPlaybackControlLogic {
         mediaConfigured: Boolean,
         masterMuted: Boolean,
     ): Boolean = !masterMuted && (musicConfigured || mediaConfigured)
+
+    /**
+     * Retains [ParcelAudioState.mediaContinuityActive] across full auto-reconnect (`DISCONNECTED`,
+     * `CONNECTING`, and pre-parcel `CONNECTED`) when audio continuity was already active and master
+     * audio is unmuted, while dropping continuity on mute, logout, terminal disconnect, or once
+     * the reconnected session receives parcel data without an active stream.
+     */
+    fun shouldRetainMediaContinuity(
+        musicConfigured: Boolean,
+        mediaConfigured: Boolean,
+        masterMuted: Boolean,
+        wasContinuityActive: Boolean,
+        reconnectContinuityActive: Boolean,
+        awaitingPostReconnectParcel: Boolean,
+        connectionState: ConnectionState,
+        hasParcelData: Boolean,
+    ): Boolean {
+        if (masterMuted) return false
+        if (musicConfigured || mediaConfigured) return true
+        if (!wasContinuityActive) return false
+        if (reconnectContinuityActive && connectionState != ConnectionState.LOGGING_OUT) {
+            return true
+        }
+        return awaitingPostReconnectParcel &&
+            connectionState == ConnectionState.CONNECTED &&
+            !hasParcelData
+    }
 
     fun canResumeFromMediaControls(masterMuted: Boolean): Boolean = !masterMuted
 }
@@ -267,18 +300,61 @@ internal class ParcelAudioMediaSessionController(
     private var boundRawPlayer: Player? = null
     private var forwardingPlayer: MetadataForwardingPlayer? = null
     private var managedSession: ManagedMediaSession? = null
+    private var externalSession: MediaSession? = null
+    private var externalStateSync: ((active: Boolean, isPlaying: Boolean, metadata: MediaMetadata?) -> Unit)? = null
+    private var lastSyncedMediaMetadata: MediaMetadata? = null
 
     private val _notificationState = MutableStateFlow(ParcelMediaNotificationState())
     val notificationState: StateFlow<ParcelMediaNotificationState> = _notificationState
 
     val activeSession: MediaSession?
-        get() = managedSession?.mediaSession
+        get() = externalSession ?: managedSession?.mediaSession
 
     val isSessionActive: Boolean
-        get() = managedSession != null
+        get() = externalSession != null || managedSession != null
+
+    val hasExternalSession: Boolean
+        get() = externalSession != null
 
     val currentMediaMetadata: MediaMetadata?
-        get() = forwardingPlayer?.mediaMetadata
+        get() = forwardingPlayer?.mediaMetadata ?: lastSyncedMediaMetadata
+
+    /**
+     * Releases any standalone [MediaSession] before an external owner (such as
+     * [ParcelAudioMediaLibraryService]) creates the authoritative `MediaLibrarySession` with
+     * [SESSION_ID], guaranteeing no duplicate session ID collision.
+     */
+    fun releaseStandaloneSession() {
+        releaseSessionOnly()
+    }
+
+    /**
+     * Registers an externally-owned authoritative [MediaSession] (e.g., `MediaLibrarySession` from
+     * [ParcelAudioMediaLibraryService]). Releases any standalone session first and routes subsequent
+     * [sync] calls to [onStateSync] and [notificationState] without creating duplicate sessions.
+     */
+    fun attachExternalSession(
+        session: MediaSession,
+        onStateSync: (active: Boolean, isPlaying: Boolean, metadata: MediaMetadata?) -> Unit = { _, _, _ -> },
+    ) {
+        releaseSessionOnly()
+        externalSession = session
+        externalStateSync = onStateSync
+    }
+
+    /**
+     * Detaches a previously attached external [MediaSession] when its owning service is destroyed.
+     * The caller is responsible for releasing [session].
+     */
+    fun detachExternalSession(session: MediaSession) {
+        if (externalSession !== session) return
+        externalSession = null
+        externalStateSync = null
+        lastSyncedMediaMetadata = null
+        if (_notificationState.value.mediaSession === session) {
+            _notificationState.value = ParcelMediaNotificationState()
+        }
+    }
 
     fun sync(
         player: Player?,
@@ -288,7 +364,37 @@ internal class ParcelAudioMediaSessionController(
         regionName: String?,
         fallbackTitle: String,
         isPlaying: Boolean,
+        hideLocation: Boolean = false,
     ) {
+        val authoritativeExternal = externalSession
+        if (authoritativeExternal != null) {
+            if (!active) {
+                lastSyncedMediaMetadata = null
+                externalStateSync?.invoke(false, false, null)
+                if (_notificationState.value.active || _notificationState.value.mediaSession != null) {
+                    _notificationState.value = ParcelMediaNotificationState()
+                }
+                return
+            }
+            val displayMetadata = ParcelAudioMediaMetadataMapper.toDisplayMetadata(
+                meta = meta,
+                parcelName = parcelName,
+                regionName = regionName,
+                fallbackTitle = fallbackTitle,
+                hideLocation = hideLocation,
+            )
+            val mediaMetadata = displayMetadata.toMediaMetadata()
+            lastSyncedMediaMetadata = mediaMetadata
+            externalStateSync?.invoke(true, isPlaying, mediaMetadata)
+            _notificationState.value = ParcelMediaNotificationState(
+                active = true,
+                isPlaying = isPlaying,
+                metadata = displayMetadata,
+                mediaSession = authoritativeExternal,
+            )
+            return
+        }
+
         if (!active || player == null) {
             release()
             return
@@ -299,6 +405,7 @@ internal class ParcelAudioMediaSessionController(
             parcelName = parcelName,
             regionName = regionName,
             fallbackTitle = fallbackTitle,
+            hideLocation = hideLocation,
         )
         val mediaMetadata = displayMetadata.toMediaMetadata()
 
@@ -318,14 +425,17 @@ internal class ParcelAudioMediaSessionController(
                 boundRawPlayer = null
                 forwardingPlayer = null
                 managedSession = null
+                lastSyncedMediaMetadata = null
                 _notificationState.value = ParcelMediaNotificationState()
                 return
             }
             boundRawPlayer = player
             forwardingPlayer = wrapper
             managedSession = created
+            lastSyncedMediaMetadata = mediaMetadata
         } else {
             forwardingPlayer?.updateMetadata(mediaMetadata)
+            lastSyncedMediaMetadata = mediaMetadata
         }
 
         _notificationState.value = ParcelMediaNotificationState(
@@ -336,9 +446,11 @@ internal class ParcelAudioMediaSessionController(
         )
     }
 
-    /** Idempotently releases the active [MediaSession] and clears notification state. */
+    /** Idempotently releases any standalone [MediaSession] and clears notification state. */
     fun release() {
         releaseSessionOnly()
+        lastSyncedMediaMetadata = null
+        externalStateSync?.invoke(false, false, null)
         if (_notificationState.value.active || _notificationState.value.mediaSession != null) {
             _notificationState.value = ParcelMediaNotificationState()
         }

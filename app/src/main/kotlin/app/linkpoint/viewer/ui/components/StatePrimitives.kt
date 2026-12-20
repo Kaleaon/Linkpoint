@@ -48,9 +48,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalDecorativeMotionAllowed
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
 import app.linkpoint.viewer.ui.crystal.CrystalLoaderVariant
 
@@ -124,7 +126,7 @@ fun LinkpointStateBlock(
         StateBlockKind.STALE -> cs.onSurfaceVariant
     }
     val containerColor: Color? = when (kind) {
-        StateBlockKind.ERROR -> cs.errorContainer.copy(alpha = 0.28f)
+        StateBlockKind.ERROR -> cs.subtleContainerTint(ContainerTone.ERROR)
         else -> null
     }
     val borderStroke: BorderStroke? = if (kind == StateBlockKind.ERROR && look.cardBorder != null) {
@@ -156,17 +158,16 @@ fun LinkpointStateBlock(
             useDefaultBorder = kind != StateBlockKind.ERROR,
             accentBarColor = accentBarColor,
             modifier = Modifier
-                .fillMaxWidth()
                 .widthIn(max = 520.dp)
+                .fillMaxWidth()
                 .testTag("linkpoint_state_block_${kind.name.lowercase()}"),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                    .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(look.densityTokens.listSpacing),
             ) {
                 if (kind == StateBlockKind.LOADING && clampedProgress == null) {
                     CrystalLoader(
@@ -217,6 +218,7 @@ fun LinkpointStateBlock(
                     ThemedLinearTrack(
                         progress = clampedProgress,
                         fillColor = accentColor,
+                        contentDescription = stringResource(R.string.state_block_loading_progress_cd),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp),
@@ -352,18 +354,16 @@ fun SkeletonCardList(
             .fillMaxWidth()
             .linkpointLoadingStatusSemantics(resolved)
             .testTag("skeleton_card_list"),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(look.densityTokens.listSpacing),
     ) {
         repeat(count.coerceAtLeast(1)) { index ->
             ThemedCard(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(look.densityTokens.cardPadding),
                 ) {
                     Box(
                         modifier = Modifier
@@ -418,10 +418,8 @@ fun SkeletonDetail(
             .testTag("skeleton_detail"),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(look.densityTokens.listSpacing),
         ) {
             SkeletonBar(widthFraction = 0.52f, height = 16.dp, shimmerAlpha = shimmerAlpha)
             SkeletonBar(widthFraction = 0.92f, height = 11.dp, shimmerAlpha = shimmerAlpha * 0.9f)

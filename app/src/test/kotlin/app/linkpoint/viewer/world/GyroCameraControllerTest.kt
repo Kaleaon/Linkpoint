@@ -119,7 +119,7 @@ class GyroCameraControllerTest {
     fun recenterInvokesOnRecenterCallbackAfterClearingRelativeOrientation() {
         val controller = createTestController(displayRotation = { Surface.ROTATION_0 })
         val rig = CameraRig().apply {
-            mode = CameraMode.ORBIT
+            selectMode(CameraMode.ORBIT)
             distance = 9.5f
             fovDegrees = 68f
             yaw = 0.6f
@@ -271,7 +271,7 @@ class GyroCameraControllerTest {
         val worldSrc = appSource("app/linkpoint/viewer/ui/WorldScreen.kt")
         val gateStart = worldSrc.indexOf("val phototoolsGyroViewfinderActive")
         assertTrue("WorldScreen must compute phototoolsGyroViewfinderActive", gateStart >= 0)
-        val effectEnd = worldSrc.indexOf("val syncWorldRenderState", startIndex = gateStart)
+        val effectEnd = worldSrc.indexOf("LaunchedEffect(isInPip, syncWorldRenderState)", startIndex = gateStart)
         assertTrue("WorldScreen must keep handheld gyro DisposableEffect near viewfinder setup", effectEnd > gateStart)
         val gateSection = worldSrc.substring(gateStart, effectEnd)
 

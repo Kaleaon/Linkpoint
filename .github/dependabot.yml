@@ -62,7 +62,6 @@ updates:
           - "io.coil-kt.coil3:*"
           - "io.getstream:*"
           - "junit:*"
-          - "org.json:*"
         update-types:
           - "minor"
           - "patch"
@@ -72,6 +71,9 @@ updates:
     # Android workflow at checkDebugAarMetadata. Filament upgrades also
     # require updating tools/ci/filament_matc.sha256 for the matching matc
     # binary and recompiling .filamat shaders with ./tools/compile_materials.sh.
+    # Robolectric offline unit tests target @Config(sdk = [35]) (Android 15)
+    # and load the pre-staged SDK 35 android-all-instrumented jar, so bumps
+    # beyond SDK 35 break offline Robolectric tests until tests are migrated.
     # Keep these rules in sync with the `# dependabot-hold:` annotations in
     # gradle/libs.versions.toml (enforced by tools/ci/check_repo_guardrails.sh).
     ignore:
@@ -80,4 +82,6 @@ updates:
       - dependency-name: "io.coil-kt.coil3:*"
         versions: [">3.2.0"]
       - dependency-name: "com.google.android.filament:*"
-        versions: [">1.81.1"]
+        versions: [">1.82.0"]
+      - dependency-name: "org.robolectric:android-all-instrumented"
+        versions: [">15-robolectric-14663667-2-i7"]

@@ -1,6 +1,7 @@
 package app.linkpoint.core.scene
 
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
 
@@ -70,11 +71,11 @@ private fun readF32Le(data: ByteArray, p: Int): Float {
         ((data[p + 1].toLong() and 0xFF) shl 8) or
         ((data[p + 2].toLong() and 0xFF) shl 16) or
         ((data[p + 3].toLong() and 0xFF) shl 24)
-    return java.lang.Float.intBitsToFloat(bits.toInt())
+    return Float.fromBits(bits.toInt())
 }
 
 private fun writeF32Le(out: ByteArray, p: Int, v: Float) {
-    val bits = java.lang.Float.floatToRawIntBits(v)
+    val bits = v.toRawBits()
     out[p] = (bits and 0xFF).toByte()
     out[p + 1] = ((bits ushr 8) and 0xFF).toByte()
     out[p + 2] = ((bits ushr 16) and 0xFF).toByte()
@@ -164,7 +165,7 @@ data class LightImageParams(
     val isSpotlight: Boolean get() = texture.mostSignificantBits != 0L || texture.leastSignificantBits != 0L
 
     companion object {
-        val DEFAULT = LightImageParams(UUID(0, 0), Math.PI.toFloat() / 2f, 0f, 0f)
+        val DEFAULT = LightImageParams(UUID(0, 0), PI.toFloat() / 2f, 0f, 0f)
 
         /**
          * Parse a PARAMS_LIGHT_IMAGE (0x40) payload: texture UUID, then

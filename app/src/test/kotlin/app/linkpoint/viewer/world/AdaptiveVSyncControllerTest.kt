@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -687,6 +688,103 @@ class AdaptiveVSyncControllerTest {
             assertEquals("Expected 30 FPS eco divisor for $mode", 4, battery.vsyncInterval)
             assertEquals("Expected 30 FPS target for $mode", 30f, battery.targetFps, 0.01f)
             assertTrue("Expected Game Eco badge for $mode (got ${battery.statusBadge})", battery.statusBadge.startsWith("Game Eco"))
+        }
+    }
+
+    @Test
+    fun `DeviceTier CONSTRAINED caps FrameRateCap AUTO to 30 FPS across 60Hz 90Hz and 120Hz while preserving explicit caps and STANDARD stability`() {
+        val controller = AdaptiveVSyncController()
+        val charging = DevicePowerState(isCharging = true, batteryPercent = 90)
+        val refreshToDivisor = listOf(60f to 2, 90f to 3, 120f to 4)
+
+        // CONSTRAINED + AUTO enforces a clean 30 FPS ceiling across all refresh rates and V-Sync modes.
+        for (mode in VSyncMode.entries) {
+            for ((hz, expectedDivisor) in refreshToDivisor) {
+                val constrained = controller.resolve(
+                    mode = mode,
+                    displayRefreshHz = hz,
+                    power = charging,
+                    userFrameRateCap = FrameRateCap.AUTO,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                )
+                assertEquals("Expected 30 FPS divisor on CONSTRAINED $mode @ ${hz}Hz", expectedDivisor, constrained.vsyncInterval)
+                assertEquals("Expected 30 FPS target on CONSTRAINED $mode @ ${hz}Hz", 30f, constrained.targetFps, 0.01f)
+                assertEquals(30f, constrained.surfaceFrameRateHint, 0.01f)
+                assertTrue(constrained.fixedSourceCompatibility)
+                assertTrue(constrained.statusBadge.endsWith("30Hz (cap)"))
+            }
+        }
+
+        // Lower explicit cap (24 FPS) still clamps below 30 FPS on CONSTRAINED.
+        val constrained24 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 120f,
+            power = charging,
+            userFrameRateCap = FrameRateCap.FPS_24,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(5, constrained24.vsyncInterval)
+        assertEquals(24f, constrained24.targetFps, 0.01f)
+        assertEquals("Adapt 24Hz (cap)", constrained24.statusBadge)
+
+        // Explicit user overrides (45 FPS / 60 FPS) are honored when leaving AUTO mode.
+        val constrained45 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 90f,
+            power = charging,
+            userFrameRateCap = FrameRateCap.FPS_45,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(2, constrained45.vsyncInterval)
+        assertEquals(45f, constrained45.targetFps, 0.01f)
+        assertEquals("Adapt 45Hz (cap)", constrained45.statusBadge)
+
+        val constrained60 = controller.resolve(
+            mode = VSyncMode.ADAPTIVE,
+            displayRefreshHz = 120f,
+            power = charging,
+            userFrameRateCap = FrameRateCap.FPS_60,
+            deviceTier = DeviceTier.CONSTRAINED,
+        )
+        assertEquals(2, constrained60.vsyncInterval)
+        assertEquals(60f, constrained60.targetFps, 0.01f)
+        assertEquals("Adapt 60Hz (cap)", constrained60.statusBadge)
+
+        // Existing PiP, thermal, OS Power Save, Battery Saver, and Game Mode Battery decisions stay unchanged.
+        val powerConstrainedCases = listOf(
+            DevicePowerState(isCharging = true, inPictureInPicture = true) to "PiP 30Hz",
+            DevicePowerState(isCharging = true, thermalThrottling = true) to "Thermal 30Hz",
+            DevicePowerState(isCharging = true, osPowerSaveMode = true) to "Saver 30Hz",
+            DevicePowerState(isCharging = true, appBatterySaver = true) to "Eco 30Hz",
+            DevicePowerState(isCharging = true, gameMode = AndroidGameMode.BATTERY) to "Game Eco 30Hz",
+        )
+        for ((powerState, expectedBadge) in powerConstrainedCases) {
+            val decision = controller.resolve(
+                mode = VSyncMode.ADAPTIVE,
+                displayRefreshHz = 120f,
+                power = powerState,
+                userFrameRateCap = FrameRateCap.AUTO,
+                deviceTier = DeviceTier.CONSTRAINED,
+            )
+            assertEquals(4, decision.vsyncInterval)
+            assertEquals(30f, decision.targetFps, 0.01f)
+            assertEquals(expectedBadge, decision.statusBadge)
+        }
+
+        // STANDARD and HIGH_END remain uncapped in AUTO mode across 60/90/120 Hz.
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for ((hz, _) in refreshToDivisor) {
+                val decision = controller.resolve(
+                    mode = VSyncMode.ADAPTIVE,
+                    displayRefreshHz = hz,
+                    power = charging,
+                    userFrameRateCap = FrameRateCap.AUTO,
+                    deviceTier = tier,
+                )
+                assertEquals(1, decision.vsyncInterval)
+                assertEquals(hz, decision.targetFps, 0.01f)
+                assertFalse(decision.statusBadge.contains("(cap)"))
+            }
         }
     }
 }

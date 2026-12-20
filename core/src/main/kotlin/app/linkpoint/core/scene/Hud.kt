@@ -322,10 +322,11 @@ object HudLayout {
 
     /**
      * HUD touch coordinate conversion: returns the ObjectGrab SurfaceInfo position
-     * `(0, point.anchorY + localY, point.anchorZ + localZ)` for a touch at pixel
+     * `(0, point.anchorY * aspect + localY, point.anchorZ + localZ)` for a touch at pixel
      * ([touchX], [touchY]) by inverting [fitMatrix] in the same orthographic view space
      * as [pickRay]. Both axes normalize by [viewportHeight] and remain invariant under
-     * [userScale], pan offsets ([offsetH], [offsetV]), and viewport edge padding.
+     * [userScale], pan offsets ([offsetH], [offsetV]), and viewport edge padding for a
+     * given viewport aspect ratio.
      */
     fun touchPosition(
         point: AttachmentPoint,
@@ -352,12 +353,14 @@ object HudLayout {
         val safeNdcY = if (rawNdcY.isFinite()) rawNdcY else 0f
         val safeOffsetH = if (offsetH.isFinite()) offsetH else 0f
         val safeOffsetV = if (offsetV.isFinite()) offsetV else 0f
+        val safeAnchorY = if (point.anchorY.isFinite()) point.anchorY else 0f
+        val safeAnchorZ = if (point.anchorZ.isFinite()) point.anchorZ else 0f
         val s = nativeScale(userScale)
         val viewX = safeNdcX * safeAspect
         val viewY = safeNdcY
         val (anchorViewX, anchorViewY) = anchorViewPosition(
-            anchorY = point.anchorY,
-            anchorZ = point.anchorZ,
+            anchorY = safeAnchorY,
+            anchorZ = safeAnchorZ,
             aspect = safeAspect,
             paddingH = paddingH,
             paddingTop = paddingTop,
@@ -367,7 +370,13 @@ object HudLayout {
         val rawLocalZ = (viewY - anchorViewY - safeOffsetV) / s
         val localY = if (rawLocalY.isFinite()) rawLocalY else 0f
         val localZ = if (rawLocalZ.isFinite()) rawLocalZ else 0f
-        return Vec3(0f, point.anchorY + localY, point.anchorZ + localZ)
+        val rawY = safeAnchorY * safeAspect + localY
+        val rawZ = safeAnchorZ + localZ
+        return Vec3(
+            0f,
+            if (rawY.isFinite()) rawY else 0f,
+            if (rawZ.isFinite()) rawZ else 0f,
+        )
     }
 
     /** Ray-pick the HUD geometry (Möller–Trumbore per triangle); the nearest hit wins, as in Lumiya's Draw pass. */

@@ -268,4 +268,90 @@ class ChatLogStoreSegmentedTest {
         assertTrue("ChatLogHistorySheet must share via FileProvider and Intent.EXTRA_STREAM", sheetCode.contains("FileProvider.getUriForFile(") && sheetCode.contains("Intent.EXTRA_STREAM"))
         assertFalse("ChatLogHistorySheet must not pass transcript strings via Intent.EXTRA_TEXT", sheetCode.contains("Intent.EXTRA_TEXT"))
     }
+
+    @Test
+    fun `updateMaxLogBytes prunes inactive canonical and legacy accounts and enforces global cap while preserving active segments`() {
+        val tempDir = Files.createTempDirectory("chat_log_downgrade_inactive").toFile()
+        try {
+            val hashA = "a".repeat(64)
+            val hashB = "b".repeat(64)
+            val inactiveCanonical = "agni_$hashA"
+            val activeCanonical = "osgrid_$hashB"
+            val inactiveLegacy = "legacy_inactive_user"
+
+            // Populate all three accounts with multiple segments using an initial store instance.
+            val seedStore = ChatLogStore(
+                rootDir = tempDir,
+                maxLogBytes = 64L * 1024L,
+                maxSegmentBytes = 256L,
+                maxGlobalLogBytes = 256L * 1024L,
+            )
+            val payload = "m".repeat(160)
+            for (i in 1..12) {
+                seedStore.append(
+                    inactiveCanonical,
+                    ChatLogRecord(1_000L + i, ChatLogStore.CHANNEL_LOCAL, "Local", "Alice", "a-$i-$payload", false),
+                )
+                seedStore.append(
+                    activeCanonical,
+                    ChatLogRecord(2_000L + i, ChatLogStore.CHANNEL_LOCAL, "Local", "Bob", "b-$i-$payload", false),
+                )
+                seedStore.append(
+                    inactiveLegacy,
+                    ChatLogRecord(3_000L + i, ChatLogStore.CHANNEL_LOCAL, "Local", "Carl", "c-$i-$payload", false),
+                )
+            }
+            assertTrue(seedStore.logFilesForAccount(inactiveCanonical).size >= 4)
+            assertTrue(seedStore.logFilesForAccount(inactiveLegacy).size >= 4)
+
+            // Reopen a fresh store where only activeCanonical is touched (inactive accounts are NOT in activeSegments).
+            val reopened = ChatLogStore(
+                rootDir = tempDir,
+                maxLogBytes = 64L * 1024L,
+                maxSegmentBytes = 256L,
+                maxGlobalLogBytes = 256L * 1024L,
+            )
+            reopened.append(
+                activeCanonical,
+                ChatLogRecord(9_000L, ChatLogStore.CHANNEL_LOCAL, "Local", "Bob", "latest-active", true),
+            )
+
+            val perGridBefore = reopened.perGridBytesOnDisk()
+            assertTrue((perGridBefore["agni"] ?: 0L) > 0L)
+            assertTrue((perGridBefore["osgrid"] ?: 0L) > 0L)
+            assertTrue(reopened.sharedLegacyBytesOnDisk() > 0L)
+            assertEquals(
+                perGridBefore.values.sum() + reopened.sharedLegacyBytesOnDisk(),
+                reopened.totalBytesOnDisk(),
+            )
+
+            // Downgrade per-account and global limits: inactive accounts must be pruned too!
+            val inactiveCanonicalBefore = reopened.totalBytesOnDisk(inactiveCanonical)
+            val inactiveLegacyBefore = reopened.totalBytesOnDisk(inactiveLegacy)
+            reopened.updateMaxLogBytes(newMaxLogBytes = 600L, newMaxGlobalLogBytes = 1_600L)
+
+            assertTrue(
+                "Inactive canonical account must be pruned on tier downgrade",
+                reopened.totalBytesOnDisk(inactiveCanonical) < inactiveCanonicalBefore,
+            )
+            assertTrue(
+                "Inactive legacy account must be pruned on tier downgrade",
+                reopened.totalBytesOnDisk(inactiveLegacy) < inactiveLegacyBefore,
+            )
+            assertTrue(reopened.logFilesForAccount(inactiveCanonical).isNotEmpty())
+            assertTrue(reopened.logFilesForAccount(inactiveLegacy).isNotEmpty())
+            assertTrue(reopened.logFilesForAccount(activeCanonical).isNotEmpty())
+            assertEquals("latest-active", reopened.loadAll(activeCanonical).last().message)
+
+            // Reclaim trims older segments from inactive accounts first and never deletes any account's latest segment.
+            val reclaimed = reopened.reclaimBytes(10_000_000L)
+            assertTrue(reclaimed.bytesFreed >= 0L)
+            assertEquals(1, reopened.logFilesForAccount(inactiveCanonical).size)
+            assertEquals(1, reopened.logFilesForAccount(inactiveLegacy).size)
+            assertEquals(1, reopened.logFilesForAccount(activeCanonical).size)
+            assertEquals("latest-active", reopened.loadAll(activeCanonical).last().message)
+        } finally {
+            val _ = tempDir.deleteRecursively()
+        }
+    }
 }

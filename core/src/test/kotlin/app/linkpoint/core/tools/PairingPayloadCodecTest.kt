@@ -146,4 +146,43 @@ class PairingPayloadCodecTest {
         assertNull(PairingPayloadCodec.parse("linkpoint://pair/unknown?foo=bar"))
         assertNull(PairingPayloadCodec.parse("linkpoint://pair/mcp?url=ftp%3A%2F%2F192.168.1.42%2Fmcp"))
     }
+
+    @Test
+    fun `round-trips routine trigger URI with strict identifier validation`() {
+        val encoded = PairingPayloadCodec.encodeRoutineTrigger("photo_studio")
+        assertEquals("linkpoint://routine/photo_studio", encoded)
+
+        val parsed = PairingPayloadCodec.parse(encoded!!) as? PairingPayload.RoutineTrigger
+        assertNotNull(parsed)
+        assertEquals("photo_studio", parsed!!.routineId)
+        assertFalse(parsed.containsSecrets)
+
+        val customEncoded = PairingPayloadCodec.encodeRoutineTrigger("custom-1234_AB")
+        assertEquals("linkpoint://routine/custom-1234_AB", customEncoded)
+        assertEquals(
+            PairingPayload.RoutineTrigger("custom-1234_AB"),
+            PairingPayloadCodec.parse("LINKPOINT://ROUTINE/custom-1234_AB"),
+        )
+    }
+
+    @Test
+    fun `rejects invalid routine trigger identifiers and malformed routine URIs`() {
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger(""))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("   "))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("-leading-dash"))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("_leading-underscore"))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("has space"))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("../escape"))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("a/b"))
+        assertNull(PairingPayloadCodec.encodeRoutineTrigger("a".repeat(65)))
+
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/photo_studio/extra"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/photo_studio?token=abc"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/photo_studio#frag"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/.."))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine/photo%20studio"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://user@routine/photo_studio"))
+        assertNull(PairingPayloadCodec.parse("linkpoint://routine:8080/photo_studio"))
+    }
 }

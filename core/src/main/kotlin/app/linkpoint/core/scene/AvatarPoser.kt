@@ -44,6 +44,36 @@ data class BoneRotationDeg(
     }
 }
 
+/** Local-space joint position offset in meters (+X forward, +Y left, +Z up) for Bento poser tracks. */
+@Serializable
+data class BonePositionOffset(
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val z: Float = 0f,
+) {
+    val isZero: Boolean
+        get() = kotlin.math.abs(x) < ZERO_THRESHOLD_METERS &&
+            kotlin.math.abs(y) < ZERO_THRESHOLD_METERS &&
+            kotlin.math.abs(z) < ZERO_THRESHOLD_METERS
+
+    fun clamped(maxMeters: Float = MAX_OFFSET_METERS): BonePositionOffset {
+        val limit = maxMeters.coerceAtLeast(0f)
+        return BonePositionOffset(
+            x = (if (x.isFinite()) x else 0f).coerceIn(-limit, limit),
+            y = (if (y.isFinite()) y else 0f).coerceIn(-limit, limit),
+            z = (if (z.isFinite()) z else 0f).coerceIn(-limit, limit),
+        )
+    }
+
+    fun toVec3(): Vec3 = Vec3(x, y, z)
+
+    companion object {
+        const val ZERO_THRESHOLD_METERS = 1e-4f
+        const val MAX_OFFSET_METERS = 0.05f
+        val ZERO = BonePositionOffset()
+    }
+}
+
 /** Curated skeleton joint selectable inside the Avatar Poser Studio. */
 data class PoseJointSpec(
     val boneName: String,
@@ -64,6 +94,30 @@ enum class PoseBoneGroup(
             PoseJointSpec("mChest", "Chest"),
             PoseJointSpec("mTorso", "Torso"),
             PoseJointSpec("mPelvis", "Pelvis"),
+        ),
+    ),
+    FACE(
+        label = "Bento Face",
+        joints = listOf(
+            PoseJointSpec("mFaceJaw", "Jaw"),
+            PoseJointSpec("mFaceLipCornerLeft", "L Lip Corner", "mFaceLipCornerRight"),
+            PoseJointSpec("mFaceLipCornerRight", "R Lip Corner", "mFaceLipCornerLeft"),
+            PoseJointSpec("mFaceLipUpperCenter", "Upper Lip"),
+            PoseJointSpec("mFaceLipLowerCenter", "Lower Lip"),
+            PoseJointSpec("mFaceEyeLidUpperLeft", "L Upper Eyelid", "mFaceEyeLidUpperRight"),
+            PoseJointSpec("mFaceEyeLidUpperRight", "R Upper Eyelid", "mFaceEyeLidUpperLeft"),
+            PoseJointSpec("mFaceEyeLidLowerLeft", "L Lower Eyelid", "mFaceEyeLidLowerRight"),
+            PoseJointSpec("mFaceEyeLidLowerRight", "R Lower Eyelid", "mFaceEyeLidLowerLeft"),
+            PoseJointSpec("mFaceEyebrowInnerLeft", "L Inner Brow", "mFaceEyebrowInnerRight"),
+            PoseJointSpec("mFaceEyebrowInnerRight", "R Inner Brow", "mFaceEyebrowInnerLeft"),
+            PoseJointSpec("mFaceEyebrowCenterLeft", "L Center Brow", "mFaceEyebrowCenterRight"),
+            PoseJointSpec("mFaceEyebrowCenterRight", "R Center Brow", "mFaceEyebrowCenterLeft"),
+            PoseJointSpec("mFaceEyebrowOuterLeft", "L Outer Brow", "mFaceEyebrowOuterRight"),
+            PoseJointSpec("mFaceEyebrowOuterRight", "R Outer Brow", "mFaceEyebrowOuterLeft"),
+            PoseJointSpec("mFaceCheekUpperLeft", "L Upper Cheek", "mFaceCheekUpperRight"),
+            PoseJointSpec("mFaceCheekUpperRight", "R Upper Cheek", "mFaceCheekUpperLeft"),
+            PoseJointSpec("mFaceCheekLowerLeft", "L Lower Cheek", "mFaceCheekLowerRight"),
+            PoseJointSpec("mFaceCheekLowerRight", "R Lower Cheek", "mFaceCheekLowerLeft"),
         ),
     ),
     LEFT_ARM(
@@ -112,6 +166,7 @@ data class PosePreset(
     val id: String,
     val name: String,
     val rotations: Map<String, BoneRotationDeg>,
+    val positions: Map<String, BonePositionOffset> = emptyMap(),
     val builtIn: Boolean = false,
 )
 
@@ -120,9 +175,21 @@ data class AvatarPoseState(
     val enabled: Boolean = false,
     val mirrorSymmetry: Boolean = false,
     val rotations: Map<String, BoneRotationDeg> = emptyMap(),
+    val positions: Map<String, BonePositionOffset> = emptyMap(),
     val activePresetName: String? = null,
 ) {
-    val activeBoneCount: Int get() = rotations.count { !it.value.isZero }
+    val activeBoneCount: Int
+        get() {
+            if (rotations.isEmpty() && positions.isEmpty()) return 0
+            val active = HashSet<String>(rotations.size + positions.size)
+            for ((bone, rot) in rotations) {
+                if (!rot.isZero) active.add(bone)
+            }
+            for ((bone, pos) in positions) {
+                if (!pos.isZero) active.add(bone)
+            }
+            return active.size
+        }
 
     companion object {
         val INACTIVE = AvatarPoseState()
@@ -218,12 +285,37 @@ object AvatarPoser {
         return state.copy(enabled = true, rotations = next, activePresetName = null)
     }
 
-    fun resetBone(state: AvatarPoseState, boneName: String): AvatarPoseState = withBoneRotation(state, boneName, BoneRotationDeg.ZERO)
+    fun withBonePosition(
+        state: AvatarPoseState,
+        boneName: String,
+        offset: BonePositionOffset,
+    ): AvatarPoseState {
+        val clamped = offset.clamped()
+        val next = HashMap(state.positions)
+        if (clamped.isZero) next.remove(boneName) else next[boneName] = clamped
+        if (state.mirrorSymmetry) {
+            mirrorPairs[boneName]?.let { twin ->
+                val mirrored = BonePositionOffset(
+                    x = clamped.x,
+                    y = -clamped.y,
+                    z = clamped.z,
+                )
+                if (mirrored.isZero) next.remove(twin) else next[twin] = mirrored
+            }
+        }
+        return state.copy(enabled = true, positions = next, activePresetName = null)
+    }
+
+    fun resetBone(state: AvatarPoseState, boneName: String): AvatarPoseState {
+        val rotCleared = withBoneRotation(state, boneName, BoneRotationDeg.ZERO)
+        return withBonePosition(rotCleared, boneName, BonePositionOffset.ZERO)
+    }
 
     fun applyPreset(preset: PosePreset, mirrorSymmetry: Boolean = false): AvatarPoseState = AvatarPoseState(
         enabled = true,
         mirrorSymmetry = mirrorSymmetry,
         rotations = preset.rotations.mapValues { it.value.clamped() },
+        positions = preset.positions.mapValues { it.value.clamped() },
         activePresetName = preset.name,
     )
 
@@ -233,6 +325,17 @@ object AvatarPoser {
         for ((bone, deg) in state.rotations) {
             if (!deg.isZero) {
                 out[bone] = deg.toQuat()
+            }
+        }
+        return out
+    }
+
+    fun toPositionOffsetMap(state: AvatarPoseState): Map<String, Vec3> {
+        if (!state.enabled || state.positions.isEmpty()) return emptyMap()
+        val out = HashMap<String, Vec3>(state.positions.size)
+        for ((bone, pos) in state.positions) {
+            if (!pos.isZero) {
+                out[bone] = pos.clamped().toVec3()
             }
         }
         return out

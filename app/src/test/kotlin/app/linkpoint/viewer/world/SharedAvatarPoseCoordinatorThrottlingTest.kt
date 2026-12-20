@@ -707,6 +707,303 @@ class SharedAvatarPoseCoordinatorThrottlingTest {
     }
 
     @Test
+    fun distantAnimeshFreezesPoseRevisionBeyondSkinCutoffAndRefreshesOnRangeReentry() {
+        val scene = SceneStore()
+        val nearId = UUID.randomUUID()
+        val midId = UUID.randomUUID()
+        val farId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+        val camPos = Vec3(0f, 0f, 25f)
+
+        scene.putForTest(
+            SimObject(
+                localId = 401L,
+                fullId = nearId,
+                pcode = PCode.PRIM,
+                position = Vec3(20f, 0f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 402L,
+                fullId = midId,
+                pcode = PCode.PRIM,
+                position = Vec3(70f, 0f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.putForTest(
+            SimObject(
+                localId = 403L,
+                fullId = farId,
+                pcode = PCode.PRIM,
+                position = Vec3(120f, 0f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        scene.applyObjectAnimation(nearId, listOf(animId))
+        scene.applyObjectAnimation(midId, listOf(animId))
+        scene.applyObjectAnimation(farId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Frame 1 with CPU cutoff (48m): all three initialize with bind poseRevision == 1L.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals(1L, coordinator.animeshPoseRevision(401L))
+        assertEquals(1L, coordinator.animeshPoseRevision(402L))
+        assertEquals(1L, coordinator.animeshPoseRevision(403L))
+        assertFalse(coordinator.animeshStateFor(401L)!!.wasBeyondSkinDistance)
+        assertTrue(coordinator.animeshStateFor(402L)!!.wasBeyondSkinDistance)
+        assertTrue(coordinator.animeshStateFor(403L)!!.wasBeyondSkinDistance)
+
+        // Advance past cadence: near (20m) keeps animating, while 70m and 120m Animesh stay frozen.
+        var now = 1_000_000_000L
+        repeat(4) {
+            now += 150_000_000L
+            coordinator.updatePoses(
+                scene = scene,
+                dt = 0.150f,
+                nowNanos = now,
+                cameraPos = camPos,
+                maxSkinDistanceMeters = 48f,
+            )
+        }
+        assertTrue("In-range Animesh at 20m must keep animating", coordinator.animeshPoseRevision(401L) > 1L)
+        assertEquals("Animesh at 70m must stay frozen under 48m cutoff", 1L, coordinator.animeshPoseRevision(402L))
+        assertEquals("Animesh at 120m must stay frozen under 48m cutoff", 1L, coordinator.animeshPoseRevision(403L))
+
+        // Move mid Animesh inside 48m range: must refresh immediately on first frame even 8ms later.
+        scene.putForTest(
+            SimObject(
+                localId = 402L,
+                fullId = midId,
+                pcode = PCode.PRIM,
+                position = Vec3(30f, 0f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals("Animesh re-entering 48m skin range must refresh immediately", 2L, coordinator.animeshPoseRevision(402L))
+        assertFalse(coordinator.animeshStateFor(402L)!!.wasBeyondSkinDistance)
+
+        // With GPU cutoff (96m), far Animesh at 120m stays frozen, then refreshes immediately when moved to 80m.
+        now += 300_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.300f,
+            nowNanos = now,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 96f,
+        )
+        assertEquals("Animesh at 120m must stay frozen under 96m cutoff", 1L, coordinator.animeshPoseRevision(403L))
+
+        scene.putForTest(
+            SimObject(
+                localId = 403L,
+                fullId = farId,
+                pcode = PCode.PRIM,
+                position = Vec3(80f, 0f, 25f),
+                isAnimesh = true,
+                sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+            ),
+        )
+        now += 8_000_000L
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 96f,
+        )
+        assertEquals("Animesh re-entering 96m skin range must refresh immediately", 2L, coordinator.animeshPoseRevision(403L))
+    }
+
+    @Test
+    fun flatListUpdatePosesEnforcesAnimeshSkinDistanceCutoffAndNullCameraSkipsCutoff() {
+        val scene = SceneStore()
+        val farId = UUID.randomUUID()
+        val animId = UUID.randomUUID()
+        val camPos = Vec3(0f, 0f, 25f)
+
+        val farObj = SimObject(
+            localId = 501L,
+            fullId = farId,
+            pcode = PCode.PRIM,
+            position = Vec3(70f, 0f, 25f),
+            isAnimesh = true,
+            sculpt = SculptInfo(UUID.randomUUID(), type = 5),
+        )
+        scene.putForTest(farObj)
+        scene.applyObjectAnimation(farId, listOf(animId))
+
+        val coordinator = SharedAvatarPoseCoordinator()
+
+        // Frame 1 via flat-list overload under 48m cutoff.
+        coordinator.updatePoses(
+            all = listOf(farObj),
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals(1L, coordinator.animeshPoseRevision(501L))
+        assertTrue(coordinator.animeshStateFor(501L)!!.wasBeyondSkinDistance)
+
+        // Advance well past cadence via flat-list overload: must remain frozen beyond 48m.
+        var now = 1_000_000_000L
+        repeat(3) {
+            now += 150_000_000L
+            coordinator.updatePoses(
+                all = listOf(farObj),
+                scene = scene,
+                dt = 0.150f,
+                nowNanos = now,
+                cameraPos = camPos,
+                maxSkinDistanceMeters = 48f,
+            )
+        }
+        assertEquals("Flat-list updatePoses must freeze Animesh beyond 48m cutoff", 1L, coordinator.animeshPoseRevision(501L))
+
+        // Move inside 48m range via flat-list overload: must refresh immediately even 8ms later.
+        val nearObj = farObj.copy(position = Vec3(30f, 0f, 25f))
+        scene.putForTest(nearObj)
+        now += 8_000_000L
+        coordinator.updatePoses(
+            all = listOf(nearObj),
+            scene = scene,
+            dt = 0.008f,
+            nowNanos = now,
+            cameraPos = camPos,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals("Flat-list updatePoses must refresh Animesh immediately on reentry", 2L, coordinator.animeshPoseRevision(501L))
+
+        // Move back beyond 48m, but call with cameraPos == null: distance cutoff must be skipped.
+        scene.putForTest(farObj)
+        now += 150_000_000L
+        coordinator.updatePoses(
+            all = listOf(farObj),
+            scene = scene,
+            dt = 0.150f,
+            nowNanos = now,
+            cameraPos = null,
+            maxSkinDistanceMeters = 48f,
+        )
+        assertEquals("Null cameraPos must skip distance cutoff for Animesh", 3L, coordinator.animeshPoseRevision(501L))
+    }
+
+    @Test
+    fun effectiveMaxAvatarComplexityChangeMarksArcDirtyAndFlipsAutoBystandersWithoutMutatingUserLimit() {
+        val scene = SceneStore()
+        val selfId = UUID.randomUUID()
+        val autoBystanderId = UUID.randomUUID()
+        val friendBystanderId = UUID.randomUUID()
+        val meshAssetId = UUID.randomUUID()
+
+        scene.putForTest(SimObject(localId = 10L, fullId = selfId, pcode = PCode.AVATAR, position = Vec3(128f, 134f, 25f)))
+        scene.putForTest(SimObject(localId = 20L, fullId = autoBystanderId, pcode = PCode.AVATAR, position = Vec3(128f, 136f, 25f)))
+        scene.putForTest(SimObject(localId = 30L, fullId = friendBystanderId, pcode = PCode.AVATAR, position = Vec3(128f, 138f, 25f)))
+
+        // Each avatar wears a 32,000-tri mesh -> score = 1,500 + (32,000 * 2.5) + 150 = 81,650.
+        for ((attId, ownerId) in listOf(101L to 10L, 201L to 20L, 301L to 30L)) {
+            scene.putForTest(
+                SimObject(
+                    localId = attId,
+                    fullId = UUID.randomUUID(),
+                    parentId = ownerId,
+                    attachmentPoint = 2,
+                    pcode = PCode.PRIM,
+                    sculpt = SculptInfo(meshAssetId, type = 5),
+                ),
+            )
+        }
+
+        val coordinator = SharedAvatarPoseCoordinator()
+        coordinator.maxAvatarComplexity = 120_000
+        coordinator.avatarOverrides = mapOf(friendBystanderId to AvatarRenderOverride.ALWAYS_RENDER)
+
+        val triLookup: (SimObject) -> Int = { 32_000 }
+
+        // FULL tier: effective ceiling = 120,000 -> score 81,650 stays un-JellyDolled.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_000_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triLookup,
+            meshDecodeVersion = 1L,
+            effectiveMaxAvatarComplexity = 120_000,
+        )
+        assertFalse(coordinator.isJellyDolled(10L))
+        assertFalse(coordinator.isJellyDolled(20L))
+        assertFalse(coordinator.isJellyDolled(30L))
+        assertEquals(120_000, coordinator.maxAvatarComplexity)
+
+        // CONSERVE tier: effective ceiling = 60,000 -> AUTO bystander flips to JellyDoll, self and ALWAYS_RENDER stay rendered.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_016_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triLookup,
+            meshDecodeVersion = 1L,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.CONSERVE,
+            effectiveMaxAvatarComplexity = 60_000,
+        )
+        assertFalse("Local avatar must never JellyDoll", coordinator.isJellyDolled(10L))
+        assertTrue("AUTO bystander above CONSERVE ceiling must JellyDoll", coordinator.isJellyDolled(20L))
+        assertFalse("ALWAYS_RENDER friend must stay rendered", coordinator.isJellyDolled(30L))
+        assertEquals("User maxAvatarComplexity must not be mutated", 120_000, coordinator.maxAvatarComplexity)
+
+        // BALANCED tier: effective ceiling = 90,000 (release margin = 76,500). Score 81,650 is inside deadband -> stays JellyDolled.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_032_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triLookup,
+            meshDecodeVersion = 1L,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.BALANCED,
+            effectiveMaxAvatarComplexity = 90_000,
+        )
+        assertTrue("Hysteresis must keep bystander JellyDolled inside BALANCED deadband", coordinator.isJellyDolled(20L))
+        assertEquals(120_000, coordinator.maxAvatarComplexity)
+
+        // FULL tier recovery: effective ceiling = 120,000 (release margin = 102,000). Score 81,650 < 102,000 -> releases JellyDoll.
+        coordinator.updatePoses(
+            scene = scene,
+            dt = 0.016f,
+            nowNanos = 1_048_000_000L,
+            ownAvatarId = selfId,
+            triangleLookup = triLookup,
+            meshDecodeVersion = 1L,
+            governorTier = AdaptiveFrameGovernor.BudgetTier.FULL,
+            effectiveMaxAvatarComplexity = 120_000,
+        )
+        assertFalse("AUTO bystander must exit JellyDoll once score drops below release margin", coordinator.isJellyDolled(20L))
+        assertEquals(120_000, coordinator.maxAvatarComplexity)
+    }
+
+    @Test
     fun bothWorldRendererAndGlesWorldRendererWireDecodedTrianglesAndThrottlingInputs() {
         val root = File(System.getProperty("user.dir") ?: ".")
         val worldRenderer = File(root, "src/main/kotlin/app/linkpoint/viewer/world/WorldRenderer.kt").readText()

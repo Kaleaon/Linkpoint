@@ -27,11 +27,12 @@ class ApplicationExitDiagnosticsTest {
         try {
             val sp = InMemorySharedPreferences()
             sp.edit().putBoolean("bug_auto_upload", false).commit()
+            val prefs = Prefs(sp)
             val testDispatcher = StandardTestDispatcher()
             val reporter =
                 AutoBugReporter(
                     context = null,
-                    prefs = Prefs(sp),
+                    prefs = prefs,
                     reportsDir = reportsDir,
                     installDefaultHandler = false,
                     reportUploader = forbidNetworkUpload,
@@ -130,6 +131,39 @@ class ApplicationExitDiagnosticsTest {
             assertFalse(nativeReport.message.contains("ghp_superSecretNativeToken123456789"))
             assertTrue(nativeReport.stackTrace.contains("libfilament-jni.so"))
             assertFalse(nativeReport.stackTrace.contains("secret-cap-id"))
+            assertTrue(
+                "Generic non-Vulkan native crash must not latch Vulkan Auto fallback",
+                prefs.vulkanAutoFallbackFingerprint.isEmpty(),
+            )
+
+            // Filament Vulkan CommandBufferAgeCounter native abort (issue #2286) must latch Auto fallback.
+            reporter.ingestHistoricalExitRecords(
+                listOf(
+                    AutoBugReporter.HistoricalExitRecord(
+                        reason = ApplicationExitInfo.REASON_CRASH_NATIVE,
+                        status = 6,
+                        timestampMs = 1_797_372_900_000L,
+                        processName = "app.linkpoint.viewer",
+                        description = "crash",
+                        traceText =
+                        "SIGABRT\n" +
+                            "terminating due to uncaught exception of type N5utils17PreconditionPanicE: Precondition\n" +
+                            "in count:153\n" +
+                            "reason: CommandBufferAgeCounter: 91 ages in flight exceeds MAX_ACTIVE=90\n" +
+                            "base.apk!libfilament-jni.so",
+                        importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
+                        pssKb = 130_000L,
+                        rssKb = 227_959L,
+                        pid = 16960,
+                        traceSource = "binary_tombstone",
+                    ),
+                ),
+            )
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertTrue(
+                "Filament Vulkan CommandBufferAgeCounter crash must latch vulkanAutoFallbackFingerprint",
+                prefs.vulkanAutoFallbackFingerprint.isNotEmpty(),
+            )
         } finally {
             reportsDir.deleteRecursively()
         }

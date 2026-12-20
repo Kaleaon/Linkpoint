@@ -5,19 +5,26 @@ name: OpenSim Live Tests
 # - Consolidated into a single `OpenSim Live Gate` job (enforced on `main` via
 #   branch protection) so pull requests consume at most one runner and draft
 #   pull requests consume zero runners until marked ready for review.
-# - On `pull_request` events, changed filenames are inspected via the GitHub
-#   Pull Requests API before checking out the repository; UI-only (app/) and
-#   docs-only PRs skip `actions/checkout`, JDK/.NET setup, and simulator boot
-#   and pass in seconds. If the API call fails or hits the pagination cap, the
-#   job falls back to a shallow (`fetch-depth: 2`) checkout and
-#   `tools/ci/detect_ci_changes.py`.
-# - `merge_group` runs use a shallow (`fetch-depth: 2`) checkout with
-#   `tools/ci/detect_ci_changes.py` and run OpenSim in the same runner when
-#   relevant paths changed (core/, mockgrid/, tools/opensim/,
-#   tools/ci/report_junit.py, tools/ci/detect_ci_changes.py, Gradle build
-#   configs, or this workflow file).
-# - Nightly schedules and manual dispatches with big_oar=true also run
-#   tools/opensim/live.py --big against the cached 6.84 GB real-world OAR.
+# - Uses a single shallow (`fetch-depth: 2`) `actions/checkout` followed by
+#   `tools/ci/detect_ci_changes.py` (`--use-pr-files-api`,
+#   `--merge-group-base-sha`, `--job opensim-live`) in the `decision` step.
+# - On `pull_request` events, `tools/ci/detect_ci_changes.py` inspects changed
+#   filenames via the GitHub Pull Requests API (falling back to
+#   `git diff HEAD^1 HEAD` if the API call fails or hits the pagination cap, and
+#   failing open to `opensim=true` if diff resolution fails); UI-only (`app/`),
+#   non-protocol `core/`, and docs-only PRs skip JDK/.NET setup and simulator
+#   boot and pass in seconds.
+# - On `merge_group` events, fetches `MERGE_GROUP_BASE_SHA` when absent locally
+#   and diffs against `HEAD` via `tools/ci/detect_ci_changes.py`, running OpenSim
+#   when relevant paths changed (protocol/audio/terrain/live-session `core/`
+#   paths, `mockgrid/`, `tools/opensim/`, `tools/ci/report_junit.py`,
+#   `tools/ci/detect_ci_changes.py`, Gradle build configs, or this workflow file).
+# - Nightly schedules and manual dispatches run the four deterministic self-contained
+#   OAR reference workload profiles (`sparse-baseline`, `dense-pbr`, `crowded-avatars`,
+#   `teleport-churn`) via `opensim-workload-benchmarks` without multi-GB downloads,
+#   publishing machine-readable JSON benchmark reports as workflow artifacts.
+# - Manual dispatches with big_oar=true still support running
+#   `tools/opensim/live.py --big` against the cached 6.84 GB real-world OAR.
 # - SecondLifeLiveTest is intentionally excluded so untrusted forks can never
 #   access Second Life credentials.
 
@@ -29,6 +36,17 @@ on:
     - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
+      workload_profile:
+        description: 'Run deterministic OAR workload profile benchmark(s)'
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - 'sparse-baseline'
+          - 'dense-pbr'
+          - 'crowded-avatars'
+          - 'teleport-churn'
+          - 'none'
       big_oar:
         description: 'Run --big against the cached 6.84 GB real-world OAR (Furniture Vault)'
         type: boolean
@@ -47,10 +65,15 @@ jobs:
     name: OpenSim Live Gate
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action != 'closed')
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.big_oar)) && 140 || 60 }}
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.big_oar) && 140 || 60 }}
     steps:
-      - name: Evaluate triggers and PR changed files via API
-        id: preflight
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Evaluate triggers and detect changed paths
+        id: decision
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_BIG_OAR: ${{ inputs.big_oar }}
@@ -58,153 +81,6 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import urllib.request
-
-          DOC_ONLY_RE = re.compile(r"(\.md$|^docs/)")
-          OPENSIM_RE = re.compile(
-              r"^("
-              r"core/"
-              r"|mockgrid/"
-              r"|tools/opensim/"
-              r"|tools/ci/report_junit\.py$"
-              r"|tools/ci/detect_ci_changes\.py$"
-              r"|gradle/"
-              r"|gradlew$"
-              r"|build\.gradle(\.kts)?$"
-              r"|settings\.gradle(\.kts)?$"
-              r"|gradle\.properties$"
-              r"|\.github/workflows/opensim-live\.yml$"
-              r")"
-          )
-          MAX_PAGES = 30
-          MAX_FILES = 3000
-
-          def emit(run_opensim: str, needs_fallback: bool, big_oar: bool) -> None:
-              output_path = os.environ["GITHUB_OUTPUT"]
-              with open(output_path, "a", encoding="utf-8") as fh:
-                  fh.write(f"run_opensim={run_opensim}\n")
-                  fh.write(f"needs_fallback_detect={'true' if needs_fallback else 'false'}\n")
-                  fh.write(f"big_oar={'true' if big_oar else 'false'}\n")
-
-          event_name = os.environ.get("EVENT_NAME", "").strip()
-          input_big_oar = os.environ.get("INPUT_BIG_OAR", "").strip().lower() == "true"
-
-          if event_name == "schedule":
-              print("Scheduled nightly run: enabling OpenSim live tests with --big.")
-              emit("true", False, True)
-              raise SystemExit(0)
-
-          if event_name == "workflow_dispatch":
-              print(f"Manual dispatch: enabling OpenSim live tests (big_oar={str(input_big_oar).lower()}).")
-              emit("true", False, input_big_oar)
-              raise SystemExit(0)
-
-          if event_name == "merge_group":
-              print("merge_group event: using shallow checkout and detect_ci_changes.py for changed-path detection.")
-              emit("unknown", True, False)
-              raise SystemExit(0)
-
-          if event_name != "pull_request":
-              print(f"Non-PR event ({event_name or 'unknown'}): enabling OpenSim live tests.")
-              emit("true", False, False)
-              raise SystemExit(0)
-
-          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-          pr_number = os.environ.get("PR_NUMBER", "").strip()
-          api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
-          token = os.environ.get("GITHUB_TOKEN", "").strip()
-
-          if not repo or not pr_number:
-              print("Missing GITHUB_REPOSITORY or PR_NUMBER; falling back to shallow checkout and detect_ci_changes.py.")
-              emit("unknown", True, False)
-              raise SystemExit(0)
-
-          headers = {
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28",
-              "User-Agent": "linkpoint-opensim-live-gate",
-          }
-          if token:
-              headers["Authorization"] = f"Bearer {token}"
-
-          next_url = f"{api_url}/repos/{repo}/pulls/{pr_number}/files?per_page=100"
-          changed_files = []
-          total_entries = 0
-          pages = 0
-
-          try:
-              while next_url and pages < MAX_PAGES:
-                  req = urllib.request.Request(next_url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      payload = json.loads(resp.read().decode("utf-8"))
-                      if not isinstance(payload, list):
-                          raise ValueError("Unexpected GitHub PR files API response payload")
-                      pages += 1
-                      total_entries += len(payload)
-                      for item in payload:
-                          if not isinstance(item, dict):
-                              continue
-                          filename = str(item.get("filename") or "").strip()
-                          if filename:
-                              changed_files.append(filename)
-                          prev_filename = str(item.get("previous_filename") or "").strip()
-                          if prev_filename:
-                              changed_files.append(prev_filename)
-                      link_header = resp.headers.get("Link", "")
-                      next_match = re.search(r'<([^>]+)>;\s*rel="next"', link_header)
-                      next_url = next_match.group(1) if next_match else None
-                      if total_entries >= MAX_FILES:
-                          break
-          except Exception as exc:
-              print(f"GitHub PR files API check failed ({exc}); falling back to shallow checkout and detect_ci_changes.py.")
-              emit("unknown", True, False)
-              raise SystemExit(0)
-
-          if next_url is not None or total_entries >= MAX_FILES:
-              print(
-                  f"GitHub PR files API hit pagination cap ({total_entries} entries across {pages} page(s)); "
-                  "falling back to shallow checkout and detect_ci_changes.py."
-              )
-              emit("unknown", True, False)
-              raise SystemExit(0)
-
-          if not changed_files:
-              print("GitHub PR files API returned no changed files; falling back to shallow checkout and detect_ci_changes.py.")
-              emit("unknown", True, False)
-              raise SystemExit(0)
-
-          non_doc_files = [path for path in changed_files if not DOC_ONLY_RE.search(path)]
-          run_opensim = any(OPENSIM_RE.search(path) for path in non_doc_files)
-          if run_opensim:
-              print(
-                  f"OpenSim-relevant paths changed in PR #{pr_number} "
-                  f"(checked {len(changed_files)} path(s) via GitHub API); enabling checkout and OpenSim live tests."
-              )
-              emit("true", False, False)
-          else:
-              print(
-                  f"No OpenSim-relevant paths changed in PR #{pr_number} "
-                  f"(checked {len(changed_files)} path(s) via GitHub API); skipping repository checkout and simulator boot."
-              )
-              emit("false", False, False)
-          PY
-
-      - name: Check out repository for fallback change detection
-        if: steps.preflight.outputs.needs_fallback_detect == 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          fetch-depth: 2
-
-      - name: Detect changed paths from git diff
-        id: fallback
-        if: steps.preflight.outputs.needs_fallback_detect == 'true'
-        env:
-          EVENT_NAME: ${{ github.event_name }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           if [ "$EVENT_NAME" = "merge_group" ] && [ -n "$MERGE_GROUP_BASE_SHA" ] && [ "$MERGE_GROUP_BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
@@ -217,41 +93,34 @@ jobs:
           trap 'rm -f "$DETECT_OUT"' EXIT
           python3 tools/ci/detect_ci_changes.py \
             --event "$EVENT_NAME" \
+            --use-pr-files-api \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr-number "$PR_NUMBER" \
+            --api-url "$GITHUB_API_URL" \
             --merge-group-base-sha "$MERGE_GROUP_BASE_SHA" \
             --job opensim-live \
             --github-output "$DETECT_OUT"
 
           RUN_OPENSIM="$(awk -F= '$1 == "opensim" { print $2; exit }' "$DETECT_OUT")"
           if [ "$RUN_OPENSIM" = "false" ]; then
-            echo "run_opensim=false" >> "$GITHUB_OUTPUT"
+            RUN_OPENSIM="false"
           else
-            echo "run_opensim=true" >> "$GITHUB_OUTPUT"
+            RUN_OPENSIM="true"
           fi
 
-      - name: Finalize OpenSim execution decision
-        id: decision
-        env:
-          PREFLIGHT_RUN: ${{ steps.preflight.outputs.run_opensim }}
-          FALLBACK_RUN: ${{ steps.fallback.outputs.run_opensim }}
-          NEEDS_FALLBACK: ${{ steps.preflight.outputs.needs_fallback_detect }}
-          BIG_OAR: ${{ steps.preflight.outputs.big_oar }}
-        run: |
-          if [ "$NEEDS_FALLBACK" = "true" ]; then
-            RUN_OPENSIM="${FALLBACK_RUN:-true}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_BIG_OAR" = "true" ]; then
+            BIG_OAR="true"
           else
-            RUN_OPENSIM="${PREFLIGHT_RUN:-true}"
+            BIG_OAR="false"
           fi
+
           echo "run_opensim=${RUN_OPENSIM}" >> "$GITHUB_OUTPUT"
-          echo "big_oar=${BIG_OAR:-false}" >> "$GITHUB_OUTPUT"
+          echo "big_oar=${BIG_OAR}" >> "$GITHUB_OUTPUT"
           if [ "$RUN_OPENSIM" = "false" ]; then
             echo "OpenSim Live Gate passed: no OpenSim-relevant paths changed; skipping simulator setup and execution."
           else
-            echo "OpenSim Live Gate: running OpenSim 0.9.3.0 live test suite (big_oar=${BIG_OAR:-false})."
+            echo "OpenSim Live Gate: running OpenSim 0.9.3.0 live test suite (big_oar=${BIG_OAR})."
           fi
-
-      - name: Check out repository
-        if: steps.decision.outputs.run_opensim == 'true' && steps.preflight.outputs.needs_fallback_detect != 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Verify executable permissions on gradlew
         if: steps.decision.outputs.run_opensim == 'true'
@@ -354,11 +223,16 @@ jobs:
         env:
           BIG_OAR: ${{ steps.decision.outputs.big_oar }}
           OPENSIM_BIG_OAR_MIRROR_URLS: ${{ vars.OPENSIM_BIG_OAR_MIRROR_URLS }}
+          OPENSIM_BUDGET_MODE: strict
         run: |
+          BUDGET_FLAGS=()
+          if [ "$OPENSIM_BUDGET_MODE" = "strict" ]; then
+            BUDGET_FLAGS+=(--strict-budgets)
+          fi
           if [ "$BIG_OAR" = "true" ]; then
-            python3 tools/opensim/live.py --big
+            python3 tools/opensim/live.py --big "${BUDGET_FLAGS[@]}"
           else
-            python3 tools/opensim/live.py
+            python3 tools/opensim/live.py "${BUDGET_FLAGS[@]}"
           fi
 
       - name: Publish JUnit test summary and failure annotations
@@ -371,14 +245,132 @@ jobs:
           fi
           python3 tools/opensim/report_junit.py \
             --results-dir core/build/test-results/liveTest \
+            --latency-dir core/build/reports/live-latency \
             --opensim-log /tmp/linkpoint-opensim/opensim.log \
             --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload OpenSim latency and packet-loss metrics
+        if: always() && steps.decision.outputs.run_opensim == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opensim-live-latency-metrics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: core/build/reports/live-latency/**/*.json
+          if-no-files-found: ignore
 
       - name: Upload OpenSim console log and JUnit reports on failure
         if: (failure() || cancelled()) && steps.decision.outputs.run_opensim == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opensim-live-failure-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /tmp/linkpoint-opensim/opensim.log
+            core/build/test-results/liveTest/**/*.xml
+            core/build/reports/tests/liveTest/**
+          if-no-files-found: ignore
+
+  opensim-workload-benchmarks:
+    name: OpenSim Workload (${{ matrix.profile }})
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.workload_profile != 'none')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - sparse-baseline
+          - dense-pbr
+          - crowded-avatars
+          - teleport-churn
+    steps:
+      - name: Check whether this profile is selected
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PROFILE: ${{ inputs.workload_profile }}
+          MATRIX_PROFILE: ${{ matrix.profile }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ] || [ -z "$INPUT_PROFILE" ] || [ "$INPUT_PROFILE" = "all" ] || [ "$INPUT_PROFILE" = "$MATRIX_PROFILE" ]; then
+            echo "run_profile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping profile ${MATRIX_PROFILE} (requested ${INPUT_PROFILE})."
+            echo "run_profile=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out repository
+        if: steps.select.outputs.run_profile == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        if: steps.select.outputs.run_profile == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up .NET 8
+        if: steps.select.outputs.run_profile == 'true'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install libgdiplus for OpenSim
+        if: steps.select.outputs.run_profile == 'true'
+        run: ./tools/opensim/install_libgdiplus.sh
+
+      - name: Set up Gradle
+        if: steps.select.outputs.run_profile == 'true'
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: false
+
+      - name: Cache OpenSim 0.9.3.0 distribution
+        if: steps.select.outputs.run_profile == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/linkpoint-opensim/opensim-0.9.3.0.zip
+          key: opensim-dist-0.9.3.0-r04ca1d9-e224f9bb
+
+      - name: Run OpenSim workload profile benchmark
+        id: run-workload
+        if: steps.select.outputs.run_profile == 'true'
+        timeout-minutes: 35
+        env:
+          OPENSIM_BUDGET_MODE: strict
+        run: |
+          BUDGET_FLAGS=()
+          if [ "$OPENSIM_BUDGET_MODE" = "strict" ]; then
+            BUDGET_FLAGS+=(--strict-budgets)
+          fi
+          python3 tools/opensim/live.py \
+            --profile "${{ matrix.profile }}" \
+            --report-dir build/opensim-workload-reports \
+            "${BUDGET_FLAGS[@]}"
+
+      - name: Compare workload benchmark against baseline
+        id: compare-workload-baseline
+        if: steps.select.outputs.run_profile == 'true'
+        run: |
+          python3 tools/ci/report_benchmarks.py \
+            --title "OpenSim Workload Benchmark (${{ matrix.profile }})" \
+            --results-dir "build/opensim-workload-reports/${{ matrix.profile }}.json" \
+            --baseline tools/ci/opensim_workload_baseline.json \
+            --suite "${{ matrix.profile }}"
+
+      - name: Upload workload benchmark JSON report
+        if: always() && steps.select.outputs.run_profile == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opensim-workload-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/opensim-workload-reports/${{ matrix.profile }}.json
+            core/build/reports/live-latency/**/*.json
+          if-no-files-found: ignore
+
+      - name: Upload OpenSim console log and JUnit reports on failure
+        if: (failure() || cancelled()) && steps.select.outputs.run_profile == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opensim-workload-failure-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             /tmp/linkpoint-opensim/opensim.log
             core/build/test-results/liveTest/**/*.xml

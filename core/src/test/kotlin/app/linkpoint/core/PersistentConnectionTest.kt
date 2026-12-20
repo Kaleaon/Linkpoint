@@ -542,10 +542,12 @@ class PersistentConnectionTest {
         try {
             // 1) Exhaustion after 3 failed attempts.
             val exhaustedCount = CompletableDeferred<Int>()
-            controller.start(
-                shouldContinue = { true },
-                attemptReconnect = { ReconnectAttemptResult.RETRY },
-                onExhausted = { exhaustedCount.complete(it) },
+            assertTrue(
+                controller.start(
+                    shouldContinue = { true },
+                    attemptReconnect = { ReconnectAttemptResult.RETRY },
+                    onExhausted = { exhaustedCount.complete(it) },
+                ),
             )
             val _ = controller.state.awaitStateValue(what = "Exhausted") { it as? AutoReconnectState.Exhausted }
             assertEquals(3, withTimeout(5_000L) { exhaustedCount.await() })
@@ -553,13 +555,17 @@ class PersistentConnectionTest {
             // 2) Immediate abort (e.g. MFA required or auth rejected) returns to Idle without retrying.
             val abortAttempts = AtomicInteger(0)
             val abortSignal = TestSignal()
-            controller.start(
-                shouldContinue = { true },
-                attemptReconnect = {
-                    abortAttempts.incrementAndGet()
-                    abortSignal.signal()
-                    ReconnectAttemptResult.ABORT
-                },
+            // Restarting immediately after Exhausted must be accepted, not
+            // dropped because the exhausted job has not finished unwinding.
+            assertTrue(
+                controller.start(
+                    shouldContinue = { true },
+                    attemptReconnect = {
+                        abortAttempts.incrementAndGet()
+                        abortSignal.signal()
+                        ReconnectAttemptResult.ABORT
+                    },
+                ),
             )
             val _ = abortSignal.awaitValue(what = "abort attempt") { abortAttempts.get().takeIf { it == 1 } }
             val _ = controller.state.awaitState(what = "Idle after abort") { it == AutoReconnectState.Idle }

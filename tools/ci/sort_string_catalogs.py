@@ -2,7 +2,8 @@
 """Deterministically sort Android string XML catalogs alphabetically by resource name.
 
 Supports --check (CI / pre-commit verification) and --fix (in-place auto-formatting)
-across all app/src/main/res/values*/strings*.xml catalogs.
+across all app/src/main/res/values*/strings*.xml and
+wear/src/main/res/values*/strings*.xml catalogs.
 
 Preserves exact XML declarations, <resources ...> attributes, XML escaping,
 translatable="false", formatted="false", indentation, and UTF-8 encoding.
@@ -11,13 +12,23 @@ translatable="false", formatted="false", indentation, and UTF-8 encoding.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_RES_DIR = REPO_ROOT / "app/src/main/res"
+DEFAULT_RES_DIRS: tuple[Path, ...] = (
+    REPO_ROOT / "app/src/main/res",
+    REPO_ROOT / "wear/src/main/res",
+)
+
+
+def resolve_default_res_dirs() -> list[Path]:
+    """Return existing default Android res directories (falling back to all defaults if none exist)."""
+    existing = [res_dir for res_dir in DEFAULT_RES_DIRS if res_dir.is_dir()]
+    return existing if existing else list(DEFAULT_RES_DIRS)
 
 # Match opening <resources ...> and closing </resources>
 RESOURCES_OPEN_RE = re.compile(r"<resources(?:\s[^>]*)?>", re.DOTALL)
@@ -136,11 +147,27 @@ def format_catalog(raw_text: str, file_path: Path) -> tuple[str, bool, list[str]
     return formatted_text, is_sorted, out_of_order
 
 
-def check_or_fix_catalogs(res_dir: Path, *, fix: bool) -> int:
-    catalogs = discover_string_catalogs(res_dir)
-    if not catalogs:
-        print(f"sort_string_catalogs error: no values*/strings*.xml files found under {res_dir}", file=sys.stderr)
+def check_or_fix_catalogs(res_dirs: Path | Sequence[Path], *, fix: bool) -> int:
+    target_dirs = [res_dirs] if isinstance(res_dirs, Path) else list(res_dirs)
+    if not target_dirs:
+        print("sort_string_catalogs error: no resource directories specified", file=sys.stderr)
         return 1
+
+    catalogs: list[Path] = []
+    seen: set[Path] = set()
+    for res_dir in target_dirs:
+        dir_catalogs = discover_string_catalogs(res_dir)
+        if not dir_catalogs:
+            print(
+                f"sort_string_catalogs error: no values*/strings*.xml files found under {res_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        for catalog in dir_catalogs:
+            resolved = catalog.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                catalogs.append(catalog)
 
     unsorted_files: list[tuple[Path, list[str]]] = []
     fixed_count = 0
@@ -202,12 +229,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--res-dir",
+        action="append",
         type=Path,
-        default=DEFAULT_RES_DIR,
-        help="Path to Android res directory (defaults to app/src/main/res).",
+        default=None,
+        help=(
+            "Path to Android res directory (may be specified multiple times; "
+            "defaults to existing directories in app/src/main/res and wear/src/main/res)."
+        ),
     )
     args = parser.parse_args(argv)
-    return check_or_fix_catalogs(args.res_dir, fix=args.fix)
+    res_dirs = args.res_dir if args.res_dir is not None else resolve_default_res_dirs()
+    return check_or_fix_catalogs(res_dirs, fix=args.fix)
 
 
 if __name__ == "__main__":

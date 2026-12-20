@@ -1,11 +1,13 @@
 package app.linkpoint.viewer.data
 
+import androidx.annotation.StringRes
+import app.linkpoint.viewer.R
 import java.util.Locale
 
 /** Movement control style selectable right on the World HUD or inside Quick-Prefs. */
-enum class MovementControlStyle(val label: String, val shortLabel: String) {
-    DPAD("D-Pad", "D-Pad"),
-    JOYSTICK("Touch Joystick", "Joystick"),
+enum class MovementControlStyle(val label: String, val shortLabel: String, @param:StringRes val labelRes: Int, @param:StringRes val shortLabelRes: Int) {
+    DPAD("D-Pad", "D-Pad", labelRes = R.string.enum_movement_control_style_dpad, shortLabelRes = R.string.enum_movement_control_style_dpad_short_label),
+    JOYSTICK("Touch Joystick", "Joystick", labelRes = R.string.enum_movement_control_style_joystick, shortLabelRes = R.string.enum_movement_control_style_joystick_short_label),
     ;
 
     companion object {
@@ -14,9 +16,9 @@ enum class MovementControlStyle(val label: String, val shortLabel: String) {
 }
 
 /** Horizontal axis behavior for the on-screen virtual touch joystick. */
-enum class JoystickHorizontalMode(val label: String) {
-    TURN("Turn Left / Right"),
-    STRAFE("Strafe Left / Right"),
+enum class JoystickHorizontalMode(val label: String, @param:StringRes val labelRes: Int) {
+    TURN("Turn Left / Right", labelRes = R.string.enum_joystick_horizontal_mode_turn),
+    STRAFE("Strafe Left / Right", labelRes = R.string.enum_joystick_horizontal_mode_strafe),
     ;
 
     companion object {
@@ -25,10 +27,10 @@ enum class JoystickHorizontalMode(val label: String) {
 }
 
 /** Bottom-corner placement for the on-screen World movement pad and opposing Cam/Fly cluster. */
-enum class ThumbstickPlacement(val label: String, val shortLabel: String) {
-    LEFT("Left", "Left"),
-    RIGHT("Right", "Right"),
-    AUTO_HIDE("Auto-Hide", "Auto"),
+enum class ThumbstickPlacement(val label: String, val shortLabel: String, @param:StringRes val labelRes: Int, @param:StringRes val shortLabelRes: Int) {
+    LEFT("Left", "Left", labelRes = R.string.enum_thumbstick_placement_left, shortLabelRes = R.string.enum_thumbstick_placement_left_short_label),
+    RIGHT("Right", "Right", labelRes = R.string.enum_thumbstick_placement_right, shortLabelRes = R.string.enum_thumbstick_placement_right_short_label),
+    AUTO_HIDE("Auto-Hide", "Auto", labelRes = R.string.enum_thumbstick_placement_auto_hide, shortLabelRes = R.string.enum_thumbstick_placement_auto_hide_short_label),
     ;
 
     companion object {
@@ -37,10 +39,10 @@ enum class ThumbstickPlacement(val label: String, val shortLabel: String) {
 }
 
 /** Action performed when double-tapping land or non-avatar surfaces in the 3D viewport. */
-enum class DoubleTapLandAction(val label: String, val shortLabel: String) {
-    NONE("None", "None"),
-    AUTO_PILOT_WALK("Auto-pilot Walk", "Walk"),
-    LOCAL_TELEPORT("Local Teleport", "Teleport"),
+enum class DoubleTapLandAction(val label: String, val shortLabel: String, @param:StringRes val labelRes: Int, @param:StringRes val shortLabelRes: Int) {
+    NONE("None", "None", labelRes = R.string.enum_double_tap_land_action_none, shortLabelRes = R.string.enum_double_tap_land_action_none_short_label),
+    AUTO_PILOT_WALK("Auto-pilot Walk", "Walk", labelRes = R.string.enum_double_tap_land_action_auto_pilot_walk, shortLabelRes = R.string.enum_double_tap_land_action_auto_pilot_walk_short_label),
+    LOCAL_TELEPORT("Local Teleport", "Teleport", labelRes = R.string.enum_double_tap_land_action_local_teleport, shortLabelRes = R.string.enum_double_tap_land_action_local_teleport_short_label),
     ;
 
     val isEnabled: Boolean get() = this != NONE

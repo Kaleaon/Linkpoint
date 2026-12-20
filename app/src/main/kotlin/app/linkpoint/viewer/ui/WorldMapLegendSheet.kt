@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,6 +39,9 @@ import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCheckboxRow
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Persisted World Map overlay layer visibility state. */
 @Immutable
@@ -50,6 +52,7 @@ internal data class WorldMapOverlayLayers(
     val showGeneralEvents: Boolean = true,
     val showModerateEvents: Boolean = true,
     val showAdultEvents: Boolean = false,
+    val showPhotoMemories: Boolean = true,
 ) {
     fun activeMapItemTypes(): List<Int> = MapItemType.activeItemTypesForLayers(
         showPeople = showPeople,
@@ -80,6 +83,7 @@ internal data class WorldMapOverlayLayers(
             showGeneralEvents = prefs.worldMapShowGeneralEvents,
             showModerateEvents = prefs.worldMapShowModerateEvents,
             showAdultEvents = prefs.worldMapShowAdultEvents,
+            showPhotoMemories = prefs.worldMapShowPhotoMemories,
         )
 
         fun saveToPrefs(prefs: Prefs, layers: WorldMapOverlayLayers) {
@@ -89,6 +93,7 @@ internal data class WorldMapOverlayLayers(
             prefs.worldMapShowGeneralEvents = layers.showGeneralEvents
             prefs.worldMapShowModerateEvents = layers.showModerateEvents
             prefs.worldMapShowAdultEvents = layers.showAdultEvents
+            prefs.worldMapShowPhotoMemories = layers.showPhotoMemories
         }
     }
 }
@@ -99,6 +104,7 @@ internal enum class WorldMapPinShape {
     DIAMOND,
     SQUARE,
     TRIANGLE,
+    STAR,
 }
 
 /** Semantic pin colors for each World Map overlay category. */
@@ -110,6 +116,7 @@ internal data class WorldMapPinPalette(
     val generalEvent: Color,
     val moderateEvent: Color,
     val adultEvent: Color,
+    val photoMemory: Color,
     val halo: Color,
 )
 
@@ -121,9 +128,10 @@ internal fun rememberWorldMapPinPalette(): WorldMapPinPalette {
         people = lp.ok,
         infohub = lp.info,
         landForSale = lp.warn,
-        generalEvent = Color(0xFF3B82F6),
-        moderateEvent = Color(0xFFA855F7),
+        generalEvent = cs.primary,
+        moderateEvent = cs.tertiary,
         adultEvent = cs.error,
+        photoMemory = cs.secondary,
         halo = cs.surface,
     )
 }
@@ -165,7 +173,25 @@ internal fun DrawScope.drawWorldMapPin(
             drawPath(trianglePath(center, haloRadius), color = haloColor)
             drawPath(trianglePath(center, radius), color = fillColor)
         }
+
+        WorldMapPinShape.STAR -> {
+            drawPath(starPath(center, haloRadius), color = haloColor)
+            drawPath(starPath(center, radius), color = fillColor)
+        }
     }
+}
+
+private fun starPath(center: Offset, outerRadius: Float): Path = Path().apply {
+    val innerRadius = outerRadius * 0.48f
+    val points = 5
+    for (i in 0 until points * 2) {
+        val r = if (i % 2 == 0) outerRadius else innerRadius
+        val angle = -PI / 2.0 + i * PI / points
+        val x = center.x + (cos(angle) * r).toFloat()
+        val y = center.y + (sin(angle) * r).toFloat()
+        if (i == 0) moveTo(x, y) else lineTo(x, y)
+    }
+    close()
 }
 
 private fun diamondPath(center: Offset, radius: Float): Path = Path().apply {
@@ -206,7 +232,6 @@ internal fun WorldMapLegendSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -289,6 +314,15 @@ internal fun WorldMapLegendSheet(
                 checked = layers.showAdultEvents,
                 onCheckedChange = { checked -> onUpdateLayers { it.copy(showAdultEvents = checked) } },
                 testTag = "world_map_legend_toggle_adult_events",
+            )
+            WorldMapLegendToggleRow(
+                label = stringResource(R.string.world_map_legend_layer_photo_memories),
+                shape = WorldMapPinShape.STAR,
+                fillColor = palette.photoMemory,
+                haloColor = palette.halo,
+                checked = layers.showPhotoMemories,
+                onCheckedChange = { checked -> onUpdateLayers { it.copy(showPhotoMemories = checked) } },
+                testTag = "world_map_legend_toggle_photo_memories",
             )
 
             Spacer(Modifier.height(12.dp))

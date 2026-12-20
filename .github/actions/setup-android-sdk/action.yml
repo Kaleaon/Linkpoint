@@ -1,10 +1,10 @@
 name: Set up Android SDK 37
 description: >-
   Prepares a user-owned cache directory ($HOME/.cache/android-sdk-37), caches
-  Android SDK platform 37.0, build-tools 37.0.0, and NDK 28.2.13676358 under key
-  android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-v1, installs missing packages
-  via sdkmanager with bounded retries and cleanup, symlinks them into
-  ANDROID_HOME, and exposes the Android SDK root directory.
+  Android SDK platform 37.0, build-tools 37.0.0, NDK 28.2.13676358, and CMake
+  3.22.1 under key android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-cmake-3.22.1-v2,
+  installs missing packages via sdkmanager with bounded retries and cleanup,
+  symlinks them into ANDROID_HOME, and exposes the Android SDK root directory.
 
 outputs:
   dir:
@@ -26,16 +26,19 @@ runs:
             "$SDK_DIR/platforms" \
             "$SDK_DIR/build-tools" \
             "$SDK_DIR/ndk" \
+            "$SDK_DIR/cmake" \
             "$SDK_DIR/licenses" 2>/dev/null || mkdir -p \
             "$SDK_DIR/platforms" \
             "$SDK_DIR/build-tools" \
             "$SDK_DIR/ndk" \
+            "$SDK_DIR/cmake" \
             "$SDK_DIR/licenses"
           sudo chown "$(id -u):$(id -g)" \
             "$SDK_DIR" \
             "$SDK_DIR/platforms" \
             "$SDK_DIR/build-tools" \
-            "$SDK_DIR/ndk" 2>/dev/null || true
+            "$SDK_DIR/ndk" \
+            "$SDK_DIR/cmake" 2>/dev/null || true
           sudo chown -R "$(id -u):$(id -g)" \
             "$SDK_DIR/licenses" 2>/dev/null || true
         else
@@ -43,6 +46,7 @@ runs:
             "$SDK_DIR/platforms" \
             "$SDK_DIR/build-tools" \
             "$SDK_DIR/ndk" \
+            "$SDK_DIR/cmake" \
             "$SDK_DIR/licenses"
         fi
         mkdir -p "$CACHE_DIR"
@@ -53,10 +57,10 @@ runs:
     # SDK preinstalled (ANDROID_HOME=/usr/local/lib/android/sdk), and
     # android-actions/setup-android@v3 breaks on current runners — it
     # asks sdkmanager for the long-removed legacy "tools" package.
-    # Cache the SDK 37 platform, build-tools, and pinned NDK packages in a
-    # user-owned directory and symlink them into ANDROID_HOME so actions/cache
-    # restores cleanly.
-    - name: Cache Android SDK platform 37.0, build-tools 37.0.0, and NDK 28.2.13676358
+    # Cache the SDK 37 platform, build-tools, pinned NDK, and pinned CMake
+    # packages in a user-owned directory and symlink them into ANDROID_HOME
+    # so actions/cache restores cleanly.
+    - name: Cache Android SDK platform 37.0, build-tools 37.0.0, NDK 28.2.13676358, and CMake 3.22.1
       id: cache-android-sdk
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -64,9 +68,10 @@ runs:
           ${{ steps.locate-android-sdk.outputs.cache_dir }}/platforms/android-37.0
           ${{ steps.locate-android-sdk.outputs.cache_dir }}/build-tools/37.0.0
           ${{ steps.locate-android-sdk.outputs.cache_dir }}/ndk/28.2.13676358
-        key: android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-v1
+          ${{ steps.locate-android-sdk.outputs.cache_dir }}/cmake/3.22.1
+        key: android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-cmake-3.22.1-v2
 
-    - name: Accept Android SDK licenses and install SDK 37 and NDK packages
+    - name: Accept Android SDK licenses and install SDK 37, NDK, and CMake packages
       shell: bash
       env:
         SDK_CACHE_HIT: ${{ steps.cache-android-sdk.outputs.cache-hit }}
@@ -75,6 +80,7 @@ runs:
       run: |
         set -euo pipefail
         NDK_VERSION="28.2.13676358"
+        CMAKE_VERSION="3.22.1"
         SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)
         echo "sdkmanager: $SDKMANAGER"
         test -n "$SDKMANAGER"
@@ -92,49 +98,57 @@ runs:
           || [ ! -f "$SDK_CACHE_DIR/platforms/android-37.0/android.jar" ] \
           || [ ! -f "$SDK_CACHE_DIR/build-tools/37.0.0/aapt2" ] \
           || [ ! -f "$SDK_CACHE_DIR/ndk/$NDK_VERSION/source.properties" ] \
-          || [ ! -f "$SDK_CACHE_DIR/ndk/$NDK_VERSION/package.xml" ]; then
+          || [ ! -f "$SDK_CACHE_DIR/ndk/$NDK_VERSION/package.xml" ] \
+          || [ ! -f "$SDK_CACHE_DIR/cmake/$CMAKE_VERSION/bin/cmake" ]; then
           sdk_installed=false
           for attempt in 1 2 3; do
             cleanup_sdk_paths \
               "$SDK_DIR/.temp" \
               "$SDK_DIR/platforms/android-37.0" \
               "$SDK_DIR/build-tools/37.0.0" \
-              "$SDK_DIR/ndk/$NDK_VERSION"
-            if "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;$NDK_VERSION" \
+              "$SDK_DIR/ndk/$NDK_VERSION" \
+              "$SDK_DIR/cmake/$CMAKE_VERSION"
+            if "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" \
               && [ -f "$SDK_DIR/platforms/android-37.0/android.jar" ] \
               && [ -f "$SDK_DIR/build-tools/37.0.0/aapt2" ] \
               && [ -f "$SDK_DIR/ndk/$NDK_VERSION/source.properties" ] \
-              && [ -f "$SDK_DIR/ndk/$NDK_VERSION/package.xml" ]; then
+              && [ -f "$SDK_DIR/ndk/$NDK_VERSION/package.xml" ] \
+              && [ -f "$SDK_DIR/cmake/$CMAKE_VERSION/bin/cmake" ]; then
               sdk_installed=true
               break
             fi
-            echo "sdkmanager attempt $attempt failed for SDK 37 / NDK $NDK_VERSION." >&2
+            echo "sdkmanager attempt $attempt failed for SDK 37 / NDK $NDK_VERSION / CMake $CMAKE_VERSION." >&2
             if [ "$attempt" -lt 3 ]; then
               sleep $((attempt * 5))
             fi
           done
           if [ "$sdk_installed" != "true" ]; then
-            echo "Failed to install Android SDK 37 packages and NDK $NDK_VERSION after 3 attempts." >&2
+            echo "Failed to install Android SDK 37 packages, NDK $NDK_VERSION, and CMake $CMAKE_VERSION after 3 attempts." >&2
             exit 1
           fi
           rm -rf \
             "$SDK_CACHE_DIR/platforms/android-37.0" \
             "$SDK_CACHE_DIR/build-tools/37.0.0" \
-            "$SDK_CACHE_DIR/ndk/$NDK_VERSION"
+            "$SDK_CACHE_DIR/ndk/$NDK_VERSION" \
+            "$SDK_CACHE_DIR/cmake/$CMAKE_VERSION"
           mkdir -p \
             "$SDK_CACHE_DIR/platforms" \
             "$SDK_CACHE_DIR/build-tools" \
-            "$SDK_CACHE_DIR/ndk"
+            "$SDK_CACHE_DIR/ndk" \
+            "$SDK_CACHE_DIR/cmake"
           mv "$SDK_DIR/platforms/android-37.0" "$SDK_CACHE_DIR/platforms/android-37.0"
           mv "$SDK_DIR/build-tools/37.0.0" "$SDK_CACHE_DIR/build-tools/37.0.0"
           mv "$SDK_DIR/ndk/$NDK_VERSION" "$SDK_CACHE_DIR/ndk/$NDK_VERSION"
+          mv "$SDK_DIR/cmake/$CMAKE_VERSION" "$SDK_CACHE_DIR/cmake/$CMAKE_VERSION"
         else
-          echo "Using cached Android SDK platform 37.0, build-tools 37.0.0, and NDK $NDK_VERSION"
+          echo "Using cached Android SDK platform 37.0, build-tools 37.0.0, NDK $NDK_VERSION, and CMake $CMAKE_VERSION"
         fi
         cleanup_sdk_paths \
           "$SDK_DIR/platforms/android-37.0" \
           "$SDK_DIR/build-tools/37.0.0" \
-          "$SDK_DIR/ndk/$NDK_VERSION"
+          "$SDK_DIR/ndk/$NDK_VERSION" \
+          "$SDK_DIR/cmake/$CMAKE_VERSION"
         ln -s "$SDK_CACHE_DIR/platforms/android-37.0" "$SDK_DIR/platforms/android-37.0"
         ln -s "$SDK_CACHE_DIR/build-tools/37.0.0" "$SDK_DIR/build-tools/37.0.0"
         ln -s "$SDK_CACHE_DIR/ndk/$NDK_VERSION" "$SDK_DIR/ndk/$NDK_VERSION"
+        ln -s "$SDK_CACHE_DIR/cmake/$CMAKE_VERSION" "$SDK_DIR/cmake/$CMAKE_VERSION"

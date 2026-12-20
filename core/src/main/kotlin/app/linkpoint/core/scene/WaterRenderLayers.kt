@@ -10,22 +10,26 @@ package app.linkpoint.core.scene
  * (bitmask 0x01) is visible"). So water entities live on their own layer
  * bit and both Views opt in/out explicitly:
  *
- * - the main View shows layer 0 + water + non-caster ([MAIN_VIEW_LAYERS]), or
- *   layer 0 + water + mirror + non-caster when planar mirrors are enabled
- *   ([MAIN_VIEW_WITH_MIRROR_LAYERS]);
+ * - the main View shows layer 0 + water + non-caster + screen overlay
+ *   ([MAIN_VIEW_LAYERS]), or layer 0 + water + mirror + non-caster + screen
+ *   overlay when planar mirrors are enabled ([MAIN_VIEW_WITH_MIRROR_LAYERS]);
  * - the refraction View shows layer 0 + non-caster ([REFRACTION_VIEW_LAYERS]),
  *   so the offscreen target holds the scene behind the water;
  * - the planar mirror and local probe capture Views show layer 0 + water +
  *   non-caster ([MIRROR_VIEW_LAYERS] / [PROBE_CAPTURE_VIEW_LAYERS]), excluding
- *   [MIRROR_LAYER] to prevent self-reflection;
+ *   [MIRROR_LAYER] to prevent self-reflection and [SCREEN_OVERLAY_LAYER] so
+ *   mono screen-space overlays never bake into reflections;
  * - the projector shadow View shows layer 0 only ([PROJECTOR_SHADOW_VIEW_LAYERS]),
- *   excluding water (bit 1), planar mirrors (bit 2), and non-shadow-casting
- *   effects/translucent prims (bit 3).
+ *   excluding water (bit 1), planar mirrors (bit 2), non-shadow-casting
+ *   effects/translucent prims (bit 3), and screen overlays (bit 4).
  *
  * Bit 1 is assigned to water (region water, prim-water surfaces and finite-box
  * walls). Bit 2 is assigned to planar mirrors. Bit 3 is assigned to
- * non-shadow-casting entities (sky, clouds, stars, aurora, god rays, particles,
- * weather, beacon, and translucent blend prims).
+ * non-shadow-casting world-space entities (sky, clouds, stars, aurora,
+ * particles, weather, beacon, and translucent blend prims). Bit 4 is assigned
+ * to mono screen-space overlays (radial sun/moon god rays) that depend on the
+ * mono viewport projection and must stay excluded from offscreen, panorama,
+ * and stereo views.
  *
  * This object is pure (no Filament dependency) so the assignment is pinned
  * by JVM unit tests ([WaterRenderLayersTest]); the app code only passes
@@ -50,26 +54,33 @@ object WaterRenderLayers {
     /** Mask with only the non-caster bit set. */
     const val NON_CASTER_LAYER_MASK = 0x08
 
+    /** Bit index of the mono screen-overlay layer (screen-space god rays; mono main View only). */
+    const val SCREEN_OVERLAY_LAYER = 4
+
+    /** Mask with only the screen-overlay bit set. */
+    const val SCREEN_OVERLAY_LAYER_MASK = 0x10
+
     /** Mask with only the default layer (layer 0) set. */
     const val DEFAULT_LAYER_MASK = 0x01
 
-    /** Layers the main View shows: default + water + non-caster. */
-    const val MAIN_VIEW_LAYERS = DEFAULT_LAYER_MASK or WATER_LAYER_MASK or NON_CASTER_LAYER_MASK // 0x0B
+    /** Layers the mono main View shows: default + water + non-caster + screen overlay. */
+    const val MAIN_VIEW_LAYERS =
+        DEFAULT_LAYER_MASK or WATER_LAYER_MASK or NON_CASTER_LAYER_MASK or SCREEN_OVERLAY_LAYER_MASK // 0x1B
 
-    /** Layers the main View shows when planar mirrors are enabled: default + water + mirror + non-caster. */
+    /** Layers the mono main View shows when planar mirrors are enabled: default + water + mirror + non-caster + screen overlay. */
     const val MAIN_VIEW_WITH_MIRROR_LAYERS =
-        DEFAULT_LAYER_MASK or WATER_LAYER_MASK or MIRROR_LAYER_MASK or NON_CASTER_LAYER_MASK // 0x0F
+        DEFAULT_LAYER_MASK or WATER_LAYER_MASK or MIRROR_LAYER_MASK or NON_CASTER_LAYER_MASK or SCREEN_OVERLAY_LAYER_MASK // 0x1F
 
-    /** Layers the refraction View shows: default + non-caster — water excluded. */
+    /** Layers the refraction View shows: default + non-caster — water and screen overlays excluded. */
     const val REFRACTION_VIEW_LAYERS = DEFAULT_LAYER_MASK or NON_CASTER_LAYER_MASK // 0x09
 
-    /** Layers the planar mirror View shows: default + water + non-caster — mirror layer excluded to prevent self-reflection. */
+    /** Layers the planar mirror View shows: default + water + non-caster — mirror and screen-overlay layers excluded. */
     const val MIRROR_VIEW_LAYERS = DEFAULT_LAYER_MASK or WATER_LAYER_MASK or NON_CASTER_LAYER_MASK // 0x0B
 
-    /** Layers the local probe cubemap capture View shows: default + water + non-caster — mirror layer excluded. */
+    /** Layers the local probe cubemap capture View shows: default + water + non-caster — mirror and screen-overlay layers excluded. */
     const val PROBE_CAPTURE_VIEW_LAYERS = DEFAULT_LAYER_MASK or WATER_LAYER_MASK or NON_CASTER_LAYER_MASK // 0x0B
 
-    /** Layers the projector shadow View shows: default casters only — water, mirrors, and non-casters excluded. */
+    /** Layers the projector shadow View shows: default casters only — water, mirrors, non-casters, and screen overlays excluded. */
     const val PROJECTOR_SHADOW_VIEW_LAYERS = DEFAULT_LAYER_MASK // 0x01
 
     /**
@@ -111,6 +122,18 @@ object WaterRenderLayers {
     const val NON_CASTER_LAYER_VALUES = NON_CASTER_LAYER_MASK // 0x08
 
     /**
+     * The `select` argument for `RenderableManager.Builder.layerMask` when
+     * moving a screen-space overlay entity onto [SCREEN_OVERLAY_LAYER] (bits 0 and 4).
+     */
+    const val SCREEN_OVERLAY_LAYER_SELECT = DEFAULT_LAYER_MASK or SCREEN_OVERLAY_LAYER_MASK // 0x11
+
+    /**
+     * The `values` argument paired with [SCREEN_OVERLAY_LAYER_SELECT]: bit 4 set,
+     * bit 0 clear — the entity ends up on [SCREEN_OVERLAY_LAYER] only.
+     */
+    const val SCREEN_OVERLAY_LAYER_VALUES = SCREEN_OVERLAY_LAYER_MASK // 0x10
+
+    /**
      * The `values` argument paired with [NON_CASTER_LAYER_SELECT] to restore an
      * entity back to the default shadow-caster layer (bit 0 set, bit 3 clear).
      */
@@ -137,6 +160,13 @@ object WaterRenderLayers {
      */
     fun nonCasterOnlyLayerMask(mask: Int): Int = (mask and NON_CASTER_LAYER_SELECT.inv()) or NON_CASTER_LAYER_VALUES
 
+    /**
+     * The renderable mask that results from moving [mask] onto the screen-overlay
+     * layer only: bits 0 and 4 are replaced by [SCREEN_OVERLAY_LAYER_VALUES], all
+     * other bits are kept. A default renderable (0x01) becomes 0x10.
+     */
+    fun screenOverlayOnlyLayerMask(mask: Int): Int = (mask and SCREEN_OVERLAY_LAYER_SELECT.inv()) or SCREEN_OVERLAY_LAYER_VALUES
+
     /** True when [mask] has the water bit set. */
     fun isOnWaterLayer(mask: Int): Boolean = mask and WATER_LAYER_MASK != 0
 
@@ -146,6 +176,9 @@ object WaterRenderLayers {
     /** True when [mask] has the non-caster bit set. */
     fun isOnNonCasterLayer(mask: Int): Boolean = mask and NON_CASTER_LAYER_MASK != 0
 
+    /** True when [mask] has the screen-overlay bit set. */
+    fun isOnScreenOverlayLayer(mask: Int): Boolean = mask and SCREEN_OVERLAY_LAYER_MASK != 0
+
     /** True when a View showing [visibleLayers] renders the water layer. */
     fun waterVisible(visibleLayers: Int): Boolean = visibleLayers and WATER_LAYER_MASK != 0
 
@@ -154,4 +187,7 @@ object WaterRenderLayers {
 
     /** True when a View showing [visibleLayers] renders the non-caster layer. */
     fun nonCasterVisible(visibleLayers: Int): Boolean = visibleLayers and NON_CASTER_LAYER_MASK != 0
+
+    /** True when a View showing [visibleLayers] renders the screen-overlay layer. */
+    fun screenOverlayVisible(visibleLayers: Int): Boolean = visibleLayers and SCREEN_OVERLAY_LAYER_MASK != 0
 }

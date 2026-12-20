@@ -1,7 +1,9 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -11,6 +13,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.drawText
@@ -37,6 +41,7 @@ fun ViewportHoverTooltipOverlay(
     hoveredTargetFlow: StateFlow<ViewportHoverTarget?>,
     visible: Boolean,
     modifier: Modifier = Modifier,
+    safeDrawingInsets: WindowInsets = WindowInsets.safeDrawing,
 ) {
     if (!visible) return
 
@@ -46,6 +51,12 @@ fun ViewportHoverTooltipOverlay(
     val cursorY = target?.screenY ?: return
 
     val cs = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val safeLeftPx = safeDrawingInsets.getLeft(density, layoutDirection).toFloat()
+    val safeTopPx = safeDrawingInsets.getTop(density).toFloat()
+    val safeRightPx = safeDrawingInsets.getRight(density, layoutDirection).toFloat()
+    val safeBottomPx = safeDrawingInsets.getBottom(density).toFloat()
     val textMeasurer = rememberTextMeasurer(cacheSize = 16)
     val textStyle = MaterialTheme.typography.labelMedium.copy(
         fontSize = 12.sp,
@@ -65,11 +76,14 @@ fun ViewportHoverTooltipOverlay(
         val padH = 10.dp.toPx()
         val padV = 5.dp.toPx()
         val edgeInset = 8.dp.toPx()
+        val minLeftBound = safeLeftPx + edgeInset
+        val minTopBound = safeTopPx + edgeInset
         val cursorOffsetX = 14.dp.toPx()
         val cursorOffsetY = 18.dp.toPx()
         val cornerRadius = 8.dp.toPx()
         val borderWidth = 1.dp.toPx()
-        val maxPillWidth = minOf(240.dp.toPx(), size.width - edgeInset * 2f).coerceAtLeast(48f)
+        val safeWidth = (size.width - safeLeftPx - safeRightPx - edgeInset * 2f).coerceAtLeast(48f)
+        val maxPillWidth = minOf(240.dp.toPx(), safeWidth).coerceAtLeast(48f)
         val maxTextWidth = (maxPillWidth - padH * 2f).roundToInt().coerceAtLeast(16)
 
         val textLayout = textMeasurer.measure(
@@ -84,11 +98,13 @@ fun ViewportHoverTooltipOverlay(
 
         val rawLeft = cursorX + cursorOffsetX
         val rawTop = cursorY - pillH - cursorOffsetY
-        val left = rawLeft.coerceIn(edgeInset, (size.width - pillW - edgeInset).coerceAtLeast(edgeInset))
-        val top = if (rawTop < edgeInset) {
-            (cursorY + cursorOffsetY).coerceIn(edgeInset, (size.height - pillH - edgeInset).coerceAtLeast(edgeInset))
+        val maxLeftBound = (size.width - safeRightPx - pillW - edgeInset).coerceAtLeast(minLeftBound)
+        val maxTopBound = (size.height - safeBottomPx - pillH - edgeInset).coerceAtLeast(minTopBound)
+        val left = rawLeft.coerceIn(minLeftBound, maxLeftBound)
+        val top = if (rawTop < minTopBound) {
+            (cursorY + cursorOffsetY).coerceIn(minTopBound, maxTopBound)
         } else {
-            rawTop.coerceIn(edgeInset, (size.height - pillH - edgeInset).coerceAtLeast(edgeInset))
+            rawTop.coerceIn(minTopBound, maxTopBound)
         }
 
         val topLeft = Offset(left, top)

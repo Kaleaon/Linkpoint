@@ -540,9 +540,10 @@ object ObjectPackets {
         acceleration: Vec3 = Vec3.ZERO,
         angularVelocity: Vec3 = Vec3.ZERO,
         collisionPlane: Vec4 = Vec4(0f, 0f, 1f, 0f),
+        state: Int = 0,
     ): ByteArray {
         fun u16(v: Float, lo: Float, hi: Float) = (((v - lo) / (hi - lo)) * 65535f).roundToInt().coerceIn(0, 65535)
-        val d = WireWriter().u32(localId).u8(0).u8(if (avatar) 1 else 0)
+        val d = WireWriter().u32(localId).u8(state).u8(if (avatar) 1 else 0)
         if (avatar) d.f32(collisionPlane.x).f32(collisionPlane.y).f32(collisionPlane.z).f32(collisionPlane.w)
         d.vec3(pos.x, pos.y, pos.z)
         d.u16(u16(velocity.x, -128f, 128f)).u16(u16(velocity.y, -128f, 128f)).u16(u16(velocity.z, -128f, 128f))

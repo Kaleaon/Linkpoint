@@ -1,5 +1,9 @@
 package app.linkpoint.viewer.world
 
+import android.view.Display
+import android.view.SurfaceView
+import app.linkpoint.viewer.world.gles.GlesPlanetRenderer
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -148,5 +152,29 @@ class PlanetRendererLifecycleTest {
         assertTrue("destroy() calls bounded engine.flushAndWait( before destroying index buffers", flushAt in 0 until destroyIbAt)
         assertTrue("destroy() calls bounded engine.flushAndWait( before destroying materials", flushAt in 0 until destroyMaterialsAt)
         assertTrue("destroy() calls bounded engine.flushAndWait( before engine.destroy()", flushAt in 0 until destroyEngineAt)
+    }
+
+    @Test
+    fun `planetRenderSurface contract and both backends declare attachSurface and updateDisplay`() {
+        val contractTypes = listOf(
+            PlanetRenderSurface::class.java,
+            PlanetRenderer::class.java,
+            GlesPlanetRenderer::class.java,
+        )
+        for (type in contractTypes) {
+            val attachMethod = type.getMethod("attachSurface", SurfaceView::class.java)
+            assertEquals("${type.simpleName}.attachSurface returns Unit", Void.TYPE, attachMethod.returnType)
+
+            val updateDisplayMethod = type.getMethod("updateDisplay", Display::class.java)
+            assertEquals("${type.simpleName}.updateDisplay returns Unit", Void.TYPE, updateDisplayMethod.returnType)
+        }
+        assertTrue(
+            "PlanetRenderer implements PlanetRenderSurface",
+            PlanetRenderSurface::class.java.isAssignableFrom(PlanetRenderer::class.java),
+        )
+        assertTrue(
+            "GlesPlanetRenderer implements PlanetRenderSurface",
+            PlanetRenderSurface::class.java.isAssignableFrom(GlesPlanetRenderer::class.java),
+        )
     }
 }

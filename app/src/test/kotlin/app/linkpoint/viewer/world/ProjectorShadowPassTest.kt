@@ -208,13 +208,19 @@ class ProjectorShadowPassTest {
     @Test
     fun worldRendererKeepsProjectorEntitySuppressedAndDestroysMaterialsBeforeShadowPass() {
         val src = worldFile("WorldRenderer.kt")
+        // syncLights builds the shadow-candidate scratch list excluding
+        // the bound projector, then selects winners from that list.
         assertTrue(
             "syncLights excludes bound projector from selectSpotShadowLights",
-            src.contains("selectSpotShadowLights(specs.filter { it.localId != projector?.localId }"),
+            Regex(
+                "val projectorLocalId = projector\\?\\.localId[\\s\\S]*?" +
+                    "if \\(spec\\.localId != projectorLocalId\\) \\{[\\s\\S]*?" +
+                    "selectSpotShadowLights\\(shadowCandidateSpecs,",
+            ).containsMatchIn(src),
         )
         assertTrue(
             "syncLights keeps bound projector Filament light entity suppressed",
-            src.contains("if (spec.localId == projector?.localId) continue"),
+            src.contains("if (spec.localId == projectorLocalId) continue"),
         )
         assertTrue(
             "syncLights gates projector shadow pass via ProjectorShadowPass.shouldRenderShadowMap",
@@ -638,7 +644,7 @@ class ProjectorShadowPassTest {
     @Test
     fun worldRendererDirtyGatesProjectorShadowPassAndInvalidatesWhenDisabled() {
         val src = worldFile("WorldRenderer.kt")
-        val doFrameBody = src.substringAfter("override fun doFrame(").substringBefore("val cubemap = cubemapPoseOverride")
+        val doFrameBody = src.substringAfter("private fun runPreViewFramePasses(").substringBefore("private fun syncMonoOffscreenTargetSize(")
         assertTrue(
             "doFrame must gate ProjectorShadowPass via FilamentRenderPolicy.shouldRedrawProjectorShadowPass",
             doFrameBody.contains("FilamentRenderPolicy.shouldRedrawProjectorShadowPass("),

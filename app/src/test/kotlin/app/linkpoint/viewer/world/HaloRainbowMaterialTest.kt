@@ -19,10 +19,11 @@ import java.io.File
  *   `* ice_level` — no pow, no 22° constant anywhere (the ring is baked
  *   into the halo texture; "22°" exists only in the function name);
  * - both terms share one `optic_d = dot(dir, uLightNorm)` and are added to
- *   `color` before `toneMapSky`; neither texture cross-fades (no next
- *   samplers, no blend uniform — like the moon, unlike the sun);
- * - the viewer's ×2/clamp-5 post-scale is NOT reproduced — the trunk
- *   tone-maps instead, as for the rest of the dome;
+ *   linear HDR `color` before Filament's `ColorGrading` pass; neither texture
+ *   cross-fades (no next samplers, no blend uniform — like the moon, unlike
+ *   the sun);
+ * - the viewer's ×2/clamp-5 post-scale is NOT reproduced — Filament's
+ *   `ColorGrading` pipeline tone-maps the linear HDR dome once per frame;
  * - the no-light hobble (both levels zeroed when neither body is up,
  *   `lldrawpoolwlsky.cpp:197-202`) lives in the renderer, not the shader.
  *
@@ -139,7 +140,8 @@ class HaloRainbowMaterialTest {
         // .mat's own comment names the struck scale, the s194 trap).
         assertFalse("no times-two post-scale", src.contains("color.rgb *= 2"))
         assertFalse("no clamp-five post-scale", src.contains("clamp(color.rgb, vec3(0), vec3(5))"))
-        // The terms join the sky colour before the tone map, like the discs.
-        assertTrue("terms tone-mapped with the sky", src.contains("material.baseColor = vec4(toneMapSky(color), 1.0);"))
+        // The terms join the linear HDR sky colour before Filament ColorGrading, like the discs.
+        assertFalse("sky.mat must not call toneMapSky", src.contains("toneMapSky("))
+        assertTrue("terms output linear HDR radiance with the sky", src.contains("material.baseColor = vec4(color * getExposure(), 1.0);"))
     }
 }

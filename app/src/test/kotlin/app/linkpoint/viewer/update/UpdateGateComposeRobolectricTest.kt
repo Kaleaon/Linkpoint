@@ -1,9 +1,15 @@
 package app.linkpoint.viewer.update
 
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.isFocusable
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.data.Prefs
@@ -23,7 +29,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class UpdateGateComposeRobolectricTest {
 
     @get:Rule
@@ -151,5 +157,42 @@ class UpdateGateComposeRobolectricTest {
         assertEquals("", prefs.updateSkippedTag)
         assertEquals(UpdateUiState.Idle, controller.state.value)
         assertFalse(apk.exists())
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun downloadingDialogStaysOpenOnEscapeKey() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val prefs = Prefs(app)
+        val controller = UpdateController(
+            app = app,
+            prefs = prefs,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            appInForeground = MutableStateFlow(true),
+            notificationPoster = object : UpdateNotificationPoster {
+                override fun postReadyToInstall(release: ReleaseInfo) = Unit
+                override fun cancel() = Unit
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val release = sampleRelease("v2.0.0.263")
+        val downloadingState = UpdateUiState.Downloading(release = release, downloaded = 512L, total = 1024L)
+        controller.setStateForTest(downloadingState)
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                UpdateGate(controller = controller, runAutoCheck = false)
+            }
+        }
+
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("update_downloading_dialog").assertIsDisplayed()
+        val _ = composeRule.onNode(isHeading() and isFocusable()).performKeyInput {
+            pressKey(Key.Escape)
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(downloadingState, controller.state.value)
+        val _ = composeRule.onNodeWithTag("update_downloading_dialog").assertIsDisplayed()
     }
 }

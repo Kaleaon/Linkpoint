@@ -18,9 +18,11 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.TeleportPhase
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import kotlin.math.min
 
@@ -70,6 +72,18 @@ fun TeleportCrystalHero(
     contentDescription: String? = TeleportCrystalHeroDefaults.DEFAULT_CONTENT_DESCRIPTION,
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
+    // The English DEFAULT_CONTENT_DESCRIPTION stays as the pure-JVM test
+    // seam; the production composable resolves the default description
+    // from string resources so TalkBack speaks it in the app locale. A
+    // null (decorative) or caller-supplied custom description passes
+    // through unchanged.
+    val localizedDefaultDescription = stringResource(R.string.shell_teleport_crystal_hero_content_description)
+    val effectiveContentDescription =
+        if (contentDescription == TeleportCrystalHeroDefaults.DEFAULT_CONTENT_DESCRIPTION) {
+            localizedDefaultDescription
+        } else {
+            contentDescription
+        }
 
     val isFailed = phase == TeleportPhase.FAILED
     val validPct = stepPercent.coerceIn(0f, 100f)
@@ -184,7 +198,7 @@ fun TeleportCrystalHero(
     Canvas(
         modifier = modifier
             .size(size)
-            .crystalImageSemantics(contentDescription),
+            .crystalImageSemantics(effectiveContentDescription),
     ) {
         val masterSize = CrystalGeometry.MASTER_CANVAS_SIZE
         val baseScale = min(this.size.width, this.size.height) / masterSize

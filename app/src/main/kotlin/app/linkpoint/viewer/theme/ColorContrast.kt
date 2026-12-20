@@ -1,7 +1,10 @@
 package app.linkpoint.viewer.theme
 
+import androidx.compose.material3.ColorScheme
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import app.linkpoint.viewer.KeywordHighlightStyle
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -68,6 +71,32 @@ object ColorContrast {
     }
 
     /**
+     * Converts an HSL triple (`h` in `[0, 360)`, `s` and `l` in `[0, 1]`) to an opaque sRGB [Color].
+     */
+    fun fromHsl(h: Double, s: Double, l: Double): Color {
+        val normH = ((h % 360.0) + 360.0) % 360.0
+        val sat = s.coerceIn(0.0, 1.0)
+        val lig = l.coerceIn(0.0, 1.0)
+        val c = (1.0 - abs(2.0 * lig - 1.0)) * sat
+        val x = c * (1.0 - abs((normH / 60.0) % 2.0 - 1.0))
+        val m = lig - c / 2.0
+        val (r1, g1, b1) = when {
+            normH < 60.0 -> Triple(c, x, 0.0)
+            normH < 120.0 -> Triple(x, c, 0.0)
+            normH < 180.0 -> Triple(0.0, c, x)
+            normH < 240.0 -> Triple(0.0, x, c)
+            normH < 300.0 -> Triple(x, 0.0, c)
+            else -> Triple(c, 0.0, x)
+        }
+        return Color(
+            red = (r1 + m).toFloat().coerceIn(0f, 1f),
+            green = (g1 + m).toFloat().coerceIn(0f, 1f),
+            blue = (b1 + m).toFloat().coerceIn(0f, 1f),
+            alpha = 1f,
+        )
+    }
+
+    /**
      * Verifies that semantic [error] is visually distinguishable from [primary]
      * (different RGB, and either hue distance >= [minHueDeg] or luminance contrast >= [minLumRatio]),
      * matching `status-hue.error-distinct-from-primary` in `rules.mjs`.
@@ -84,6 +113,71 @@ object ColorContrast {
         val dist = hueDistance(toHsl(err).h, toHsl(pri).h)
         val lumRatio = contrastRatio(err, pri)
         return dist >= minHueDeg || lumRatio >= minLumRatio
+    }
+
+    private fun exactHueDegrees(color: Color): Double? {
+        val r = color.red.coerceIn(0f, 1f).toDouble()
+        val g = color.green.coerceIn(0f, 1f).toDouble()
+        val b = color.blue.coerceIn(0f, 1f).toDouble()
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        if (delta < 0.02) return null
+        val raw = when (maxC) {
+            r -> 60.0 * (((g - b) / delta) % 6.0)
+            g -> 60.0 * (((b - r) / delta) + 2.0)
+            else -> 60.0 * (((r - g) / delta) + 4.0)
+        }
+        return (raw + 360.0) % 360.0
+    }
+
+    private fun isDistinctByExactHueOrLuminance(
+        a: Color,
+        b: Color,
+        minHueDeg: Int,
+        minLumRatio: Double,
+    ): Boolean {
+        if (a == b) return false
+        if (contrastRatio(a, b) >= minLumRatio) return true
+        val hueA = exactHueDegrees(a)
+        val hueB = exactHueDegrees(b)
+        if (hueA == null || hueB == null) {
+            return (hueA == null) != (hueB == null) && max(toHsl(a).s, toHsl(b).s) >= 0.25
+        }
+        val diff = abs(hueA - hueB).let { if (it > 180.0) 360.0 - it else it }
+        return diff >= minHueDeg.toDouble()
+    }
+
+    /**
+     * Preserves minimum hue/luminance separation between a clamped [status] token and an [anchor]
+     * token (e.g. `error` vs `primary`) when 8-bit sRGB rounding during contrast clamping nudges
+     * their hues just under [minHueDeg]. Returns [status] untouched when already distinct.
+     */
+    fun ensureStatusDistinctFromAnchor(
+        status: Color,
+        anchor: Color,
+        backgrounds: List<Color>,
+        minHueDeg: Int = STATUS_ERR_PRIMARY_MIN_HUE_DEG,
+        minLumRatio: Double = STATUS_LUMINANCE_FALLBACK_RATIO,
+        minRatio: Double = WCAG_AA_TEXT,
+    ): Color {
+        val opaqueStatus = status.copy(alpha = 1f)
+        val opaqueAnchor = anchor.copy(alpha = 1f)
+        if (isDistinctByExactHueOrLuminance(opaqueStatus, opaqueAnchor, minHueDeg, minLumRatio)) {
+            return opaqueStatus
+        }
+        val statusHsl = toHsl(opaqueStatus)
+        val anchorHsl = toHsl(opaqueAnchor)
+        val signedDiff = ((statusHsl.h - anchorHsl.h + 540) % 360) - 180
+        val dir = if (signedDiff >= 0) 1.0 else -1.0
+        for (step in 1..30) {
+            val shifted = fromHsl(statusHsl.h + dir * step, statusHsl.s, statusHsl.l)
+            val clamped = ensureMinContrastAgainstAll(shifted, backgrounds, minRatio)
+            if (isDistinctByExactHueOrLuminance(clamped, opaqueAnchor, minHueDeg, minLumRatio)) {
+                return clamped
+            }
+        }
+        return opaqueStatus
     }
 
     /**
@@ -137,6 +231,14 @@ object ColorContrast {
 
     /** Blend [a] toward [b] by [fraction] in [0, 1]. */
     fun blend(a: Color, b: Color, fraction: Float): Color = lerp(a, b, fraction.coerceIn(0f, 1f)).copy(alpha = 1f)
+
+    /**
+     * Composites a translucent [foreground] over an opaque [background] using Porter-Duff SrcOver.
+     */
+    fun compositeOver(foreground: Color, background: Color): Color {
+        val alpha = foreground.alpha.coerceIn(0f, 1f)
+        return lerp(background.copy(alpha = 1f), foreground.copy(alpha = 1f), alpha).copy(alpha = 1f)
+    }
 
     /**
      * Adjusts [fg] in lightness (blending toward white or black to preserve hue)
@@ -263,5 +365,164 @@ object ColorContrast {
             if (bgs.all { contrastRatio(c, it) >= minRatio }) hi = mid else lo = mid
         }
         return lerpSrgb(fg, target, hi)
+    }
+}
+
+/**
+ * Contrast-verified color tokens for a matched chat keyword alert surface, border,
+ * body text, inline keyword span, and non-color alert badge.
+ *
+ * All surface tokens are opaque composited colors computed via [ColorContrast.blend]
+ * so WCAG 2.2 AA contrast ratios (>= 4.5:1 text, >= 3.0:1 borders and icons) hold
+ * deterministically across every Linkpoint palette and layout pack.
+ */
+@Immutable
+data class ResolvedKeywordAlertStyle(
+    val rawAccent: Color,
+    val bubbleSurface: Color,
+    val historicalBubbleSurface: Color,
+    val bubbleBorder: Color,
+    val historicalBubbleBorder: Color,
+    val bodyText: Color,
+    val historicalBodyText: Color,
+    val spanBackground: Color,
+    val spanForeground: Color,
+    val badgeContainer: Color,
+    val badgeBorder: Color,
+    val badgeContent: Color,
+    val accentIcon: Color,
+    val chipAccent: Color,
+)
+
+/**
+ * Pure-Kotlin WCAG 2.2 AA style resolver for custom chat keyword alerts.
+ *
+ * Contains zero Android framework imports so JVM unit tests can exhaustively verify
+ * every [KeywordHighlightStyle] across all palettes and layout packs.
+ */
+object KeywordAlertStyleResolver {
+    const val BUBBLE_TINT_ALPHA: Float = 0.14f
+    const val HISTORICAL_BUBBLE_TINT_ALPHA: Float = 0.08f
+    const val SPAN_TINT_ALPHA: Float = 0.14f
+    const val BADGE_TINT_ALPHA: Float = 0.20f
+
+    /** Returns the unadjusted palette accent slot for [style]. */
+    fun rawAccent(
+        style: KeywordHighlightStyle,
+        colorScheme: ColorScheme,
+        linkpointColors: LinkpointColors,
+    ): Color = when (style) {
+        KeywordHighlightStyle.AMBER -> linkpointColors.warn
+        KeywordHighlightStyle.PRIMARY -> colorScheme.primary
+        KeywordHighlightStyle.TERTIARY -> colorScheme.tertiary
+        KeywordHighlightStyle.ERROR -> colorScheme.error
+    }
+
+    /**
+     * Resolves contrast-verified keyword alert tokens for [style] against [baseSurface]
+     * using the active [colorScheme] and [linkpointColors].
+     */
+    fun resolve(
+        style: KeywordHighlightStyle,
+        colorScheme: ColorScheme,
+        linkpointColors: LinkpointColors,
+        baseSurface: Color = colorScheme.surfaceContainer,
+    ): ResolvedKeywordAlertStyle = resolveFromAccent(
+        rawAccent = rawAccent(style, colorScheme, linkpointColors),
+        baseSurface = baseSurface,
+        onSurface = colorScheme.onSurface,
+    )
+
+    /**
+     * Resolves contrast-verified keyword alert tokens from an arbitrary [rawAccent]
+     * against [baseSurface] and preferred text color [onSurface].
+     */
+    fun resolveFromAccent(
+        rawAccent: Color,
+        baseSurface: Color,
+        onSurface: Color,
+    ): ResolvedKeywordAlertStyle {
+        val opaqueAccent = rawAccent.copy(alpha = 1f)
+        val opaqueBase = baseSurface.copy(alpha = 1f)
+        val opaqueOnSurface = onSurface.copy(alpha = 1f)
+        val fallbackInk = if (ColorContrast.relativeLuminance(opaqueBase) < 0.35) {
+            Color.White
+        } else {
+            Color.Black
+        }
+
+        val bubbleSurface = ColorContrast.blend(opaqueBase, opaqueAccent, BUBBLE_TINT_ALPHA)
+        val historicalBubbleSurface = ColorContrast.blend(opaqueBase, opaqueAccent, HISTORICAL_BUBBLE_TINT_ALPHA)
+        val spanBackground = ColorContrast.blend(bubbleSurface, opaqueAccent, SPAN_TINT_ALPHA)
+        val badgeContainer = ColorContrast.blend(bubbleSurface, opaqueAccent, BADGE_TINT_ALPHA)
+
+        val bodyText = ColorContrast.bestOnColor(
+            container = bubbleSurface,
+            preferred = opaqueOnSurface,
+            alternate = fallbackInk,
+            minRatio = ColorContrast.WCAG_AA_TEXT,
+        )
+        val historicalBodyText = ColorContrast.bestOnColor(
+            container = historicalBubbleSurface,
+            preferred = opaqueOnSurface,
+            alternate = fallbackInk,
+            minRatio = ColorContrast.WCAG_AA_TEXT,
+        )
+        val spanForeground = ColorContrast.ensureMinContrast(
+            fg = opaqueAccent,
+            bg = spanBackground,
+            minRatio = ColorContrast.WCAG_AA_TEXT,
+        )
+        val bubbleBorder = ColorContrast.ensureMinContrastAgainstBoth(
+            fg = opaqueAccent,
+            bg1 = opaqueBase,
+            bg2 = bubbleSurface,
+            minRatio = ColorContrast.WCAG_AA_CHROME,
+        )
+        val historicalBubbleBorder = ColorContrast.ensureMinContrastAgainstBoth(
+            fg = opaqueAccent,
+            bg1 = opaqueBase,
+            bg2 = historicalBubbleSurface,
+            minRatio = ColorContrast.WCAG_AA_CHROME,
+        )
+        val badgeBorder = ColorContrast.ensureMinContrastAgainstBoth(
+            fg = opaqueAccent,
+            bg1 = bubbleSurface,
+            bg2 = badgeContainer,
+            minRatio = ColorContrast.WCAG_AA_CHROME,
+        )
+        val badgeContent = ColorContrast.ensureMinContrast(
+            fg = opaqueAccent,
+            bg = badgeContainer,
+            minRatio = ColorContrast.WCAG_AA_TEXT,
+        )
+        val accentIcon = ColorContrast.ensureMinContrastAgainstBoth(
+            fg = opaqueAccent,
+            bg1 = badgeContainer,
+            bg2 = bubbleSurface,
+            minRatio = ColorContrast.WCAG_AA_CHROME,
+        )
+        val chipAccent = ColorContrast.ensureMinContrast(
+            fg = opaqueAccent,
+            bg = opaqueBase,
+            minRatio = ColorContrast.WCAG_AA_CHROME,
+        )
+
+        return ResolvedKeywordAlertStyle(
+            rawAccent = opaqueAccent,
+            bubbleSurface = bubbleSurface,
+            historicalBubbleSurface = historicalBubbleSurface,
+            bubbleBorder = bubbleBorder,
+            historicalBubbleBorder = historicalBubbleBorder,
+            bodyText = bodyText,
+            historicalBodyText = historicalBodyText,
+            spanBackground = spanBackground,
+            spanForeground = spanForeground,
+            badgeContainer = badgeContainer,
+            badgeBorder = badgeBorder,
+            badgeContent = badgeContent,
+            accentIcon = accentIcon,
+            chipAccent = chipAccent,
+        )
     }
 }

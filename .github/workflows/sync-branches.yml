@@ -1,12 +1,31 @@
 name: Sync Import-Build & Tests-Only Branches
 
+# Keeps `import-build` (<= 999 production/build files) and `tests-only`
+# (separated tests, fixtures, mockgrid, test-vectors + SYNC_MANIFEST.json)
+# mirrored to `main` on every push to `main`, on a 30-minute catch-up schedule,
+# and via manual `workflow_dispatch`.
+#
+# Mirroring is intentionally decoupled from heavy Android SDK / Gradle / check
+# toolsets (already enforced on `main` by `verify / Verify Gate`) so mirroring
+# completes in seconds. The shared concurrency group uses `cancel-in-progress: false`
+# to prevent merge-burst starvation while GitHub Actions coalesces queued runs
+# to at most one latest pending run. An opt-in `verify-import-build` job is
+# available on `workflow_dispatch` (`verify_build: true`) for on-demand
+# end-to-end APK compilation checks of the exported tree.
+
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Export, verify file budget, and compile import-build without pushing branches'
+        description: 'Export and verify file budget without pushing branches'
+        type: boolean
+        default: false
+      verify_build:
+        description: 'Also run a separate Gradle APK compile check on the exported import-build tree'
         type: boolean
         default: false
 
@@ -19,14 +38,97 @@ concurrency:
 
 jobs:
   sync-branches:
-    name: Export, Verify & Sync Branches
+    name: Mirror import-build & tests-only (< 1,000 files)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Export import-build and tests-only trees and enforce 999-file budget
+        id: export
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/sync-staging"
+          LOG_FILE="${RUNNER_TEMP}/sync-export.log"
+          rm -rf "${STAGE_DIR}"
+          python3 tools/ci/export_sync_branches.py \
+            --source-dir "${GITHUB_WORKSPACE}" \
+            --output-dir "${STAGE_DIR}" \
+            --max-import-files 999 \
+            --source-sha "${SOURCE_SHA}" \
+            --source-ref "${SOURCE_REF}" | tee "${LOG_FILE}"
+          echo "log_file=${LOG_FILE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Atomically publish import-build and tests-only branches
+        if: github.ref == 'refs/heads/main'
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          LINKPOINT_TESTS_REPO: ${{ vars.LINKPOINT_TESTS_REPO }}
+          TESTS_REPO_TOKEN: ${{ secrets.TESTS_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/sync-staging"
+          PUBLISH_LOG="${RUNNER_TEMP}/sync-publish.log"
+          PUBLISH_ARGS=(
+            --source-dir "${GITHUB_WORKSPACE}"
+            --publish-from-staging "${STAGE_DIR}"
+            --remote origin
+            --max-import-files 999
+            --source-sha "${SOURCE_SHA}"
+          )
+          if [ "${DRY_RUN}" = "true" ]; then
+            PUBLISH_ARGS+=(--dry-run)
+          fi
+          if [ -n "${LINKPOINT_TESTS_REPO:-}" ]; then
+            PUBLISH_ARGS+=(--external-tests-repo "${LINKPOINT_TESTS_REPO}")
+          fi
+          python3 tools/ci/export_sync_branches.py "${PUBLISH_ARGS[@]}" | tee "${PUBLISH_LOG}"
+
+      - name: Write sync step summary
+        if: always()
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          LOG_FILE: ${{ steps.export.outputs.log_file }}
+          PUBLISH_LOG: ${{ runner.temp }}/sync-publish.log
+        run: |
+          {
+            echo "### Mirror \`import-build\` & \`tests-only\`"
+            echo ""
+            echo "- **Trigger:** \`${EVENT_NAME}\`"
+            echo "- **Source commit:** \`${SOURCE_SHA}\`"
+            echo ""
+            if [ -n "${LOG_FILE:-}" ] && [ -f "${LOG_FILE}" ]; then
+              echo '```text'
+              cat "${LOG_FILE}"
+              echo '```'
+            fi
+            if [ -f "${PUBLISH_LOG}" ]; then
+              echo '```text'
+              cat "${PUBLISH_LOG}"
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  verify-import-build:
+    name: Verify Exported import-build APK Compilation
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_build == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
@@ -40,6 +142,9 @@ jobs:
 
       - name: Set up Android SDK 37
         uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -55,13 +160,13 @@ jobs:
             gradle-build-cache-v2-${{ runner.os }}-import-build-sync-
             gradle-build-cache-v2-${{ runner.os }}-app-build-
 
-      - name: Export import-build and tests-only trees and enforce 999-file budget
+      - name: Export import-build tree for compile verification
         env:
           SOURCE_SHA: ${{ github.sha }}
           SOURCE_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          STAGE_DIR="${RUNNER_TEMP}/sync-staging"
+          STAGE_DIR="${RUNNER_TEMP}/sync-verify-staging"
           rm -rf "${STAGE_DIR}"
           python3 tools/ci/export_sync_branches.py \
             --source-dir "${GITHUB_WORKSPACE}" \
@@ -73,35 +178,56 @@ jobs:
       - name: Verify exported import-build compiles debug and release APKs
         run: |
           set -euo pipefail
-          STAGE_DIR="${RUNNER_TEMP}/sync-staging"
-          VERIFY_DIR="${RUNNER_TEMP}/import-build-verify"
-          rm -rf "${VERIFY_DIR}"
-          cp -a "${STAGE_DIR}/import-build" "${VERIFY_DIR}"
-          cd "${VERIFY_DIR}"
+          cd "${RUNNER_TEMP}/sync-verify-staging/import-build"
           ./gradlew \
             :app:assembleDebug \
+            --dependency-verification=strict \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+          ./gradlew \
             :app:assembleRelease \
             --dependency-verification=strict \
             --build-cache \
             --no-daemon \
             --stacktrace
 
-      - name: Atomically publish import-build and tests-only branches
-        if: github.ref == 'refs/heads/main'
-        env:
-          SOURCE_SHA: ${{ github.sha }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
+      - name: Verify debug and release APKs package all compiled Filament shaders
         run: |
           set -euo pipefail
-          STAGE_DIR="${RUNNER_TEMP}/sync-staging"
-          PUBLISH_ARGS=(
-            --source-dir "${GITHUB_WORKSPACE}"
-            --publish-from-staging "${STAGE_DIR}"
-            --remote origin
-            --max-import-files 999
-            --source-sha "${SOURCE_SHA}"
+          cd "${RUNNER_TEMP}/sync-verify-staging/import-build"
+          python3 - <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          expected = sorted(f"assets/materials/{p.stem}.filamat" for p in Path("materials").glob("*.mat"))
+          if not expected:
+              sys.exit("ERROR: No .mat shader sources found under materials/")
+
+          release_candidates = (
+              Path("app/build/outputs/apk/release/app-release-unsigned.apk"),
+              Path("app/build/outputs/apk/release/app-release.apk"),
           )
-          if [ "${DRY_RUN}" = "true" ]; then
-            PUBLISH_ARGS+=(--dry-run)
-          fi
-          python3 tools/ci/export_sync_branches.py "${PUBLISH_ARGS[@]}"
+          release_apk = next((p for p in release_candidates if p.is_file()), None)
+          if release_apk is None:
+              tried = ", ".join(str(p) for p in release_candidates)
+              sys.exit(f"ERROR: Expected release APK not found (checked: {tried})")
+
+          apks = (
+              Path("app/build/outputs/apk/debug/app-debug.apk"),
+              release_apk,
+          )
+          for apk in apks:
+              if not apk.is_file():
+                  sys.exit(f"ERROR: Expected APK not found: {apk}")
+              with zipfile.ZipFile(apk) as zf:
+                  names = set(zf.namelist())
+              missing = [entry for entry in expected if entry not in names]
+              if missing:
+                  sys.exit(
+                      f"ERROR: {apk} is missing {len(missing)}/{len(expected)} compiled Filament "
+                      f"shader asset(s): {', '.join(missing)}"
+                  )
+              print(f"OK: {apk} contains all {len(expected)} compiled assets/materials/*.filamat bundles.")
+          PY

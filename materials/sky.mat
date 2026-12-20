@@ -12,7 +12,7 @@ material {
     depthWrite : false,
     depthCulling : true,
     vertexDomain : world,
-    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
     variables : [
         direction
     ],
@@ -111,7 +111,9 @@ fragment {
             vec2 sunUV = discUV(dir, sunDir, sunHalf * sunHoriz, sunHalf * sunVert);
             float sunMask = step(0.0, sunUV.x) * step(sunUV.x, 1.0) * step(0.0, sunUV.y) * step(sunUV.y, 1.0);
             vec4 sunTex = mix(texture(materialParams_uSunTexture, sunUV), texture(materialParams_uSunTextureNext, sunUV), materialParams.uSunBlend);
-            sunTex.rgb = srgbToLinear(sunTex.rgb);
+            if (materialParams.uUseSunTexture > 1.5) {
+                sunTex.rgb = srgbToLinear(sunTex.rgb);
+            }
             color += sunTex.rgb * sunTex.a * sunMask;
         }
         // Moon: the texture × moon_brightness, alpha × the horizon fade (moonF.glsl:40-54) —
@@ -129,7 +131,9 @@ fragment {
             float fade = 1.0;
             if (moonDir.z > 0.0) fade = clamp(moonDir.z * moonDir.z * 4.0, 0.0, 1.0);
             vec4 moonTex = texture(materialParams_uMoonTexture, moonUV);
-            moonTex.rgb = srgbToLinear(moonTex.rgb);
+            if (materialParams.uUseMoonTexture > 1.5) {
+                moonTex.rgb = srgbToLinear(moonTex.rgb);
+            }
             color += moonTex.rgb * materialParams.uMoonBrightness * moonTex.a * fade * moonMask;
         }
         // Rainbow + 22° halo: class1/deferred/skyF.glsl rainbow() :79-96 / halo22() :98-103,
@@ -137,9 +141,9 @@ fragment {
         // uLightNorm is already the light direction (sun if up, else moon; design §6, W-8).
         // The halo's "22°" is baked into the halo texture — there is no 22° constant in the
         // shader. The rainbow band lands on the anti-sun side (d in [-0.825,-0.75]); the halo
-        // is centred on the light. The viewer's ×2/clamp-5 post-scale is NOT reproduced — the
-        // trunk tone-maps (toneMapSky) instead, as for the rest of the dome; the rainbow
-        // pow(..., 1.8) IS reproduced. The no-light hobble (moisture/ice zeroed when neither
+        // is centred on the light. The viewer's ×2/clamp-5 post-scale is NOT reproduced — Filament's
+        // post-processing ColorGrading pipeline tone-maps the linear HDR dome radiance once per frame;
+        // the rainbow pow(..., 1.8) IS reproduced. The no-light hobble (moisture/ice zeroed when neither
         // body is up) is applied by the renderer when it sets the uniforms, not here.
         if (materialParams.uUseRainbowTexture > 0.5 || materialParams.uUseHaloTexture > 0.5) {
             float optic_d = dot(dir, normalize(materialParams.uLightNorm));
@@ -149,18 +153,22 @@ fragment {
                 float rcoord = clamp(rd, 0.0, 0.25) + interior;
                 float rad = (materialParams.uDropletRadius - 5.0) / 1024.0;
                 vec3 rainbowTex = texture(materialParams_uRainbowTexture, vec2(rad + 0.5, rcoord)).rgb;
-                rainbowTex = srgbToLinear(rainbowTex);
+                if (materialParams.uUseRainbowTexture > 1.5) {
+                    rainbowTex = srgbToLinear(rainbowTex);
+                }
                 color += pow(rainbowTex, vec3(1.8)) * materialParams.uMoistureLevel;
             }
             if (materialParams.uUseHaloTexture > 0.5) {
                 float hd = clamp(optic_d, 0.1, 1.0);
                 float hv = sqrt(clamp(1.0 - hd * hd, 0.0, 1.0));
                 vec3 haloTex = texture(materialParams_uHaloTexture, vec2(0.0, hv)).rgb;
-                haloTex = srgbToLinear(haloTex);
+                if (materialParams.uUseHaloTexture > 1.5) {
+                    haloTex = srgbToLinear(haloTex);
+                }
                 color += haloTex * materialParams.uIceLevel;
             }
         }
-        material.baseColor = vec4(toneMapSky(color), 1.0);
-        material.baseColor.rgb *= getExposure();
+        color = clamp(color, vec3(0.0), vec3(6.0));
+        material.baseColor = vec4(color * getExposure(), 1.0);
     }
 }

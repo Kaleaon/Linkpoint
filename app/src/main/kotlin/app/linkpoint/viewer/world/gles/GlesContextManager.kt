@@ -10,6 +10,7 @@ import android.opengl.GLES20
 import android.view.Surface
 import app.linkpoint.core.image.TextureCompressionProfile
 import app.linkpoint.core.image.TexturePixelFormat
+import app.linkpoint.viewer.world.shared.TextureColorSpace
 
 /** Typed outcome of an EGL make-current or swap-buffers operation. */
 internal enum class GlesEglStatus {
@@ -53,6 +54,48 @@ internal object GlesEglErrorPolicy {
         onAttached()
         return GlesEglStatus.OK
     }
+
+    /**
+     * Pure-JVM coordinator for recovering from a transient window surface error
+     * (`EGL_BAD_SURFACE` / `EGL_BAD_NATIVE_WINDOW`): resets pacing state, detaches the broken
+     * window surface while preserving the EGL context on the 1x1 pbuffer, and attempts a single
+     * immediate re-attachment when a valid [Surface] is available.
+     *
+     * If the surface is invalid or immediate re-attachment fails with a non-context-loss error,
+     * the window surface stays detached so subsequent frames wait cleanly for `surfaceCreated` /
+     * `surfaceChanged` without spinning in a tight retry loop.
+     */
+    inline fun recoverWindowSurface(
+        destroyed: Boolean,
+        hasValidSurface: Boolean,
+        resetPacing: () -> Unit,
+        detachWindowSurface: () -> Unit,
+        attachWindowSurface: () -> GlesEglStatus,
+        onRecovered: () -> Unit,
+        onContextLost: () -> Unit,
+        onAttachFailed: (GlesEglStatus) -> Unit = {},
+    ): GlesEglStatus {
+        if (destroyed) return GlesEglStatus.NOT_READY
+        resetPacing()
+        detachWindowSurface()
+        if (!hasValidSurface) return GlesEglStatus.NOT_READY
+        return when (val status = attachWindowSurface()) {
+            GlesEglStatus.OK -> {
+                onRecovered()
+                GlesEglStatus.OK
+            }
+
+            GlesEglStatus.CONTEXT_LOST -> {
+                onContextLost()
+                GlesEglStatus.CONTEXT_LOST
+            }
+
+            GlesEglStatus.SURFACE_ERROR, GlesEglStatus.NOT_READY -> {
+                onAttachFailed(status)
+                status
+            }
+        }
+    }
 }
 
 /**
@@ -71,8 +114,52 @@ internal object GlesVersionPolicy {
 }
 
 /**
+ * Pure-JVM policy for probing `GL_EXT_texture_filter_anisotropic` and clamping requested
+ * anisotropy levels to the device's reported `GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT` ceiling.
+ */
+internal object GlesAnisotropyPolicy {
+    const val EXT_TEXTURE_FILTER_ANISOTROPIC: String = "GL_EXT_texture_filter_anisotropic"
+    const val GL_TEXTURE_MAX_ANISOTROPY_EXT: Int = 0x84FE
+    const val GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: Int = 0x84FF
+    const val DEFAULT_MAX_ANISOTROPY: Float = 1.0f
+
+    fun supportsAnisotropy(extensions: String?): Boolean = extensions
+        ?.split(' ', '\t', '\n', '\r')
+        ?.any { it == EXT_TEXTURE_FILTER_ANISOTROPIC } == true
+
+    fun resolveHardwareMaxAnisotropy(
+        extensions: String?,
+        queryMaxAnisotropy: () -> Float,
+    ): Float {
+        if (!supportsAnisotropy(extensions)) return DEFAULT_MAX_ANISOTROPY
+        val queried = queryMaxAnisotropy()
+        if (!queried.isFinite() || queried <= DEFAULT_MAX_ANISOTROPY) return DEFAULT_MAX_ANISOTROPY
+        return queried
+    }
+
+    /**
+     * Clamp [requestedLevel] (e.g. `GraphicsPreset.anisotropyLevel` in `0f..8f`) to a valid
+     * `GL_TEXTURE_MAX_ANISOTROPY_EXT` value in `[1.0f, maxHardwareAnisotropy]`.
+     */
+    fun clampAnisotropy(
+        requestedLevel: Float,
+        maxHardwareAnisotropy: Float,
+    ): Float {
+        val hwMax = if (maxHardwareAnisotropy.isFinite() && maxHardwareAnisotropy >= DEFAULT_MAX_ANISOTROPY) {
+            maxHardwareAnisotropy
+        } else {
+            DEFAULT_MAX_ANISOTROPY
+        }
+        if (!requestedLevel.isFinite() || requestedLevel <= DEFAULT_MAX_ANISOTROPY) {
+            return DEFAULT_MAX_ANISOTROPY
+        }
+        return requestedLevel.coerceIn(DEFAULT_MAX_ANISOTROPY, hwMax)
+    }
+}
+
+/**
  * Pure-JVM policy for probing OpenGL ES hardware compressed texture support and mapping
- * [TexturePixelFormat] values to their OpenGL ES compressed internal format enums.
+ * [TexturePixelFormat] values to their OpenGL ES linear or hardware sRGB internal format enums.
  *
  * Priority order matches Filament (`GpuTextures.selectCompressionProfile`):
  * 1. `GL_KHR_texture_compression_astc_ldr` (`GL_COMPRESSED_RGBA_ASTC_4x4_KHR`, 1.0 B/px)
@@ -81,9 +168,16 @@ internal object GlesVersionPolicy {
  */
 internal object GlesTextureCompressionPolicy {
     const val EXT_ASTC_LDR: String = "GL_KHR_texture_compression_astc_ldr"
+    const val GL_RGBA: Int = 0x1908
+    const val GL_RGBA8: Int = 0x8058
+    const val GL_RG8: Int = 0x822B
+    const val GL_SRGB8_ALPHA8: Int = 0x8C43
     const val GL_COMPRESSED_RGBA_ASTC_4x4_KHR: Int = 0x93B0
+    const val GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR: Int = 0x93D0
     const val GL_COMPRESSED_RGB8_ETC2: Int = 0x9274
+    const val GL_COMPRESSED_SRGB8_ETC2: Int = 0x9275
     const val GL_COMPRESSED_RGBA8_ETC2_EAC: Int = 0x9278
+    const val GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: Int = 0x9279
 
     fun selectCompressionProfile(
         glMajorVersion: Int,
@@ -112,11 +206,51 @@ internal object GlesTextureCompressionPolicy {
         return TextureCompressionProfile(opaqueFormat = opaque, alphaFormat = alpha)
     }
 
-    fun glCompressedInternalFormat(format: TexturePixelFormat): Int? = when (format) {
-        TexturePixelFormat.ASTC_4X4 -> GL_COMPRESSED_RGBA_ASTC_4x4_KHR
-        TexturePixelFormat.ETC2_RGB8 -> GL_COMPRESSED_RGB8_ETC2
-        TexturePixelFormat.ETC2_EAC_RGBA8 -> GL_COMPRESSED_RGBA8_ETC2_EAC
-        TexturePixelFormat.RGBA8, TexturePixelFormat.RG8 -> null
+    fun glCompressedInternalFormat(
+        format: TexturePixelFormat,
+        colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
+        isEs3: Boolean = true,
+    ): Int? {
+        val useSrgb = isEs3 && colorSpace == TextureColorSpace.SRGB
+        return when (format) {
+            TexturePixelFormat.ASTC_4X4 ->
+                if (useSrgb) GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR else GL_COMPRESSED_RGBA_ASTC_4x4_KHR
+
+            TexturePixelFormat.ETC2_RGB8 ->
+                if (useSrgb) GL_COMPRESSED_SRGB8_ETC2 else GL_COMPRESSED_RGB8_ETC2
+
+            TexturePixelFormat.ETC2_EAC_RGBA8 ->
+                if (useSrgb) GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC else GL_COMPRESSED_RGBA8_ETC2_EAC
+
+            TexturePixelFormat.RGBA8, TexturePixelFormat.RG8 -> null
+        }
+    }
+
+    /**
+     * Map any [TexturePixelFormat] to its OpenGL ES internal format enum for [colorSpace] and
+     * [isEs3]. Hardware sRGB formats are only selected for color formats on OpenGL ES 3.0; `RG8`
+     * always stays linear on ES 3.0 and returns `null` on ES 2.0.
+     */
+    fun glInternalFormat(
+        format: TexturePixelFormat,
+        colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
+        isEs3: Boolean = true,
+    ): Int? {
+        val useSrgb = isEs3 && colorSpace == TextureColorSpace.SRGB
+        return when (format) {
+            TexturePixelFormat.ASTC_4X4,
+            TexturePixelFormat.ETC2_RGB8,
+            TexturePixelFormat.ETC2_EAC_RGBA8,
+            -> glCompressedInternalFormat(format, colorSpace, isEs3)
+
+            TexturePixelFormat.RGBA8 -> when {
+                useSrgb -> GL_SRGB8_ALPHA8
+                isEs3 -> GL_RGBA8
+                else -> GL_RGBA
+            }
+
+            TexturePixelFormat.RG8 -> if (isEs3) GL_RG8 else null
+        }
     }
 }
 
@@ -151,6 +285,10 @@ internal class GlesContextManager {
     var maxVertexUniformVectors: Int = 128
         private set
     var compressionProfile: TextureCompressionProfile = TextureCompressionProfile.UNCOMPRESSED
+        private set
+    var supportsAnisotropicFiltering: Boolean = false
+        private set
+    var maxTextureAnisotropy: Float = GlesAnisotropyPolicy.DEFAULT_MAX_ANISOTROPY
         private set
     var supportsPresentationTime: Boolean = false
         private set
@@ -350,6 +488,8 @@ internal class GlesContextManager {
         }
         config = null
         compressionProfile = TextureCompressionProfile.UNCOMPRESSED
+        supportsAnisotropicFiltering = false
+        maxTextureAnisotropy = GlesAnisotropyPolicy.DEFAULT_MAX_ANISOTROPY
         supportsPresentationTime = false
         appliedSwapInterval = 0
     }
@@ -421,6 +561,12 @@ internal class GlesContextManager {
             extensions = extensions,
             compressedFormats = compressedFormats,
         )
+        supportsAnisotropicFiltering = GlesAnisotropyPolicy.supportsAnisotropy(extensions)
+        maxTextureAnisotropy = GlesAnisotropyPolicy.resolveHardwareMaxAnisotropy(extensions) {
+            val maxAniso = FloatArray(1)
+            GLES20.glGetFloatv(GlesAnisotropyPolicy.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso, 0)
+            maxAniso[0]
+        }
         val eglExtensions = if (display != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS)
         } else {

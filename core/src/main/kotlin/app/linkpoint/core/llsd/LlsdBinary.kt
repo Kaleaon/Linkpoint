@@ -138,12 +138,12 @@ object LlsdBinary {
 
             is Float -> {
                 out.write('r'.code)
-                writeLongBe(out, java.lang.Double.doubleToRawLongBits(v.toDouble()))
+                writeLongBe(out, v.toDouble().toRawBits())
             }
 
             is Double -> {
                 out.write('r'.code)
-                writeLongBe(out, java.lang.Double.doubleToRawLongBits(v))
+                writeLongBe(out, v.toRawBits())
             }
 
             is UUID -> {

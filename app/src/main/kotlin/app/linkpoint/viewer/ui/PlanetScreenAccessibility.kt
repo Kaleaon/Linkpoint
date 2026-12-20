@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.ui
 
+import androidx.annotation.StringRes
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.contentDescription
@@ -8,6 +9,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import app.linkpoint.core.worlds.MoveInput
+import app.linkpoint.viewer.R
 
 internal data class PlanetPadDescriptor(
     val glyph: String,
@@ -54,6 +56,19 @@ internal object PlanetScreenAccessibility {
         } else {
             "3D planet viewport"
         }
+    }
+
+    /**
+     * Localized viewport description resource; the English values match
+     * [viewportContentDescription], which stays as the pure-JVM test seam.
+     * The named variant takes the trimmed planet name as `%1$s`; the unnamed
+     * variant has no placeholder and ignores the extra format argument.
+     */
+    @StringRes
+    fun viewportContentDescriptionRes(planetName: String): Int = if (planetName.trim().isNotEmpty()) {
+        R.string.planet_viewport_content_description_named
+    } else {
+        R.string.planet_viewport_content_description
     }
 
     fun flyStateDescription(flying: Boolean): String = if (flying) FLY_STATE_ON else FLY_STATE_OFF

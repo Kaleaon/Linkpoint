@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -21,6 +22,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import kotlin.math.min
 
@@ -67,6 +69,18 @@ fun CrystalLoader(
     bounded: Boolean = false,
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
+    // The English DEFAULT_CONTENT_DESCRIPTION stays as the pure-JVM test
+    // seam; the production composable resolves the default description
+    // from string resources so TalkBack speaks it in the app locale. A
+    // null (decorative) or caller-supplied custom description passes
+    // through unchanged.
+    val localizedDefaultDescription = stringResource(R.string.shell_crystal_loader_content_description)
+    val effectiveContentDescription =
+        if (contentDescription == CrystalLoaderDefaults.DEFAULT_CONTENT_DESCRIPTION) {
+            localizedDefaultDescription
+        } else {
+            contentDescription
+        }
 
     val colorScheme = MaterialTheme.colorScheme
 
@@ -148,22 +162,26 @@ fun CrystalLoader(
             }
         }
     }
-    val convergenceProgress = if (reducedMotion) {
-        CrystalLoaderDefaults.STATIC_CONVERGENCE_PROGRESS
-    } else {
-        convergence.value
-    }
-
     val defaultDp = if (variant == CrystalLoaderVariant.Inline) 16.dp else 88.dp
     val targetDp = size ?: defaultDp
     val effectiveModifier = modifier
         .defaultMinSize(minWidth = targetDp, minHeight = targetDp)
         .let { if (size != null) it.size(size) else it }
-        .crystalImageSemantics(contentDescription)
+        .crystalImageSemantics(effectiveContentDescription)
 
     val paths = CrystalGeometry.paths
 
     Canvas(modifier = effectiveModifier) {
+        // Read the animated value in the draw phase, not composition:
+        // reading convergence.value while composing recomposed the whole
+        // loader on every animation frame for the full cycle, competing
+        // with the work the loader is waiting on. A draw-phase snapshot
+        // read invalidates only the draw.
+        val convergenceProgress = if (reducedMotion) {
+            CrystalLoaderDefaults.STATIC_CONVERGENCE_PROGRESS
+        } else {
+            convergence.value
+        }
         val masterSize = CrystalGeometry.MASTER_CANVAS_SIZE
         val scaleFactor = min(this.size.width, this.size.height) / masterSize
         val tx = (this.size.width - masterSize * scaleFactor) / 2f

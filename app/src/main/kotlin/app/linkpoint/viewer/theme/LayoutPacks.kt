@@ -1,5 +1,8 @@
 package app.linkpoint.viewer.theme
 
+import androidx.annotation.StringRes
+import androidx.compose.foundation.shape.CornerBasedShape
+import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -9,6 +12,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.linkpoint.viewer.R
 
 /**
  * Structural navigation chrome for each of Linkpoint's orthogonal layout packs
@@ -98,6 +102,7 @@ enum class HeadStyle {
     PIVOT,
     RULE,
     EDITORIAL,
+    TITLEBAR,
 }
 
 /**
@@ -105,6 +110,7 @@ enum class HeadStyle {
  */
 enum class CardStyle {
     BOX,
+    CRT,
     FLAT,
     SOFT,
     BEVEL,
@@ -144,36 +150,59 @@ data class LayoutLook(
 /**
  * Corner geometry profile from linkpoint-design `layout-schema.v3.json`.
  */
-enum class CornerProfile(val label: String) {
-    SHARP("Sharp"),
-    ROUNDED("Rounded"),
-    PILLED("Pilled"),
+enum class CornerProfile(val label: String, @param:StringRes val labelRes: Int) {
+    SHARP("Sharp", labelRes = R.string.enum_corner_profile_sharp),
+    ROUNDED("Rounded", labelRes = R.string.enum_corner_profile_rounded),
+    PILLED("Pilled", labelRes = R.string.enum_corner_profile_pilled),
 }
 
 /**
  * Spacing density tier from linkpoint-design `layout-schema.v3.json`.
  */
-enum class DensityProfile(val label: String) {
-    COMPACT("Compact"),
-    STANDARD("Standard"),
-    COMFORTABLE("Comfortable"),
+enum class DensityProfile(val label: String, @param:StringRes val labelRes: Int) {
+    COMPACT("Compact", labelRes = R.string.enum_density_profile_compact),
+    STANDARD("Standard", labelRes = R.string.enum_density_profile_standard),
+    COMFORTABLE("Comfortable", labelRes = R.string.enum_density_profile_comfortable),
 }
 
 /**
- * Motion curve profile from linkpoint-design `layout-schema.v3.json`.
+ * Motion curve profile from linkpoint-design `android-canonical-tokens.schema.v4.json`.
  */
-enum class MotionProfile(val label: String) {
-    STANDARD("Standard"),
-    EXPRESSIVE("Expressive"),
+enum class MotionProfile(val label: String, @param:StringRes val labelRes: Int) {
+    REDUCED("Reduced", labelRes = R.string.enum_motion_profile_reduced),
+    STANDARD("Standard", labelRes = R.string.enum_motion_profile_standard),
+    EXPRESSIVE("Expressive", labelRes = R.string.enum_motion_profile_expressive),
+}
+
+/**
+ * Explicit four-corner navigation indicator radius contract from linkpoint-design schema v4
+ * (`navIndicatorRadiusDp`), preserving asymmetric indicators such as LCARS (`0, 999, 999, 0`).
+ */
+@Immutable
+data class NavIndicatorRadius(
+    val topStart: Dp,
+    val topEnd: Dp,
+    val bottomEnd: Dp,
+    val bottomStart: Dp,
+) {
+    constructor(all: Dp) : this(
+        topStart = all,
+        topEnd = all,
+        bottomEnd = all,
+        bottomStart = all,
+    )
+
+    val isZero: Boolean
+        get() = topStart == 0.dp && topEnd == 0.dp && bottomEnd == 0.dp && bottomStart == 0.dp
 }
 
 /**
  * Floater and panel shadow policy from linkpoint-design `layout-schema.v3.json`.
  */
-enum class ShadowPolicy(val label: String) {
-    NONE("None"),
-    BEVEL("Bevel"),
-    ELEVATED("Elevated"),
+enum class ShadowPolicy(val label: String, @param:StringRes val labelRes: Int) {
+    NONE("None", labelRes = R.string.enum_shadow_policy_none),
+    BEVEL("Bevel", labelRes = R.string.enum_shadow_policy_bevel),
+    ELEVATED("Elevated", labelRes = R.string.enum_shadow_policy_elevated),
 }
 
 /**
@@ -189,7 +218,7 @@ data class LayoutPack(
     val cornerSmall: Dp,
     val cornerMedium: Dp,
     val cornerLarge: Dp,
-    val navr: Dp = cornerSmall,
+    val navIndicatorRadius: NavIndicatorRadius = NavIndicatorRadius(cornerSmall),
     val borderWidth: Dp,
     val useVoidBackground: Boolean,
     val uppercaseHeaders: Boolean,
@@ -207,11 +236,18 @@ data class LayoutPack(
     val isSharpCorners: Boolean
         get() = cornerSmall == 0.dp && cornerMedium == 0.dp && cornerLarge == 0.dp
 
-    /** Bottom-anchored or inspector sheet shape; collapses all four corners to 0dp on sharp packs. */
-    fun topSheetShape(): RoundedCornerShape = if (isSharpCorners) {
-        RoundedCornerShape(0.dp)
-    } else {
-        RoundedCornerShape(
+    /** Bottom-anchored or inspector sheet shape; emits cut corners on chamfer packs and collapses to 0dp on sharp packs. */
+    fun topSheetShape(): CornerBasedShape = when {
+        look.card == CardStyle.CHAMFER -> CutCornerShape(
+            topStart = cornerLarge.coerceAtLeast(8.dp),
+            topEnd = cornerLarge.coerceAtLeast(8.dp),
+            bottomStart = cornerSmall.coerceAtLeast(4.dp),
+            bottomEnd = cornerSmall.coerceAtLeast(4.dp),
+        )
+
+        isSharpCorners -> RoundedCornerShape(0.dp)
+
+        else -> RoundedCornerShape(
             topStart = cornerLarge,
             topEnd = cornerLarge,
             bottomStart = cornerSmall,
@@ -219,11 +255,18 @@ data class LayoutPack(
         )
     }
 
-    /** End-aligned slide-over drawer with rounded start edge; collapses to 0dp on sharp packs. */
-    fun startDockedDrawerShape(): RoundedCornerShape = if (isSharpCorners) {
-        RoundedCornerShape(0.dp)
-    } else {
-        RoundedCornerShape(
+    /** End-aligned slide-over drawer with rounded or chamfered start edge; collapses to 0dp on sharp packs. */
+    fun startDockedDrawerShape(): CornerBasedShape = when {
+        look.card == CardStyle.CHAMFER -> CutCornerShape(
+            topStart = cornerMedium.coerceAtLeast(6.dp),
+            topEnd = 0.dp,
+            bottomStart = cornerMedium.coerceAtLeast(6.dp),
+            bottomEnd = 0.dp,
+        )
+
+        isSharpCorners -> RoundedCornerShape(0.dp)
+
+        else -> RoundedCornerShape(
             topStart = cornerMedium,
             topEnd = 0.dp,
             bottomStart = cornerMedium,
@@ -231,25 +274,23 @@ data class LayoutPack(
         )
     }
 
-    /** Sheet drag handle shape: flat square bar on sharp 0dp packs, capsule pill otherwise. */
-    fun dragHandleShape(): RoundedCornerShape = if (isSharpCorners) {
-        RoundedCornerShape(0.dp)
-    } else {
-        RoundedCornerShape(999.dp)
+    /** Sheet drag handle shape: chamfered bar on chamfer packs, flat square bar on sharp 0dp packs, capsule pill otherwise. */
+    fun dragHandleShape(): CornerBasedShape = when {
+        look.card == CardStyle.CHAMFER -> CutCornerShape(2.dp)
+        isSharpCorners -> RoundedCornerShape(0.dp)
+        else -> RoundedCornerShape(999.dp)
     }
 }
 
 object LayoutPacks {
-    // Hand-maintained Android-only layout packs (7)
-    val POLISHED: LayoutPack = AndroidExtensionLayoutPacks.POLISHED
-    val ORBITAL: LayoutPack = AndroidExtensionLayoutPacks.ORBITAL
-    val COMPACT: LayoutPack = AndroidExtensionLayoutPacks.COMPACT
-    val STARGATE: LayoutPack = AndroidExtensionLayoutPacks.STARGATE
-    val WINAMP: LayoutPack = AndroidExtensionLayoutPacks.WINAMP
-    val PSP_XMB: LayoutPack = AndroidExtensionLayoutPacks.PSP_XMB
-    val MAC_AQUA: LayoutPack = AndroidExtensionLayoutPacks.MAC_AQUA
-
-    // Build-time generated canonical layout packs from linkpoint-design (14)
+    // Build-time generated canonical layout packs from linkpoint-design (21)
+    val POLISHED: LayoutPack = CanonicalLayoutPacks.POLISHED
+    val ORBITAL: LayoutPack = CanonicalLayoutPacks.ORBITAL
+    val COMPACT: LayoutPack = CanonicalLayoutPacks.COMPACT
+    val STARGATE: LayoutPack = CanonicalLayoutPacks.STARGATE
+    val WINAMP: LayoutPack = CanonicalLayoutPacks.WINAMP
+    val PSP_XMB: LayoutPack = CanonicalLayoutPacks.PSP_XMB
+    val MAC_AQUA: LayoutPack = CanonicalLayoutPacks.MAC_AQUA
     val TERMINAL: LayoutPack = CanonicalLayoutPacks.TERMINAL
     val PIP_BOY: LayoutPack = CanonicalLayoutPacks.PIP_BOY
     val SWISS: LayoutPack = CanonicalLayoutPacks.SWISS
@@ -266,13 +307,8 @@ object LayoutPacks {
     val WIN95: LayoutPack = CanonicalLayoutPacks.WIN95
     val RETRO_OS: LayoutPack = CanonicalLayoutPacks.WIN95
 
-    /** All 21 layout packs: 14 canonical packs from linkpoint-design + 7 Android extras. */
-    val ALL: List<LayoutPack> = listOf(
-        POLISHED, TERMINAL, LCARS, METRO, RULE_RAIL, PRESS, ORBITAL, COMPACT,
-        PIP_BOY, STARGATE, LIQUID_GLASS, M3_EXPRESSIVE,
-        WINAMP, WIN95, FRUTIGER_AERO, PSP_XMB, MAC_AQUA,
-        SWISS, BRUTALIST, SKEUOMORPH, CYBERPUNK,
-    )
+    /** All 21 canonical layout packs from linkpoint-design. */
+    val ALL: List<LayoutPack> = CanonicalLayoutPacks.ALL
     val DEFAULT: LayoutPack = POLISHED
 
     /** Canonical layout keys sourced from linkpoint-design. */
@@ -317,13 +353,26 @@ object LayoutPacks {
         return (if (resolved != null) byKeyMap[resolved] else null) ?: DEFAULT
     }
 
-    fun shapesFor(pack: LayoutPack): Shapes = Shapes(
-        extraSmall = RoundedCornerShape(pack.cornerSmall),
-        small = RoundedCornerShape(pack.cornerSmall),
-        medium = RoundedCornerShape(pack.cornerMedium),
-        large = RoundedCornerShape(pack.cornerLarge),
-        extraLarge = RoundedCornerShape(pack.cornerLarge),
-    )
+    fun shapesFor(pack: LayoutPack): Shapes = if (pack.look.card == CardStyle.CHAMFER) {
+        val small = pack.cornerSmall.coerceAtLeast(4.dp)
+        val medium = pack.cornerMedium.coerceAtLeast(6.dp)
+        val large = pack.cornerLarge.coerceAtLeast(8.dp)
+        Shapes(
+            extraSmall = CutCornerShape(small),
+            small = CutCornerShape(small),
+            medium = CutCornerShape(medium),
+            large = CutCornerShape(large),
+            extraLarge = CutCornerShape(large),
+        )
+    } else {
+        Shapes(
+            extraSmall = RoundedCornerShape(pack.cornerSmall),
+            small = RoundedCornerShape(pack.cornerSmall),
+            medium = RoundedCornerShape(pack.cornerMedium),
+            large = RoundedCornerShape(pack.cornerLarge),
+            extraLarge = RoundedCornerShape(pack.cornerLarge),
+        )
+    }
 
     fun typographyFor(pack: LayoutPack, largeTypeEnabled: Boolean = false): Typography {
         val base = Typography()
@@ -431,12 +480,12 @@ object LayoutPacks {
 }
 
 /** Palette families per docs/NEW-VERSION-DESIGN.md §7. */
-enum class PaletteFamily(val label: String) {
-    ALL("All"),
-    TERMINAL_NEON("Terminal & Neon"),
-    CONSOLE_AMBER("Console & Amber"),
-    METAL_JEWEL("Metal & Jewel"),
-    DAYLIGHT("Daylight"),
+enum class PaletteFamily(val label: String, @param:StringRes val labelRes: Int) {
+    ALL("All", labelRes = R.string.enum_palette_family_all),
+    TERMINAL_NEON("Terminal & Neon", labelRes = R.string.enum_palette_family_terminal_neon),
+    CONSOLE_AMBER("Console & Amber", labelRes = R.string.enum_palette_family_console_amber),
+    METAL_JEWEL("Metal & Jewel", labelRes = R.string.enum_palette_family_metal_jewel),
+    DAYLIGHT("Daylight", labelRes = R.string.enum_palette_family_daylight),
 }
 
 /** Curated layout × palette pairing featured in Appearance Studio. */
@@ -450,9 +499,7 @@ data class FeaturedDesignCombo(
 
 /**
  * Palette families per docs/NEW-VERSION-DESIGN.md §7, following the design
- * repo's explicit FAMILIES table (palettes.js) for all 45 canonical palettes
- * plus Android's 19 extension palettes (TERMINAL 21 / CONSOLE 15 / METAL 13 / DAYLIGHT 15 = 64).
+ * repo's explicit FAMILIES table (palettes.js) for all 64 canonical palettes.
  */
 fun PaletteDef.family(): PaletteFamily = CanonicalPalettes.FAMILIES[key]
-    ?: AndroidExtensionPalettes.FAMILIES[key]
     ?: if (light) PaletteFamily.DAYLIGHT else PaletteFamily.METAL_JEWEL

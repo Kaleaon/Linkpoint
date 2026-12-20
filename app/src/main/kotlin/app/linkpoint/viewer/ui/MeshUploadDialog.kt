@@ -15,7 +15,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,11 +38,13 @@ import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.ViewInAr
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.scale
 import app.linkpoint.core.audio.AudioUploadTranscoder
 import app.linkpoint.core.image.J2kDecoder
@@ -94,18 +96,27 @@ import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.audio.AndroidVorbisAudioTranscoder
 import app.linkpoint.viewer.data.SafDocumentWriter
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.PredictiveBackSheetContainer
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
+import app.linkpoint.viewer.ui.components.ThemedSurface
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.effectiveResponsiveMaxWidth
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.themedEnabledState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -307,6 +318,9 @@ internal fun decodeAndEncodeImageFromUri(
     reportedByteSize: Long?,
     maxBytes: Long = AssetUploadLogic.MAX_IMAGE_INGESTION_BYTES,
     options: J2kEncodeOptions = J2kEncodeOptions(),
+    emptyFileError: String = "Selected file is empty or unreadable.",
+    openImageError: (String) -> String = { "Could not open image file \"$it\"." },
+    decodeImageError: (String) -> String = { "Could not decode image file \"$it\"." },
 ): Pair<AssetInspection.Image, Bitmap?> {
     if (reportedByteSize != null && reportedByteSize > maxBytes) {
         throw AssetTooLargeStreamException(maxBytes)
@@ -317,7 +331,7 @@ internal fun decodeAndEncodeImageFromUri(
             AssetUploadLogic.readStreamBounded(stream, maxBytes = maxBytes)
         } ?: BoundedReadResult.Empty
         return when (readResult) {
-            BoundedReadResult.Empty -> throw IllegalArgumentException("Selected file is empty or unreadable.")
+            BoundedReadResult.Empty -> throw IllegalArgumentException(emptyFileError)
             is BoundedReadResult.TooLarge -> throw AssetTooLargeStreamException(readResult.maxBytes)
             is BoundedReadResult.Success -> inspectRawJ2cForUpload(readResult.bytes, fileName)
         }
@@ -336,12 +350,12 @@ internal fun decodeAndEncodeImageFromUri(
             throw err
         }
         if (bounded.exceeded) throw AssetTooLargeStreamException(maxBytes)
-    } ?: throw IllegalArgumentException("Could not open image file \"$fileName\".")
+    } ?: throw IllegalArgumentException(openImageError(fileName))
 
     val origW = boundsOpts.outWidth
     val origH = boundsOpts.outHeight
     if (origW <= 0 || origH <= 0) {
-        throw IllegalArgumentException("Could not decode image file \"$fileName\".")
+        throw IllegalArgumentException(decodeImageError(fileName))
     }
 
     val sampleSize = AssetUploadLogic.computeDecodeSampleSize(origW, origH, options.maxDimension)
@@ -374,7 +388,7 @@ internal fun decodeAndEncodeImageFromUri(
         }
         streamedBytes = bounded.bytesRead
         bmp
-    } ?: throw IllegalArgumentException("Could not decode image file \"$fileName\".")
+    } ?: throw IllegalArgumentException(decodeImageError(fileName))
 
     val sourceByteSize = (reportedByteSize ?: streamedBytes)
         .coerceIn(0L, Int.MAX_VALUE.toLong())
@@ -413,6 +427,7 @@ internal fun decodeAndEncodeImageForUpload(
     bytes: ByteArray,
     fileName: String,
     options: J2kEncodeOptions = J2kEncodeOptions(),
+    decodeImageError: (String) -> String = { "Could not decode image file \"$it\"." },
 ): Pair<AssetInspection.Image, Bitmap?> {
     if (AssetUploadLogic.isRawJ2cHeader(bytes)) {
         return inspectRawJ2cForUpload(bytes, fileName)
@@ -423,7 +438,7 @@ internal fun decodeAndEncodeImageForUpload(
     val origW = boundsOpts.outWidth
     val origH = boundsOpts.outHeight
     if (origW <= 0 || origH <= 0) {
-        throw IllegalArgumentException("Could not decode image file \"$fileName\".")
+        throw IllegalArgumentException(decodeImageError(fileName))
     }
 
     val sampleSize = AssetUploadLogic.computeDecodeSampleSize(origW, origH, options.maxDimension)
@@ -438,7 +453,7 @@ internal fun decodeAndEncodeImageForUpload(
         inPreferredConfig = Bitmap.Config.ARGB_8888
     }
     val decodedBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-        ?: throw IllegalArgumentException("Could not decode image file \"$fileName\".")
+        ?: throw IllegalArgumentException(decodeImageError(fileName))
 
     val (previewBitmap, components, interleaved) = buildPreviewAndExtractPixels(
         decodedBitmap = decodedBitmap,
@@ -466,13 +481,40 @@ internal fun decodeAndEncodeImageForUpload(
 }
 
 /**
+ * Decodes a picked image for upload with localized failure messages, keeping the
+ * [AssetUploadScreen] composable inside its line-count ratchet ceiling.
+ */
+private fun decodePickedImage(
+    ctx: Context,
+    uri: Uri,
+    fileName: String,
+    headerBytes: ByteArray,
+    reportedSize: Long?,
+    maxBytes: Long,
+): Pair<AssetInspection.Image, Bitmap?> = decodeAndEncodeImageFromUri(
+    contentResolver = ctx.contentResolver,
+    uri = uri,
+    fileName = fileName,
+    headerBytes = headerBytes,
+    reportedByteSize = reportedSize,
+    maxBytes = maxBytes,
+    emptyFileError = ctx.getString(R.string.commerce_upload_error_selected_file_empty),
+    openImageError = { name ->
+        ctx.getString(R.string.commerce_upload_error_open_image_file, name)
+    },
+    decodeImageError = { name ->
+        ctx.getString(R.string.commerce_upload_error_decode_image_file, name)
+    },
+)
+
+/**
  * Full Local Asset Upload Studio supporting on-device encoding and two-step server fee quotes:
  * - **3D Meshes**: Collada (`.dae`) → glTF 2.0 (`.glb`) → Multi-LOD `LLMesh` (`high`, `medium`,
  *   `low`, `lowest`, `physics_convex`) + `asset_resources`.
  * - **Images / Textures**: Photo Picker / Document Picker → pure-Kotlin JPEG2000 `.j2c` (`<= 1024 px`
  *   power-of-two, lossless alpha).
  * - **Animations**: `.bvh` → SL binary `.anim` v1.0 with priority and loop settings (60s max).
- * - **Sounds**: `.wav` → 44.1 kHz mono Ogg Vorbis via `MediaCodec` (30s max).
+ * - **Sounds**: `.wav` → 44.1 kHz mono Ogg Vorbis via bundled native `libvorbisenc` (30s max).
  * - **PBR Materials**: glTF 2.0 PBR material JSON (`AT_MATERIAL = 57`).
  * - **Notecards & LSL Scripts**: `.txt` and `.lsl` UTF-8 assets.
  */
@@ -506,7 +548,9 @@ fun AssetUploadScreen(
     var kind by remember { mutableStateOf(UploadAssetKind.MESH) }
     var fileName by remember { mutableStateOf("") }
     var assetName by remember { mutableStateOf("") }
-    var assetDesc by remember { mutableStateOf("Uploaded from Linkpoint") }
+    var assetDesc by remember {
+        mutableStateOf(ctx.getString(R.string.commerce_upload_default_asset_description))
+    }
     var rawBytes by remember { mutableStateOf<ByteArray?>(null) }
 
     // Collada (.dae) -> glTF 2.0 conversion options & stage
@@ -542,6 +586,12 @@ fun AssetUploadScreen(
     var uploading by remember { mutableStateOf(false) }
     var uploadError by remember { mutableStateOf<String?>(null) }
     var receipts by remember { mutableStateOf<List<UploadedAssetReceipt>>(emptyList()) }
+
+    // On-demand capture dialogs & Local Texture promotion state
+    var showCameraCaptureDialog by remember { mutableStateOf(false) }
+    var showMicRecordDialog by remember { mutableStateOf(false) }
+    var promotingLocalTextureId by remember { mutableStateOf<UUID?>(null) }
+    var promotingLocalTextureName by remember { mutableStateOf<String?>(null) }
 
     fun clearImageQueue() {
         val dirToClean = batchDirPath
@@ -603,14 +653,22 @@ fun AssetUploadScreen(
                 meshStage = MeshConversionStage.GLTF_READY
                 val conv = mesh.conversionResult
                 statusNotice = if (conv != null) {
-                    "Converted Collada (.dae) → glTF 2.0 + Multi-LOD LLMesh (${AssetUploadLogic.formatByteSize(mesh.llMeshBytes.size)}) in ${conv.conversionMs} ms."
+                    ctx.getString(
+                        R.string.commerce_upload_notice_collada_converted,
+                        LocaleFormatters.directionalArrow(),
+                        AssetUploadLogic.formatByteSize(mesh.llMeshBytes.size),
+                        conv.conversionMs,
+                    )
                 } else {
-                    "Converted Collada (.dae) to Multi-LOD LLMesh."
+                    ctx.getString(R.string.commerce_upload_notice_collada_converted_simple)
                 }
             }.onFailure { err ->
                 inspection = null
                 meshStage = MeshConversionStage.CONVERSION_FAILED
-                parseError = err.message ?: "Collada (.dae) → glTF 2.0 conversion failed."
+                parseError = err.message ?: ctx.getString(
+                    R.string.commerce_upload_error_collada_conversion_failed,
+                    LocaleFormatters.directionalArrow(),
+                )
             }
         }
     }
@@ -626,7 +684,7 @@ fun AssetUploadScreen(
             inspection = info
             transcodingBusy = false
             if (info.encodedAnimBytes != null && info.isBvhSource) {
-                statusNotice = "Encoded BVH → SL .anim v1.0 (${AssetUploadLogic.formatByteSize(info.encodedAnimBytes.size)}, priority ${info.priority})."
+                statusNotice = ctx.getString(R.string.commerce_upload_notice_encoded_bvh, AssetUploadLogic.formatByteSize(info.encodedAnimBytes.size), info.priority)
             }
         }
     }
@@ -676,7 +734,7 @@ fun AssetUploadScreen(
                         AssetUploadLogic.readHeaderBytes(stream, maxHeaderBytes = headerMaxBytes)
                     } ?: ByteArray(0)
                     if (headerBytes.isEmpty()) {
-                        return@withContext PickedUriIngestion.Failure("Selected file is empty or unreadable.")
+                        return@withContext PickedUriIngestion.Failure(ctx.getString(R.string.commerce_upload_error_selected_file_empty))
                     }
 
                     val resolvedKind = if (preferredKind == UploadAssetKind.IMAGE) {
@@ -694,14 +752,7 @@ fun AssetUploadScreen(
                     }
 
                     if (resolvedKind == UploadAssetKind.IMAGE) {
-                        val (info, preview) = decodeAndEncodeImageFromUri(
-                            contentResolver = ctx.contentResolver,
-                            uri = uri,
-                            fileName = resolvedName,
-                            headerBytes = headerBytes,
-                            reportedByteSize = reportedSize,
-                            maxBytes = maxBytes,
-                        )
+                        val (info, preview) = decodePickedImage(ctx, uri, resolvedName, headerBytes, reportedSize, maxBytes)
                         PickedUriIngestion.ImageReady(
                             fileName = resolvedName,
                             inspection = info,
@@ -713,7 +764,7 @@ fun AssetUploadScreen(
                         } ?: BoundedReadResult.Empty
                         when (readResult) {
                             BoundedReadResult.Empty ->
-                                PickedUriIngestion.Failure("Selected file is empty or unreadable.")
+                                PickedUriIngestion.Failure(ctx.getString(R.string.commerce_upload_error_selected_file_empty))
 
                             is BoundedReadResult.TooLarge ->
                                 PickedUriIngestion.Failure(
@@ -737,7 +788,7 @@ fun AssetUploadScreen(
                     )
                 } catch (err: Exception) {
                     PickedUriIngestion.Failure(
-                        err.message ?: "Failed to load selected asset.",
+                        err.message ?: ctx.getString(R.string.commerce_upload_error_load_selected_asset),
                     )
                 } finally {
                     deleteFileAfterRead?.let { staged ->
@@ -768,7 +819,7 @@ fun AssetUploadScreen(
                     inspection = ingestionResult.inspection
                     imagePreviewBitmap = ingestionResult.previewBitmap
                     val j2cSize = ingestionResult.inspection.encodedJ2cBytes?.size ?: 0
-                    statusNotice = "Encoded to JPEG2000 .j2c (${ingestionResult.inspection.encodedWidthPx}×${ingestionResult.inspection.encodedHeightPx}, ${AssetUploadLogic.formatByteSize(j2cSize)})."
+                    statusNotice = ctx.getString(R.string.commerce_upload_notice_encoded_j2c, ingestionResult.inspection.encodedWidthPx, ingestionResult.inspection.encodedHeightPx, AssetUploadLogic.formatByteSize(j2cSize))
                 }
 
                 is PickedUriIngestion.RawAssetReady -> {
@@ -795,11 +846,16 @@ fun AssetUploadScreen(
                                 result.onSuccess { mesh ->
                                     inspection = mesh
                                     meshStage = MeshConversionStage.DIRECT_GLTF_READY
-                                    statusNotice = "Packaged Multi-LOD LLMesh (${mesh.lodPackage.highTriangles} high tris, ${mesh.lodPackage.physicsHullVertices} hull verts)."
+                                    statusNotice = ctx.resources.getQuantityString(
+                                        R.plurals.commerce_upload_notice_packaged_mesh,
+                                        mesh.lodPackage.highTriangles,
+                                        mesh.lodPackage.highTriangles,
+                                        mesh.lodPackage.physicsHullVertices,
+                                    )
                                 }.onFailure { err ->
                                     inspection = null
                                     meshStage = MeshConversionStage.CONVERSION_FAILED
-                                    parseError = err.message ?: "Failed to parse glTF 3D model."
+                                    parseError = err.message ?: ctx.getString(R.string.commerce_upload_error_parse_gltf)
                                 }
                             }
                         }
@@ -816,27 +872,11 @@ fun AssetUploadScreen(
                         UploadAssetKind.SOUND -> {
                             meshStage = MeshConversionStage.NO_FILE
                             transcodingBusy = true
-                            val transcodedRes = runCatching {
-                                audioTranscoder.transcodeToVorbis(bytes, pickedName)
-                            }
+                            val outcome = transcodeAndInspectSound(ctx, audioTranscoder, bytes, pickedName)
                             transcodingBusy = false
-                            transcodedRes.onSuccess { tr ->
-                                val info = withContext(Dispatchers.Default) {
-                                    AssetUploadLogic.inspectSound(bytes, pickedName, transcoded = tr)
-                                }
-                                inspection = info
-                                statusNotice = if (tr.wasAlreadyOgg) {
-                                    "Ogg Vorbis audio ready (${AssetUploadLogic.formatByteSize(tr.oggVorbisBytes.size)})."
-                                } else {
-                                    "Transcoded WAV → 44.1 kHz Mono Ogg Vorbis (${AssetUploadLogic.formatByteSize(tr.oggVorbisBytes.size)})."
-                                }
-                            }.onFailure { err ->
-                                val fallbackInfo = withContext(Dispatchers.Default) {
-                                    AssetUploadLogic.inspectSound(bytes, pickedName, transcoded = null)
-                                }
-                                inspection = fallbackInfo.copy(warning = err.message ?: fallbackInfo.warning)
-                                parseError = err.message ?: "Audio transcoding to Ogg Vorbis failed."
-                            }
+                            inspection = outcome.inspection
+                            statusNotice = outcome.statusNotice
+                            parseError = outcome.parseError
                         }
 
                         UploadAssetKind.MATERIAL -> {
@@ -847,7 +887,7 @@ fun AssetUploadScreen(
                             res.onSuccess { inspection = it }
                                 .onFailure { err ->
                                     inspection = null
-                                    parseError = err.message ?: "Invalid glTF PBR material JSON."
+                                    parseError = err.message ?: ctx.getString(R.string.commerce_upload_error_invalid_material_json)
                                 }
                         }
 
@@ -869,6 +909,8 @@ fun AssetUploadScreen(
             clearImageQueue()
             sharedBannerKind = null
             sharedSourceLabel = null
+            promotingLocalTextureId = null
+            promotingLocalTextureName = null
             ingestPickedUri(uri, preferredKind = null)
         }
     }
@@ -879,7 +921,125 @@ fun AssetUploadScreen(
             clearImageQueue()
             sharedBannerKind = null
             sharedSourceLabel = null
+            promotingLocalTextureId = null
+            promotingLocalTextureName = null
             ingestPickedUri(uri, preferredKind = UploadAssetKind.IMAGE)
+        }
+    }
+
+    // On-demand CAMERA permission (never requested unless the user taps Capture Camera)
+    val cameraPermissionRequester = rememberCameraPermissionRequester(
+        host = host,
+        reason = CameraPermissionReason.TEXTURE_CAPTURE,
+    )
+
+    // On-demand RECORD_AUDIO permission (never requested unless the user taps Record Mic)
+    val micPermissionRequester = rememberMicrophonePermissionRequester(
+        host = host,
+        reason = MicrophonePermissionReason.SOUND_UPLOAD,
+    )
+
+    fun requestCameraCapture() {
+        parseError = null
+        if (!hasCameraHardware(ctx)) {
+            parseError = ctx.getString(R.string.upload_camera_unavailable)
+            return
+        }
+        cameraPermissionRequester.request(
+            onGranted = { showCameraCaptureDialog = true },
+            onDenied = { parseError = ctx.getString(R.string.upload_camera_permission_denied) },
+        )
+    }
+
+    fun requestMicRecord() {
+        parseError = null
+        micPermissionRequester.request(
+            onGranted = { showMicRecordDialog = true },
+            onDenied = { parseError = ctx.getString(R.string.upload_mic_permission_denied) },
+        )
+    }
+
+    fun ingestCapturedImageBytes(
+        pngBytes: ByteArray,
+        displayName: String,
+        localTextureId: UUID? = null,
+        localTextureDisplayName: String? = null,
+    ) {
+        clearImageQueue()
+        parseError = null
+        uploadError = null
+        statusNotice = null
+        sharedBannerKind = null
+        sharedSourceLabel = null
+        promotingLocalTextureId = localTextureId
+        promotingLocalTextureName = localTextureDisplayName
+        invalidateQuote()
+        scope.launch {
+            transcodingBusy = true
+            val encodedResult = withContext(Dispatchers.Default) {
+                runCatching {
+                    decodeAndEncodeImageForUpload(
+                        pngBytes,
+                        displayName,
+                        decodeImageError = { name ->
+                            ctx.getString(R.string.commerce_upload_error_decode_image_file, name)
+                        },
+                    )
+                }
+            }
+            transcodingBusy = false
+            encodedResult.onSuccess { (info, preview) ->
+                kind = UploadAssetKind.IMAGE
+                fileName = displayName
+                assetName = (localTextureDisplayName ?: displayName.substringBeforeLast('.'))
+                    .ifBlank { displayName }
+                    .take(63)
+                rawBytes = null
+                meshStage = MeshConversionStage.NO_FILE
+                inspection = info
+                imagePreviewBitmap = preview
+                val j2cSize = info.encodedJ2cBytes?.size ?: 0
+                statusNotice = ctx.getString(
+                    R.string.commerce_upload_notice_encoded_j2c,
+                    info.encodedWidthPx,
+                    info.encodedHeightPx,
+                    AssetUploadLogic.formatByteSize(j2cSize),
+                )
+            }.onFailure { err ->
+                parseError = err.message ?: ctx.getString(R.string.world_build_studio_local_texture_load_failed)
+                rawBytes = null
+                inspection = null
+                imagePreviewBitmap = null
+            }
+        }
+    }
+
+    fun ingestRecordedSoundWav(
+        wavBytes: ByteArray,
+        displayName: String,
+    ) {
+        clearImageQueue()
+        parseError = null
+        uploadError = null
+        statusNotice = null
+        sharedBannerKind = null
+        sharedSourceLabel = null
+        promotingLocalTextureId = null
+        promotingLocalTextureName = null
+        invalidateQuote()
+        kind = UploadAssetKind.SOUND
+        fileName = displayName
+        assetName = displayName.substringBeforeLast('.').ifBlank { displayName }.take(63)
+        rawBytes = wavBytes
+        imagePreviewBitmap = null
+        meshStage = MeshConversionStage.NO_FILE
+        scope.launch {
+            transcodingBusy = true
+            val outcome = transcodeAndInspectSound(ctx, audioTranscoder, wavBytes, displayName)
+            transcodingBusy = false
+            inspection = outcome.inspection
+            statusNotice = outcome.statusNotice
+            parseError = outcome.parseError
         }
     }
 
@@ -1001,6 +1161,41 @@ fun AssetUploadScreen(
                 kind = UploadAssetKind.IMAGE
                 sharedBannerKind = null
                 sharedSourceLabel = null
+                promotingLocalTextureId = null
+                promotingLocalTextureName = null
+            }
+
+            is PendingInboundUpload.LocalTexturePromotion -> {
+                val entry = host.session.localTextures.get(pending.localTextureId)
+                if (entry != null) {
+                    val pngBytes = if (entry.pngBytes.isNotEmpty()) {
+                        entry.pngBytes
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            LocalTextureBitmapHelper.encodeTextureDataToPngBytes(entry.textureData)
+                        }
+                    }
+                    if (pngBytes.isNotEmpty()) {
+                        ingestCapturedImageBytes(
+                            pngBytes = pngBytes,
+                            displayName = "${entry.displayName}.png",
+                            localTextureId = entry.id,
+                            localTextureDisplayName = entry.displayName,
+                        )
+                    } else {
+                        clearImageQueue()
+                        kind = UploadAssetKind.IMAGE
+                        promotingLocalTextureId = null
+                        promotingLocalTextureName = null
+                        parseError = ctx.getString(R.string.world_build_studio_local_texture_load_failed)
+                    }
+                } else {
+                    clearImageQueue()
+                    kind = UploadAssetKind.IMAGE
+                    promotingLocalTextureId = null
+                    promotingLocalTextureName = null
+                    parseError = ctx.getString(R.string.world_build_studio_local_texture_load_failed)
+                }
             }
 
             is PendingInboundUpload.SharedText -> {
@@ -1009,7 +1204,7 @@ fun AssetUploadScreen(
                 sharedBannerKind = UploadAssetKind.TEXT
                 sharedSourceLabel = null
                 val bytes = pending.text.toByteArray(Charsets.UTF_8)
-                val cleanTitle = (pending.subject ?: "Shared Note").take(63)
+                val cleanTitle = (pending.subject ?: ctx.getString(R.string.commerce_upload_default_shared_note)).take(63)
                 fileName = "$cleanTitle.txt"
                 assetName = cleanTitle
                 rawBytes = bytes
@@ -1036,24 +1231,27 @@ fun AssetUploadScreen(
                     context = ctx,
                     uri = uri,
                     bytes = glb,
-                    openErrorMessage = "Could not open output stream",
+                    openErrorMessage = ctx.getString(R.string.commerce_upload_error_open_output_stream),
                 )
             }
             saved.onSuccess {
-                statusNotice = "Saved converted glTF 2.0 binary (${AssetUploadLogic.formatByteSize(glb.size)})."
+                statusNotice = ctx.getString(R.string.commerce_upload_notice_saved_glb, AssetUploadLogic.formatByteSize(glb.size))
             }.onFailure { err ->
-                uploadError = "Could not save .glb: ${err.message ?: "write failed"}"
+                uploadError = ctx.getString(R.string.commerce_upload_error_save_glb, err.message?.takeIf { it.isNotBlank() } ?: ctx.getString(R.string.commerce_upload_error_write_failed))
             }
         }
     }
 
     val targetFolderId: UUID? = if (useCurrentFolder) initialFolderId else null
-    val targetFolderName = remember(targetFolderId, inventory, kind) {
+    val isDetectedScript = (inspection as? AssetInspection.Text)?.isScript == true
+    val targetFolderName = remember(targetFolderId, inventory, kind, isDetectedScript, ctx) {
         if (targetFolderId != null) {
-            inventory.folders[targetFolderId]?.name ?: "Current Folder"
+            inventory.folders[targetFolderId]?.name ?: ctx.getString(R.string.upload_folder_current)
+        } else if (kind == UploadAssetKind.TEXT && isDetectedScript) {
+            inventory.personalSystemFolder(10)?.name ?: ctx.getString(R.string.commerce_upload_folder_scripts)
         } else {
-            inventory.folders.values.firstOrNull { it.typeDefault == kind.defaultFolderType }?.name
-                ?: kind.defaultFolderLabel
+            inventory.personalSystemFolder(kind.defaultFolderType)?.name
+                ?: kind.defaultFolderLabelLocalized(ctx)
         }
     }
 
@@ -1084,7 +1282,9 @@ fun AssetUploadScreen(
                 if (balanceLinden == null) {
                     host.session.refreshBalance()
                 }
-                val cleanName = assetName.ifBlank { "Uploaded Asset" }.take(63)
+                val cleanName = assetName
+                    .ifBlank { ctx.getString(R.string.commerce_upload_default_asset_name) }
+                    .take(63)
                 val cleanDesc = assetDesc.take(127)
                 val permMask = AssetUploadLogic.nextOwnerPermissionsMask(permModify, permCopy, permTransfer)
                 try {
@@ -1136,7 +1336,7 @@ fun AssetUploadScreen(
 
                         UploadAssetKind.TEXT -> {
                             val textInfo = currentInspection as? AssetInspection.Text
-                            if (textInfo?.isLslScript == true) {
+                            if (textInfo?.isScript == true) {
                                 host.session.requestScriptUploadQuote(
                                     name = cleanName,
                                     description = cleanDesc,
@@ -1154,11 +1354,14 @@ fun AssetUploadScreen(
                         }
                     }
                     quoteState = UploadQuoteState.Quoted(quote)
-                    statusNotice = "Server quoted ${AssetUploadLogic.formatLindenOrPlaceholder(quote.uploadPrice)} for \"$cleanName\"."
+                    statusNotice = ctx.getString(R.string.commerce_upload_notice_quoted, AssetUploadLogic.formatLindenOrPlaceholder(quote.uploadPrice), cleanName)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Exception) {
-                    quoteState = UploadQuoteState.Failed(err.message ?: "Could not obtain upload fee quote from grid.")
+                    quoteState = UploadQuoteState.Failed(
+                        message = err.message ?: ctx.getString(R.string.commerce_upload_error_quote_failed),
+                        reason = UploadQuoteFailureReason.QuoteFetchFailed(err.message),
+                    )
                 }
             }
         }
@@ -1173,6 +1376,7 @@ fun AssetUploadScreen(
         uploadError = null
         uploading = true
         quoteState = UploadQuoteState.Uploading(quote)
+        host.reportAssetUploadQuoteState(UploadQuoteState.Uploading(quote))
         scope.launch {
             try {
                 val result = host.session.confirmAssetUpload(quote = quote, payload = payloadBytes)
@@ -1187,7 +1391,20 @@ fun AssetUploadScreen(
                 ) + receipts.take(9)
                 quoteState = UploadQuoteState.Idle
                 val resolvedFolderLabel = inventory.folders[result.folderId]?.name ?: targetFolderName
-                statusNotice = "Uploaded \"${quote.name}\" to $resolvedFolderLabel (inventory & L$ balance refreshed)."
+                val activeLocalId = promotingLocalTextureId
+                if (activeLocalId != null) {
+                    val updatedPrims = host.completeLocalTexturePromotion(activeLocalId, result.assetId)
+                    promotingLocalTextureId = null
+                    promotingLocalTextureName = null
+                    statusNotice = ctx.resources.getQuantityString(
+                        R.plurals.upload_local_texture_promoted_status,
+                        updatedPrims,
+                        quote.name,
+                        updatedPrims,
+                    )
+                } else {
+                    statusNotice = ctx.getString(R.string.commerce_upload_notice_uploaded, quote.name, resolvedFolderLabel)
+                }
                 if (imageQueue.isNotEmpty() && activeQueueIndex in imageQueue.indices &&
                     imageQueue[activeQueueIndex].status == QueuedUploadStatus.PENDING
                 ) {
@@ -1202,12 +1419,13 @@ fun AssetUploadScreen(
                 val nextState = AssetUploadLogic.transitionAfterUploadFailure(e)
                 quoteState = nextState
                 uploadError = when (nextState) {
-                    is UploadQuoteState.Expired -> nextState.message
-                    is UploadQuoteState.Failed -> nextState.message
-                    else -> e.message ?: "Asset upload failed"
+                    is UploadQuoteState.Expired -> nextState.reason.formatLocalized(ctx)
+                    is UploadQuoteState.Failed -> nextState.reason.formatLocalized(ctx)
+                    else -> UploadQuoteFailureReason.UploadFailed(e.message).formatLocalized(ctx)
                 }
             } finally {
                 uploading = false
+                host.reportAssetUploadQuoteState(UploadQuoteState.Idle)
             }
         }
     }
@@ -1232,7 +1450,7 @@ fun AssetUploadScreen(
                     val textInfo = currentInspection as? AssetInspection.Text
                     if (bytes == null) {
                         null
-                    } else if (textInfo?.isLslScript == true) {
+                    } else if (textInfo?.isScript == true) {
                         bytes
                     } else {
                         NotecardParser.ensureLindenNotecard(bytes)
@@ -1240,13 +1458,13 @@ fun AssetUploadScreen(
                 }
             }
             if (payloadBytes == null || payloadBytes.isEmpty()) {
-                uploadError = "Encoded payload is empty; re-select the asset file."
+                uploadError = ctx.getString(R.string.commerce_upload_error_empty_payload)
             } else {
                 quoteState = UploadQuoteState.Confirming(currentQuote)
                 host.openPaymentModal(
                     PaymentTarget.AssetUploadFee(
                         assetName = currentQuote.name,
-                        assetTypeLabel = kind.shortLabel,
+                        assetTypeLabel = kind.shortLabelLocalized(ctx),
                         quotedFeeLinden = currentQuote.uploadPrice,
                         targetFolderName = targetFolderName,
                         onConfirmUpload = {
@@ -1258,7 +1476,7 @@ fun AssetUploadScreen(
                         },
                         onCancelUpload = {
                             quoteState = AssetUploadLogic.transitionAfterCancel(quoteState)
-                            statusNotice = "Upload cancelled — no L$ was charged."
+                            statusNotice = ctx.getString(R.string.commerce_upload_notice_cancelled)
                         },
                     ),
                 )
@@ -1268,17 +1486,14 @@ fun AssetUploadScreen(
 
     val sourceAndConversionPane: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            ThemedSectionTitle("1. Select Asset Category")
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedSectionTitle(stringResource(R.string.world_upload_step_select_category))
+            ThemedFlowActionRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalSpacing = 6.dp,
             ) {
                 for (assetKind in UploadAssetKind.entries) {
                     ThemedHudChip(
-                        label = assetKind.shortLabel,
+                        label = assetKind.shortLabelLocalized(),
                         icon = iconForKind(assetKind),
                         selected = kind == assetKind,
                         role = Role.Tab,
@@ -1295,6 +1510,8 @@ fun AssetUploadScreen(
                                 statusNotice = null
                                 sharedBannerKind = null
                                 sharedSourceLabel = null
+                                promotingLocalTextureId = null
+                                promotingLocalTextureName = null
                                 meshStage = MeshConversionStage.NO_FILE
                                 invalidateQuote()
                             }
@@ -1305,77 +1522,40 @@ fun AssetUploadScreen(
             }
 
             Text(
-                text = "${kind.title} · ${kind.extensionsLabel}",
+                text = "${kind.titleLocalized()} · ${kind.extensionsLabel}",
                 style = MaterialTheme.typography.labelMedium,
                 color = cs.primary,
             )
             Text(
-                text = kind.hint,
+                text = kind.hintLocalized(),
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
             )
 
-            ThemedSectionTitle("2. Choose Local File")
-            if (kind == UploadAssetKind.IMAGE) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ThemedButton(
-                        onClick = {
-                            photoPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                            )
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("upload_pick_photo_btn"),
-                    ) {
-                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.commerce_mesh_upload_photo_picker))
+            ThemedSectionTitle(stringResource(R.string.world_upload_step_choose_file))
+            AssetUploadFilePickerControls(
+                kind = kind,
+                fileName = fileName,
+                onPickPhoto = {
+                    val _ = photoPicker.safeLaunch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) {
+                        parseError = ctx.getString(R.string.picker_photo_unavailable)
                     }
-                    ThemedButton(
-                        onClick = { documentPicker.launch(arrayOf("image/*", "*/*")) },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("upload_pick_file_btn"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                    ) {
-                        Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.commerce_mesh_upload_files_tga_j2k))
+                },
+                onCaptureCamera = { requestCameraCapture() },
+                onRecordMic = { requestMicRecord() },
+                onPickDocument = {
+                    val filter = if (kind == UploadAssetKind.IMAGE) arrayOf("image/*", "*/*") else mimeFilterForKind(kind)
+                    val _ = documentPicker.safeLaunch(filter) {
+                        parseError = ctx.getString(R.string.picker_file_unavailable)
                     }
-                }
-            } else {
-                ThemedButton(
-                    onClick = { documentPicker.launch(mimeFilterForKind(kind)) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("upload_pick_file_btn"),
-                    variant = ThemedButtonVariant.OUTLINED,
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (fileName.isBlank()) {
-                            stringResource(R.string.upload_choose_file, kind.shortLabel)
-                        } else {
-                            stringResource(R.string.upload_selected_file, fileName)
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+                },
+            )
 
             if (transcodingBusy) {
                 LinkpointLoadingState(
                     modifier = Modifier.fillMaxWidth(),
                     layout = LinkpointLoadingLayout.Block,
-                    label = "Encoding ${kind.shortLabel} on-device…",
+                    label = stringResource(R.string.upload_encoding_on_device, kind.shortLabelLocalized()),
                 )
             }
 
@@ -1400,7 +1580,7 @@ fun AssetUploadScreen(
                         invalidateQuote()
                         if (rawBytes != null && AssetUploadLogic.isColladaSource(fileName, rawBytes!!)) {
                             meshStage = MeshConversionStage.COLLADA_LOADED_PENDING_CONVERSION
-                            statusNotice = "Conversion options updated — tap Convert .dae → glTF 2.0 before requesting a quote."
+                            statusNotice = ctx.getString(R.string.commerce_upload_notice_conversion_options_updated)
                         }
                     },
                     onRunConversion = {
@@ -1411,7 +1591,7 @@ fun AssetUploadScreen(
                     },
                     onExportGlb = {
                         val suggested = (assetName.ifBlank { "converted_mesh" }) + ".glb"
-                        glbSaver.launch(suggested)
+                        val _ = glbSaver.safeLaunch(suggested) { uploadError = ctx.getString(R.string.picker_file_unavailable) }
                     },
                 )
             } else {
@@ -1437,183 +1617,56 @@ fun AssetUploadScreen(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ThemedSectionTitle(stringResource(R.string.upload_section_details))
 
-            // Grid upload capability status pill
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = if (hasUploadCap) lp.ok.copy(alpha = 0.14f) else cs.surfaceContainerHighest,
-                border = BorderStroke(1.dp, if (hasUploadCap) lp.ok.copy(alpha = 0.5f) else cs.outlineVariant),
-                modifier = Modifier.fillMaxWidth().testTag("upload_grid_capability_pill"),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = if (hasUploadCap) Icons.Filled.CheckCircle else Icons.Filled.CloudOff,
-                        contentDescription = null,
-                        tint = if (hasUploadCap) lp.ok else cs.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = if (hasUploadCap) {
-                            stringResource(R.string.upload_grid_ready, targetFolderName)
-                        } else if (connState == ConnectionState.CONNECTED) {
-                            stringResource(R.string.upload_grid_no_cap).ifBlank {
-                                "Grid asset upload unavailable in this region"
-                            }
-                        } else {
-                            stringResource(R.string.upload_grid_offline)
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.onSurface,
-                    )
-                }
-            }
+            UploadGridCapabilityPill(
+                hasUploadCap = hasUploadCap,
+                connected = connState == ConnectionState.CONNECTED,
+                targetFolderName = targetFolderName,
+            )
 
-            if (initialFolderId != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    ThemedHudChip(
-                        label = stringResource(R.string.upload_folder_current),
-                        selected = useCurrentFolder,
-                        role = Role.RadioButton,
-                        onClick = {
-                            useCurrentFolder = true
-                            invalidateQuote()
-                        },
-                        modifier = Modifier.testTag("upload_folder_current"),
-                    )
-                    ThemedHudChip(
-                        label = stringResource(R.string.upload_folder_default, kind.defaultFolderLabel),
-                        selected = !useCurrentFolder,
-                        role = Role.RadioButton,
-                        onClick = {
-                            useCurrentFolder = false
-                            invalidateQuote()
-                        },
-                        modifier = Modifier.testTag("upload_folder_default"),
-                    )
-                }
-            }
+            UploadStudioFolderAndMetadataFields(
+                host = host,
+                initialFolderId = initialFolderId,
+                useCurrentFolder = useCurrentFolder,
+                onUseCurrentFolderChange = { useCurrentFolder = it },
+                kind = kind,
+                assetName = assetName,
+                onAssetNameChange = { assetName = it },
+                assetDesc = assetDesc,
+                onAssetDescChange = { assetDesc = it },
+                invalidateQuote = { invalidateQuote() },
+            )
 
-            ThemedTextField(
-                value = assetName,
-                onValueChange = {
-                    assetName = it.take(63)
+            UploadStudioNextOwnerPermissionsRow(
+                permModify = permModify,
+                permCopy = permCopy,
+                permTransfer = permTransfer,
+                onToggleModify = {
+                    permModify = !permModify
                     invalidateQuote()
                 },
-                label = { Text(stringResource(R.string.commerce_mesh_upload_inventory_item_name)) },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .onFocusChanged { host.worldInput.textInputFocused = it.isFocused }
-                    .testTag("upload_name_input"),
-            )
-            ThemedTextField(
-                value = assetDesc,
-                onValueChange = {
-                    assetDesc = it.take(127)
+                onToggleCopy = {
+                    permCopy = !permCopy
+                    if (!permCopy && !permTransfer) permTransfer = true
                     invalidateQuote()
                 },
-                label = { Text(stringResource(R.string.commerce_mesh_upload_description)) },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .onFocusChanged { host.worldInput.textInputFocused = it.isFocused }
-                    .testTag("upload_desc_input"),
+                onToggleTransfer = {
+                    permTransfer = !permTransfer
+                    if (!permCopy && !permTransfer) permCopy = true
+                    invalidateQuote()
+                },
             )
 
-            Text(
-                text = stringResource(R.string.commerce_mesh_upload_next_owner_permissions),
-                style = MaterialTheme.typography.labelMedium,
-                color = cs.onSurfaceVariant,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ThemedHudChip(
-                    label = stringResource(R.string.upload_perm_modify),
-                    checked = permModify,
-                    onClick = {
-                        permModify = !permModify
-                        invalidateQuote()
-                    },
-                    modifier = Modifier.testTag("upload_perm_modify"),
-                )
-                ThemedHudChip(
-                    label = stringResource(R.string.upload_perm_copy),
-                    checked = permCopy,
-                    onClick = {
-                        permCopy = !permCopy
-                        if (!permCopy && !permTransfer) permTransfer = true
-                        invalidateQuote()
-                    },
-                    modifier = Modifier.testTag("upload_perm_copy"),
-                )
-                ThemedHudChip(
-                    label = stringResource(R.string.upload_perm_transfer),
-                    checked = permTransfer,
-                    onClick = {
-                        permTransfer = !permTransfer
-                        if (!permCopy && !permTransfer) permCopy = true
-                        invalidateQuote()
-                    },
-                    modifier = Modifier.testTag("upload_perm_transfer"),
-                )
-            }
-
-            statusNotice?.let { notice ->
-                Text(
-                    text = notice,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.primary,
-                    modifier = Modifier.linkpointPoliteStatus().testTag("upload_status_notice"),
-                )
-            }
-
-            if (quoteState is UploadQuoteState.Quoting) {
-                LinkpointLoadingState(
-                    modifier = Modifier.fillMaxWidth().testTag("upload_quoting_state"),
-                    layout = LinkpointLoadingLayout.Block,
-                    label = stringResource(R.string.upload_quoting_label, kind.shortLabel),
-                )
-            }
-
-            if (uploading) {
-                LinkpointLoadingState(
-                    modifier = Modifier.fillMaxWidth(),
-                    layout = LinkpointLoadingLayout.Block,
-                    label = stringResource(R.string.upload_progress_label, kind.shortLabel),
-                )
-            }
-
-            uploadError?.let { err ->
-                val announceUploadError = AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
-                    uploadError = err,
-                    quoteState = quoteState,
-                )
-                Text(
-                    text = err,
-                    color = cs.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier
-                        .then(if (announceUploadError) Modifier.linkpointPoliteStatus() else Modifier)
-                        .testTag("upload_error_text"),
-                )
-            }
-
-            UploadReceiptsCard(
+            UploadStudioStatusAndReceiptsSection(
+                kind = kind,
+                quoteState = quoteState,
+                uploading = uploading,
+                statusNotice = statusNotice,
+                uploadError = uploadError,
                 receipts = receipts,
                 onCopyUuid = { uuid ->
-                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val cm = ctx.getSystemService(ClipboardManager::class.java)
                     cm?.setPrimaryClip(ClipData.newPlainText("Asset UUID", uuid.toString()))
-                    statusNotice = "Copied UUID $uuid to clipboard."
+                    statusNotice = ctx.getString(R.string.commerce_upload_notice_copied_uuid, uuid.toString())
                 },
             )
         }
@@ -1636,86 +1689,29 @@ fun AssetUploadScreen(
                 subtitle = stringResource(R.string.upload_panel_subtitle),
                 onClose = onClose,
                 headerActions = {
-                    ThemedChip(
-                        onClick = { host.session.refreshBalance() },
-                        enabled = connState == ConnectionState.CONNECTED,
-                        shape = MaterialTheme.shapes.small,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.AccountBalanceWallet,
-                                contentDescription = "Refresh L$ balance",
-                                tint = cs.primary,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = stringResource(
-                                    R.string.commerce_upload_balance_pill,
-                                    AssetUploadLogic.formatLindenOrPlaceholder(balanceLinden),
-                                ),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontFeatureSettings = "tnum",
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = cs.onSurface,
-                            )
-                        },
-                        modifier = Modifier.testTag("upload_header_balance_pill"),
+                    UploadStudioHeaderBalancePill(
+                        connected = connState == ConnectionState.CONNECTED,
+                        balanceLinden = balanceLinden,
+                        onRefresh = { host.session.refreshBalance() },
                     )
                 },
                 modifier = Modifier
+                    .widthIn(max = effectiveResponsiveMaxWidth(if (isWide) 1160.dp else 720.dp, LocalLinkpointLook.current.measure))
                     .fillMaxSize()
-                    .widthIn(max = if (isWide) 1160.dp else 720.dp)
                     .testTag("asset_upload_screen"),
             ) {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    promotingLocalTextureName?.let { localName ->
+                        LocalTexturePromotionBanner(localName = localName)
+                    }
                     sharedBannerKind?.let { bannerKind ->
-                        val bannerLabel = when (bannerKind) {
-                            UploadAssetKind.TEXT -> stringResource(R.string.inbound_share_text_banner)
-
-                            else -> sharedSourceLabel?.takeIf { it.isNotBlank() }?.let { appLabel ->
-                                stringResource(R.string.inbound_share_banner_from_app, appLabel)
-                            } ?: stringResource(R.string.inbound_share_banner_generic)
-                        }
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = cs.primaryContainer.copy(alpha = 0.18f),
-                            border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.3f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("upload_shared_source_banner"),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (bannerKind == UploadAssetKind.TEXT) {
-                                        Icons.Filled.Description
-                                    } else {
-                                        Icons.Filled.Image
-                                    },
-                                    contentDescription = null,
-                                    tint = cs.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = bannerLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = cs.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        UploadStudioSharedSourceBanner(
+                            bannerKind = bannerKind,
+                            sharedSourceLabel = sharedSourceLabel,
+                        )
                     }
                     if (imageQueue.isNotEmpty()) {
                         SharedImageBatchQueueStrip(
@@ -1740,40 +1736,12 @@ fun AssetUploadScreen(
                             },
                         )
                     }
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        if (isWide) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1.15f)
-                                        .verticalScroll(rememberScrollState()),
-                                ) {
-                                    sourceAndConversionPane()
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .weight(0.85f)
-                                        .verticalScroll(rememberScrollState()),
-                                ) {
-                                    metadataAndUploadPane()
-                                }
-                            }
-                        } else {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                sourceAndConversionPane()
-                                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
-                                metadataAndUploadPane()
-                            }
-                        }
-                    }
+                    UploadStudioResponsivePanes(
+                        isWide = isWide,
+                        sourcePane = sourceAndConversionPane,
+                        metadataPane = metadataAndUploadPane,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    )
 
                     // Pinned sticky bottom Server Fee Quote tray
                     ServerFeeQuoteTray(
@@ -1788,6 +1756,629 @@ fun AssetUploadScreen(
                         onRefreshBalance = { host.session.refreshBalance() },
                     )
                 }
+            }
+        }
+    }
+
+    AssetUploadCaptureDialogs(
+        host = host,
+        showCameraCaptureDialog = showCameraCaptureDialog,
+        showMicRecordDialog = showMicRecordDialog,
+        audioFocusCoordinator = host.audioFocusCoordinator,
+        onCameraCaptured = { pngBytes, capturedName ->
+            showCameraCaptureDialog = false
+            ingestCapturedImageBytes(pngBytes = pngBytes, displayName = capturedName)
+        },
+        onDismissCamera = { showCameraCaptureDialog = false },
+        onMicRecorded = { wavBytes, recordedName ->
+            showMicRecordDialog = false
+            ingestRecordedSoundWav(wavBytes = wavBytes, displayName = recordedName)
+        },
+        onDismissMic = { showMicRecordDialog = false },
+    )
+}
+
+@Composable
+private fun UploadStudioFolderAndMetadataFields(
+    host: ViewerHost,
+    initialFolderId: UUID?,
+    useCurrentFolder: Boolean,
+    onUseCurrentFolderChange: (Boolean) -> Unit,
+    kind: UploadAssetKind,
+    assetName: String,
+    onAssetNameChange: (String) -> Unit,
+    assetDesc: String,
+    onAssetDescChange: (String) -> Unit,
+    invalidateQuote: () -> Unit,
+) {
+    if (initialFolderId != null) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ThemedHudChip(
+                label = stringResource(R.string.upload_folder_current),
+                selected = useCurrentFolder,
+                role = Role.RadioButton,
+                onClick = {
+                    onUseCurrentFolderChange(true)
+                    invalidateQuote()
+                },
+                modifier = Modifier.testTag("upload_folder_current"),
+            )
+            ThemedHudChip(
+                label = stringResource(R.string.upload_folder_default, kind.defaultFolderLabelLocalized()),
+                selected = !useCurrentFolder,
+                role = Role.RadioButton,
+                onClick = {
+                    onUseCurrentFolderChange(false)
+                    invalidateQuote()
+                },
+                modifier = Modifier.testTag("upload_folder_default"),
+            )
+        }
+    }
+
+    ThemedTextField(
+        value = assetName,
+        onValueChange = {
+            onAssetNameChange(it.take(63))
+            invalidateQuote()
+        },
+        label = { Text(stringResource(R.string.commerce_mesh_upload_inventory_item_name)) },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { host.worldInput.textInputFocused = it.isFocused }
+            .testTag("upload_name_input"),
+    )
+    ThemedTextField(
+        value = assetDesc,
+        onValueChange = {
+            onAssetDescChange(it.take(127))
+            invalidateQuote()
+        },
+        label = { Text(stringResource(R.string.commerce_mesh_upload_description)) },
+        singleLine = true,
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { host.worldInput.textInputFocused = it.isFocused }
+            .testTag("upload_desc_input"),
+    )
+}
+
+@Composable
+private fun UploadGridCapabilityPill(
+    hasUploadCap: Boolean,
+    connected: Boolean,
+    targetFolderName: String,
+) {
+    val cs = MaterialTheme.colorScheme
+    val lp = LocalLinkpoint.current
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (hasUploadCap) lp.ok.copy(alpha = 0.14f) else cs.surfaceContainerHighest,
+        border = BorderStroke(1.dp, if (hasUploadCap) lp.ok.copy(alpha = 0.5f) else cs.outlineVariant),
+        modifier = Modifier.fillMaxWidth().testTag("upload_grid_capability_pill"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = if (hasUploadCap) Icons.Filled.CheckCircle else Icons.Filled.CloudOff,
+                contentDescription = null,
+                tint = if (hasUploadCap) lp.ok else cs.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = if (hasUploadCap) {
+                    stringResource(R.string.upload_grid_ready, targetFolderName)
+                } else if (connected) {
+                    stringResource(R.string.upload_grid_no_cap)
+                } else {
+                    stringResource(R.string.upload_grid_offline)
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.onSurface,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssetUploadFilePickerControls(
+    kind: UploadAssetKind,
+    fileName: String,
+    onPickPhoto: () -> Unit,
+    onCaptureCamera: () -> Unit,
+    onRecordMic: () -> Unit,
+    onPickDocument: () -> Unit,
+) {
+    when (kind) {
+        UploadAssetKind.IMAGE -> {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemedButton(
+                        onClick = onPickPhoto,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("upload_pick_photo_btn"),
+                    ) {
+                        Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.commerce_mesh_upload_photo_picker))
+                    }
+                    ThemedButton(
+                        onClick = onCaptureCamera,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("upload_capture_camera_btn"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.upload_capture_camera))
+                    }
+                }
+                ThemedButton(
+                    onClick = onPickDocument,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("upload_pick_file_btn"),
+                    variant = ThemedButtonVariant.OUTLINED,
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.commerce_mesh_upload_files_tga_j2k))
+                }
+            }
+        }
+
+        UploadAssetKind.SOUND -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ThemedButton(
+                    onClick = onRecordMic,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("upload_record_mic_btn"),
+                ) {
+                    Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.upload_record_mic))
+                }
+                ThemedButton(
+                    onClick = onPickDocument,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("upload_pick_file_btn"),
+                    variant = ThemedButtonVariant.OUTLINED,
+                ) {
+                    Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (fileName.isBlank()) {
+                            stringResource(R.string.upload_choose_file, kind.shortLabelLocalized())
+                        } else {
+                            stringResource(R.string.upload_selected_file, fileName)
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        else -> {
+            ThemedButton(
+                onClick = onPickDocument,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("upload_pick_file_btn"),
+                variant = ThemedButtonVariant.OUTLINED,
+            ) {
+                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (fileName.isBlank()) {
+                        stringResource(R.string.upload_choose_file, kind.shortLabelLocalized())
+                    } else {
+                        stringResource(R.string.upload_selected_file, fileName)
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UploadStudioNextOwnerPermissionsRow(
+    permModify: Boolean,
+    permCopy: Boolean,
+    permTransfer: Boolean,
+    onToggleModify: () -> Unit,
+    onToggleCopy: () -> Unit,
+    onToggleTransfer: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    Text(
+        text = stringResource(R.string.commerce_mesh_upload_next_owner_permissions),
+        style = MaterialTheme.typography.labelMedium,
+        color = cs.onSurfaceVariant,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ThemedHudChip(
+            label = stringResource(R.string.upload_perm_modify),
+            checked = permModify,
+            onClick = onToggleModify,
+            modifier = Modifier.testTag("upload_perm_modify"),
+        )
+        ThemedHudChip(
+            label = stringResource(R.string.upload_perm_copy),
+            checked = permCopy,
+            onClick = onToggleCopy,
+            modifier = Modifier.testTag("upload_perm_copy"),
+        )
+        ThemedHudChip(
+            label = stringResource(R.string.upload_perm_transfer),
+            checked = permTransfer,
+            onClick = onToggleTransfer,
+            modifier = Modifier.testTag("upload_perm_transfer"),
+        )
+    }
+}
+
+@Composable
+private fun UploadStudioHeaderBalancePill(
+    connected: Boolean,
+    balanceLinden: Int?,
+    onRefresh: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    ThemedChip(
+        onClick = onRefresh,
+        enabled = connected,
+        shape = MaterialTheme.shapes.small,
+        leadingIcon = {
+            Icon(
+                imageVector = Icons.Filled.AccountBalanceWallet,
+                contentDescription = stringResource(R.string.commerce_refresh_linden_balance_cd),
+                tint = cs.primary,
+                modifier = Modifier.size(15.dp),
+            )
+        },
+        label = {
+            Text(
+                text = stringResource(
+                    R.string.commerce_upload_balance_pill,
+                    AssetUploadLogic.formatLindenOrPlaceholder(balanceLinden),
+                ),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = cs.onSurface,
+            )
+        },
+        modifier = Modifier.testTag("upload_header_balance_pill"),
+    )
+}
+
+@Composable
+private fun LocalTexturePromotionBanner(localName: String) {
+    val cs = MaterialTheme.colorScheme
+    ThemedSurface(
+        shape = MaterialTheme.shapes.small,
+        containerColor = cs.subtleContainerTint(ContainerTone.TERTIARY),
+        border = BorderStroke(1.dp, cs.tertiary.copy(alpha = 0.4f)),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("upload_local_texture_promoted_banner"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Image,
+                contentDescription = null,
+                tint = cs.tertiary,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = stringResource(R.string.upload_local_texture_promoted_banner, localName),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurface,
+            )
+        }
+    }
+}
+
+@Composable
+private fun UploadStudioSharedSourceBanner(
+    bannerKind: UploadAssetKind,
+    sharedSourceLabel: String?,
+) {
+    val cs = MaterialTheme.colorScheme
+    val bannerLabel = when (bannerKind) {
+        UploadAssetKind.TEXT -> stringResource(R.string.inbound_share_text_banner)
+
+        else -> sharedSourceLabel?.takeIf { it.isNotBlank() }?.let { appLabel ->
+            stringResource(R.string.inbound_share_banner_from_app, appLabel)
+        } ?: stringResource(R.string.inbound_share_banner_generic)
+    }
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = cs.primaryContainer.copy(alpha = 0.18f),
+        border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.3f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("upload_shared_source_banner"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = if (bannerKind == UploadAssetKind.TEXT) {
+                    Icons.Filled.Description
+                } else {
+                    Icons.Filled.Image
+                },
+                contentDescription = null,
+                tint = cs.primary,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = bannerLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AssetUploadCaptureDialogs(
+    showCameraCaptureDialog: Boolean,
+    showMicRecordDialog: Boolean,
+    host: ViewerHost? = null,
+    audioFocusCoordinator: app.linkpoint.viewer.audio.AppAudioFocusCoordinator? = host?.audioFocusCoordinator,
+    onCameraCaptured: (ByteArray, String) -> Unit,
+    onDismissCamera: () -> Unit,
+    onMicRecorded: (ByteArray, String) -> Unit,
+    onDismissMic: () -> Unit,
+    initialCameraBitmap: Bitmap? = null,
+    pngEncoder: (Bitmap) -> ByteArray = LocalTextureBitmapHelper::encodeBitmapToPngBytes,
+) {
+    val scope = rememberCoroutineScope()
+    var isEncodingCameraPng by remember { mutableStateOf(false) }
+
+    if (showCameraCaptureDialog) {
+        CameraTextureCaptureDialog(
+            isConfirmBusy = isEncodingCameraPng,
+            initialCapturedBitmap = initialCameraBitmap,
+            onCaptured = { capturedBitmap, capturedName ->
+                if (isEncodingCameraPng) return@CameraTextureCaptureDialog
+                isEncodingCameraPng = true
+                scope.launch {
+                    val pngResult = withContext(Dispatchers.Default) {
+                        try {
+                            Result.success(pngEncoder(capturedBitmap))
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (err: Exception) {
+                            Result.failure(err)
+                        } finally {
+                            if (!capturedBitmap.isRecycled) {
+                                capturedBitmap.recycle()
+                            }
+                        }
+                    }
+                    isEncodingCameraPng = false
+                    pngResult.onSuccess { pngBytes ->
+                        onCameraCaptured(pngBytes, capturedName)
+                    }.onFailure {
+                        onDismissCamera()
+                    }
+                }
+            },
+            onDismiss = {
+                if (!isEncodingCameraPng) {
+                    onDismissCamera()
+                }
+            },
+        )
+    }
+    if (showMicRecordDialog) {
+        MicSoundRecorderDialog(
+            host = host,
+            onRecorded = onMicRecorded,
+            onDismiss = onDismissMic,
+            audioFocusCoordinator = audioFocusCoordinator ?: host?.audioFocusCoordinator,
+        )
+    }
+}
+
+private data class SoundTranscodeOutcome(
+    val inspection: AssetInspection.Sound,
+    val statusNotice: String?,
+    val parseError: String?,
+)
+
+private suspend fun transcodeAndInspectSound(
+    ctx: Context,
+    audioTranscoder: AudioUploadTranscoder,
+    bytes: ByteArray,
+    fileName: String,
+): SoundTranscodeOutcome {
+    val transcodedRes = runCatching { audioTranscoder.transcodeToVorbis(bytes, fileName) }
+    return transcodedRes.fold(
+        onSuccess = { tr ->
+            val info = withContext(Dispatchers.Default) {
+                AssetUploadLogic.inspectSound(bytes, fileName, transcoded = tr)
+            }
+            val notice = if (tr.wasAlreadyOgg) {
+                ctx.getString(
+                    R.string.commerce_upload_notice_ogg_ready,
+                    AssetUploadLogic.formatByteSize(tr.oggVorbisBytes.size),
+                )
+            } else {
+                ctx.getString(
+                    R.string.commerce_upload_notice_wav_transcoded,
+                    LocaleFormatters.directionalArrow(),
+                    AssetUploadLogic.formatByteSize(tr.oggVorbisBytes.size),
+                )
+            }
+            SoundTranscodeOutcome(inspection = info, statusNotice = notice, parseError = null)
+        },
+        onFailure = { err ->
+            val fallbackInfo = withContext(Dispatchers.Default) {
+                AssetUploadLogic.inspectSound(bytes, fileName, transcoded = null)
+            }
+            SoundTranscodeOutcome(
+                inspection = fallbackInfo.copy(
+                    warning = err.message ?: fallbackInfo.warning,
+                    warningIssue = err.message?.takeIf { it.isNotBlank() }?.let { UploadValidationIssue.Custom(it) }
+                        ?: fallbackInfo.warningIssue,
+                ),
+                statusNotice = null,
+                parseError = err.message ?: ctx.getString(R.string.commerce_upload_error_audio_transcode_failed),
+            )
+        },
+    )
+}
+
+@Composable
+private fun UploadStudioStatusAndReceiptsSection(
+    kind: UploadAssetKind,
+    quoteState: UploadQuoteState,
+    uploading: Boolean,
+    statusNotice: String?,
+    uploadError: String?,
+    receipts: List<UploadedAssetReceipt>,
+    onCopyUuid: (UUID) -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    statusNotice?.let { notice ->
+        Text(
+            text = notice,
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.primary,
+            modifier = Modifier.linkpointPoliteStatus().testTag("upload_status_notice"),
+        )
+    }
+
+    if (quoteState is UploadQuoteState.Quoting) {
+        LinkpointLoadingState(
+            modifier = Modifier.fillMaxWidth().testTag("upload_quoting_state"),
+            layout = LinkpointLoadingLayout.Block,
+            label = stringResource(R.string.upload_quoting_label, kind.shortLabelLocalized()),
+        )
+    }
+
+    if (uploading) {
+        LinkpointLoadingState(
+            modifier = Modifier.fillMaxWidth(),
+            layout = LinkpointLoadingLayout.Block,
+            label = stringResource(R.string.upload_progress_label, kind.shortLabelLocalized()),
+        )
+    }
+
+    uploadError?.let { err ->
+        val announceUploadError = AssetUploadLogic.shouldAnnounceUploadErrorLiveRegion(
+            uploadError = err,
+            quoteState = quoteState,
+        )
+        Text(
+            text = err,
+            color = cs.error,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier
+                .then(if (announceUploadError) Modifier.linkpointPoliteStatus() else Modifier)
+                .testTag("upload_error_text"),
+        )
+    }
+
+    UploadReceiptsCard(
+        receipts = receipts,
+        onCopyUuid = onCopyUuid,
+    )
+}
+
+@Composable
+private fun UploadStudioResponsivePanes(
+    isWide: Boolean,
+    sourcePane: @Composable () -> Unit,
+    metadataPane: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    Box(modifier = modifier) {
+        if (isWide) {
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1.15f)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    sourcePane()
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(0.85f)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    metadataPane()
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                sourcePane()
+                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.6f))
+                metadataPane()
             }
         }
     }
@@ -1824,19 +2415,11 @@ internal data class QueuedUploadImage(
     val status: QueuedUploadStatus = QueuedUploadStatus.PENDING,
 )
 
-private fun decodeSmallThumbnail(filePath: String, maxDimPx: Int): Bitmap? = runCatching {
-    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(filePath, boundsOpts)
-    val srcW = boundsOpts.outWidth
-    val srcH = boundsOpts.outHeight
-    if (srcW <= 0 || srcH <= 0) return@runCatching null
-    var sampleSize = 1
-    while (srcW / (sampleSize * 2) >= maxDimPx && srcH / (sampleSize * 2) >= maxDimPx) {
-        sampleSize *= 2
-    }
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    BitmapFactory.decodeFile(filePath, decodeOpts)
-}.getOrNull()
+private fun decodeSmallThumbnail(filePath: String, maxDimPx: Int): Bitmap? = app.linkpoint.viewer.BoundedBitmapDecoder.decodeFile(
+    file = java.io.File(filePath),
+    maxEdgePx = maxDimPx,
+    preserveMinimumResolution = true,
+)
 
 @Composable
 internal fun SharedImageBatchQueueStrip(
@@ -1921,14 +2504,16 @@ internal fun SharedImageBatchQueueStrip(
                         item.status == QueuedUploadStatus.SKIPPED -> cs.surfaceContainerHighest.copy(alpha = 0.5f)
                         else -> cs.surfaceContainer
                     }
+                    val canSelectItem = !busy && item.status == QueuedUploadStatus.PENDING
                     Row(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .themedEnabledState(canSelectItem)
                             .clip(MaterialTheme.shapes.small)
                             .background(bgColor)
                             .border(if (isSelected) 2.dp else 1.dp, borderColor, MaterialTheme.shapes.small)
-                            .clickable(
-                                enabled = !busy && item.status == QueuedUploadStatus.PENDING,
+                            .audioClickable(
+                                enabled = canSelectItem,
                                 role = Role.Button,
                             ) { onSelectIndex(idx) }
                             .padding(horizontal = 8.dp, vertical = 6.dp)

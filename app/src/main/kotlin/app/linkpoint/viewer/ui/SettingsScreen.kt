@@ -7,7 +7,6 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,9 +24,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -74,7 +71,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -104,6 +100,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -165,6 +162,7 @@ import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
 import app.linkpoint.viewer.ui.components.LinkpointStateBlock
 import app.linkpoint.viewer.ui.components.LocalSnackbarHostState
 import app.linkpoint.viewer.ui.components.PredictiveBackContentHost
+import app.linkpoint.viewer.ui.components.ResponsiveScreenContainer
 import app.linkpoint.viewer.ui.components.SafeListItem
 import app.linkpoint.viewer.ui.components.SkeletonDetail
 import app.linkpoint.viewer.ui.components.SliderValueUnit
@@ -177,7 +175,9 @@ import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedEntityActionButton
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
+import app.linkpoint.viewer.ui.components.ThemedModalDialog
 import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
@@ -317,24 +317,27 @@ private fun AccountMaturitySettingsPanel(
         }
 
         if (maturityState.updating) {
-            Text(
+            ThemedInlineStatusText(
                 text = stringResource(R.string.settings_maturity_syncing),
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
+                liveRegionMode = LiveRegionMode.Polite,
                 modifier = Modifier.testTag("settings_maturity_syncing"),
             )
         } else if (!maturityState.lastError.isNullOrBlank()) {
-            Text(
+            ThemedInlineStatusText(
                 text = stringResource(R.string.settings_maturity_sync_failed, maturityState.lastError.orEmpty()),
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.error,
+                liveRegionMode = LiveRegionMode.Assertive,
                 modifier = Modifier.testTag("settings_maturity_error"),
             )
         } else if (!confirmationMessage.isNullOrBlank()) {
-            Text(
+            ThemedInlineStatusText(
                 text = confirmationMessage.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.primary,
+                liveRegionMode = LiveRegionMode.Polite,
                 modifier = Modifier.testTag("settings_maturity_confirmed"),
             )
         }
@@ -366,6 +369,7 @@ internal const val SETTINGS_GRAPHICS_PANEL_KEY = "settings_graphics_panel"
 internal const val SETTINGS_CONTROLS_PANEL_KEY = "settings_controls_panel"
 internal const val SETTINGS_HUD_OVERLAY_LAYOUT_PANEL_KEY = "settings_hud_overlay_layout_panel"
 internal const val SETTINGS_CHAT_TRANSLATION_PANEL_KEY = "settings_chat_translation_panel"
+internal const val SETTINGS_CHAT_INTELLIGENCE_PANEL_KEY = "settings_chat_intelligence_panel"
 internal const val SETTINGS_LOVENSE_PANEL_KEY = "settings_lovense_panel"
 internal const val SETTINGS_ADVANCED_PANEL_KEY = "settings_advanced_panel"
 internal const val SETTINGS_LOCAL_REGION_PANEL_KEY = "settings_local_region_panel"
@@ -373,17 +377,17 @@ internal const val SETTINGS_SECURITY_PANEL_KEY = "settings_security_panel"
 internal const val SETTINGS_BACKUP_RESTORE_RESET_PANEL_KEY = "settings_backup_restore_reset_panel"
 internal const val SETTINGS_DIAGNOSTICS_PANEL_KEY = "settings_diagnostics_panel"
 
-internal enum class SettingsPanelCategory {
-    OVERVIEW,
-    APPEARANCE,
-    NOTIFICATIONS,
-    CONNECTIVITY,
-    GRAPHICS,
-    CONTROLS,
-    INTEGRATIONS,
-    SECURITY,
-    STORAGE,
-    DIAGNOSTICS,
+internal enum class SettingsPanelCategory(@StringRes val titleRes: Int) {
+    OVERVIEW(R.string.settings_panel_category_overview),
+    APPEARANCE(R.string.settings_panel_category_appearance),
+    NOTIFICATIONS(R.string.settings_panel_category_notifications),
+    CONNECTIVITY(R.string.settings_panel_category_connectivity),
+    GRAPHICS(R.string.settings_panel_category_graphics),
+    CONTROLS(R.string.settings_panel_category_controls),
+    INTEGRATIONS(R.string.settings_panel_category_integrations),
+    SECURITY(R.string.settings_panel_category_security),
+    STORAGE(R.string.settings_panel_category_storage),
+    DIAGNOSTICS(R.string.settings_panel_category_diagnostics),
 }
 
 internal data class SettingsPanelDescriptor(
@@ -495,6 +499,14 @@ internal val SETTINGS_PANEL_DESCRIPTORS: List<SettingsPanelDescriptor> = listOf(
         defaultExpanded = true,
     ),
     SettingsPanelDescriptor(
+        key = SETTINGS_CHAT_INTELLIGENCE_PANEL_KEY,
+        titleRes = R.string.settings_chat_ai_title,
+        keywordsRes = R.string.settings_search_keywords_chat_ai,
+        keywords = listOf("chat", "ai", "digest", "summary", "smart", "reply", "aicore"),
+        category = SettingsPanelCategory.NOTIFICATIONS,
+        defaultExpanded = true,
+    ),
+    SettingsPanelDescriptor(
         key = SETTINGS_LOVENSE_PANEL_KEY,
         titleRes = R.string.settings_lovense_panel_title,
         keywordsRes = R.string.settings_search_keywords_lovense,
@@ -565,12 +577,36 @@ internal fun defaultSettingsPanelExpandedState(
     descriptors: List<SettingsPanelDescriptor> = SETTINGS_PANEL_DESCRIPTORS,
 ): Map<String, Boolean> = descriptors.associate { it.key to it.defaultExpanded }
 
+internal fun filterSettingsPanelsByCategory(
+    descriptors: List<SettingsPanelDescriptor>,
+    category: SettingsPanelCategory?,
+): List<SettingsPanelDescriptor> = if (category == null) {
+    descriptors
+} else {
+    descriptors.filter { it.category == category }
+}
+
+internal fun settingsCategoryPillTag(category: SettingsPanelCategory?): String = when (category) {
+    null -> "settings_category_pill_all"
+    SettingsPanelCategory.OVERVIEW -> "settings_category_pill_overview"
+    SettingsPanelCategory.APPEARANCE -> "settings_category_pill_appearance"
+    SettingsPanelCategory.NOTIFICATIONS -> "settings_category_pill_notifications"
+    SettingsPanelCategory.CONNECTIVITY -> "settings_category_pill_connectivity"
+    SettingsPanelCategory.GRAPHICS -> "settings_category_pill_graphics"
+    SettingsPanelCategory.CONTROLS -> "settings_category_pill_controls"
+    SettingsPanelCategory.INTEGRATIONS -> "settings_category_pill_integrations"
+    SettingsPanelCategory.SECURITY -> "settings_category_pill_security"
+    SettingsPanelCategory.STORAGE -> "settings_category_pill_storage"
+    SettingsPanelCategory.DIAGNOSTICS -> "settings_category_pill_diagnostics"
+}
+
 internal fun filterSettingsPanels(
     descriptors: List<SettingsPanelDescriptor>,
     query: String,
     titleProvider: (SettingsPanelDescriptor) -> String,
     subtitleProvider: (SettingsPanelDescriptor) -> String = { "" },
     keywordsProvider: (SettingsPanelDescriptor) -> String = { "" },
+    categoryProvider: (SettingsPanelDescriptor) -> String = { "" },
     locale: Locale = Locale.getDefault(),
 ): List<SettingsPanelDescriptor> {
     val tokens = normalizeSettingsSearchText(query.trim(), locale)
@@ -592,11 +628,110 @@ internal fun filterSettingsPanels(
                     append(' ')
                     append(keyword)
                 }
+                // Category is searchable too (pc searchable-preferences
+                // parity): "storage"/"connectivity"/"integrations" name
+                // no panel title or keyword, so without this they found
+                // nothing even though every panel carries a category.
+                append(' ')
+                append(descriptor.category.name)
+                val localizedCategory = categoryProvider(descriptor)
+                if (localizedCategory.isNotEmpty()) {
+                    append(' ')
+                    append(localizedCategory)
+                }
             },
             locale,
         )
         tokens.all { token -> searchable.contains(token) }
     }
+}
+
+/**
+ * Searchable header text for every settings panel: the displayed
+ * subtitle vocabulary (all state variants, so a word visible in any
+ * state finds its panel) plus the localized category name beside the
+ * English enum name [filterSettingsPanels] already appends. Dynamic
+ * subtitles computed in [SettingsScreen] are passed in; the rest are
+ * resolved here from the same string resources the panels display,
+ * with blank format arguments where only the template words matter.
+ * Kept outside [SettingsScreen] so its composable-size ceiling holds.
+ */
+@Composable
+internal fun settingsPanelSearchText(
+    brandSubtitle: String,
+    graphicsLabel: String,
+    lovenseSubtitle: String,
+    advancedSubtitle: String,
+    diagnosticsSubtitle: String,
+): Pair<Map<String, String>, Map<String, String>> {
+    val subtitles = mapOf(
+        SETTINGS_BRAND_HEADER_KEY to brandSubtitle,
+        SETTINGS_APPEARANCE_PANEL_KEY to "$brandSubtitle Light Dark CRT On Off",
+        SETTINGS_LANGUAGE_PANEL_KEY to
+            stringResource(R.string.settings_language_system_default_summary, ""),
+        SETTINGS_DISPLAY_NAME_PANEL_KEY to listOf(
+            stringResource(R.string.social_display_name_format_display_and_username),
+            stringResource(R.string.social_display_name_format_display_only),
+            stringResource(R.string.social_display_name_format_legacy_only),
+        ).joinToString(" "),
+        SETTINGS_KEYWORD_ALERTS_PANEL_KEY to
+            stringResource(R.string.settings_keyword_alerts_subtitle),
+        SETTINGS_NOTIFICATIONS_PANEL_KEY to listOf(
+            pluralStringResource(R.plurals.settings_notifications_panel_subtitle, 2, 0, 2),
+            stringResource(R.string.settings_notifications_panel_subtitle_blocked),
+        ).joinToString(" "),
+        SETTINGS_CONNECTION_PANEL_KEY to listOf(
+            stringResource(R.string.settings_connection_subtitle_reconnect_on),
+            stringResource(R.string.settings_connection_subtitle_reconnect_off),
+            stringResource(R.string.settings_connection_subtitle_battery_unrestricted),
+            stringResource(R.string.settings_connection_subtitle_battery_optimized),
+            stringResource(R.string.settings_connection_subtitle_battery_restricted),
+        ).joinToString(" "),
+        SETTINGS_MATURITY_PANEL_KEY to listOf(
+            stringResource(R.string.settings_maturity_subtitle_current_max, "", ""),
+            stringResource(R.string.settings_maturity_subtitle_current_only, ""),
+            stringResource(R.string.settings_maturity_subtitle_unavailable),
+        ).joinToString(" "),
+        SETTINGS_GRAPHICS_PANEL_KEY to graphicsLabel,
+        SETTINGS_CONTROLS_PANEL_KEY to listOf(
+            stringResource(R.string.settings_controls_subtitle_gamepad, "", ""),
+            stringResource(R.string.settings_controls_subtitle_haptics_active, ""),
+            stringResource(R.string.settings_controls_subtitle_haptics_off, ""),
+        ).joinToString(" "),
+        SETTINGS_HUD_OVERLAY_LAYOUT_PANEL_KEY to
+            stringResource(R.string.hud_layout_panel_subtitle, 0, 0, 0, 0),
+        SETTINGS_CHAT_TRANSLATION_PANEL_KEY to
+            pluralStringResource(R.plurals.settings_chat_translation_subtitle, 2, "", 2),
+        SETTINGS_CHAT_INTELLIGENCE_PANEL_KEY to listOf(
+            stringResource(R.string.settings_chat_ai_capability_aicore),
+            stringResource(R.string.settings_chat_ai_capability_downloadable),
+            stringResource(R.string.settings_chat_ai_capability_downloading),
+            stringResource(R.string.settings_chat_ai_capability_extractive),
+        ).joinToString(" "),
+        SETTINGS_LOVENSE_PANEL_KEY to lovenseSubtitle,
+        SETTINGS_ADVANCED_PANEL_KEY to advancedSubtitle,
+        SETTINGS_LOCAL_REGION_PANEL_KEY to listOf(
+            stringResource(R.string.settings_local_region_status_idle),
+            stringResource(R.string.settings_local_region_status_starting),
+            stringResource(R.string.settings_local_region_status_hosting_lan),
+            stringResource(R.string.settings_local_region_status_hosting_device),
+            stringResource(R.string.settings_local_region_status_failed, ""),
+        ).joinToString(" "),
+        SETTINGS_SECURITY_PANEL_KEY to listOf(
+            stringResource(R.string.settings_security_subtitle_unavailable),
+            stringResource(R.string.settings_security_subtitle_payments_all),
+            stringResource(R.string.settings_security_subtitle_payments_threshold, 0),
+            stringResource(R.string.settings_security_subtitle_saved_accounts),
+            stringResource(R.string.settings_security_subtitle_off),
+        ).joinToString(" "),
+        SETTINGS_BACKUP_RESTORE_RESET_PANEL_KEY to
+            stringResource(R.string.settings_backup_panel_subtitle),
+        SETTINGS_DIAGNOSTICS_PANEL_KEY to diagnosticsSubtitle,
+    )
+    val categories = SETTINGS_PANEL_DESCRIPTORS.associate { descriptor ->
+        descriptor.key to stringResource(descriptor.category.titleRes)
+    }
+    return subtitles to categories
 }
 
 @StringRes
@@ -615,6 +750,118 @@ internal fun maturityRatingLabelResId(rating: app.linkpoint.core.model.MaturityR
     app.linkpoint.core.model.MaturityRating.GENERAL -> R.string.settings_maturity_option_general
     app.linkpoint.core.model.MaturityRating.MODERATE -> R.string.settings_maturity_option_moderate
     app.linkpoint.core.model.MaturityRating.ADULT -> R.string.settings_maturity_option_adult
+}
+
+@Composable
+private fun SettingsSearchAndCategoryHeader(
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onClearSearch: () -> Unit,
+    selectedCategory: SettingsPanelCategory?,
+    onSelectCategory: (SettingsPanelCategory?) -> Unit,
+) {
+    val densityTokens = LocalLinkpointLook.current.densityTokens
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = densityTokens.screenPadding, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = densityTokens.screenPadding),
+        ) {
+            ThemedTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.settings_search_placeholder),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                    )
+                },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        ThemedIconButton(
+                            onClick = onClearSearch,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("settings_search_clear"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.settings_search_clear_cd),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("settings_search_input"),
+            )
+        }
+        SettingsCategoryPillBar(
+            selectedCategory = selectedCategory,
+            onSelectCategory = onSelectCategory,
+        )
+    }
+}
+
+@Composable
+private fun SettingsCategoryPillBar(
+    selectedCategory: SettingsPanelCategory?,
+    onSelectCategory: (SettingsPanelCategory?) -> Unit,
+) {
+    val densityTokens = LocalLinkpointLook.current.densityTokens
+    ThemedFlowActionRow(
+        modifier = Modifier
+            .padding(horizontal = densityTokens.screenPadding)
+            .selectableGroup()
+            .testTag("settings_category_pill_bar"),
+        horizontalSpacing = 8.dp,
+        verticalSpacing = 6.dp,
+    ) {
+        ThemedChip(
+            selected = selectedCategory == null,
+            onClick = { onSelectCategory(null) },
+            label = {
+                Text(
+                    text = stringResource(R.string.enum_controls_section_filter_all),
+                    maxLines = 1,
+                )
+            },
+            modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag(settingsCategoryPillTag(null)),
+        )
+        for (category in SettingsPanelCategory.entries) {
+            ThemedChip(
+                selected = selectedCategory == category,
+                onClick = { onSelectCategory(category) },
+                label = {
+                    Text(
+                        text = stringResource(category.titleRes),
+                        maxLines = 1,
+                    )
+                },
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag(settingsCategoryPillTag(category)),
+            )
+        }
+    }
 }
 
 @Composable
@@ -657,13 +904,10 @@ internal fun SettingsScreen(
     val lovenseConfig by host.lovenseConfig.collectAsState()
     val lovenseStatus by host.lovenseStatus.collectAsState()
     val lovenseScope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var lovenseHostText by rememberSaveable(lovenseConfig.host) { mutableStateOf(lovenseConfig.host) }
-    var lovenseHttpPortText by rememberSaveable(lovenseConfig.httpPort) {
-        mutableStateOf(lovenseConfig.httpPort.toString())
-    }
-    var lovenseHttpsPortText by rememberSaveable(lovenseConfig.httpsPort) {
-        mutableStateOf(lovenseConfig.httpsPort.toString())
-    }
+    var lovenseHttpPortText by rememberSaveable(lovenseConfig.httpPort) { mutableStateOf(lovenseConfig.httpPort.toString()) }
+    var lovenseHttpsPortText by rememberSaveable(lovenseConfig.httpsPort) { mutableStateOf(lovenseConfig.httpsPort.toString()) }
     var lovenseFeedback by remember { mutableStateOf<String?>(null) }
     var lovenseBusy by remember { mutableStateOf(false) }
     var showLovenseControl by remember { mutableStateOf(false) }
@@ -675,7 +919,6 @@ internal fun SettingsScreen(
     val reduceMotionEnabled by host.reduceMotionEnabled.collectAsState()
     val largeTypeEnabled by host.largeTypeEnabled.collectAsState()
     val autoSendDictatedChat by host.autoSendDictatedChat.collectAsState()
-    val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
     val autoCapture by host.bugReporter.autoCaptureEnabled.collectAsState()
     val autoSaveDownloads by host.bugReporter.autoSaveToDownloadsEnabled.collectAsState()
     val developerMode by host.developerModeEnabled.collectAsState()
@@ -747,13 +990,19 @@ internal fun SettingsScreen(
         graphicsBaseLabel
     }
 
-    val listGap = SettingsThemeStyle.listSpacing(activeLayout)
+    val densityTokens = LocalLinkpointLook.current.densityTokens
     val buttonShape = SettingsThemeStyle.buttonShape(activeLayout)
     val subViewSelections by host.subViews.activeSubViews.collectAsState()
     val activeSubView = subViewSelections[ScreenSubViewRegistry.SCREEN_SETTINGS] ?: "prefs"
     val settingsListState = rememberLazyListState()
     val settingsScrollScope = rememberCoroutineScope()
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedCategoryName by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedCategory = remember(selectedCategoryName) {
+        selectedCategoryName?.let { name ->
+            SettingsPanelCategory.entries.firstOrNull { it.name == name }
+        }
+    }
     var expandedPanels by rememberSaveable(
         stateSaver = listSaver(
             save = { map -> map.entries.map { (k, v) -> "$k=${if (v) "1" else "0"}" } },
@@ -815,51 +1064,60 @@ internal fun SettingsScreen(
     } else {
         stringResource(R.string.settings_advanced_subtitle_rlva_disabled)
     }
-    val diagnosticsSubtitle = if (autoCapture) {
-        pluralStringResource(
-            R.plurals.settings_diagnostics_subtitle_auto_capture_on,
-            reportCount.size,
-            reportCount.size,
-        )
-    } else {
-        pluralStringResource(
-            R.plurals.settings_diagnostics_subtitle_auto_capture_off,
-            reportCount.size,
-            reportCount.size,
-        )
-    }
-    val panelSubtitles = mapOf(
-        SETTINGS_BRAND_HEADER_KEY to "${activeLayout.name} · ${activePalette.name} · ${activeGroup.label}",
-        SETTINGS_GRAPHICS_PANEL_KEY to graphicsLabel,
-        SETTINGS_LOVENSE_PANEL_KEY to lovenseSubtitle,
-        SETTINGS_ADVANCED_PANEL_KEY to advancedSubtitle,
-        SETTINGS_DIAGNOSTICS_PANEL_KEY to diagnosticsSubtitle,
+    val diagnosticsSubtitle = pluralStringResource(
+        if (autoCapture) {
+            R.plurals.settings_diagnostics_subtitle_auto_capture_on
+        } else {
+            R.plurals.settings_diagnostics_subtitle_auto_capture_off
+        },
+        reportCount.size,
+        reportCount.size,
     )
-    val visibleDescriptors = remember(searchQuery, panelTitles, panelSubtitles, panelKeywords, activeLocale) {
+    val (panelSubtitles, panelCategories) = settingsPanelSearchText(
+        brandSubtitle = "${activeLayout.name} · ${activePalette.name} · ${stringResource(activeGroup.labelRes)}",
+        graphicsLabel = graphicsLabel,
+        lovenseSubtitle = lovenseSubtitle,
+        advancedSubtitle = advancedSubtitle,
+        diagnosticsSubtitle = diagnosticsSubtitle,
+    )
+    val categoryDescriptors = remember(selectedCategory) {
+        filterSettingsPanelsByCategory(SETTINGS_PANEL_DESCRIPTORS, selectedCategory)
+    }
+    val visibleDescriptors = remember(
+        categoryDescriptors,
+        searchQuery,
+        panelTitles,
+        panelSubtitles,
+        panelCategories,
+        panelKeywords,
+        activeLocale,
+    ) {
         filterSettingsPanels(
-            descriptors = SETTINGS_PANEL_DESCRIPTORS,
+            descriptors = categoryDescriptors,
             query = searchQuery,
             titleProvider = { descriptor -> panelTitles[descriptor.key].orEmpty() },
             subtitleProvider = { descriptor -> panelSubtitles[descriptor.key].orEmpty() },
             keywordsProvider = { descriptor -> panelKeywords[descriptor.key].orEmpty() },
+            categoryProvider = { descriptor -> panelCategories[descriptor.key].orEmpty() },
             locale = activeLocale,
         )
     }
-
     val pendingScrollTargetKey by host.openSettingsTargetKey.collectAsState()
     LaunchedEffect(pendingScrollTargetKey) {
         val targetKey = pendingScrollTargetKey ?: return@LaunchedEffect
-        val needsRecompose = activeSubView != "prefs" || searchQuery.isNotBlank()
+        val needsRecompose = activeSubView != "prefs" || searchQuery.isNotBlank() || selectedCategoryName != null
         if (activeSubView != "prefs") {
             host.subViews.select(ScreenSubViewRegistry.SCREEN_SETTINGS, "prefs")
         }
         searchQuery = ""
+        selectedCategoryName = null
         expandedPanels = expandedPanels + (targetKey to true)
         if (needsRecompose) {
             snapshotFlow {
                 val currentSubView = host.subViews.activeSubViews.value[ScreenSubViewRegistry.SCREEN_SETTINGS] ?: "prefs"
                 currentSubView == "prefs" &&
                     searchQuery.isEmpty() &&
+                    selectedCategoryName == null &&
                     settingsListState.layoutInfo.totalItemsCount >= SETTINGS_PANEL_DESCRIPTORS.size
             }.first { it }
             withFrameNanos { }
@@ -874,77 +1132,40 @@ internal fun SettingsScreen(
         host.openSettingsTargetKey.value = null
     }
 
-    Box(
+    ResponsiveScreenContainer(
         modifier =
         Modifier
             .fillMaxSize()
             .background(cs.background)
             .testTag("settings_screen_root"),
-        contentAlignment = Alignment.TopCenter,
+        maxWidth = 760.dp,
+        contentPadding = PaddingValues(0.dp),
+        contentModifier = Modifier.testTag("settings_screen_content"),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 760.dp),
+            modifier = Modifier.fillMaxSize(),
         ) {
             if (activeSubView != "cache") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = activeLayout.spacingUnit + 4.dp,
-                            end = activeLayout.spacingUnit + 4.dp,
-                            top = activeLayout.spacingUnit + 4.dp,
-                            bottom = 4.dp,
-                        ),
-                ) {
-                    ThemedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.settings_search_placeholder),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = null,
-                            )
-                        },
-                        trailingIcon = if (searchQuery.isNotEmpty()) {
-                            {
-                                ThemedIconButton(
-                                    onClick = {
-                                        searchQuery = ""
-                                        settingsScrollScope.launch {
-                                            snapshotFlow { settingsListState.layoutInfo.totalItemsCount }
-                                                .first { it >= SETTINGS_PANEL_DESCRIPTORS.size }
-                                            settingsListState.scrollToItem(0)
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .testTag("settings_search_clear"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = stringResource(R.string.settings_search_clear_cd),
-                                    )
-                                }
-                            }
-                        } else {
-                            null
-                        },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("settings_search_input"),
-                    )
-                }
+                SettingsSearchAndCategoryHeader(
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = { searchQuery = it },
+                    onClearSearch = {
+                        searchQuery = ""
+                        val expectedCount = categoryDescriptors.size
+                        settingsScrollScope.launch {
+                            snapshotFlow { settingsListState.layoutInfo.totalItemsCount }
+                                .first { it >= expectedCount }
+                            settingsListState.scrollToItem(0)
+                        }
+                    },
+                    selectedCategory = selectedCategory,
+                    onSelectCategory = { nextCategory ->
+                        selectedCategoryName = nextCategory?.name
+                        settingsScrollScope.launch {
+                            settingsListState.scrollToItem(0)
+                        }
+                    },
+                )
             }
             LazyColumn(
                 state = settingsListState,
@@ -953,8 +1174,8 @@ internal fun SettingsScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .testTag(if (activeSubView == "cache") "settings_cache_section" else "settings_prefs_section"),
-                contentPadding = PaddingValues(activeLayout.spacingUnit + 4.dp),
-                verticalArrangement = Arrangement.spacedBy(listGap),
+                contentPadding = densityTokens.screenContentPadding,
+                verticalArrangement = Arrangement.spacedBy(densityTokens.listSpacing),
             ) {
                 if (activeSubView == "cache") {
                     storageAndCacheSettingsItems(host)
@@ -967,6 +1188,7 @@ internal fun SettingsScreen(
                             actionLabel = stringResource(R.string.settings_search_reset_action),
                             onAction = {
                                 searchQuery = ""
+                                selectedCategoryName = null
                                 settingsScrollScope.launch {
                                     snapshotFlow { settingsListState.layoutInfo.totalItemsCount }
                                         .first { it >= SETTINGS_PANEL_DESCRIPTORS.size }
@@ -1163,7 +1385,7 @@ internal fun SettingsScreen(
                             SETTINGS_CONTROLS_PANEL_KEY -> item(key = "settings_controls_panel") {
                                 val inputCfg by host.worldInput.config.collectAsState()
                                 val connectedPads by host.worldInput.connectedGamepads.collectAsState()
-                                val presetName = remember(inputCfg) { inputCfg.matchingGamepadPreset()?.label ?: "Custom" }
+                                val presetName = stringResource(remember(inputCfg) { inputCfg.matchingGamepadPreset()?.labelRes } ?: R.string.settings_graphics_game_mode_custom)
                                 val jumpPad = KeyChord.gamepadButtonLabel(inputCfg.gamepadBindings[WorldAction.JUMP_FLY_UP] ?: 0)
                                 val flyPad = KeyChord.gamepadButtonLabel(inputCfg.gamepadBindings[WorldAction.TOGGLE_FLY] ?: 0)
 
@@ -1171,11 +1393,11 @@ internal fun SettingsScreen(
                                     title = stringResource(R.string.settings_controls_panel_title),
                                     subtitle =
                                     if (connectedPads.isNotEmpty()) {
-                                        "${connectedPads.first()} · $presetName Gamepad"
+                                        stringResource(R.string.settings_controls_subtitle_gamepad, connectedPads.first(), presetName)
                                     } else if (hapticsEnabled) {
-                                        "Tactile haptics active · $presetName SL Controls"
+                                        stringResource(R.string.settings_controls_subtitle_haptics_active, presetName)
                                     } else {
-                                        "Tactile haptics off · $presetName SL Controls"
+                                        stringResource(R.string.settings_controls_subtitle_haptics_off, presetName)
                                     },
                                     accentColor =
                                     SettingsThemeStyle.sectionAccent(
@@ -1191,13 +1413,14 @@ internal fun SettingsScreen(
                                     modifier = Modifier.testTag("settings_controls_panel"),
                                 ) {
                                     ThemedSwitchRow(
-                                        title = "Tactile Haptic Feedback",
-                                        summary =
-                                        if (hapticsEnabled) {
-                                            "Enabled — crisp touch feedback for 3D object picks, HUD taps, movement controls, and settings toggles (follows system haptic settings)"
-                                        } else {
-                                            "Disabled — no vibration feedback for 3D viewport or settings controls"
-                                        },
+                                        title = stringResource(R.string.settings_tactile_haptic_feedback),
+                                        summary = stringResource(
+                                            if (hapticsEnabled) {
+                                                R.string.settings_tactile_haptics_enabled_summary
+                                            } else {
+                                                R.string.settings_tactile_haptics_disabled_summary
+                                            },
+                                        ),
                                         checked = hapticsEnabled,
                                         onCheckedChange = { enabled ->
                                             host.setHapticFeedbackEnabled(enabled)
@@ -1307,19 +1530,9 @@ internal fun SettingsScreen(
                                         onCheckedChange = { enabled -> host.setAutoSendDictatedChat(enabled) },
                                         modifier = Modifier.testTag("settings_auto_send_dictated_chat_toggle"),
                                     )
-                                    ThemedSwitchRow(
-                                        title = stringResource(R.string.settings_chat_bar_command_line_title),
-                                        summary =
-                                        stringResource(
-                                            if (chatBarCommandLineEnabled) {
-                                                R.string.settings_chat_bar_command_line_summary_on
-                                            } else {
-                                                R.string.settings_chat_bar_command_line_summary_off
-                                            },
-                                        ),
-                                        checked = chatBarCommandLineEnabled,
-                                        onCheckedChange = { enabled -> host.setChatBarCommandLineEnabled(enabled) },
-                                        modifier = Modifier.testTag("settings_chat_bar_command_line_toggle"),
+                                    SettingsChatCommandAndAutoReplaceSection(
+                                        host = host,
+                                        buttonShape = buttonShape,
                                     )
                                     ThemedCard(
                                         modifier = Modifier.fillMaxWidth(),
@@ -1328,7 +1541,6 @@ internal fun SettingsScreen(
                                             text = stringResource(R.string.shell_more_controller_l_stick_move_r, jumpPad, flyPad),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = cs.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                         )
                                     }
                                     ThemedButton(
@@ -1387,6 +1599,17 @@ internal fun SettingsScreen(
 
                             SETTINGS_CHAT_TRANSLATION_PANEL_KEY -> item(key = "settings_chat_translation_panel") {
                                 ChatTranslationSettingsPanel(
+                                    host = host,
+                                    presetGroup = activeGroup,
+                                    collapsible = descriptor.collapsible,
+                                    expanded = panelExpanded,
+                                    onToggleExpanded = togglePanel,
+                                    collapseToggleTestTag = headerTag,
+                                )
+                            }
+
+                            SETTINGS_CHAT_INTELLIGENCE_PANEL_KEY -> item(key = "settings_chat_intelligence_panel") {
+                                ChatIntelligenceSettingsPanel(
                                     host = host,
                                     presetGroup = activeGroup,
                                     collapsible = descriptor.collapsible,
@@ -1518,7 +1741,7 @@ internal fun SettingsScreen(
                                                 enabled = !lovenseBusy,
                                                 onClick = {
                                                     lovenseBusy = true
-                                                    lovenseFeedback = "Discovering toys…"
+                                                    lovenseFeedback = ctx.getString(R.string.settings_lovense_discovering)
                                                     lovenseScope.launch {
                                                         try {
                                                             val res = host.discoverLovenseToys()
@@ -1534,7 +1757,7 @@ internal fun SettingsScreen(
                                                         } catch (e: CancellationException) {
                                                             throw e
                                                         } catch (e: Exception) {
-                                                            lovenseFeedback = "Discovery error: ${e.message ?: "unreachable"}"
+                                                            lovenseFeedback = formatLovenseError(ctx, R.string.settings_lovense_discovery_error, e)
                                                         } finally {
                                                             lovenseBusy = false
                                                         }
@@ -1554,16 +1777,15 @@ internal fun SettingsScreen(
                                                 enabled = !lovenseBusy,
                                                 onClick = {
                                                     lovenseBusy = true
-                                                    lovenseFeedback = "Sending test pulse…"
+                                                    lovenseFeedback = ctx.getString(R.string.settings_lovense_sending_pulse)
                                                     lovenseScope.launch {
                                                         try {
                                                             val res = host.sendLovenseTestPulse()
-                                                            lovenseFeedback =
-                                                                if (res.ok) "Test pulse sent!" else "Test pulse failed: ${res.message}"
+                                                            lovenseFeedback = formatLovensePulseFeedback(ctx, res.ok, res.message)
                                                         } catch (e: CancellationException) {
                                                             throw e
                                                         } catch (e: Exception) {
-                                                            lovenseFeedback = "Test pulse error: ${e.message ?: "unreachable"}"
+                                                            lovenseFeedback = formatLovenseError(ctx, R.string.settings_lovense_pulse_error, e)
                                                         } finally {
                                                             lovenseBusy = false
                                                         }
@@ -1683,11 +1905,11 @@ internal fun SettingsScreen(
                                     modifier = Modifier.testTag("settings_advanced_panel"),
                                 ) {
                                     ThemedSwitchRow(
-                                        title = "Enable RLVa (RestrainedLove API)",
+                                        title = stringResource(R.string.settings_enable_rlva_title),
                                         summary = if (rlvaEnabled) {
-                                            "Active (${rlvaRestrictions.size} restrictions) — objects you wear can issue @commands"
+                                            pluralStringResource(R.plurals.settings_rlva_enabled_summary, rlvaRestrictions.size, rlvaRestrictions.size)
                                         } else {
-                                            "Off by default — all scripted viewer restrictions are ignored"
+                                            stringResource(R.string.settings_rlva_disabled_summary)
                                         },
                                         checked = rlvaEnabled,
                                         onCheckedChange = { host.setRlvaEnabled(it) },
@@ -1874,9 +2096,9 @@ internal fun SettingsScreen(
                                         ) {
                                             Text(
                                                 if (showRlvaAudit) {
-                                                    "Hide Active Restrictions"
+                                                    stringResource(R.string.settings_rlva_hide_active_restrictions)
                                                 } else {
-                                                    "Inspect Active Restrictions (${rlvaRestrictions.size})"
+                                                    stringResource(R.string.settings_rlva_inspect_active_restrictions, rlvaRestrictions.size)
                                                 },
                                             )
                                         }
@@ -1921,8 +2143,7 @@ internal fun SettingsScreen(
                             }
 
                             SETTINGS_DIAGNOSTICS_PANEL_KEY -> item(key = "settings_diagnostics_panel") {
-                                ThemedToolPanel(
-                                    title = stringResource(R.string.settings_diagnostics_panel_title),
+                                SettingsDiagnosticsPanel(
                                     subtitle = diagnosticsSubtitle,
                                     accentColor =
                                     SettingsThemeStyle.sectionAccent(
@@ -1935,35 +2156,138 @@ internal fun SettingsScreen(
                                     expanded = panelExpanded,
                                     onToggleExpanded = togglePanel,
                                     collapseToggleTestTag = headerTag,
-                                    modifier = Modifier.testTag("settings_diagnostics_panel"),
-                                ) {
-                                    ThemedButton(
-                                        onClick = onOpenDeveloperSettings,
-                                        shape = buttonShape,
-                                        modifier =
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .defaultMinSize(minHeight = 48.dp)
-                                            .testTag("settings_open_developer_settings"),
-                                        variant = ThemedButtonVariant.TONAL,
-                                    ) {
-                                        Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            stringResource(
-                                                R.string.shell_more_developer_settings_3d_hud_log,
-                                                if (developerMode) "On" else "Off",
-                                                if (autoSaveDownloads) "On" else "Off",
-                                                if (performanceMonitor) "On" else "Off",
-                                            ),
-                                        )
-                                    }
-                                }
+                                    buttonShape = buttonShape,
+                                    developerMode = developerMode,
+                                    autoSaveDownloads = autoSaveDownloads,
+                                    performanceMonitor = performanceMonitor,
+                                    onOpenDeveloperSettings = onOpenDeveloperSettings,
+                                )
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsDiagnosticsPanel(
+    subtitle: String,
+    accentColor: Color,
+    collapsible: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: (() -> Unit)?,
+    collapseToggleTestTag: String?,
+    buttonShape: androidx.compose.ui.graphics.Shape,
+    developerMode: Boolean,
+    autoSaveDownloads: Boolean,
+    performanceMonitor: Boolean,
+    onOpenDeveloperSettings: () -> Unit,
+) {
+    ThemedToolPanel(
+        title = stringResource(R.string.settings_diagnostics_panel_title),
+        subtitle = subtitle,
+        accentColor = accentColor,
+        collapsible = collapsible,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        collapseToggleTestTag = collapseToggleTestTag,
+        modifier = Modifier.testTag("settings_diagnostics_panel"),
+    ) {
+        ThemedButton(
+            onClick = onOpenDeveloperSettings,
+            shape = buttonShape,
+            modifier =
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag("settings_open_developer_settings"),
+            variant = ThemedButtonVariant.TONAL,
+        ) {
+            Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            val onLabel = stringResource(R.string.world_always_run_state_on)
+            val offLabel = stringResource(R.string.settings_cellular_data_saver_mode_off)
+            Text(
+                stringResource(
+                    R.string.shell_more_developer_settings_3d_hud_log,
+                    if (developerMode) onLabel else offLabel,
+                    if (autoSaveDownloads) onLabel else offLabel,
+                    if (performanceMonitor) onLabel else offLabel,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsChatCommandAndAutoReplaceSection(
+    host: ViewerHost,
+    buttonShape: androidx.compose.ui.graphics.Shape,
+) {
+    val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
+    val chatAutoReplaceEnabled by host.chatAutoReplaceEnabled.collectAsState()
+    val chatAutoReplaceLists by host.chatAutoReplaceLists.collectAsState()
+    var showAutoReplaceManager by rememberSaveable { mutableStateOf(false) }
+
+    ThemedSwitchRow(
+        title = stringResource(R.string.settings_chat_bar_command_line_title),
+        summary =
+        stringResource(
+            if (chatBarCommandLineEnabled) {
+                R.string.settings_chat_bar_command_line_summary_on
+            } else {
+                R.string.settings_chat_bar_command_line_summary_off
+            },
+        ),
+        checked = chatBarCommandLineEnabled,
+        onCheckedChange = { enabled -> host.setChatBarCommandLineEnabled(enabled) },
+        modifier = Modifier.testTag("settings_chat_bar_command_line_toggle"),
+    )
+    ThemedSwitchRow(
+        title = stringResource(R.string.settings_chat_auto_replace_title),
+        summary =
+        stringResource(
+            if (chatAutoReplaceEnabled) {
+                R.string.settings_chat_auto_replace_summary_on
+            } else {
+                R.string.settings_chat_auto_replace_summary_off
+            },
+        ),
+        checked = chatAutoReplaceEnabled,
+        onCheckedChange = { enabled -> host.setChatAutoReplaceEnabled(enabled) },
+        modifier = Modifier.testTag("settings_chat_auto_replace_toggle"),
+    )
+    ThemedButton(
+        onClick = { showAutoReplaceManager = true },
+        shape = buttonShape,
+        modifier =
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("settings_manage_auto_replace_lists"),
+        variant = ThemedButtonVariant.TONAL,
+    ) {
+        Text(
+            stringResource(
+                R.string.settings_manage_auto_replace_lists_button,
+                chatAutoReplaceLists.size,
+            ),
+        )
+    }
+    if (showAutoReplaceManager) {
+        ThemedModalDialog(
+            onDismissRequest = { showAutoReplaceManager = false },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) { dismiss ->
+            AutoReplaceSettingsScreen(
+                host = host,
+                onBack = dismiss,
+            )
         }
     }
 }
@@ -1984,6 +2308,7 @@ private fun SecurityBiometricSettingsPanel(
     val paymentConfirmEnabled by host.biometricPaymentConfirmEnabled.collectAsState()
     val paymentThreshold by host.biometricPaymentThresholdLinden.collectAsState()
     val savedAccountUnlockEnabled by host.biometricSavedAccountUnlockEnabled.collectAsState()
+    val systemSearchIndexingEnabled by host.systemSearchIndexingEnabled.collectAsState()
     var customThresholdInput by rememberSaveable(paymentThreshold) {
         mutableStateOf(paymentThreshold.toString())
     }
@@ -2032,9 +2357,7 @@ private fun SecurityBiometricSettingsPanel(
                     text = stringResource(R.string.settings_security_unavailable_notice),
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .testTag("settings_security_unavailable_notice"),
+                    modifier = Modifier.testTag("settings_security_unavailable_notice"),
                 )
             }
         }
@@ -2130,6 +2453,20 @@ private fun SecurityBiometricSettingsPanel(
             onCheckedChange = { host.setBiometricSavedAccountUnlockEnabled(it) },
             modifier = Modifier.testTag("settings_biometric_account_unlock_toggle"),
         )
+        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.45f))
+        ThemedSwitchRow(
+            title = stringResource(R.string.settings_privacy_system_search_title),
+            summary = stringResource(
+                if (systemSearchIndexingEnabled) {
+                    R.string.settings_privacy_system_search_summary_on
+                } else {
+                    R.string.settings_privacy_system_search_summary_off
+                },
+            ),
+            checked = systemSearchIndexingEnabled,
+            onCheckedChange = { host.setSystemSearchIndexingEnabled(it) },
+            modifier = Modifier.testTag("settings_system_search_indexing_toggle"),
+        )
     }
 }
 
@@ -2195,7 +2532,9 @@ internal fun LocalRegionSettingsPanel(
                 enabled = false
                 prefs.localGridEnabled = false
                 LocalGridRuntime.update(
-                    LocalGridStatus.Failed(e.message ?: "Could not start Local Region foreground service"),
+                    LocalGridStatus.Failed(
+                        e.message ?: context.getString(R.string.settings_local_region_service_start_failed),
+                    ),
                 )
             }
         } else {
@@ -2208,11 +2547,11 @@ internal fun LocalRegionSettingsPanel(
         title = stringResource(R.string.settings_local_region_panel_title),
         subtitle =
         when {
-            status is LocalGridStatus.Starting -> "Starting the single-region simulator"
-            status is LocalGridStatus.Hosting && shareable -> "Running · visitors on this Wi-Fi/LAN can join"
-            status is LocalGridStatus.Hosting -> "Running · this device only"
-            status is LocalGridStatus.Failed -> "Could not start · ${(status as LocalGridStatus.Failed).message}"
-            else -> "Host the fixed Linkpoint single-region sandbox"
+            status is LocalGridStatus.Starting -> stringResource(R.string.settings_local_region_status_starting)
+            status is LocalGridStatus.Hosting && shareable -> stringResource(R.string.settings_local_region_status_hosting_lan)
+            status is LocalGridStatus.Hosting -> stringResource(R.string.settings_local_region_status_hosting_device)
+            status is LocalGridStatus.Failed -> stringResource(R.string.settings_local_region_status_failed, (status as LocalGridStatus.Failed).message)
+            else -> stringResource(R.string.settings_local_region_status_idle)
         },
         accentColor = accentColor,
         collapsible = collapsible,
@@ -2227,26 +2566,33 @@ internal fun LocalRegionSettingsPanel(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         ThemedSwitchRow(
-            title = "Run local region",
-            summary = if (effectiveEnabled) {
-                "A foreground notification keeps the region available while Linkpoint runs"
-            } else {
-                "Start or stop the simulator on this device"
-            },
+            title = stringResource(R.string.settings_run_local_region),
+            summary = stringResource(
+                if (effectiveEnabled) {
+                    R.string.settings_local_region_enabled_summary
+                } else {
+                    R.string.settings_local_region_disabled_summary
+                },
+            ),
             checked = effectiveEnabled,
             onCheckedChange = { applySettings(it, shareable) },
             modifier = Modifier.testTag("settings_local_region_toggle"),
         )
         Text(stringResource(R.string.shell_more_access), style = MaterialTheme.typography.labelLarge)
         Column(Modifier.selectableGroup()) {
-            listOf(false to "Device only", true to "Share on Wi-Fi/LAN").forEach { (lan, label) ->
+            listOf(
+                false to R.string.settings_local_region_access_device_only,
+                true to R.string.settings_local_region_access_share_lan,
+            ).forEach { (lan, labelRes) ->
                 ThemedRadioRow(
-                    title = label,
-                    summary = if (lan) {
-                        "Other Linkpoint viewers on the same local network can visit"
-                    } else {
-                        "Only this app on this device can connect"
-                    },
+                    title = stringResource(labelRes),
+                    summary = stringResource(
+                        if (lan) {
+                            R.string.settings_local_region_lan_summary
+                        } else {
+                            R.string.settings_local_region_device_summary
+                        },
+                    ),
                     selected = shareable == lan,
                     onClick = { applySettings(effectiveEnabled, lan) },
                     modifier =
@@ -2270,14 +2616,14 @@ internal fun LocalRegionSettingsPanel(
                 Text(loginUrl, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 ThemedEntityActionButton(
                     actionLabel = stringResource(R.string.shell_more_copy),
-                    entityName = "Login URL",
+                    entityName = stringResource(R.string.settings_local_region_entity_login_url),
                     style = EntityActionButtonStyle.TEXT,
                     onClick = {
                         scope.launch {
                             clipboard.setClipEntry(
-                                ClipData.newPlainText("Local region login URL", loginUrl).toClipEntry(),
+                                ClipData.newPlainText(context.getString(R.string.settings_local_region_clipboard_login_url_label), loginUrl).toClipEntry(),
                             )
-                            clipboardNotice = "Copied local region login URL to clipboard"
+                            clipboardNotice = context.getString(R.string.settings_local_region_copied_login_url)
                         }
                     },
                 )
@@ -2295,16 +2641,16 @@ internal fun LocalRegionSettingsPanel(
                     )
                     ThemedEntityActionButton(
                         actionLabel = stringResource(R.string.shell_more_copy),
-                        entityName = "Invite code",
+                        entityName = stringResource(R.string.settings_local_region_entity_invite_code),
                         style = EntityActionButtonStyle.TEXT,
                         onClick = {
                             scope.launch {
                                 clipboard.setClipEntry(
                                     SensitiveClipboard
-                                        .newPlainText("Local region invite code", inviteCode, isSensitive = true)
+                                        .newPlainText(context.getString(R.string.settings_local_region_clipboard_invite_code_label), inviteCode, isSensitive = true)
                                         .toClipEntry(),
                                 )
-                                clipboardNotice = "Copied local region invite code to clipboard"
+                                clipboardNotice = context.getString(R.string.settings_local_region_copied_invite_code)
                             }
                         },
                     )
@@ -2340,10 +2686,10 @@ internal fun LocalRegionSettingsPanel(
                                 scope.launch {
                                     clipboard.setClipEntry(
                                         SensitiveClipboard
-                                            .newPlainText("Local region invite", localRegionQrPayload, isSensitive = true)
+                                            .newPlainText(context.getString(R.string.settings_local_region_clipboard_invite_label), localRegionQrPayload, isSensitive = true)
                                             .toClipEntry(),
                                     )
-                                    clipboardNotice = "Copied local region pairing URI to clipboard"
+                                    clipboardNotice = context.getString(R.string.settings_local_region_copied_pairing_uri)
                                 }
                             },
                             onDismiss = { showLocalRegionQr = false },
@@ -2386,4 +2732,20 @@ internal fun LocalRegionSettingsPanel(
             )
         }
     }
+}
+
+private fun formatLovenseError(
+    ctx: android.content.Context,
+    @androidx.annotation.StringRes errorRes: Int,
+    err: Exception,
+): String = ctx.getString(errorRes, err.message ?: ctx.getString(R.string.settings_lovense_unreachable))
+
+private fun formatLovensePulseFeedback(
+    ctx: android.content.Context,
+    ok: Boolean,
+    message: String,
+): String = if (ok) {
+    ctx.getString(R.string.settings_lovense_test_pulse_sent)
+} else {
+    ctx.getString(R.string.settings_lovense_test_pulse_failed, message)
 }

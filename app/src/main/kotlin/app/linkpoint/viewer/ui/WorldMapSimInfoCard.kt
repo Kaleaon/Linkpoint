@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,11 +38,13 @@ import app.linkpoint.core.net.MapItemInfo
 import app.linkpoint.core.net.MapItemType
 import app.linkpoint.core.tools.MapTiles
 import app.linkpoint.viewer.R
-import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedStatusBadge
+import app.linkpoint.viewer.ui.components.audioClickable
 
 /** Aggregated display snapshot for a simulator selected on the World Map. */
 internal data class WorldMapSimInfoSnapshot(
@@ -173,13 +175,12 @@ internal fun WorldMapSimInfoCard(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
-    val lp = LocalLinkpoint.current
     val statusText = when {
         snapshot.isOnline -> stringResource(R.string.world_map_sim_status_online)
         snapshot.access == 254 -> stringResource(R.string.world_map_sim_status_offline)
         else -> stringResource(R.string.world_map_sim_status_water)
     }
-    val statusColor = if (snapshot.isOnline) lp.ok else cs.error
+    val statusTone = if (snapshot.isOnline) StatusBadgeTone.POSITIVE else StatusBadgeTone.ERROR
 
     Surface(
         modifier = modifier
@@ -233,10 +234,14 @@ internal fun WorldMapSimInfoCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SimInfoBadge(label = statusText, containerColor = statusColor.copy(alpha = 0.16f), contentColor = statusColor)
+                ThemedStatusBadge(
+                    label = statusText,
+                    tone = statusTone,
+                    surface = cs.surfaceContainer,
+                )
                 SimInfoBadge(label = snapshot.maturityLabel, containerColor = cs.secondaryContainer, contentColor = cs.onSecondaryContainer)
                 SimInfoBadge(
-                    label = snapshot.residentCount?.let { MapScreenAccessibility.formatResidentCount(it) } ?: "—",
+                    label = snapshot.residentCount?.let { MapScreenAccessibility.formatResidentCount(it).asString() } ?: "—",
                     containerColor = cs.surfaceContainerHigh,
                     contentColor = cs.onSurfaceVariant,
                 )
@@ -279,7 +284,7 @@ internal fun WorldMapSimInfoCard(
                 Text(
                     text = stringResource(R.string.world_map_sim_items_empty),
                     style = MaterialTheme.typography.labelSmall,
-                    color = cs.onSurfaceVariant.copy(alpha = 0.8f),
+                    color = cs.onSurfaceVariant,
                 )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -289,7 +294,9 @@ internal fun WorldMapSimInfoCard(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(role = Role.Button) { onSelectMapItem(item) }
+                                .defaultMinSize(minHeight = 48.dp)
+                                .minimumInteractiveComponentSize()
+                                .audioClickable(role = Role.Button) { onSelectMapItem(item) }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,

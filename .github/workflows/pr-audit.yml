@@ -1,16 +1,26 @@
 name: PR Conflict & Merge Queue Audit
 
-# Audits open non-draft pull requests every 15 minutes against `main`:
+# Audits open non-draft pull requests every 15 minutes against `main` and
+# promptly on required check workflow completion or review submission:
 # - Detects merge conflicts and branch drift without mutating any PR branch
 # - Applies/removes `merge-conflict`, `stale-branch`, and `auto-merge-excluded`
 #   labels idempotently and maintains at most one bot triage comment per PR
-# - Enables GitHub auto-merge (Merge Queue) only when all five required checks
-#   pass, all review threads are resolved, the PR is not from an untrusted fork,
-#   and changed files exclude protected protocol/rendering/security/CI paths.
+# - Direct-merges (`CLEAN` or `UNSTABLE` with head SHA pinning) or enables
+#   GitHub auto-merge (Merge Queue) only when all required checks pass, all
+#   review threads are resolved, the PR is not from an untrusted fork, and
+#   changed files exclude protected protocol/rendering/security/CI paths.
 
 on:
   schedule:
     - cron: '*/15 * * * *'
+  workflow_run:
+    workflows:
+      - CI
+      - Sensitive Path Gate
+      - OpenSim Live Tests
+    types: [completed]
+  pull_request_review:
+    types: [submitted]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -34,12 +44,21 @@ jobs:
     name: Audit Open Pull Requests
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'pull_request_review' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: write
       pull-requests: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -47,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || '' }}
         run: |
           set -euo pipefail
           ARGS=(

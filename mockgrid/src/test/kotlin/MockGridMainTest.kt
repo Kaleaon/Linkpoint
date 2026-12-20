@@ -12,11 +12,33 @@ class MockGridMainTest {
         assertEquals("127.0.0.1", resolveAdvertisedHost(arrayOf("   ")))
         assertEquals("10.0.2.2", resolveAdvertisedHost(arrayOf("10.0.2.2")))
         assertEquals("192.168.1.42", resolveAdvertisedHost(arrayOf("192.168.1.42", "ignored")))
+        assertEquals("10.0.2.2", resolveAdvertisedHost(arrayOf("--regions=12", "10.0.2.2")))
+        assertEquals("10.0.2.2", resolveAdvertisedHost(arrayOf("--regions=16", "10.0.2.2")))
+    }
+
+    @Test
+    fun resolveRegionCountDefaultsAndParsesFlag() {
+        assertEquals(app.linkpoint.core.mock.MockMultiRegionCatalog.DEFAULT_REGION_COUNT, resolveRegionCount(emptyArray()))
+        assertEquals(app.linkpoint.core.mock.MockMultiRegionCatalog.DEFAULT_REGION_COUNT, resolveRegionCount(arrayOf("10.0.2.2")))
+        assertEquals(12, resolveRegionCount(arrayOf("10.0.2.2", "--regions=12")))
+        assertEquals(16, resolveRegionCount(arrayOf("10.0.2.2", "--regions=16")))
+        assertEquals(1, resolveRegionCount(arrayOf("--regions=0")))
+        assertEquals(app.linkpoint.core.mock.MockMultiRegionCatalog.DEFAULT_REGION_COUNT, resolveRegionCount(arrayOf("--regions=invalid")))
+    }
+
+    @Test
+    fun createMockGridRespectsRegionCount() {
+        createMockGrid(host = "127.0.0.1", httpPort = 0, simPort = 0, regionCount = 12).start().use { grid ->
+            assertEquals(12, grid.regionCatalog.regions.size)
+            assertEquals(12, grid.regions.size)
+            assertEquals("Mock Isle", grid.regionName)
+        }
     }
 
     @Test
     fun createMockGridStartsAndServesLoginEndpointOnEphemeralPorts() {
-        createMockGrid(host = "127.0.0.1", httpPort = 0, simPort = 0).start().use { grid ->
+        createMockGrid(host = "127.0.0.1", httpPort = 0, simPort = 0, regionCount = 12).start().use { grid ->
+            assertEquals(12, grid.regions.size)
             assertTrue(
                 "Expected loginUrl to start with http://127.0.0.1:",
                 grid.loginUrl.startsWith("http://127.0.0.1:"),

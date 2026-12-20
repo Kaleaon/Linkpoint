@@ -44,7 +44,7 @@ import java.util.UUID
 import kotlin.math.hypot
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class RadarPolarScopeAndInlineActionsTest {
 
     @get:Rule
@@ -174,11 +174,16 @@ class RadarPolarScopeAndInlineActionsTest {
             nearbyObjects = listOf(nearObj, farObj),
             selfPosition = floatArrayOf(selfX, selfY, 25f),
         )
-        assertTrue(summary.contains("2 objects"))
+        assertTrue(summary is UiText.StringResource)
+        val summaryRes = summary as UiText.StringResource
+        assertEquals(
+            UiText.PluralResource(app.linkpoint.viewer.R.plurals.social_radar_objects_nearby, 2, 2),
+            summaryRes.args.firstOrNull(),
+        )
 
         var selectedObjectId: Long? = null
         val sem = RadarAccessibility.buildRadarCanvasSemantics(
-            summary = summary,
+            summary = "Object radar: 2 objects nearby",
             nearestAvatar = null,
             tapToTeleportMode = true,
             hideNames = false,

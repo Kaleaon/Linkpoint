@@ -5,9 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.Spatializer
 import android.os.Build
 import android.util.Log
@@ -17,7 +14,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -30,7 +26,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Live status of Android 12L+/13+ Spatializer and head-tracking earbuds.
+ * Live status of Android 13+ Spatializer and head-tracking earbuds.
  */
 data class SpatializerStatus(
     val supportedByOs: Boolean = false,
@@ -68,7 +64,7 @@ internal interface SpatializerMonitor {
 }
 
 /**
- * No-op [SpatializerMonitor] for pre-API 32 devices and JVM unit tests that test stereo fallback.
+ * No-op [SpatializerMonitor] for pre-API 33 devices and JVM unit tests that test stereo fallback.
  */
 internal class UnsupportedSpatializerMonitor(
     initialUserPreferenceEnabled: Boolean = true,
@@ -92,9 +88,9 @@ internal class UnsupportedSpatializerMonitor(
 }
 
 /**
- * API 32+ / 33+ implementation backed by [AudioManager.getSpatializer].
+ * API 33+ (Android 13+) implementation backed by [AudioManager.getSpatializer].
  */
-@RequiresApi(Build.VERSION_CODES.S_V2)
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal class AndroidSpatializerMonitor(
     context: Context,
     private val callbackExecutor: Executor,
@@ -104,7 +100,7 @@ internal class AndroidSpatializerMonitor(
     private val lock = Any()
     private val spatializer: Spatializer? =
         runCatching {
-            val am = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val am = context.applicationContext.getSystemService(AudioManager::class.java)
             am?.spatializer
         }.getOrNull()
 
@@ -135,10 +131,8 @@ internal class AndroidSpatializerMonitor(
         }
 
     private val headTrackerRegistration: AutoCloseable? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && spatializer != null) {
-            HeadTrackerApi33.register(spatializer, callbackExecutor) { refresh() }
-        } else {
-            null
+        spatializer?.let { spat ->
+            HeadTrackerApi33.register(spat, callbackExecutor) { refresh() }
         }
 
     init {
@@ -191,17 +185,12 @@ internal class AndroidSpatializerMonitor(
         val level =
             runCatching { spat.immersiveAudioLevel }
                 .getOrDefault(Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE)
-        val headTracker =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                HeadTrackerApi33.isHeadTrackerAvailable(spat)
-            } else {
-                false
-            }
+        val headTracker = HeadTrackerApi33.isHeadTrackerAvailable(spat)
         val canSpatialize =
             level != Spatializer.SPATIALIZER_IMMERSIVE_LEVEL_NONE &&
                 runCatching { spat.canBeSpatialized(spatialAttrs, spatialFormat) }.getOrDefault(false)
         return SpatializerStatus(
-            supportedByOs = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+            supportedByOs = true,
             isAvailable = available,
             isEnabled = enabled,
             isHeadTrackerAvailable = headTracker,
@@ -419,7 +408,7 @@ internal interface SpatialAudioEngine {
 }
 
 /**
- * No-op [SpatialAudioEngine] for pre-API 32 devices or stereo-only unit tests.
+ * No-op [SpatialAudioEngine] for pre-API 33 devices or stereo-only unit tests.
  */
 internal class NoOpSpatialAudioEngine : SpatialAudioEngine {
     override val maxVoices: Int = 0
@@ -791,171 +780,35 @@ internal class AndroidSpatialAudioEngine(
         private const val DEFAULT_MAX_VOICES = 8
         private const val MIX_FRAMES = 960 // 20 ms at 48 kHz
         private const val IDLE_BLOCKS_BEFORE_SHUTDOWN = 25 // ~500 ms idle before releasing AudioTrack
-        private const val CODEC_TIMEOUT_US = 10_000L
         private const val MAX_CACHED_SOUNDS = 16
         const val DEFAULT_MAX_PCM_CACHE_BYTES = 16L * 1024L * 1024L // 16 MB default standalone decoded PCM budget
-        private const val MAX_DECODED_SAMPLES = 48_000 * 35 // SL 30s sound cap + margin
 
         private fun decodeOggToMono48kPlatform(oggFile: File): ShortArray? {
-            val extractor = MediaExtractor()
-            var codec: MediaCodec? = null
-            try {
-                extractor.setDataSource(oggFile.absolutePath)
-                var audioTrackIdx = -1
-                var trackFormat: MediaFormat? = null
-                for (i in 0 until extractor.trackCount) {
-                    val fmt = extractor.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME)
-                    if (mime != null && mime.startsWith("audio/")) {
-                        audioTrackIdx = i
-                        trackFormat = fmt
-                        break
-                    }
-                }
-                if (audioTrackIdx < 0 || trackFormat == null) return null
-                val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
-                var srcRate =
-                    if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                        trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                    } else {
-                        44_100
-                    }
-                var srcChannels =
-                    if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                        trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                    } else {
-                        1
-                    }
-                extractor.selectTrack(audioTrackIdx)
-
-                val decoder = MediaCodec.createDecoderByType(mime)
-                codec = decoder
-                decoder.configure(trackFormat, null, null, 0)
-                decoder.start()
-
-                val info = MediaCodec.BufferInfo()
-                var inputEos = false
-                var outputEos = false
-                var monoOut = ShortArray(4096)
-                var monoCount = 0
-
-                while (!outputEos) {
-                    if (!inputEos) {
-                        val inIdx = decoder.dequeueInputBuffer(CODEC_TIMEOUT_US)
-                        if (inIdx >= 0) {
-                            val inBuf = decoder.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                val read = extractor.readSampleData(inBuf, 0)
-                                if (read < 0) {
-                                    decoder.queueInputBuffer(
-                                        inIdx,
-                                        0,
-                                        0,
-                                        0L,
-                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                    )
-                                    inputEos = true
-                                } else {
-                                    decoder.queueInputBuffer(
-                                        inIdx,
-                                        0,
-                                        read,
-                                        extractor.sampleTime.coerceAtLeast(0L),
-                                        0,
-                                    )
-                                    val _ = extractor.advance()
-                                }
-                            }
-                        }
-                    }
-
-                    val outIdx = decoder.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val outFmt = decoder.outputFormat
-                            if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                            }
-                            if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-                            }
-                        }
-
-                        outIdx >= 0 -> {
-                            val outBuf = decoder.getOutputBuffer(outIdx)
-                            if (outBuf != null && info.size > 0) {
-                                outBuf.position(info.offset)
-                                outBuf.limit(info.offset + info.size)
-                                val shortBuf = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                val totalShorts = shortBuf.remaining()
-                                val frames = totalShorts / srcChannels
-                                if (monoCount + frames > MAX_DECODED_SAMPLES) {
-                                    decoder.releaseOutputBuffer(outIdx, false)
-                                    break
-                                }
-                                if (monoCount + frames > monoOut.size) {
-                                    val nextCap = maxOf(monoOut.size * 2, monoCount + frames)
-                                    monoOut = monoOut.copyOf(nextCap)
-                                }
-                                if (srcChannels == 1) {
-                                    shortBuf.get(monoOut, monoCount, frames)
-                                    monoCount += frames
-                                } else {
-                                    for (f in 0 until frames) {
-                                        var sum = 0
-                                        for (c in 0 until srcChannels) {
-                                            sum += shortBuf.get().toInt()
-                                        }
-                                        monoOut[monoCount++] = (sum / srcChannels).toShort()
-                                    }
-                                }
-                            }
-                            val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                            decoder.releaseOutputBuffer(outIdx, false)
-                            if (eos) outputEos = true
-                        }
-                    }
-                }
-
-                if (monoCount == 0) return null
-                val trimmed = monoOut.copyOf(monoCount)
-                return resampleMono(trimmed, srcRate, SpatialAudioFormats.SAMPLE_RATE_HZ)
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not decode Ogg for spatializer (${oggFile.name}): ${e.message}")
-                return null
-            } finally {
-                codec?.let {
-                    val _ = runCatching { it.stop() }
-                    val _ = runCatching { it.release() }
-                }
-                val _ = runCatching { extractor.release() }
-            }
+            val monoFloat =
+                OggVorbisPcmDecoder.decode(
+                    bytes = null,
+                    stagedFile = oggFile,
+                    targetSampleRateHz = SpatialAudioFormats.SAMPLE_RATE_HZ,
+                ) ?: return null
+            return floatMonoToPcm16(monoFloat)
         }
 
-        private fun resampleMono(
-            input: ShortArray,
-            srcRate: Int,
-            dstRate: Int,
-        ): ShortArray {
-            if (srcRate <= 0 || srcRate == dstRate || input.size < 2) return input
-            val outLen = ((input.size.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
-            val out = ShortArray(outLen)
-            val step = srcRate.toDouble() / dstRate.toDouble()
-            val lastIdx = input.size - 1
-            for (i in 0 until outLen) {
-                val pos = i * step
-                val i0 = pos.toInt().coerceIn(0, lastIdx)
-                val i1 = (i0 + 1).coerceAtMost(lastIdx)
-                val frac = (pos - i0).toFloat()
-                val s = input[i0] * (1f - frac) + input[i1] * frac
-                out[i] = s.roundToInt().coerceIn(-32768, 32767).toShort()
+        internal fun floatMonoToPcm16(samples: FloatArray): ShortArray {
+            val out = ShortArray(samples.size)
+            for (i in samples.indices) {
+                val sample = samples[i]
+                val clamped = if (sample.isFinite()) sample.coerceIn(-1f, 1f) else 0f
+                out[i] = (clamped * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
             }
             return out
         }
     }
 }
 
-internal fun createPlatformSpatializerMonitor(context: Context): SpatializerMonitor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+internal fun createPlatformSpatializerMonitor(
+    context: Context,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+): SpatializerMonitor = if (sdkInt >= Build.VERSION_CODES.TIRAMISU && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
     val executor =
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "SpatializerState").apply { isDaemon = true }
@@ -971,7 +824,8 @@ internal fun createPlatformSpatializerMonitor(context: Context): SpatializerMoni
 
 internal fun createPlatformSpatialAudioEngine(
     maxPcmCacheBytes: Long = AndroidSpatialAudioEngine.DEFAULT_MAX_PCM_CACHE_BYTES,
-): SpatialAudioEngine = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+    sdkInt: Int = Build.VERSION.SDK_INT,
+): SpatialAudioEngine = if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
     AndroidSpatialAudioEngine(maxPcmCacheBytes = maxPcmCacheBytes)
 } else {
     NoOpSpatialAudioEngine()

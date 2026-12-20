@@ -34,6 +34,7 @@
         { type : float,  name : uKhrNormalRotation },
         { type : sampler2d, name : uNormalMap },
         { type : float,  name : uUseMetallicRoughnessMap },
+        { type : float,  name : uUseOcclusionMap },
         { type : float,  name : uOcclusionStrength },
         { type : float,  name : uLegacySpecularMode },
         { type : float3, name : uSpecColor },
@@ -42,6 +43,9 @@
         { type : float4, name : uKhrMrXform },
         { type : float,  name : uKhrMrRotation },
         { type : sampler2d, name : uMetallicRoughnessMap },
+        { type : float4, name : uKhrOcclusionXform },
+        { type : float,  name : uKhrOcclusionRotation },
+        { type : sampler2d, name : uOcclusionMap },
         { type : float,  name : uUseEmissiveMap },
         { type : float4, name : uKhrEmissiveXform },
         { type : float,  name : uKhrEmissiveRotation },
@@ -81,4 +85,17 @@
         // mix weight (uAmblitWeight = 1 - s, 0 at the default probe scale).
         { type : float,  name : uAmblitGrey },
         { type : float3, name : uAmblitLightDir },
-        { type : float,  name : uAmblitWeight }
+        { type : float,  name : uAmblitWeight },
+        // Oriented box reflection probe parallax (box-projected IBL):
+        // uLocalProbeWeight > 0.001 enables box-projected sampling of
+        // uLocalProbeMap using orthonormal local box axes (uLocalProbeAxisX/Y/Z),
+        // positive half-extents (uLocalProbeHalfExtents), world center
+        // (uLocalProbeCenter), and uLocalProbeParams = (maxMipLevel, iblIntensity, 0, 0).
+        { type : float,  name : uLocalProbeWeight },
+        { type : float3, name : uLocalProbeCenter },
+        { type : float3, name : uLocalProbeAxisX },
+        { type : float3, name : uLocalProbeAxisY },
+        { type : float3, name : uLocalProbeAxisZ },
+        { type : float3, name : uLocalProbeHalfExtents },
+        { type : float4, name : uLocalProbeParams },
+        { type : samplerCubemap, name : uLocalProbeMap }

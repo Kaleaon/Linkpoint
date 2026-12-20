@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -150,25 +151,40 @@ class GlobAndClassificationTest(unittest.TestCase):
         self.assertEqual(missing["sensitive_categories"], ["policy_unavailable"])
         self.assertFalse(missing["automerge_eligible"])
 
+        missing_diff = sp.classify_sensitive_paths(None)
+        self.assertTrue(missing_diff["sensitive"])
+        self.assertEqual(missing_diff["sensitive_categories"], ["diff_unavailable"])
+        self.assertFalse(missing_diff["automerge_eligible"])
+
         empty = sp.classify_sensitive_paths([])
-        self.assertTrue(empty["sensitive"])
-        self.assertEqual(empty["sensitive_categories"], ["diff_unavailable"])
-        self.assertFalse(empty["automerge_eligible"])
+        self.assertFalse(empty["sensitive"])
+        self.assertEqual(empty["sensitive_categories"], [])
+        self.assertTrue(empty["automerge_eligible"])
+
+        empty_missing_policy = sp.classify_sensitive_paths([], policy_path="/nonexistent/sensitive-paths.json")
+        self.assertTrue(empty_missing_policy["sensitive"])
+        self.assertEqual(empty_missing_policy["sensitive_categories"], ["policy_unavailable"])
+        self.assertFalse(empty_missing_policy["automerge_eligible"])
 
     def test_actions_gradle_helper_scripts_and_revyl_are_classified_as_security(self) -> None:
         newly_protected_paths = (
             ".github/actions/setup-android-sdk/action.yml",
             ".github/actions/setup-android-gmd/action.yml",
             ".github/actions/setup-filament-matc/action.yml",
+            ".github/dependabot.yml",
             ".revyl/config.yaml",
+            ".githooks/pre-commit",
+            ".githooks/pre-push",
             "build.gradle.kts",
             "settings.gradle.kts",
             "gradlew",
             "gradlew.bat",
             "gradle/wrapper/gradle-wrapper.properties",
             "gradle/wrapper/gradle-wrapper.jar",
+            "gradle/signing.gradle.kts",
             "core/build.gradle.kts",
             "mockgrid/build.gradle.kts",
+            "macrobenchmark/build.gradle.kts",
             "tools/opensim/install_libgdiplus.sh",
             "tools/opensim/live.py",
             "tools/compile_materials.sh",
@@ -176,6 +192,47 @@ class GlobAndClassificationTest(unittest.TestCase):
         policy = sp.load_sensitive_path_policy(repo_root=REPO_ROOT)
         for path in newly_protected_paths:
             with self.subTest(path=path):
+                result = sp.classify_sensitive_paths([path], policy=policy)
+                self.assertTrue(result["sensitive"])
+                self.assertEqual(result["sensitive_categories"], ["security"])
+                self.assertFalse(result["automerge_eligible"])
+
+    def test_tools_ci_scripts_and_checksum_are_protected_while_allowlist_is_not(self) -> None:
+        policy = sp.load_sensitive_path_policy(repo_root=REPO_ROOT)
+        protected_ci_paths = (
+            "tools/ci/audit_open_prs.py",
+            "tools/ci/detect_ci_changes.py",
+            "tools/ci/check_repo_guardrails.sh",
+            "tools/ci/setup_filament_matc.sh",
+            "tools/ci/filament_matc.sha256",
+        )
+        for path in protected_ci_paths:
+            with self.subTest(protected=path):
+                result = sp.classify_sensitive_paths([path], policy=policy)
+                self.assertTrue(result["sensitive"])
+                self.assertEqual(result["sensitive_categories"], ["security"])
+                self.assertFalse(result["automerge_eligible"])
+
+        allowlist_result = sp.classify_sensitive_paths(
+            ["tools/ci/composable_size_allowlist.txt"],
+            policy=policy,
+        )
+        self.assertFalse(allowlist_result["sensitive"])
+        self.assertEqual(allowlist_result["sensitive_categories"], [])
+        self.assertTrue(allowlist_result["automerge_eligible"])
+
+    def test_all_tracked_gradle_scripts_are_classified_as_security(self) -> None:
+        tracked_output = subprocess.check_output(
+            ["git", "ls-files", "--", "*.gradle", "*.gradle.kts"],
+            cwd=REPO_ROOT,
+            text=True,
+        )
+        gradle_scripts = [line.strip() for line in tracked_output.splitlines() if line.strip()]
+        self.assertIn("gradle/signing.gradle.kts", gradle_scripts)
+
+        policy = sp.load_sensitive_path_policy(repo_root=REPO_ROOT)
+        for path in gradle_scripts:
+            with self.subTest(gradle_script=path):
                 result = sp.classify_sensitive_paths([path], policy=policy)
                 self.assertTrue(result["sensitive"])
                 self.assertEqual(result["sensitive_categories"], ["security"])

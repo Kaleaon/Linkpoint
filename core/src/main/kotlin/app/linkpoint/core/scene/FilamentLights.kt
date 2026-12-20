@@ -146,7 +146,19 @@ fun spotConeAngles(image: LightImageParams?): Pair<Float, Float> {
  */
 fun resolveFilamentLights(nearby: List<NearbyLight>): List<FilamentLightSpec> {
     val out = ArrayList<FilamentLightSpec>(minOf(nearby.size, MAX_SYNCED_LIGHTS))
-    for (n in nearby.take(MAX_SYNCED_LIGHTS)) {
+    resolveFilamentLightsInto(nearby, out)
+    return out
+}
+
+/**
+ * Scratch-buffer variant of [resolveFilamentLights] that clears and populates [out] in place
+ * without allocating intermediate lists.
+ */
+fun resolveFilamentLightsInto(nearby: List<NearbyLight>, out: MutableList<FilamentLightSpec>) {
+    out.clear()
+    val limit = minOf(nearby.size, MAX_SYNCED_LIGHTS)
+    for (i in 0 until limit) {
+        val n = nearby[i]
         val p = n.params
         if (p.radius <= 0f) continue
         val eff = maxOf(p.colorR, p.colorG, p.colorB) * p.intensity
@@ -171,5 +183,4 @@ fun resolveFilamentLights(nearby: List<NearbyLight>): List<FilamentLightSpec> {
             projectionTexture = if (spot) n.lightImage.texture else null,
         )
     }
-    return out
 }

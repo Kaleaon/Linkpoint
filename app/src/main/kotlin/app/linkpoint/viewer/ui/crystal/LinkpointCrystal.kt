@@ -11,6 +11,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.res.stringResource
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import kotlin.math.cos
 import kotlin.math.min
@@ -34,6 +36,18 @@ fun LinkpointCrystal(
     contentDescription: String? = LinkpointCrystalDefaults.DEFAULT_CONTENT_DESCRIPTION,
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
+    // The English DEFAULT_CONTENT_DESCRIPTION stays as the pure-JVM test
+    // seam; the production composable resolves the default description
+    // from string resources so TalkBack speaks it in the app locale. A
+    // null (decorative) or caller-supplied custom description passes
+    // through unchanged.
+    val localizedDefaultDescription = stringResource(R.string.shell_crystal_logo_content_description)
+    val effectiveContentDescription =
+        if (contentDescription == LinkpointCrystalDefaults.DEFAULT_CONTENT_DESCRIPTION) {
+            localizedDefaultDescription
+        } else {
+            contentDescription
+        }
     val shouldAnimate = animated && !reducedMotion
     val colorScheme = MaterialTheme.colorScheme
 
@@ -127,7 +141,7 @@ fun LinkpointCrystal(
 
     Canvas(
         modifier = modifier
-            .crystalImageSemantics(contentDescription),
+            .crystalImageSemantics(effectiveContentDescription),
     ) {
         val masterSize = CrystalGeometry.MASTER_CANVAS_SIZE
         val scale = min(size.width, size.height) / masterSize

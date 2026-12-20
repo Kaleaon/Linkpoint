@@ -16,7 +16,7 @@ if ! test -x tools/ci/check_repo_guardrails.sh; then
 fi
 ./tools/ci/check_repo_guardrails.sh
 
-if [ -x tools/ci/sort_string_catalogs.py ] && [ -d app/src/main/res ]; then
+if [ -x tools/ci/sort_string_catalogs.py ] && { [ -d app/src/main/res ] || [ -d wear/src/main/res ]; }; then
     python3 ./tools/ci/sort_string_catalogs.py --check
 fi
 
@@ -78,9 +78,17 @@ if ! (
     exit 1
 fi
 
-# 5. Verify Filament .filamat shader freshness when shader sources, compiled bundles, or the Filament version entry are staged.
+# 5. Reject tracked .filamat binaries and verify Filament shader compilation when shader sources or the Filament version entry are staged.
 if [ -n "$ALL_STAGED" ]; then
-    SHADER_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -E '^(materials/|app/src/main/assets/materials/)' || true)"
+    STAGED_FILAMAT_FILES="$(git diff --cached --name-only --diff-filter=ACMR -- 'app/src/main/assets/materials/*.filamat' || true)"
+    if [ -n "$STAGED_FILAMAT_FILES" ]; then
+        echo "pre-commit error: Compiled .filamat binaries must not be committed under app/src/main/assets/materials/ (Gradle generates them at build time via :app:compileFilamentMaterials):" >&2
+        printf '%s\n' "$STAGED_FILAMAT_FILES" | sed 's/^/  /' >&2
+        echo "Unstage them with: git reset HEAD -- app/src/main/assets/materials" >&2
+        exit 1
+    fi
+
+    SHADER_STAGED="$(printf '%s\n' "$ALL_STAGED" | grep -E '^materials/' || true)"
     FILAMENT_VERSION_STAGED=false
     if printf '%s\n' "$ALL_STAGED" | grep -qx 'gradle/libs.versions.toml'; then
         HEAD_FILAMENT_LINE="$({ git show HEAD:gradle/libs.versions.toml 2>/dev/null || true; } | grep -E '^[[:space:]]*filament[[:space:]]*=' || true)"
@@ -114,20 +122,12 @@ if [ -n "$ALL_STAGED" ]; then
             exit 1
         fi
 
-        echo "[pre-commit] Compiling Filament materials and verifying .filamat freshness..."
-        MATC="$MATC_BIN" ./tools/compile_materials.sh
-        if ! git diff --exit-code -- app/src/main/assets/materials; then
-            echo "pre-commit error: Stale .filamat bundles detected in app/src/main/assets/materials after matc compilation." >&2
-            echo "Stage the updated files with: git add app/src/main/assets/materials" >&2
-            exit 1
-        fi
-        UNSTAGED_OR_UNTRACKED_MATERIALS="$(git status --porcelain -- app/src/main/assets/materials | grep -E '^(\?\?|.[^ ])' || true)"
-        if [ -n "$UNSTAGED_OR_UNTRACKED_MATERIALS" ]; then
-            echo "pre-commit error: Untracked or unstaged files detected in app/src/main/assets/materials after matc compilation." >&2
-            git status --short -- app/src/main/assets/materials >&2
-            echo "Stage or clean the files under app/src/main/assets/materials before committing." >&2
-            exit 1
-        fi
+        echo "[pre-commit] Compiling Filament materials with matc to verify shader changes..."
+        (
+            PRECOMMIT_MAT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/linkpoint-precommit-materials.XXXXXX")"
+            trap 'rm -rf "${PRECOMMIT_MAT_DIR:-}"' EXIT
+            OUT_DIR="$PRECOMMIT_MAT_DIR" MATC="$MATC_BIN" ./tools/compile_materials.sh
+        )
     fi
 fi
 
@@ -152,24 +152,44 @@ if [ "$has_local_sdk_dir" = false ] && [ -z "${ANDROID_HOME:-}" ] && [ -z "${AND
     exit 1
 fi
 
-echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, native texcomp & J2K tests, unit tests, instrumentation test compilation, AAR metadata, and Android Lint guardrails..."
-if ! ./gradlew \
-    spotlessCheck \
-    :core:test \
-    :core:compileBenchmarkTestKotlin \
-    :core:compileLiveTestKotlin \
-    :mockgrid:test \
-    :app:verifyDesignTokensParity \
-    :app:testNativeTexcomp \
-    :app:testNativeJ2k \
-    :app:testDebugUnitTest \
-    :app:compileDebugAndroidTestKotlin \
-    :app:checkDebugAarMetadata \
-    :app:checkReleaseAarMetadata \
-    :app:lintDebug \
-    :app:lintRelease \
-    --dependency-verification=strict \
-    --build-cache; then
+echo "[pre-commit] Running Kotlin style check (Spotless), design token parity, native texcomp, J2K & Vorbis tests, unit tests, instrumentation test compilation, AAR metadata, and Android Lint guardrails..."
+PRECOMMIT_GRADLE_TASKS=(
+    spotlessCheck
+    :core:test
+    :core:settingsTest
+    :core:compileBenchmarkTestKotlin
+    :core:compileLiveTestKotlin
+    :mockgrid:test
+    :app:verifyDesignTokensParity
+    :app:testNativeTexcomp
+    :app:testNativeJ2k
+    :app:testNativeVorbis
+    :app:testDebugUnitTest
+    :app:compileDebugAndroidTestKotlin
+    :app:checkDebugAarMetadata
+    :app:checkReleaseAarMetadata
+    :app:lintDebug
+    :app:lintRelease
+)
+if [ -f "wear/build.gradle.kts" ]; then
+    PRECOMMIT_GRADLE_TASKS+=(
+        :wear:testDebugUnitTest
+        :wear:checkDebugAarMetadata
+        :wear:checkReleaseAarMetadata
+        :wear:lintDebug
+        :wear:lintRelease
+    )
+fi
+PRECOMMIT_GRADLE_ARGS=(
+    "${PRECOMMIT_GRADLE_TASKS[@]}"
+    --dependency-verification=strict
+    --build-cache
+)
+if [ -n "$ALL_STAGED" ] && printf '%s\n' "$ALL_STAGED" | grep -Eq '^(\.editorconfig|build\.gradle(\.kts)?|gradle/libs\.versions\.toml)$'; then
+    echo "[pre-commit] Formatter configuration staged; running Spotless in full-repository mode (-PspotlessRatchetFrom=none)."
+    PRECOMMIT_GRADLE_ARGS+=(-PspotlessRatchetFrom=none)
+fi
+if ! ./gradlew "${PRECOMMIT_GRADLE_ARGS[@]}"; then
     echo "[pre-commit] Checks failed. If Spotless reported formatting violations, run './gradlew spotlessApply' and re-stage your changes." >&2
     exit 1
 fi

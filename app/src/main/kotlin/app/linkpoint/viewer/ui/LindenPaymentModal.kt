@@ -1,11 +1,14 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Context
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -21,10 +24,12 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.AttachMoney
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,12 +55,13 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.ObjectPayPrice
 import app.linkpoint.core.model.PaymentDirection
 import app.linkpoint.core.model.PaymentNotice
@@ -64,23 +71,35 @@ import app.linkpoint.core.model.PaymentValidationResult
 import app.linkpoint.core.model.PaymentValidator
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.data.LindenSpendGuardrailConfig
 import app.linkpoint.viewer.data.LindenSpendGuardrailEvaluator
+import app.linkpoint.viewer.data.SpendGuardrailMode
 import app.linkpoint.viewer.security.BiometricAuthResult
 import app.linkpoint.viewer.security.BiometricGate
 import app.linkpoint.viewer.security.BiometricGatePolicy
 import app.linkpoint.viewer.security.GateDecision
 import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
+import app.linkpoint.viewer.ui.components.CommerceLedgerBreakdownCard
+import app.linkpoint.viewer.ui.components.ConfirmDiscardChangesDialog
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedCard
+import app.linkpoint.viewer.ui.components.ThemedCommerceConfirmationDialog
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedLinearTrack
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointFieldError
+import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.UUID
 
@@ -139,6 +158,29 @@ data class PaymentDraftEvaluation(
     val usingCustomInput: Boolean,
     val validation: PaymentValidationResult,
 )
+
+/**
+ * Generation guard for one [LindenPaymentModal] instance's biometric prompt. A prompt callback
+ * may transmit only while its attempt is still the latest and the modal has not been dismissed
+ * or disposed; a success arriving after dismissal (or from a superseded prompt) is dropped, so
+ * closing the modal can never leave a payment to fire behind the user's back.
+ */
+internal class BiometricPaymentAttemptGuard {
+    private var generation = 0
+    private var invalidated = false
+
+    fun begin(): Int {
+        generation += 1
+        return generation
+    }
+
+    fun invalidate() {
+        invalidated = true
+        generation += 1
+    }
+
+    fun isCurrent(attempt: Int): Boolean = !invalidated && attempt == generation
+}
 
 /**
  * Pure presentation & guardrail rules for [LindenPaymentModal], mirroring Official Viewer
@@ -215,26 +257,66 @@ object LindenPaymentModalDefaults {
         return PaymentValidationResult.Valid(quotedFeeLinden)
     }
 
-    fun validationMessage(validation: PaymentValidationResult): String? = when (validation) {
-        is PaymentValidationResult.Valid -> null
+    @StringRes
+    fun validationMessageRes(validation: PaymentValidationResult): Int? = when (validation) {
+        is PaymentValidationResult.Valid,
+        PaymentValidationResult.EmptyAmount,
+        -> null
 
-        PaymentValidationResult.EmptyAmount -> null
+        PaymentValidationResult.InvalidAmount -> R.string.commerce_linden_payment_error_invalid_amount
 
-        PaymentValidationResult.InvalidAmount -> "Enter a whole-number amount of at least L$ 1."
+        PaymentValidationResult.BalanceUnavailable -> R.string.commerce_linden_payment_error_balance_unavailable
 
-        PaymentValidationResult.BalanceUnavailable -> "Waiting for your L$ balance from the grid. Tap Refresh to retry."
+        is PaymentValidationResult.InsufficientBalance -> R.string.commerce_linden_payment_error_insufficient_balance
 
-        is PaymentValidationResult.InsufficientBalance ->
-            "Insufficient balance: L$ ${validation.requested} exceeds your available L$ ${validation.available}."
+        PaymentValidationResult.SelfTransferNotAllowed -> R.string.commerce_linden_payment_error_self_transfer
 
-        PaymentValidationResult.SelfTransferNotAllowed -> "You cannot send L$ to yourself."
+        PaymentValidationResult.CustomAmountHidden -> R.string.commerce_linden_payment_error_custom_amount_hidden
 
-        PaymentValidationResult.CustomAmountHidden -> "This vendor only accepts its preset L$ buttons."
-
-        PaymentValidationResult.ObjectNotPayable -> "This object has disabled all L$ payment options."
+        PaymentValidationResult.ObjectNotPayable -> R.string.commerce_linden_payment_error_object_not_payable
     }
 
-    fun canAdvanceToConfirmation(step: PaymentModalStep, validation: PaymentValidationResult): Boolean = step == PaymentModalStep.ENTRY && validation is PaymentValidationResult.Valid
+    fun validationMessage(
+        validation: PaymentValidationResult,
+        resolveString: (resId: Int, args: Array<out Any>) -> String,
+        locale: Locale = Locale.getDefault(),
+    ): String? {
+        val resId = validationMessageRes(validation) ?: return null
+        return when (validation) {
+            is PaymentValidationResult.InsufficientBalance -> resolveString(
+                resId,
+                arrayOf(
+                    LocaleFormatters.formatLinden(validation.requested, locale = locale),
+                    LocaleFormatters.formatLinden(validation.available, locale = locale),
+                ),
+            )
+
+            PaymentValidationResult.InvalidAmount -> resolveString(
+                resId,
+                arrayOf(LocaleFormatters.formatLinden(1, locale = locale)),
+            )
+
+            else -> resolveString(resId, emptyArray())
+        }
+    }
+
+    fun validationMessage(
+        validation: PaymentValidationResult,
+        context: Context,
+        locale: Locale = Locale.getDefault(),
+    ): String? = validationMessage(
+        validation = validation,
+        resolveString = { resId, args ->
+            if (args.isEmpty()) context.getString(resId) else context.getString(resId, *args)
+        },
+        locale = locale,
+    )
+
+    fun canAdvanceToConfirmation(
+        step: PaymentModalStep,
+        validation: PaymentValidationResult,
+        isConnected: Boolean = true,
+    ): Boolean = isConnected && step == PaymentModalStep.ENTRY && validation is PaymentValidationResult.Valid
 
     fun canTransmitMoneyTransfer(
         step: PaymentModalStep,
@@ -242,7 +324,9 @@ object LindenPaymentModalDefaults {
         guardrailBlocked: Boolean = false,
         requiresGuardrailAck: Boolean = false,
         guardrailAcknowledged: Boolean = false,
-    ): Boolean = step == PaymentModalStep.CONFIRM &&
+        isConnected: Boolean = true,
+    ): Boolean = isConnected &&
+        step == PaymentModalStep.CONFIRM &&
         validation is PaymentValidationResult.Valid &&
         !guardrailBlocked &&
         (!requiresGuardrailAck || guardrailAcknowledged)
@@ -251,6 +335,17 @@ object LindenPaymentModalDefaults {
         validation: PaymentValidationResult?,
         buyCurrencyUrl: String?,
     ): Boolean = !buyCurrencyUrl.isNullOrBlank() && validation is PaymentValidationResult.InsufficientBalance
+
+    const val BALANCE_REFRESH_TIMEOUT_MS: Long = 8_000L
+}
+
+/** Inline refresh feedback state for [BalanceAndPaymentsDialog]. */
+internal enum class BalanceRefreshStatus {
+    IDLE,
+    LOADING,
+    CONFIRMED,
+    TIMED_OUT,
+    DISCONNECTED,
 }
 
 /**
@@ -258,6 +353,10 @@ object LindenPaymentModalDefaults {
  * vendors (`TRANS_PAY_OBJECT = 5008`). Enforces `PayPriceReply` button/custom visibility,
  * positive integer & balance validation, and a mandatory confirmation review showing recipient
  * name, object owner name, and exact L$ amount before transmitting `MoneyTransferRequest`.
+ *
+ * Uses [ThemedCommerceConfirmationDialog] (which delegates to [ThemedDialog] with
+ * `decorFitsSystemWindows = false` and `dismissOnClickOutside = false` for edge-to-edge IME
+ * handling and explicit confirmation).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -272,6 +371,8 @@ fun LindenPaymentModal(
     val lp = LocalLinkpoint.current
 
     val balance by session.balance.collectAsState()
+    val sessionState by session.state.collectAsState()
+    val isConnected = sessionState == ConnectionState.CONNECTED
     val knownNames by session.knownNames.collectAsState()
     val objectOwners by session.objectOwners.collectAsState()
     val groupOwnedObjects by session.groupOwnedObjects.collectAsState()
@@ -289,66 +390,95 @@ fun LindenPaymentModal(
         BuyLandModalDefaults.validatedHttpsUrl(activeGrid.buyCurrencyUrl)
     }
 
-    var step by remember(target) {
+    val targetKey = remember(target) { paymentTargetSaveKey(target) }
+    var step by rememberSaveable(targetKey) {
         mutableStateOf(
             if (target is PaymentTarget.AssetUploadFee) PaymentModalStep.CONFIRM else PaymentModalStep.ENTRY,
         )
     }
-    var payPrice by remember(target) { mutableStateOf<ObjectPayPrice?>(null) }
-    var loadingPayPrice by remember(target) { mutableStateOf(target is PaymentTarget.InWorldObject) }
-    var payPriceLoadFailed by remember(target) { mutableStateOf(false) }
-    var retryToken by remember(target) { mutableIntStateOf(0) }
-    var uploadConfirmed by remember(target) { mutableStateOf(false) }
+    var payPrice by remember(targetKey) { mutableStateOf<ObjectPayPrice?>(null) }
+    var loadingPayPrice by remember(targetKey) { mutableStateOf(target is PaymentTarget.InWorldObject && isConnected) }
+    var payPriceLoadFailed by remember(targetKey) { mutableStateOf(false) }
+    var retryToken by remember(targetKey) { mutableIntStateOf(0) }
+    var uploadConfirmed by remember(targetKey) { mutableStateOf(false) }
 
-    var selectedPreset by remember(target) { mutableStateOf<Int?>(null) }
-    var customInput by remember(target) { mutableStateOf("") }
-    var paymentNote by remember(target) { mutableStateOf("") }
-    var submitError by remember(target) { mutableStateOf<String?>(null) }
-    var submitRejectedReason by remember(target) { mutableStateOf<PaymentValidationResult?>(null) }
-    var authenticatingBiometric by remember(target) { mutableStateOf(false) }
-    var guardrailAcknowledged by remember(target) { mutableStateOf(false) }
+    var selectedPreset by rememberSaveable(targetKey) { mutableStateOf<Int?>(null) }
+    var customInput by rememberSaveable(targetKey) { mutableStateOf("") }
+    var paymentNote by rememberSaveable(targetKey) { mutableStateOf("") }
+    var initialPayPriceApplied by rememberSaveable(targetKey) { mutableStateOf(false) }
+    var submitError by remember(targetKey) { mutableStateOf<String?>(null) }
+    var submitRejectedReason by remember(targetKey) { mutableStateOf<PaymentValidationResult?>(null) }
+    var authenticatingBiometric by remember(targetKey) { mutableStateOf(false) }
+    val biometricAttemptGuard = remember(targetKey) { BiometricPaymentAttemptGuard() }
+    var guardrailAcknowledged by rememberSaveable(targetKey) { mutableStateOf(false) }
+    var lastGuardrailKey by rememberSaveable(targetKey) { mutableStateOf<String?>(null) }
+    var showGuardrailsDialog by remember(targetKey) { mutableStateOf(false) }
+    var showDiscardConfirm by remember(targetKey) { mutableStateOf(false) }
 
     LaunchedEffect(balance) {
         submitRejectedReason = null
     }
 
     val handleDismiss: () -> Unit = {
+        biometricAttemptGuard.invalidate()
         if (!uploadConfirmed && target is PaymentTarget.AssetUploadFee) {
             target.onCancelUpload()
         }
         onDismiss()
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(biometricAttemptGuard) {
         onDispose {
+            biometricAttemptGuard.invalidate()
             host.worldInput.textInputFocused = false
         }
     }
 
-    LaunchedEffect(target, retryToken) {
+    LaunchedEffect(target, retryToken, isConnected) {
+        if (!isConnected) {
+            loadingPayPrice = false
+            payPriceLoadFailed = false
+            return@LaunchedEffect
+        }
         if (session.balance.value == null) {
-            session.refreshBalance()
+            val _ = runConnectedSessionAction(session) {
+                session.refreshBalance()
+            }
         }
         when (target) {
             is PaymentTarget.Resident -> {
-                session.ensureNamesRequested(listOf(target.id))
+                val _ = runConnectedSessionAction(session) {
+                    session.ensureNamesRequested(listOf(target.id))
+                }
                 loadingPayPrice = false
                 payPriceLoadFailed = false
             }
 
             is PaymentTarget.InWorldObject -> {
+                if (payPrice != null && retryToken == 0) {
+                    loadingPayPrice = false
+                    payPriceLoadFailed = false
+                    return@LaunchedEffect
+                }
                 loadingPayPrice = true
                 payPriceLoadFailed = false
-                val reply = runCatching {
+                val reply = try {
                     session.requestObjectPayPrice(target.id, target.ownerId)
-                }.getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 payPrice = reply
                 loadingPayPrice = false
                 if (reply != null) {
-                    customInput = LindenPaymentModalDefaults.initialCustomInput(false, reply)
-                    selectedPreset = null
+                    if (!initialPayPriceApplied && customInput.isEmpty() && selectedPreset == null) {
+                        customInput = LindenPaymentModalDefaults.initialCustomInput(false, reply)
+                        selectedPreset = null
+                    }
+                    initialPayPriceApplied = true
                 } else {
-                    payPriceLoadFailed = true
+                    payPriceLoadFailed = session.isConnected()
                 }
             }
 
@@ -408,7 +538,7 @@ fun LindenPaymentModal(
     val customVisible = remember(target.isResident, payPrice) {
         LindenPaymentModalDefaults.isCustomInputVisible(target.isResident, payPrice)
     }
-    val validationText = LindenPaymentModalDefaults.validationMessage(evaluation.validation)
+    val validationText = localizedValidationMessage(evaluation.validation)
     val guardrailEvaluation = remember(
         evaluation.effectiveAmount,
         target,
@@ -425,138 +555,102 @@ fun LindenPaymentModal(
             checkDuplicate = target !is PaymentTarget.AssetUploadFee,
         )
     }
-    LaunchedEffect(evaluation.effectiveAmount, target, step) {
-        guardrailAcknowledged = false
+    val currentGuardrailKey = "${evaluation.effectiveAmount}:$step"
+    LaunchedEffect(currentGuardrailKey) {
+        if (lastGuardrailKey != null && lastGuardrailKey != currentGuardrailKey) guardrailAcknowledged = false
+        lastGuardrailKey = currentGuardrailKey
     }
+    val hasUnsavedDraft = hasPaymentUnsavedDraft(target, payPrice, step, selectedPreset, customInput, paymentNote, guardrailAcknowledged)
 
-    ThemedDialog(
+    val effectiveAmount = evaluation.effectiveAmount
+    val formattedAmount = effectiveAmount?.let { LocaleFormatters.formatLinden(it) } ?: LocaleFormatters.isolateLtr("L$ —")
+    val formattedBalance = balance?.let { LocaleFormatters.formatLinden(it) } ?: LocaleFormatters.isolateLtr("L$ —")
+    val projectedBalance = if (balance != null && effectiveAmount != null) balance!! - effectiveAmount else null
+    val formattedProjectedBalance = projectedBalance?.let {
+        LocaleFormatters.formatSignedLinden(it)
+    } ?: LocaleFormatters.isolateLtr("L$ —")
+    val insufficientFunds = evaluation.validation is PaymentValidationResult.InsufficientBalance ||
+        (projectedBalance != null && projectedBalance < 0)
+
+    ThemedCommerceConfirmationDialog(
         title = when {
             target is PaymentTarget.AssetUploadFee -> stringResource(R.string.commerce_linden_payment_modal_confirm_upload_fee)
-            step == PaymentModalStep.CONFIRM -> "Confirm L$ Payment"
-            else -> "Pay L$"
+            step == PaymentModalStep.CONFIRM -> stringResource(R.string.commerce_linden_payment_modal_confirm_title)
+            else -> stringResource(R.string.commerce_linden_payment_modal_pay_title)
         },
         subtitle = when (target) {
-            is PaymentTarget.AssetUploadFee -> "${target.assetTypeLabel} Upload"
-            is PaymentTarget.Resident -> "Resident Transfer"
-            is PaymentTarget.InWorldObject -> "In-World Object Payment"
+            is PaymentTarget.AssetUploadFee -> stringResource(
+                R.string.commerce_linden_payment_modal_asset_upload_subtitle,
+                LocaleFormatters.isolateBidi(target.assetTypeLabel),
+            )
+
+            is PaymentTarget.Resident -> stringResource(R.string.commerce_linden_payment_modal_resident_transfer_subtitle)
+
+            is PaymentTarget.InWorldObject -> stringResource(R.string.commerce_linden_payment_modal_object_payment_subtitle)
         },
         onDismissRequest = handleDismiss,
-        accentColor = if (target.isResident) cs.secondary else cs.primary,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+        canDismiss = !authenticatingBiometric && !hasUnsavedDraft,
+        dismissOnBackPress = !authenticatingBiometric,
+        onDismissBlocked = {
+            if (authenticatingBiometric) {
+                submitError = context.getString(R.string.commerce_linden_payment_biometric_required_notice, effectiveAmount ?: 0)
+            } else if (hasUnsavedDraft) {
+                showDiscardConfirm = true
+            }
+        },
         modifier = Modifier.testTag("linden_payment_modal"),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Recipient, Object Owner, and Live Session Balance Card
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = cs.surfaceContainerLow,
-                border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = when (target) {
-                                    is PaymentTarget.AssetUploadFee -> stringResource(R.string.commerce_linden_payment_modal_asset)
-                                    is PaymentTarget.Resident -> stringResource(R.string.commerce_linden_payment_modal_recipient)
-                                    is PaymentTarget.InWorldObject -> stringResource(R.string.commerce_linden_payment_modal_object)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSurfaceVariant,
-                            )
-                            Text(
-                                text = recipientName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("payment_recipient_name"),
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = stringResource(R.string.commerce_linden_payment_modal_your_balance),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = cs.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = balance?.let { "L$ $it" } ?: "L$ —",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = cs.primary,
-                                    modifier = Modifier.testTag("payment_current_balance"),
-                                )
-                            }
-                            ThemedIconButton(
-                                onClick = { session.refreshBalance() },
-                                modifier = Modifier
-                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                    .testTag("payment_modal_refresh_balance"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = "Refresh L$ balance",
-                                    tint = cs.primary,
-                                )
-                            }
-                        }
-                    }
-
-                    if (target is PaymentTarget.InWorldObject) {
-                        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.commerce_linden_payment_modal_owner),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.onSurfaceVariant,
-                            )
-                            Text(
-                                text = ownerDisplayName ?: "—",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.testTag("payment_owner_name"),
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
-                    Text(
-                        text = if (spendGuardrails.dailyCapLinden > 0) {
-                            stringResource(
-                                R.string.commerce_spend_today_with_cap,
-                                guardrailEvaluation.todayOutflowLinden,
-                                spendGuardrails.dailyCapLinden,
-                            )
-                        } else {
-                            stringResource(
-                                R.string.commerce_spend_today_summary,
-                                guardrailEvaluation.todayOutflowLinden,
-                            )
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (guardrailEvaluation.exceedsDailyCap) cs.error else cs.onSurfaceVariant,
-                        modifier = Modifier.testTag("payment_daily_spend_summary"),
-                    )
-                }
+            if (!isConnected) {
+                SimulatorReconnectingBanner(testTag = "payment_reconnecting_banner")
             }
+
+            PaymentTargetSummaryCard(
+                target = target,
+                recipientName = recipientName,
+                ownerDisplayName = ownerDisplayName,
+                dailyCapLinden = spendGuardrails.dailyCapLinden,
+                todayOutflowLinden = guardrailEvaluation.todayOutflowLinden,
+                exceedsDailyCap = guardrailEvaluation.exceedsDailyCap,
+            )
+
+            // Itemized Amount, Current Balance, and Projected Balance ledger card
+            CommerceLedgerBreakdownCard(
+                amountLabel = stringResource(R.string.commerce_ledger_amount),
+                amountValue = formattedAmount,
+                amountTestTag = "payment_ledger_amount",
+                amountIsError = insufficientFunds,
+                currentBalanceLabel = stringResource(R.string.commerce_linden_payment_modal_current_balance),
+                currentBalanceValue = formattedBalance,
+                currentBalanceTestTag = "payment_current_balance",
+                currentBalanceIsError = insufficientFunds,
+                projectedBalanceLabel = stringResource(R.string.commerce_ledger_projected_balance),
+                projectedBalanceValue = formattedProjectedBalance,
+                projectedBalanceTestTag = "payment_projected_balance",
+                projectedBalanceIsError = projectedBalance != null && projectedBalance < 0,
+                currentBalanceTrailingAction = {
+                    ThemedIconButton(
+                        enabled = isConnected,
+                        onClick = {
+                            val _ = runConnectedSessionAction(session) {
+                                session.refreshBalance()
+                            }
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("payment_modal_refresh_balance"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = stringResource(R.string.commerce_refresh_linden_balance_cd),
+                            tint = cs.onSurfaceVariant,
+                        )
+                    }
+                },
+            )
 
             when {
                 target is PaymentTarget.InWorldObject && loadingPayPrice -> {
@@ -576,18 +670,16 @@ fun LindenPaymentModal(
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
+                    ThemedFlowActionRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         ThemedButton(
                             onClick = handleDismiss,
                             modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                             variant = ThemedButtonVariant.TEXT,
                         ) { Text(stringResource(R.string.commerce_inventory_shopping_too_close)) }
-                        Spacer(Modifier.width(8.dp))
                         ThemedButton(
+                            enabled = isConnected,
                             onClick = { retryToken++ },
                             modifier = Modifier
                                 .defaultMinSize(minHeight = 48.dp)
@@ -618,7 +710,15 @@ fun LindenPaymentModal(
 
                 step == PaymentModalStep.ENTRY -> {
                     if (presets.isNotEmpty()) {
-                        ThemedSectionTitle(if (target.isResident) "Quick Amounts" else "Vendor Amounts")
+                        ThemedSectionTitle(
+                            stringResource(
+                                if (target.isResident) {
+                                    R.string.commerce_linden_payment_modal_quick_amounts
+                                } else {
+                                    R.string.commerce_linden_payment_modal_vendor_amounts
+                                },
+                            ),
+                        )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -629,7 +729,7 @@ fun LindenPaymentModal(
                             for (amt in presets) {
                                 val isSelected = selectedPreset == amt && customInput.isEmpty()
                                 ThemedHudChip(
-                                    label = "L$ $amt",
+                                    label = LocaleFormatters.formatLinden(amt),
                                     icon = Icons.Filled.AttachMoney,
                                     selected = isSelected,
                                     role = Role.RadioButton,
@@ -734,15 +834,17 @@ fun LindenPaymentModal(
                         }
                     }
 
-                    val canReview = LindenPaymentModalDefaults.canAdvanceToConfirmation(step, evaluation.validation)
+                    val canReview = LindenPaymentModalDefaults.canAdvanceToConfirmation(
+                        step = step,
+                        validation = evaluation.validation,
+                        isConnected = isConnected,
+                    )
                     val validAmt = (evaluation.validation as? PaymentValidationResult.Valid)?.amount
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
+                    ThemedFlowActionRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         ThemedButton(
-                            onClick = onDismiss,
+                            onClick = { if (hasUnsavedDraft) showDiscardConfirm = true else handleDismiss() },
                             modifier = Modifier
                                 .defaultMinSize(minHeight = 48.dp)
                                 .testTag("payment_cancel_button"),
@@ -750,7 +852,6 @@ fun LindenPaymentModal(
                         ) {
                             Text(stringResource(R.string.commerce_grid_search_cancel))
                         }
-                        Spacer(Modifier.width(8.dp))
                         ThemedButton(
                             enabled = canReview,
                             onClick = {
@@ -762,7 +863,16 @@ fun LindenPaymentModal(
                                 .defaultMinSize(minHeight = 48.dp)
                                 .testTag("payment_review_button"),
                         ) {
-                            Text(if (validAmt != null) "Review L$ $validAmt" else "Review Payment")
+                            Text(
+                                if (validAmt != null) {
+                                    stringResource(
+                                        R.string.commerce_linden_payment_modal_review_amount,
+                                        LocaleFormatters.formatLinden(validAmt),
+                                    )
+                                } else {
+                                    stringResource(R.string.commerce_linden_payment_modal_review_payment)
+                                },
+                            )
                         }
                     }
                 }
@@ -772,8 +882,8 @@ fun LindenPaymentModal(
                     val cleanNote = PaymentValidator.sanitizeDescription(paymentNote)
                     Surface(
                         shape = MaterialTheme.shapes.medium,
-                        color = cs.primaryContainer.copy(alpha = 0.4f),
-                        border = BorderStroke(1.dp, cs.primary),
+                        color = cs.surfaceContainerLow,
+                        border = BorderStroke(1.dp, lp.warn),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("payment_confirmation_summary"),
@@ -789,33 +899,34 @@ fun LindenPaymentModal(
                                     stringResource(R.string.commerce_linden_payment_modal_please_confirm_exact_payment_details)
                                 },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = cs.primary,
+                                color = cs.onSurface,
                                 fontWeight = FontWeight.Bold,
                             )
                             when (target) {
                                 is PaymentTarget.AssetUploadFee -> {
                                     ConfirmationDetailRow(
                                         label = stringResource(R.string.commerce_linden_payment_modal_asset),
-                                        value = recipientName,
+                                        value = LocaleFormatters.isolateBidi(recipientName),
                                     )
                                     ConfirmationDetailRow(
                                         label = stringResource(R.string.commerce_linden_payment_modal_asset_type),
-                                        value = target.assetTypeLabel,
+                                        value = LocaleFormatters.isolateBidi(target.assetTypeLabel),
                                     )
                                     target.targetFolderName?.takeIf { it.isNotBlank() }?.let { folder ->
                                         ConfirmationDetailRow(
                                             label = stringResource(R.string.commerce_linden_payment_modal_target_folder),
-                                            value = folder,
+                                            value = LocaleFormatters.isolateBidi(folder),
                                         )
                                     }
                                     ConfirmationDetailRow(
                                         label = stringResource(R.string.commerce_linden_payment_modal_upload_fee),
-                                        value = "L$ $confirmedAmount",
+                                        value = LocaleFormatters.formatLinden(confirmedAmount),
                                         emphasize = true,
                                     )
                                     ConfirmationDetailRow(
                                         label = stringResource(R.string.commerce_linden_payment_modal_balance_after),
-                                        value = balance?.let { "L$ ${it - confirmedAmount}" } ?: "L$ —",
+                                        value = balance?.let { LocaleFormatters.formatSignedLinden(it - confirmedAmount) }
+                                            ?: LocaleFormatters.isolateLtr("L$ —"),
                                     )
                                 }
 
@@ -826,26 +937,27 @@ fun LindenPaymentModal(
                                         } else {
                                             stringResource(R.string.commerce_linden_payment_modal_object)
                                         },
-                                        value = recipientName,
+                                        value = LocaleFormatters.isolateBidi(recipientName),
                                     )
                                     if (target is PaymentTarget.InWorldObject) {
                                         ConfirmationDetailRow(
                                             label = stringResource(R.string.commerce_linden_payment_modal_owner),
-                                            value = ownerDisplayName ?: "—",
+                                            value = ownerDisplayName?.let { LocaleFormatters.isolateBidi(it) } ?: "—",
                                         )
                                     }
                                     ConfirmationDetailRow(
-                                        label = "Exact Amount",
-                                        value = "L$ $confirmedAmount",
+                                        label = stringResource(R.string.commerce_linden_payment_modal_exact_amount),
+                                        value = LocaleFormatters.formatLinden(confirmedAmount),
                                         emphasize = true,
                                     )
                                     ConfirmationDetailRow(
                                         label = stringResource(R.string.commerce_linden_payment_modal_balance_after),
-                                        value = balance?.let { "L$ ${it - confirmedAmount}" } ?: "L$ —",
+                                        value = balance?.let { LocaleFormatters.formatSignedLinden(it - confirmedAmount) }
+                                            ?: LocaleFormatters.isolateLtr("L$ —"),
                                     )
                                     if (target.isResident && cleanNote.isNotEmpty()) {
                                         ConfirmationDetailRow(
-                                            label = "Note",
+                                            label = stringResource(R.string.commerce_linden_payment_modal_note),
                                             value = cleanNote,
                                         )
                                     }
@@ -863,6 +975,8 @@ fun LindenPaymentModal(
                             onAcknowledgedChange = { guardrailAcknowledged = it },
                             bannerTestTag = "payment_guardrail_banner",
                             ackToggleTestTag = "payment_guardrail_ack_toggle",
+                            onAdjustGuardrails = { showGuardrailsDialog = true },
+                            adjustGuardrailsTestTag = "payment_guardrail_adjust_button",
                         )
                     }
                     val paymentGateDecision = remember(
@@ -937,6 +1051,7 @@ fun LindenPaymentModal(
                             guardrailBlocked = guardrailEvaluation.isHardBlocked,
                             requiresGuardrailAck = guardrailEvaluation.requiresExplicitConfirmation,
                             guardrailAcknowledged = guardrailAcknowledged,
+                            isConnected = isConnected,
                         ) && !authenticatingBiometric
                     val biometricPromptTitle = stringResource(
                         R.string.commerce_linden_payment_biometric_title,
@@ -945,7 +1060,7 @@ fun LindenPaymentModal(
                     val biometricPromptSubtitle = stringResource(
                         R.string.commerce_linden_payment_biometric_subtitle,
                         confirmedAmount,
-                        recipientName,
+                        LocaleFormatters.isolateBidi(recipientName),
                     )
                     val biometricCancelledMsg = stringResource(
                         R.string.commerce_linden_payment_biometric_cancelled,
@@ -968,24 +1083,23 @@ fun LindenPaymentModal(
 
                             is PaymentSubmissionResult.Rejected -> {
                                 submitRejectedReason = result.reason
-                                submitError = LindenPaymentModalDefaults.validationMessage(result.reason)
-                                    ?: "Payment rejected locally."
+                                submitError = LindenPaymentModalDefaults.validationMessage(result.reason, context)
+                                    ?: context.getString(R.string.commerce_linden_payment_error_rejected_locally)
                             }
 
                             PaymentSubmissionResult.Disconnected -> {
                                 submitRejectedReason = null
-                                submitError = "Disconnected from simulator. Payment was not sent."
+                                submitError = context.getString(R.string.commerce_linden_payment_error_disconnected)
                             }
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
+                    ThemedFlowActionRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
                         if (target is PaymentTarget.AssetUploadFee) {
                             ThemedButton(
                                 onClick = handleDismiss,
+                                enabled = !authenticatingBiometric,
                                 modifier = Modifier
                                     .defaultMinSize(minHeight = 48.dp)
                                     .testTag("payment_cancel_button"),
@@ -1000,6 +1114,7 @@ fun LindenPaymentModal(
                                     submitRejectedReason = null
                                     step = PaymentModalStep.ENTRY
                                 },
+                                enabled = !authenticatingBiometric,
                                 modifier = Modifier
                                     .defaultMinSize(minHeight = 48.dp)
                                     .testTag("payment_back_button"),
@@ -1008,7 +1123,6 @@ fun LindenPaymentModal(
                                 Text(stringResource(R.string.commerce_linden_payment_modal_back))
                             }
                         }
-                        Spacer(Modifier.width(8.dp))
                         ThemedButton(
                             enabled = canConfirmSend,
                             onClick = {
@@ -1031,27 +1145,30 @@ fun LindenPaymentModal(
                                         GateDecision.RequirePrompt -> {
                                             submitError = null
                                             submitRejectedReason = null
+                                            val attempt = biometricAttemptGuard.begin()
                                             authenticatingBiometric = true
                                             BiometricGate.authenticate(
                                                 context = context,
                                                 title = biometricPromptTitle,
                                                 subtitle = biometricPromptSubtitle,
                                             ) { authResult ->
-                                                authenticatingBiometric = false
-                                                when (authResult) {
-                                                    BiometricAuthResult.Succeeded,
-                                                    is BiometricAuthResult.NotAvailable,
-                                                    -> transmitConfirmedPayment()
+                                                if (biometricAttemptGuard.isCurrent(attempt)) {
+                                                    authenticatingBiometric = false
+                                                    when (authResult) {
+                                                        BiometricAuthResult.Succeeded,
+                                                        is BiometricAuthResult.NotAvailable,
+                                                        -> transmitConfirmedPayment()
 
-                                                    BiometricAuthResult.Cancelled -> {
-                                                        submitError = biometricCancelledMsg
-                                                    }
+                                                        BiometricAuthResult.Cancelled -> {
+                                                            submitError = biometricCancelledMsg
+                                                        }
 
-                                                    is BiometricAuthResult.Failed -> {
-                                                        submitError = context.getString(
-                                                            R.string.commerce_linden_payment_biometric_failed,
-                                                            authResult.message,
-                                                        )
+                                                        is BiometricAuthResult.Failed -> {
+                                                            submitError = context.getString(
+                                                                R.string.commerce_linden_payment_biometric_failed,
+                                                                authResult.message,
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1063,11 +1180,14 @@ fun LindenPaymentModal(
                                 .defaultMinSize(minHeight = 48.dp)
                                 .testTag("payment_confirm_send_button"),
                         ) {
+                            val formattedConfirmedAmount = LocaleFormatters.isolateLtr(
+                                LocaleFormatters.formatInteger(confirmedAmount),
+                            )
                             Text(
                                 if (target is PaymentTarget.AssetUploadFee) {
-                                    stringResource(R.string.commerce_linden_payment_modal_confirm_upload_l, confirmedAmount)
+                                    stringResource(R.string.commerce_linden_payment_modal_confirm_upload_l, formattedConfirmedAmount)
                                 } else {
-                                    stringResource(R.string.commerce_linden_payment_modal_confirm_pay_l, confirmedAmount)
+                                    stringResource(R.string.commerce_linden_payment_modal_confirm_pay_l, formattedConfirmedAmount)
                                 },
                             )
                         }
@@ -1075,6 +1195,147 @@ fun LindenPaymentModal(
                 }
             }
         }
+    }
+
+    LindenPaymentSecondaryDialogs(
+        host = host,
+        spendGuardrails = spendGuardrails,
+        showGuardrailsDialog = showGuardrailsDialog,
+        showDiscardConfirm = showDiscardConfirm && !authenticatingBiometric,
+        onDismissGuardrails = { showGuardrailsDialog = false },
+        onSaveGuardrails = { updated ->
+            host.updateLindenSpendGuardrails(updated)
+            guardrailAcknowledged = false
+            showGuardrailsDialog = false
+        },
+        onDiscard = {
+            showDiscardConfirm = false
+            handleDismiss()
+        },
+        onKeepEditing = { showDiscardConfirm = false },
+    )
+}
+
+private fun paymentTargetSaveKey(target: PaymentTarget): String = when (target) {
+    is PaymentTarget.Resident -> "resident:${target.id}"
+    is PaymentTarget.InWorldObject -> "object:${target.id}:${target.ownerId}"
+    is PaymentTarget.AssetUploadFee -> "upload:${target.assetName}:${target.assetTypeLabel}:${target.quotedFeeLinden}"
+}
+
+private fun hasPaymentUnsavedDraft(
+    target: PaymentTarget,
+    payPrice: ObjectPayPrice?,
+    step: PaymentModalStep,
+    selectedPreset: Int?,
+    customInput: String,
+    paymentNote: String,
+    guardrailAcknowledged: Boolean,
+): Boolean {
+    if (target is PaymentTarget.AssetUploadFee) return false
+    val initialCustom = if (target is PaymentTarget.InWorldObject && payPrice != null) {
+        LindenPaymentModalDefaults.initialCustomInput(false, payPrice)
+    } else {
+        ""
+    }
+    return selectedPreset != null ||
+        customInput != initialCustom ||
+        paymentNote.isNotEmpty() ||
+        step == PaymentModalStep.CONFIRM ||
+        guardrailAcknowledged
+}
+
+@Composable
+private fun LindenPaymentSecondaryDialogs(
+    host: ViewerHost,
+    spendGuardrails: app.linkpoint.viewer.data.LindenSpendGuardrailConfig,
+    showGuardrailsDialog: Boolean,
+    showDiscardConfirm: Boolean,
+    onDismissGuardrails: () -> Unit,
+    onSaveGuardrails: (app.linkpoint.viewer.data.LindenSpendGuardrailConfig) -> Unit,
+    onDiscard: () -> Unit,
+    onKeepEditing: () -> Unit,
+) {
+    if (showGuardrailsDialog) {
+        SpendGuardrailsConfigDialog(
+            host = host,
+            initialConfig = spendGuardrails,
+            onDismiss = onDismissGuardrails,
+            onSave = onSaveGuardrails,
+        )
+    }
+    if (showDiscardConfirm) {
+        ConfirmDiscardChangesDialog(
+            onDiscard = onDiscard,
+            onKeepEditing = onKeepEditing,
+            discardTestTag = "payment_discard_confirm",
+            keepEditingTestTag = "payment_discard_keep_editing",
+        )
+    }
+}
+
+@Composable
+private fun PaymentTargetRecipientHeader(
+    target: PaymentTarget,
+    recipientName: String,
+    ownerDisplayName: String?,
+    cs: androidx.compose.material3.ColorScheme,
+) {
+    Text(
+        text = when (target) {
+            is PaymentTarget.AssetUploadFee -> stringResource(R.string.commerce_linden_payment_modal_asset)
+            is PaymentTarget.Resident -> stringResource(R.string.commerce_linden_payment_modal_recipient)
+            is PaymentTarget.InWorldObject -> stringResource(R.string.commerce_linden_payment_modal_object)
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = cs.onSurfaceVariant,
+    )
+    Text(
+        text = LocaleFormatters.isolateBidi(recipientName),
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.testTag("payment_recipient_name"),
+    )
+
+    if (target is PaymentTarget.InWorldObject) {
+        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.commerce_linden_payment_modal_owner),
+                style = MaterialTheme.typography.labelMedium,
+                color = cs.onSurfaceVariant,
+            )
+            Text(
+                text = ownerDisplayName?.let { LocaleFormatters.isolateBidi(it) } ?: "—",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.testTag("payment_owner_name"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun localizedValidationMessage(validation: PaymentValidationResult): String? {
+    val resId = LindenPaymentModalDefaults.validationMessageRes(validation) ?: return null
+    return when (validation) {
+        is PaymentValidationResult.InsufficientBalance -> stringResource(
+            resId,
+            LocaleFormatters.formatLinden(validation.requested),
+            LocaleFormatters.formatLinden(validation.available),
+        )
+
+        PaymentValidationResult.InvalidAmount -> stringResource(
+            resId,
+            LocaleFormatters.formatLinden(1),
+        )
+
+        else -> stringResource(resId)
     }
 }
 
@@ -1107,25 +1368,93 @@ private fun ConfirmationDetailRow(
     }
 }
 
+@Composable
+private fun PaymentTargetSummaryCard(
+    target: PaymentTarget,
+    recipientName: String,
+    ownerDisplayName: String?,
+    dailyCapLinden: Int,
+    todayOutflowLinden: Int,
+    exceedsDailyCap: Boolean,
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = cs.surfaceContainerLow,
+        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            PaymentTargetRecipientHeader(
+                target = target,
+                recipientName = recipientName,
+                ownerDisplayName = ownerDisplayName,
+                cs = cs,
+            )
+
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
+            Text(
+                text = if (dailyCapLinden > 0) {
+                    stringResource(
+                        R.string.commerce_spend_today_with_cap,
+                        todayOutflowLinden,
+                        dailyCapLinden,
+                    )
+                } else {
+                    stringResource(
+                        R.string.commerce_spend_today_summary,
+                        todayOutflowLinden,
+                    )
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = if (exceedsDailyCap) cs.error else cs.onSurfaceVariant,
+                modifier = Modifier.testTag("payment_daily_spend_summary"),
+            )
+        }
+    }
+}
+
 /**
- * Session L$ balance & recent payment notices sheet opened by tapping the top-bar `L$` pill in
- * any of the 6 Layout Packs (`MoneyBalanceRequest` Low 313 + session `PaymentNotice` log).
+ * L$ balance, spend guardrail summary, and persisted ledger sheet opened by tapping the top-bar
+ * `L$` pill in any of the 6 Layout Packs (`MoneyBalanceRequest` Low 313 + persisted
+ * [ViewerHost.lindenLedger] history).
  */
 @Composable
 fun BalanceAndPaymentsDialog(
     host: ViewerHost,
     onDismiss: () -> Unit,
+    onOpenTransactions: (() -> Unit)? = null,
+) {
+    BalanceAndPaymentsDialogContent(
+        host = host,
+        onDismiss = onDismiss,
+        onOpenTransactions = onOpenTransactions,
+        requestRefresh = { host.session.refreshBalance() },
+    )
+}
+
+@Composable
+internal fun BalanceAndPaymentsDialogContent(
+    host: ViewerHost,
+    onDismiss: () -> Unit,
+    onOpenTransactions: (() -> Unit)? = null,
+    requestRefresh: () -> Unit = { host.session.refreshBalance() },
 ) {
     val session = host.session
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val balance by session.balance.collectAsState()
-    val notices by session.paymentNotices.collectAsState()
+    val balanceReplySeq by session.balanceReplySequence.collectAsState()
+    val notices by host.lindenLedger.ledgerEntries.collectAsState()
+    val spendGuardrails by host.lindenLedger.spendGuardrails.collectAsState()
     val customGrids by host.customGrids.collectAsState()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
 
     val activeGrid = remember(host.prefs.gridKey, customGrids) {
-        app.linkpoint.core.login.Grid.byKey(host.prefs.gridKey, customGrids)
+        Grid.byKey(host.prefs.gridKey, customGrids)
     }
     val buyCurrencyUrl = remember(activeGrid.buyCurrencyUrl) {
         BuyLandModalDefaults.validatedHttpsUrl(activeGrid.buyCurrencyUrl)
@@ -1133,73 +1462,199 @@ fun BalanceAndPaymentsDialog(
     val transactionHistoryUrl = remember(activeGrid.transactionHistoryUrl) {
         BuyLandModalDefaults.validatedHttpsUrl(activeGrid.transactionHistoryUrl)
     }
+    val todayOutflow = remember(notices) {
+        TransactionsLogic.computeTodayOutflow(notices)
+    }
 
     val sessionState by session.state.collectAsState()
-    val isConnected = sessionState == app.linkpoint.core.model.ConnectionState.CONNECTED
+    val isConnected = sessionState == ConnectionState.CONNECTED
+
+    var refreshStatus by remember { mutableStateOf(BalanceRefreshStatus.IDLE) }
+    var pendingRefreshBaselineSeq by remember { mutableStateOf<Long?>(null) }
+    var refreshAttempt by remember { mutableIntStateOf(0) }
+    var showGuardrailsDialog by remember { mutableStateOf(false) }
+
+    val isRefreshing = refreshStatus == BalanceRefreshStatus.LOADING
+    val disconnectedRefreshMessage = stringResource(R.string.commerce_balance_refresh_disconnected)
 
     LaunchedEffect(isConnected) {
         if (isConnected) {
             val _ = runConnectedSessionAction(session) {
-                session.refreshBalance()
+                requestRefresh()
+            }
+        }
+    }
+
+    LaunchedEffect(balanceReplySeq, pendingRefreshBaselineSeq) {
+        val baseline = pendingRefreshBaselineSeq ?: return@LaunchedEffect
+        if (balanceReplySeq > baseline) {
+            pendingRefreshBaselineSeq = null
+            refreshStatus = BalanceRefreshStatus.CONFIRMED
+        }
+    }
+
+    LaunchedEffect(isConnected, refreshStatus) {
+        if (!isConnected && refreshStatus == BalanceRefreshStatus.LOADING) {
+            pendingRefreshBaselineSeq = null
+            refreshStatus = BalanceRefreshStatus.DISCONNECTED
+        }
+    }
+
+    LaunchedEffect(refreshAttempt, refreshStatus) {
+        if (refreshStatus == BalanceRefreshStatus.LOADING && refreshAttempt > 0) {
+            delay(LindenPaymentModalDefaults.BALANCE_REFRESH_TIMEOUT_MS)
+            if (refreshStatus == BalanceRefreshStatus.LOADING) {
+                pendingRefreshBaselineSeq = null
+                refreshStatus = BalanceRefreshStatus.TIMED_OUT
             }
         }
     }
 
     ThemedDialog(
-        title = "L$ Balance & Payments",
-        subtitle = "Live Region Balance & Session Transfers",
+        title = stringResource(R.string.commerce_balance_dialog_title),
+        subtitle = stringResource(R.string.commerce_balance_dialog_subtitle),
         onDismissRequest = onDismiss,
         accentColor = cs.primary,
         scrollableBody = false,
         modifier = Modifier.testTag("balance_and_payments_dialog"),
     ) {
+        if (!isConnected) {
+            SimulatorReconnectingBanner(testTag = "balance_reconnecting_banner")
+        }
+
         Surface(
             shape = MaterialTheme.shapes.medium,
             color = cs.surfaceContainerLow,
             border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column {
-                    Text(
-                        text = stringResource(R.string.commerce_linden_payment_modal_current_balance),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = cs.onSurfaceVariant,
-                    )
-                    Text(
-                        text = balance?.let { "L$ $it" } ?: "L$ —",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = cs.primary,
-                        modifier = Modifier.testTag("balance_dialog_amount"),
-                    )
-                }
-                ThemedButton(
-                    enabled = isConnected,
-                    onClick = {
-                        val _ = runConnectedSessionAction(session) {
-                            session.refreshBalance()
-                        }
-                    },
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("balance_dialog_refresh_button"),
-                    variant = ThemedButtonVariant.OUTLINED,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.commerce_linden_payment_modal_refresh))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.commerce_linden_payment_modal_current_balance),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                        Text(
+                            text = balance?.let { LocaleFormatters.formatLinden(it) }
+                                ?: LocaleFormatters.isolateLtr(stringResource(R.string.commerce_linden_placeholder)),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = cs.primary,
+                            modifier = Modifier.testTag("balance_dialog_amount"),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    ThemedButton(
+                        enabled = isConnected && !isRefreshing,
+                        onClick = {
+                            val baseline = session.balanceReplySequence.value
+                            val dispatched = runConnectedSessionAction(
+                                session = session,
+                                disconnectedMessage = disconnectedRefreshMessage,
+                                onDisconnected = {
+                                    pendingRefreshBaselineSeq = null
+                                    refreshStatus = BalanceRefreshStatus.DISCONNECTED
+                                },
+                            ) {
+                                requestRefresh()
+                            }
+                            if (dispatched) {
+                                pendingRefreshBaselineSeq = baseline
+                                refreshStatus = BalanceRefreshStatus.LOADING
+                                refreshAttempt++
+                            }
+                        },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("balance_dialog_refresh_button"),
+                        variant = ThemedButtonVariant.OUTLINED,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(
+                                if (isRefreshing) {
+                                    R.string.commerce_balance_refreshing
+                                } else {
+                                    R.string.commerce_linden_payment_modal_refresh
+                                },
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
+
+                if (isRefreshing) {
+                    Box(modifier = Modifier.testTag("balance_dialog_refresh_loading")) {
+                        LinkpointLoadingState(
+                            layout = LinkpointLoadingLayout.Inline,
+                            size = 16.dp,
+                            label = stringResource(R.string.commerce_balance_refreshing),
+                        )
+                    }
+                } else {
+                    val statusText = when (refreshStatus) {
+                        BalanceRefreshStatus.CONFIRMED -> stringResource(R.string.commerce_balance_refresh_confirmed)
+                        BalanceRefreshStatus.TIMED_OUT -> stringResource(R.string.commerce_balance_refresh_timeout)
+                        BalanceRefreshStatus.DISCONNECTED -> disconnectedRefreshMessage
+                        BalanceRefreshStatus.IDLE, BalanceRefreshStatus.LOADING -> null
+                    }
+                    if (statusText != null) {
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (refreshStatus == BalanceRefreshStatus.CONFIRMED) lp.ok else cs.error,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .linkpointPoliteStatus()
+                                .testTag("balance_dialog_refresh_status"),
+                        )
+                    }
+                }
+            }
+        }
+
+        BalanceGuardrailSummaryCard(
+            spendGuardrails = spendGuardrails,
+            todayOutflow = todayOutflow,
+            onConfigure = { showGuardrailsDialog = true },
+        )
+
+        if (onOpenTransactions != null) {
+            ThemedButton(
+                onClick = onOpenTransactions,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("balance_dialog_open_transactions_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.AccountBalanceWallet,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.commerce_balance_dialog_open_transactions),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
@@ -1209,8 +1664,14 @@ fun BalanceAndPaymentsDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (buyCurrencyUrl != null) {
+                    val buyButtonVariant = if (onOpenTransactions != null) {
+                        ThemedButtonVariant.OUTLINED
+                    } else {
+                        ThemedButtonVariant.PRIMARY
+                    }
                     ThemedButton(
                         onClick = { launchValidatedHttpsUrl(context, buyCurrencyUrl) },
+                        variant = buyButtonVariant,
                         modifier = Modifier
                             .weight(1f)
                             .defaultMinSize(minHeight = 48.dp)
@@ -1242,7 +1703,7 @@ fun BalanceAndPaymentsDialog(
             }
         }
 
-        ThemedSectionTitle("Session Payment Notices (${notices.size})")
+        ThemedSectionTitle(stringResource(R.string.commerce_session_payment_notices_section, notices.size))
 
         if (notices.isEmpty()) {
             Text(
@@ -1257,7 +1718,7 @@ fun BalanceAndPaymentsDialog(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 320.dp)
+                    .heightIn(max = 240.dp)
                     .testTag("balance_dialog_notices_list"),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1280,6 +1741,142 @@ fun BalanceAndPaymentsDialog(
             }
         }
     }
+
+    if (showGuardrailsDialog) {
+        SpendGuardrailsConfigDialog(
+            host = host,
+            initialConfig = spendGuardrails,
+            onDismiss = { showGuardrailsDialog = false },
+            onSave = { updated ->
+                host.updateLindenSpendGuardrails(updated)
+                showGuardrailsDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun BalanceGuardrailSummaryCard(
+    spendGuardrails: LindenSpendGuardrailConfig,
+    todayOutflow: Int,
+    onConfigure: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val dailyCap = spendGuardrails.dailyCapLinden
+    val overBy = if (dailyCap > 0) (todayOutflow - dailyCap).coerceAtLeast(0) else 0
+    val isOverBudget = dailyCap > 0 && overBy > 0
+    val modeLabel = stringResource(
+        when (spendGuardrails.mode) {
+            SpendGuardrailMode.SOFT_WARNING -> R.string.transactions_guardrails_mode_soft
+            SpendGuardrailMode.HARD_BLOCK -> R.string.transactions_guardrails_mode_hard
+        },
+    )
+
+    ThemedCard(
+        accentBarColor = if (isOverBudget) cs.error else cs.primary,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("balance_dialog_guardrails_card"),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shield,
+                            contentDescription = null,
+                            tint = if (isOverBudget) cs.error else cs.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.transactions_guardrails_button),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = cs.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.commerce_balance_guardrails_mode_format, modeLabel),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("balance_dialog_guardrails_mode"),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                ThemedButton(
+                    onClick = onConfigure,
+                    variant = ThemedButtonVariant.TEXT,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("balance_dialog_guardrails_button"),
+                ) {
+                    Text(stringResource(R.string.commerce_balance_guardrails_configure))
+                }
+            }
+
+            if (dailyCap > 0) {
+                val ratio = (todayOutflow.toFloat() / dailyCap.toFloat()).coerceIn(0f, 1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.transactions_daily_budget_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.transactions_daily_budget_progress, todayOutflow, dailyCap),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = if (isOverBudget) cs.error else cs.onSurface,
+                        modifier = Modifier.testTag("balance_dialog_guardrails_progress"),
+                    )
+                }
+                ThemedLinearTrack(
+                    progress = ratio,
+                    fillColor = if (isOverBudget) cs.error else cs.primary,
+                    contentDescription = stringResource(R.string.transactions_daily_budget_title),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (isOverBudget) {
+                    Text(
+                        text = stringResource(R.string.transactions_daily_budget_over, overBy),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.error,
+                    )
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.commerce_balance_guardrails_no_daily_cap),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cs.onSurfaceVariant,
+                    modifier = Modifier.testTag("balance_dialog_guardrails_no_cap"),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -1299,16 +1896,28 @@ internal fun PaymentNoticeRow(
         PaymentStatus.FAILED -> errColor
         PaymentStatus.SENT -> infoColor
     }
-    val statusLabel = when (notice.status) {
-        PaymentStatus.SENT -> "Sent"
-        PaymentStatus.CONFIRMED -> "Confirmed"
-        PaymentStatus.RECEIVED -> "Received"
-        PaymentStatus.FAILED -> "Failed"
-    }
+    val statusLabel = stringResource(
+        when (notice.status) {
+            PaymentStatus.SENT -> R.string.commerce_payment_status_sent
+            PaymentStatus.CONFIRMED -> R.string.commerce_payment_status_confirmed
+            PaymentStatus.RECEIVED -> R.string.commerce_payment_status_received
+            PaymentStatus.FAILED -> R.string.commerce_payment_status_failed
+        },
+    )
     val signedAmount = when (notice.direction) {
-        PaymentDirection.OUTGOING -> "-L$ ${notice.amount}"
-        PaymentDirection.INCOMING -> "+L$ ${notice.amount}"
-        PaymentDirection.SYSTEM -> if (notice.amount > 0) "L$ ${notice.amount}" else "L$ —"
+        PaymentDirection.OUTGOING -> LocaleFormatters.formatSignedLinden(-notice.amount, locale = currentLocale)
+
+        PaymentDirection.INCOMING -> LocaleFormatters.formatSignedLinden(
+            notice.amount,
+            alwaysShowPositiveSign = true,
+            locale = currentLocale,
+        )
+
+        PaymentDirection.SYSTEM -> if (notice.amount > 0) {
+            LocaleFormatters.formatLinden(notice.amount, locale = currentLocale)
+        } else {
+            LocaleFormatters.isolateLtr("L$ —", locale = currentLocale)
+        }
     }
 
     Surface(
@@ -1327,7 +1936,10 @@ internal fun PaymentNoticeRow(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = notice.targetName.ifBlank { "—" },
+                    text = notice.targetName
+                        .takeIf { it.isNotBlank() }
+                        ?.let { LocaleFormatters.isolateBidi(it, locale = currentLocale) }
+                        ?: "—",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -1357,14 +1969,22 @@ internal fun PaymentNoticeRow(
                         tint = statusColor,
                         modifier = Modifier.size(14.dp),
                     )
+                    val ownerMeta = if (!notice.isResident && !notice.ownerName.isNullOrBlank()) {
+                        stringResource(
+                            R.string.commerce_payment_notice_owner_prefix,
+                            LocaleFormatters.isolateBidi(notice.ownerName.orEmpty(), locale = currentLocale),
+                        )
+                    } else {
+                        null
+                    }
+                    val balanceMeta = notice.balanceAfter?.let {
+                        stringResource(
+                            R.string.commerce_payment_notice_balance_prefix,
+                            LocaleFormatters.formatLinden(it, locale = currentLocale),
+                        )
+                    }
                     Text(
-                        text = buildString {
-                            append(statusLabel)
-                            if (!notice.isResident && !notice.ownerName.isNullOrBlank()) {
-                                append(" · Owner: ${notice.ownerName}")
-                            }
-                            notice.balanceAfter?.let { append(" · Bal: L$ $it") }
-                        },
+                        text = listOfNotNull(statusLabel, ownerMeta, balanceMeta).joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onSurfaceVariant,
                     )

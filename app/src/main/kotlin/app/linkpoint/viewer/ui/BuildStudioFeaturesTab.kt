@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.ObjectPermissionsLogic
@@ -48,6 +49,7 @@ import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import app.linkpoint.viewer.ui.components.LinkpointInlineStatusBanner
 import app.linkpoint.viewer.ui.components.LocaleFormatters
@@ -104,35 +106,14 @@ internal object BuildStudioFeaturesLogic {
 
     /**
      * Determines whether the current resident has modify permission for the selected object.
-     * When [inspectInfo] is absent or carries no masks yet (`ObjectPropertiesFamily`), returns
-     * `true` so edits remain available while the simulator stays authoritative.
+     * Delegates to [ObjectPermissionsLogic.canModifyObject] so UI tabs and `ViewerSession`
+     * share one permission rule.
      */
     fun canModifyObject(
         inspectInfo: ObjectPropertiesInfo?,
         agentId: UUID?,
         activeGroupId: UUID?,
-    ): Boolean {
-        if (inspectInfo == null) return true
-        val hasAnyMask =
-            inspectInfo.ownerMask != 0L ||
-                inspectInfo.baseMask != 0L ||
-                inspectInfo.groupMask != 0L ||
-                inspectInfo.everyoneMask != 0L
-        if (!hasAnyMask) return true
-        if (inspectInfo.ownerId == null || agentId == null || inspectInfo.ownerId == agentId) {
-            return (inspectInfo.ownerMask and ObjectPermissionsLogic.PERM_MODIFY) != 0L
-        }
-        if ((inspectInfo.everyoneMask and ObjectPermissionsLogic.PERM_MODIFY) != 0L) {
-            return true
-        }
-        if (inspectInfo.groupId != null &&
-            inspectInfo.groupId == activeGroupId &&
-            (inspectInfo.groupMask and ObjectPermissionsLogic.PERM_MODIFY) != 0L
-        ) {
-            return true
-        }
-        return false
-    }
+    ): Boolean = ObjectPermissionsLogic.canModifyObject(inspectInfo, agentId, activeGroupId)
 
     /** Parse a locale-formatted decimal and clamp it to `[min, max]`, returning null on invalid text. */
     fun parseClampedFloat(
@@ -252,12 +233,14 @@ internal fun BuildStudioFeaturesTab(
     host: ViewerHost,
     selectedObject: SimObject,
     inspectInfo: ObjectPropertiesInfo?,
-    inventoryState: InventoryState,
+    inventoryState: InventoryState = InventoryState(),
     capabilities: Map<String, String>,
     isConnected: Boolean,
     disconnectedMsg: String,
     onOpenAssetPicker: (assetType: Int, title: String, onPicked: (UUID, String) -> Unit) -> Unit,
     onStatus: (String, Boolean) -> Unit,
+    onRecordFeatureEdit: (BuildFeaturesSnapshot, BuildFeaturesSnapshot) -> Unit = { _, _ -> },
+    assetDisplayNames: Map<UUID, String> = emptyMap(),
 ) {
     val session = host.session
     val cs = MaterialTheme.colorScheme
@@ -290,30 +273,38 @@ internal fun BuildStudioFeaturesTab(
 
     // ---- Point Light state ----
     val initialLight = selectedObject.light
-    var lightEnabled by remember(selectedObject.localId, initialLight != null) {
-        mutableStateOf(initialLight != null)
+    var committedLight by remember(selectedObject.localId, initialLight) {
+        mutableStateOf(initialLight)
     }
-    var lightR by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.colorR ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.colorR)
+    val initialProjector = selectedObject.lightImage
+    var committedProjector by remember(selectedObject.localId, initialProjector) {
+        mutableStateOf(initialProjector)
     }
-    var lightG by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.colorG ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.colorG)
+    val initialFlexible = selectedObject.flexible
+    var committedFlexible by remember(selectedObject.localId, initialFlexible) {
+        mutableStateOf(initialFlexible)
     }
-    var lightB by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.colorB ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.colorB)
+    var fetchedPhysics by remember(selectedObject.localId, selectedObject.physicsData) {
+        mutableStateOf(selectedObject.physicsData)
     }
-    var lightIntensity by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.intensity ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.intensity)
-    }
-    var lightRadius by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.radius ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.radius)
-    }
-    var lightFalloff by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.falloff ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.falloff)
-    }
-    var lightCutoff by remember(selectedObject.localId, initialLight) {
-        mutableFloatStateOf(initialLight?.cutoff ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT.cutoff)
-    }
+
+    fun currentFeaturesSnapshot(): BuildFeaturesSnapshot = BuildFeaturesSnapshot(
+        light = committedLight,
+        lightImage = committedProjector,
+        flexible = committedFlexible,
+        physicsData = fetchedPhysics ?: ObjectPhysicsData(),
+    )
+
+    val selectedObjectId = selectedObject.localId
+    val resolvedLight = initialLight ?: BuildStudioFeaturesLogic.DEFAULT_BUILD_LIGHT
+    var lightEnabled by remember(selectedObjectId, initialLight != null) { mutableStateOf(initialLight != null) }
+    var lightR by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.colorR) }
+    var lightG by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.colorG) }
+    var lightB by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.colorB) }
+    var lightIntensity by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.intensity) }
+    var lightRadius by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.radius) }
+    var lightFalloff by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.falloff) }
+    var lightCutoff by remember(selectedObjectId, initialLight) { mutableFloatStateOf(resolvedLight.cutoff) }
 
     fun commitLight(enabled: Boolean) {
         val nextParams = if (enabled) {
@@ -329,6 +320,7 @@ internal fun BuildStudioFeaturesTab(
         } else {
             null
         }
+        val before = currentFeaturesSnapshot()
         if (runConnectedSessionAction(
                 session = session,
                 disconnectedMessage = disconnectedMsg,
@@ -338,28 +330,29 @@ internal fun BuildStudioFeaturesTab(
             }
         ) {
             lightEnabled = enabled
+            committedLight = nextParams
+            onRecordFeatureEdit(before, before.copy(light = nextParams))
             reportFeedback(if (enabled) lightUpdatedMsg else lightDisabledMsg)
         }
     }
 
     // ---- Light Projector state ----
-    val initialProjector = selectedObject.lightImage
-    var projectorUuid by remember(selectedObject.localId, initialProjector) {
-        mutableStateOf(
-            initialProjector?.takeIf { it.isSpotlight }?.texture?.toString().orEmpty(),
-        )
+    val resolvedProjector = initialProjector ?: LightImageParams.DEFAULT
+    val initialProjectorUuid = initialProjector?.takeIf { it.isSpotlight }?.texture?.toString().orEmpty()
+    var projectorUuid by remember(selectedObjectId, initialProjector) {
+        mutableStateOf(initialProjectorUuid)
     }
-    var projectorUuidError by remember(selectedObject.localId, initialProjector) {
+    var projectorUuidError by remember(selectedObjectId, initialProjector) {
         mutableStateOf<String?>(null)
     }
-    var projectorFov by remember(selectedObject.localId, initialProjector) {
-        mutableFloatStateOf(initialProjector?.fov ?: LightImageParams.DEFAULT.fov)
+    var projectorFov by remember(selectedObjectId, initialProjector) {
+        mutableFloatStateOf(resolvedProjector.fov)
     }
-    var projectorFocus by remember(selectedObject.localId, initialProjector) {
-        mutableFloatStateOf(initialProjector?.focus ?: LightImageParams.DEFAULT.focus)
+    var projectorFocus by remember(selectedObjectId, initialProjector) {
+        mutableFloatStateOf(resolvedProjector.focus)
     }
-    var projectorAmbiance by remember(selectedObject.localId, initialProjector) {
-        mutableFloatStateOf(initialProjector?.ambiance ?: LightImageParams.DEFAULT.ambiance)
+    var projectorAmbiance by remember(selectedObjectId, initialProjector) {
+        mutableFloatStateOf(resolvedProjector.ambiance)
     }
 
     fun commitProjector(uuidOverride: String = projectorUuid) {
@@ -375,6 +368,7 @@ internal fun BuildStudioFeaturesTab(
             return
         }
         projectorUuidError = null
+        val before = currentFeaturesSnapshot()
         if (runConnectedSessionAction(
                 session = session,
                 disconnectedMessage = disconnectedMsg,
@@ -383,42 +377,46 @@ internal fun BuildStudioFeaturesTab(
                 session.updateObjectLightImage(selectedObject.localId, params)
             }
         ) {
+            committedProjector = params
+            onRecordFeatureEdit(before, before.copy(lightImage = params))
             reportFeedback(projectorUpdatedMsg)
         }
     }
 
     // ---- Flexible Path state ----
-    val initialFlexible = selectedObject.flexible
-    var flexibleEnabled by remember(selectedObject.localId, selectedObject.hasFlexible) {
+    val resolvedFlexible = initialFlexible ?: FlexibleParams()
+    val resolvedFlexForce = resolvedFlexible.force
+    var flexibleEnabled by remember(selectedObjectId, selectedObject.hasFlexible) {
         mutableStateOf(selectedObject.hasFlexible || initialFlexible != null)
     }
-    var flexSoftness by remember(selectedObject.localId, initialFlexible) {
-        mutableIntStateOf(initialFlexible?.softness ?: FlexibleParams().softness)
+    var flexSoftness by remember(selectedObjectId, initialFlexible) {
+        mutableIntStateOf(resolvedFlexible.softness)
     }
-    var flexGravity by remember(selectedObject.localId, initialFlexible) {
-        mutableFloatStateOf(initialFlexible?.gravity ?: FlexibleParams().gravity)
+    var flexGravity by remember(selectedObjectId, initialFlexible) {
+        mutableFloatStateOf(resolvedFlexible.gravity)
     }
-    var flexDrag by remember(selectedObject.localId, initialFlexible) {
-        mutableFloatStateOf(initialFlexible?.drag ?: FlexibleParams().drag)
+    var flexDrag by remember(selectedObjectId, initialFlexible) {
+        mutableFloatStateOf(resolvedFlexible.drag)
     }
-    var flexWind by remember(selectedObject.localId, initialFlexible) {
-        mutableFloatStateOf(initialFlexible?.wind ?: FlexibleParams().wind)
+    var flexWind by remember(selectedObjectId, initialFlexible) {
+        mutableFloatStateOf(resolvedFlexible.wind)
     }
-    var flexTension by remember(selectedObject.localId, initialFlexible) {
-        mutableFloatStateOf(initialFlexible?.tension ?: FlexibleParams().tension)
+    var flexTension by remember(selectedObjectId, initialFlexible) {
+        mutableFloatStateOf(resolvedFlexible.tension)
     }
-    var flexForceX by remember(selectedObject.localId, initialFlexible) {
-        mutableStateOf(LocaleFormatters.formatTrimmedDecimal((initialFlexible?.force?.x ?: 0f).toDouble(), 2))
+    var flexForceX by remember(selectedObjectId, initialFlexible) {
+        mutableStateOf(LocaleFormatters.formatTrimmedDecimal(resolvedFlexForce.x.toDouble(), 2))
     }
-    var flexForceY by remember(selectedObject.localId, initialFlexible) {
-        mutableStateOf(LocaleFormatters.formatTrimmedDecimal((initialFlexible?.force?.y ?: 0f).toDouble(), 2))
+    var flexForceY by remember(selectedObjectId, initialFlexible) {
+        mutableStateOf(LocaleFormatters.formatTrimmedDecimal(resolvedFlexForce.y.toDouble(), 2))
     }
-    var flexForceZ by remember(selectedObject.localId, initialFlexible) {
-        mutableStateOf(LocaleFormatters.formatTrimmedDecimal((initialFlexible?.force?.z ?: 0f).toDouble(), 2))
+    var flexForceZ by remember(selectedObjectId, initialFlexible) {
+        mutableStateOf(LocaleFormatters.formatTrimmedDecimal(resolvedFlexForce.z.toDouble(), 2))
     }
-    var flexForceError by remember(selectedObject.localId, initialFlexible) { mutableStateOf(false) }
+    var flexForceError by remember(selectedObjectId, initialFlexible) { mutableStateOf(false) }
 
     fun commitFlexible(enabled: Boolean) {
+        val before = currentFeaturesSnapshot()
         if (!enabled) {
             if (runConnectedSessionAction(
                     session = session,
@@ -430,6 +428,8 @@ internal fun BuildStudioFeaturesTab(
             ) {
                 flexibleEnabled = false
                 flexForceError = false
+                committedFlexible = null
+                onRecordFeatureEdit(before, before.copy(flexible = null))
                 reportFeedback(flexibleDisabledMsg)
             }
             return
@@ -459,51 +459,51 @@ internal fun BuildStudioFeaturesTab(
             }
         ) {
             flexibleEnabled = true
+            committedFlexible = params
+            onRecordFeatureEdit(before, before.copy(flexible = params))
             reportFeedback(flexibleUpdatedMsg)
         }
     }
 
     // ---- Physics state ----
     val hasPhysicsCap = !capabilities["GetObjectPhysicsData"].isNullOrBlank()
-    var fetchedPhysics by remember(selectedObject.localId) {
-        mutableStateOf(selectedObject.physicsData)
+    val resolvedPhysics = fetchedPhysics ?: ObjectPhysicsData()
+    var physicsShapeType by remember(selectedObjectId, fetchedPhysics) {
+        mutableIntStateOf(resolvedPhysics.physicsShapeType)
     }
-    var physicsShapeType by remember(selectedObject.localId, fetchedPhysics) {
-        mutableIntStateOf(fetchedPhysics?.physicsShapeType ?: ObjectPhysicsData.PHYSICS_SHAPE_PRIM)
-    }
-    var densityText by remember(selectedObject.localId, fetchedPhysics) {
+    var densityText by remember(selectedObjectId, fetchedPhysics) {
         mutableStateOf(
             LocaleFormatters.formatTrimmedDecimal(
-                (fetchedPhysics?.density ?: ObjectPhysicsData.DEFAULT_DENSITY).toDouble(),
+                resolvedPhysics.density.toDouble(),
                 1,
             ),
         )
     }
-    var frictionText by remember(selectedObject.localId, fetchedPhysics) {
+    var frictionText by remember(selectedObjectId, fetchedPhysics) {
         mutableStateOf(
             LocaleFormatters.formatTrimmedDecimal(
-                (fetchedPhysics?.friction ?: ObjectPhysicsData.DEFAULT_FRICTION).toDouble(),
+                resolvedPhysics.friction.toDouble(),
                 2,
             ),
         )
     }
-    var restitutionText by remember(selectedObject.localId, fetchedPhysics) {
+    var restitutionText by remember(selectedObjectId, fetchedPhysics) {
         mutableStateOf(
             LocaleFormatters.formatTrimmedDecimal(
-                (fetchedPhysics?.restitution ?: ObjectPhysicsData.DEFAULT_RESTITUTION).toDouble(),
+                resolvedPhysics.restitution.toDouble(),
                 2,
             ),
         )
     }
-    var gravityMultText by remember(selectedObject.localId, fetchedPhysics) {
+    var gravityMultText by remember(selectedObjectId, fetchedPhysics) {
         mutableStateOf(
             LocaleFormatters.formatTrimmedDecimal(
-                (fetchedPhysics?.gravityMultiplier ?: ObjectPhysicsData.DEFAULT_GRAVITY_MULTIPLIER).toDouble(),
+                resolvedPhysics.gravityMultiplier.toDouble(),
                 2,
             ),
         )
     }
-    var physicsNumberError by remember(selectedObject.localId, fetchedPhysics) { mutableStateOf(false) }
+    var physicsNumberError by remember(selectedObjectId, fetchedPhysics) { mutableStateOf(false) }
 
     LaunchedEffect(selectedObject.localId, selectedObject.fullId, isConnected, hasPhysicsCap) {
         val fullId = selectedObject.fullId
@@ -533,6 +533,7 @@ internal fun BuildStudioFeaturesTab(
             return
         }
         physicsNumberError = false
+        val before = currentFeaturesSnapshot()
         if (runConnectedSessionAction(
                 session = session,
                 disconnectedMessage = disconnectedMsg,
@@ -543,15 +544,17 @@ internal fun BuildStudioFeaturesTab(
         ) {
             physicsShapeType = data.physicsShapeType
             fetchedPhysics = data
+            onRecordFeatureEdit(before, before.copy(physicsData = data))
             reportFeedback(physicsUpdatedMsg)
         }
     }
 
+    val density = LocalLinkpointLook.current.densityTokens
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("build_features_tab"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(density.sectionSpacing),
     ) {
         val bannerFeedback = when {
             !isConnected -> AsyncActionFeedback.Error(disconnectedMsg)
@@ -575,10 +578,8 @@ internal fun BuildStudioFeaturesTab(
                 .testTag("features_light_card"),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
                 ThemedSectionTitle(stringResource(R.string.world_build_studio_features_section_light))
                 ThemedSwitchRow(
@@ -652,15 +653,13 @@ internal fun BuildStudioFeaturesTab(
                 .testTag("features_projector_card"),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
                 ThemedSectionTitle(stringResource(R.string.world_build_studio_features_section_projector))
-                val resolvedProjectorName = remember(inventoryState, projectorUuid) {
+                val resolvedProjectorName = remember(assetDisplayNames, projectorUuid) {
                     BuildStudioTextureLogic.resolveAssetDisplayName(
-                        inventoryState,
+                        assetDisplayNames,
                         BuildStudioTextureLogic.parseRequiredUuid(projectorUuid),
                     )
                 }
@@ -721,6 +720,7 @@ internal fun BuildStudioFeaturesTab(
                         enabled = canEdit && (projectorUuid.isNotBlank() || initialProjector?.isSpotlight == true),
                         variant = ThemedButtonVariant.TEXT,
                         onClick = {
+                            val before = currentFeaturesSnapshot()
                             if (runConnectedSessionAction(
                                     session = session,
                                     disconnectedMessage = disconnectedMsg,
@@ -731,6 +731,8 @@ internal fun BuildStudioFeaturesTab(
                             ) {
                                 projectorUuid = ""
                                 projectorUuidError = null
+                                committedProjector = null
+                                onRecordFeatureEdit(before, before.copy(lightImage = null))
                                 reportFeedback(projectorClearedMsg)
                             }
                         },
@@ -781,10 +783,8 @@ internal fun BuildStudioFeaturesTab(
                 .testTag("features_flexible_card"),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
                 ThemedSectionTitle(stringResource(R.string.world_build_studio_features_section_flexible))
                 ThemedSwitchRow(
@@ -846,32 +846,42 @@ internal fun BuildStudioFeaturesTab(
                         onValueChangeFinished = { commitFlexible(true) },
                         modifier = Modifier.testTag("features_flexible_tension"),
                     )
-                    FeaturesNumericTripleRow(
-                        firstValue = flexForceX,
-                        onFirstChange = {
-                            flexForceX = it
-                            flexForceError = false
-                        },
-                        firstLabel = stringResource(R.string.world_build_studio_features_flexible_force_x),
-                        secondValue = flexForceY,
-                        onSecondChange = {
-                            flexForceY = it
-                            flexForceError = false
-                        },
-                        secondLabel = stringResource(R.string.world_build_studio_features_flexible_force_y),
-                        thirdValue = flexForceZ,
-                        onThirdChange = {
-                            flexForceZ = it
-                            flexForceError = false
-                        },
-                        thirdLabel = stringResource(R.string.world_build_studio_features_flexible_force_z),
+                    FeaturesNumericFieldsRow(
+                        fields = listOf(
+                            FeaturesNumericFieldSpec(
+                                value = flexForceX,
+                                onValueChange = {
+                                    flexForceX = it
+                                    flexForceError = false
+                                },
+                                label = stringResource(R.string.world_build_studio_features_flexible_force_x),
+                                testTag = "features_flexible_force_x",
+                            ),
+                            FeaturesNumericFieldSpec(
+                                value = flexForceY,
+                                onValueChange = {
+                                    flexForceY = it
+                                    flexForceError = false
+                                },
+                                label = stringResource(R.string.world_build_studio_features_flexible_force_y),
+                                testTag = "features_flexible_force_y",
+                            ),
+                            FeaturesNumericFieldSpec(
+                                value = flexForceZ,
+                                onValueChange = {
+                                    flexForceZ = it
+                                    flexForceError = false
+                                },
+                                label = stringResource(R.string.world_build_studio_features_flexible_force_z),
+                                testTag = "features_flexible_force_z",
+                            ),
+                        ),
+                        wideBreakpoint = 360.dp,
+                        wideSpacing = 6.dp,
                         enabled = canEdit,
                         isError = flexForceError,
                         errorMessage = if (flexForceError) invalidNumberMsg else null,
                         host = host,
-                        firstTag = "features_flexible_force_x",
-                        secondTag = "features_flexible_force_y",
-                        thirdTag = "features_flexible_force_z",
                     )
                     ThemedButton(
                         enabled = canEdit,
@@ -894,10 +904,8 @@ internal fun BuildStudioFeaturesTab(
                 .testTag("features_physics_card"),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
                 ThemedSectionTitle(stringResource(R.string.world_build_studio_features_section_physics))
                 val primLabel = stringResource(R.string.world_build_studio_features_physics_shape_prim)
@@ -953,55 +961,159 @@ internal fun BuildStudioFeaturesTab(
                     }
                 }
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
-                FeaturesNumericPairRow(
-                    firstValue = densityText,
-                    onFirstChange = {
+                BuildStudioPhysicsParamsSection(
+                    densityText = densityText,
+                    onDensityChange = {
                         densityText = it
                         physicsNumberError = false
                     },
-                    firstLabel = stringResource(R.string.world_build_studio_features_physics_density),
-                    secondValue = frictionText,
-                    onSecondChange = {
+                    frictionText = frictionText,
+                    onFrictionChange = {
                         frictionText = it
                         physicsNumberError = false
                     },
-                    secondLabel = stringResource(R.string.world_build_studio_features_physics_friction),
-                    enabled = canEdit,
-                    isError = physicsNumberError,
-                    errorMessage = if (physicsNumberError) invalidNumberMsg else null,
-                    host = host,
-                    firstTag = "features_physics_density",
-                    secondTag = "features_physics_friction",
-                )
-                FeaturesNumericPairRow(
-                    firstValue = restitutionText,
-                    onFirstChange = {
+                    restitutionText = restitutionText,
+                    onRestitutionChange = {
                         restitutionText = it
                         physicsNumberError = false
                     },
-                    firstLabel = stringResource(R.string.world_build_studio_features_physics_restitution),
-                    secondValue = gravityMultText,
-                    onSecondChange = {
+                    gravityMultText = gravityMultText,
+                    onGravityMultChange = {
                         gravityMultText = it
                         physicsNumberError = false
                     },
-                    secondLabel = stringResource(R.string.world_build_studio_features_physics_gravity),
-                    enabled = canEdit,
-                    isError = physicsNumberError,
-                    errorMessage = if (physicsNumberError) invalidNumberMsg else null,
+                    canEdit = canEdit,
+                    physicsNumberError = physicsNumberError,
+                    invalidNumberMsg = invalidNumberMsg,
                     host = host,
-                    firstTag = "features_physics_restitution",
-                    secondTag = "features_physics_gravity",
+                    onCommitPhysics = { commitPhysics() },
                 )
-                ThemedButton(
-                    enabled = canEdit,
-                    onClick = { commitPhysics() },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("features_physics_apply"),
-                ) {
-                    Text(stringResource(R.string.world_build_studio_features_physics_apply))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BuildStudioPhysicsParamsSection(
+    densityText: String,
+    onDensityChange: (String) -> Unit,
+    frictionText: String,
+    onFrictionChange: (String) -> Unit,
+    restitutionText: String,
+    onRestitutionChange: (String) -> Unit,
+    gravityMultText: String,
+    onGravityMultChange: (String) -> Unit,
+    canEdit: Boolean,
+    physicsNumberError: Boolean,
+    invalidNumberMsg: String,
+    host: ViewerHost,
+    onCommitPhysics: () -> Unit,
+) {
+    FeaturesNumericFieldsRow(
+        fields = listOf(
+            FeaturesNumericFieldSpec(
+                value = densityText,
+                onValueChange = onDensityChange,
+                label = stringResource(R.string.world_build_studio_features_physics_density),
+                testTag = "features_physics_density",
+            ),
+            FeaturesNumericFieldSpec(
+                value = frictionText,
+                onValueChange = onFrictionChange,
+                label = stringResource(R.string.world_build_studio_features_physics_friction),
+                testTag = "features_physics_friction",
+            ),
+        ),
+        wideBreakpoint = 320.dp,
+        wideSpacing = 8.dp,
+        enabled = canEdit,
+        isError = physicsNumberError,
+        errorMessage = if (physicsNumberError) invalidNumberMsg else null,
+        host = host,
+    )
+    FeaturesNumericFieldsRow(
+        fields = listOf(
+            FeaturesNumericFieldSpec(
+                value = restitutionText,
+                onValueChange = onRestitutionChange,
+                label = stringResource(R.string.world_build_studio_features_physics_restitution),
+                testTag = "features_physics_restitution",
+            ),
+            FeaturesNumericFieldSpec(
+                value = gravityMultText,
+                onValueChange = onGravityMultChange,
+                label = stringResource(R.string.world_build_studio_features_physics_gravity),
+                testTag = "features_physics_gravity",
+            ),
+        ),
+        wideBreakpoint = 320.dp,
+        wideSpacing = 8.dp,
+        enabled = canEdit,
+        isError = physicsNumberError,
+        errorMessage = if (physicsNumberError) invalidNumberMsg else null,
+        host = host,
+    )
+    ThemedButton(
+        enabled = canEdit,
+        onClick = onCommitPhysics,
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .testTag("features_physics_apply"),
+    ) {
+        Text(stringResource(R.string.world_build_studio_features_physics_apply))
+    }
+}
+
+private data class FeaturesNumericFieldSpec(
+    val value: String,
+    val onValueChange: (String) -> Unit,
+    val label: String,
+    val testTag: String,
+)
+
+@Composable
+private fun FeaturesNumericFieldsRow(
+    fields: List<FeaturesNumericFieldSpec>,
+    wideBreakpoint: Dp,
+    wideSpacing: Dp,
+    enabled: Boolean,
+    isError: Boolean,
+    errorMessage: String?,
+    host: ViewerHost,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        if (maxWidth >= wideBreakpoint) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(wideSpacing),
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (field in fields) {
+                    FeaturesNumericField(
+                        field = field,
+                        enabled = enabled,
+                        isError = isError,
+                        errorMessage = errorMessage,
+                        host = host,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        } else {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                for (field in fields) {
+                    FeaturesNumericField(
+                        field = field,
+                        enabled = enabled,
+                        isError = isError,
+                        errorMessage = errorMessage,
+                        host = host,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -1009,205 +1121,25 @@ internal fun BuildStudioFeaturesTab(
 }
 
 @Composable
-private fun FeaturesNumericTripleRow(
-    firstValue: String,
-    onFirstChange: (String) -> Unit,
-    firstLabel: String,
-    secondValue: String,
-    onSecondChange: (String) -> Unit,
-    secondLabel: String,
-    thirdValue: String,
-    onThirdChange: (String) -> Unit,
-    thirdLabel: String,
+private fun FeaturesNumericField(
+    field: FeaturesNumericFieldSpec,
     enabled: Boolean,
     isError: Boolean,
     errorMessage: String?,
     host: ViewerHost,
-    firstTag: String,
-    secondTag: String,
-    thirdTag: String,
+    modifier: Modifier = Modifier,
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        if (maxWidth >= 360.dp) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ThemedTextField(
-                    value = firstValue,
-                    onValueChange = onFirstChange,
-                    label = { Text(firstLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(firstTag),
-                )
-                ThemedTextField(
-                    value = secondValue,
-                    onValueChange = onSecondChange,
-                    label = { Text(secondLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(secondTag),
-                )
-                ThemedTextField(
-                    value = thirdValue,
-                    onValueChange = onThirdChange,
-                    label = { Text(thirdLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(thirdTag),
-                )
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                ThemedTextField(
-                    value = firstValue,
-                    onValueChange = onFirstChange,
-                    label = { Text(firstLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(firstTag),
-                )
-                ThemedTextField(
-                    value = secondValue,
-                    onValueChange = onSecondChange,
-                    label = { Text(secondLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(secondTag),
-                )
-                ThemedTextField(
-                    value = thirdValue,
-                    onValueChange = onThirdChange,
-                    label = { Text(thirdLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(thirdTag),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FeaturesNumericPairRow(
-    firstValue: String,
-    onFirstChange: (String) -> Unit,
-    firstLabel: String,
-    secondValue: String,
-    onSecondChange: (String) -> Unit,
-    secondLabel: String,
-    enabled: Boolean,
-    isError: Boolean,
-    errorMessage: String?,
-    host: ViewerHost,
-    firstTag: String,
-    secondTag: String,
-) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        if (maxWidth >= 320.dp) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ThemedTextField(
-                    value = firstValue,
-                    onValueChange = onFirstChange,
-                    label = { Text(firstLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(firstTag),
-                )
-                ThemedTextField(
-                    value = secondValue,
-                    onValueChange = onSecondChange,
-                    label = { Text(secondLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .weight(1f)
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(secondTag),
-                )
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                ThemedTextField(
-                    value = firstValue,
-                    onValueChange = onFirstChange,
-                    label = { Text(firstLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(firstTag),
-                )
-                ThemedTextField(
-                    value = secondValue,
-                    onValueChange = onSecondChange,
-                    label = { Text(secondLabel) },
-                    singleLine = true,
-                    enabled = enabled,
-                    isError = isError,
-                    errorMessage = errorMessage,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .worldTextInputFocus(host.worldInput)
-                        .testTag(secondTag),
-                )
-            }
-        }
-    }
+    ThemedTextField(
+        value = field.value,
+        onValueChange = field.onValueChange,
+        label = { Text(field.label) },
+        singleLine = true,
+        enabled = enabled,
+        isError = isError,
+        errorMessage = errorMessage,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = modifier
+            .worldTextInputFocus(host.worldInput)
+            .testTag(field.testTag),
+    )
 }

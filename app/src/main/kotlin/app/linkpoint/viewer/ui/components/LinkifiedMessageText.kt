@@ -3,7 +3,6 @@ package app.linkpoint.viewer.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
@@ -11,7 +10,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -51,6 +49,7 @@ import app.linkpoint.viewer.KeywordAlertScope
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.KeywordAlertStyleResolver
 import app.linkpoint.viewer.theme.ResolvedKeywordAlertStyle
+import app.linkpoint.viewer.theme.searchHighlightColors
 import java.util.UUID
 
 internal data class CachedLinkifiedMessage(
@@ -85,6 +84,8 @@ fun LinkifiedMessageText(
     keywordHighlightColor: Color = MaterialTheme.colorScheme.secondary,
     keywordAlertStyle: ResolvedKeywordAlertStyle? = null,
     ignoreKeywordScope: Boolean = false,
+    searchQuery: String = "",
+    activeSearchOccurrenceIndex: Int? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -113,6 +114,20 @@ fun LinkifiedMessageText(
                 onSurface = cs.onSurface,
             )
         }
+    val searchHighlight = remember(
+        cs.secondary,
+        cs.onSecondary,
+        cs.secondaryContainer,
+        cs.onSecondaryContainer,
+        cs.surface,
+        cs.surfaceContainerLow,
+        cs.surfaceContainer,
+        cs.surfaceContainerHigh,
+        cs.onSurface,
+        cs.onSurfaceVariant,
+    ) {
+        cs.searchHighlightColors()
+    }
 
     val parsed =
         remember(
@@ -123,6 +138,9 @@ fun LinkifiedMessageText(
             keywordScope,
             effectiveKeywordStyle,
             ignoreKeywordScope,
+            searchQuery,
+            activeSearchOccurrenceIndex,
+            searchHighlight,
         ) {
             val detected = SlurlParser.extractInlineLinks(rawText)
             val keywordStyle = SpanStyle(
@@ -130,6 +148,15 @@ fun LinkifiedMessageText(
                 fontWeight = FontWeight.Bold,
                 textDecoration = TextDecoration.Underline,
                 background = effectiveKeywordStyle.spanBackground,
+            )
+            val softSearchStyle = SpanStyle(
+                background = searchHighlight.inactiveBackground,
+                color = searchHighlight.inactiveForeground,
+            )
+            val activeSearchStyle = SpanStyle(
+                background = searchHighlight.activeBackground,
+                color = searchHighlight.activeForeground,
+                fontWeight = FontWeight.SemiBold,
             )
             var hasKeywordMatches = false
             val annotated =
@@ -205,6 +232,16 @@ fun LinkifiedMessageText(
                             appendSegmentWithKeywords(rawText.substring(cursor))
                         }
                     }
+                    if (searchQuery.isNotBlank()) {
+                        val renderedText = toAnnotatedString().text
+                        findCaseInsensitiveRanges(renderedText, searchQuery).forEachIndexed { occurrence, range ->
+                            addStyle(
+                                style = if (occurrence == activeSearchOccurrenceIndex) activeSearchStyle else softSearchStyle,
+                                start = range.first,
+                                end = range.last + 1,
+                            )
+                        }
+                    }
                 }
             CachedLinkifiedMessage(
                 annotatedString = annotated,
@@ -241,12 +278,9 @@ fun LinkifiedMessageText(
             overflow = overflow,
         )
 
-        DropdownMenu(
+        ThemedDropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
-            containerColor = cs.surfaceContainerHigh,
-            shape = MaterialTheme.shapes.small,
-            border = BorderStroke(1.dp, cs.onSurface.copy(alpha = 0.1f)),
             modifier = Modifier.testTag("chat_link_copy_menu"),
         ) {
             if (parsed.links.size == 1) {

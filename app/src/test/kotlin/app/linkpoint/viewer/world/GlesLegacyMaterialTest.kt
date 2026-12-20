@@ -16,6 +16,7 @@ import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.resolveGlesFaceMaterial
 import app.linkpoint.viewer.world.gles.resolveGlesMrOrSpecTextureId
+import app.linkpoint.viewer.world.gles.resolveGlesNormalTextureId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -312,5 +313,105 @@ class GlesLegacyMaterialTest {
         assertEquals(0f, jelly.emissiveR, 1e-6f)
         assertEquals(0f, jelly.emissiveG, 1e-6f)
         assertEquals(0f, jelly.emissiveB, 1e-6f)
+    }
+
+    @Test
+    fun resolveGlesNormalAndMrOrSpecFilterAllBomSentinelsForUnownedObjectsAndResolveForOwnedAttachments() {
+        val white = floatArrayOf(1f, 1f, 1f, 1f)
+        val avatarId = UUID.randomUUID()
+        val bakedBySlot = AvatarTextureSlots.BOM_CHANNELS.associate { it.bakedSlot to UUID.randomUUID() }
+        val ownerAppearance =
+            AvatarAppearanceState(
+                avatarId = avatarId,
+                textures =
+                TextureEntry(
+                    default = FaceAppearance(FaceAppearance.NULL_ID, white, 1f, 1f, 0f),
+                    faces = bakedBySlot.mapValues { (_, texId) -> FaceAppearance(texId, white, 1f, 1f, 0f) },
+                ),
+                authoritativeTexturesReceived = true,
+            )
+
+        for (channel in AvatarTextureSlots.BOM_CHANNELS) {
+            val pbrWithBomNormal =
+                ResolvedPbr.resolve(null, null).copy(
+                    textures = mapOf(TextureSlot.NORMAL to channel.sentinelUuid),
+                )
+            val pbrWithBomMr =
+                ResolvedPbr.resolve(null, null).copy(
+                    textures = mapOf(TextureSlot.METALLIC_ROUGHNESS to channel.sentinelUuid),
+                )
+            val legacyWithBomMaps =
+                LegacyMaterial(
+                    normMap = channel.sentinelUuid,
+                    specMap = channel.sentinelUuid,
+                )
+
+            // Unowned objects filter all 11 BoM sentinels to null for both glTF PBR and legacy maps.
+            assertNull(
+                "Unowned PBR normal ${channel.label} sentinel must filter to null",
+                resolveGlesNormalTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = pbrWithBomNormal,
+                    legacyMaterial = null,
+                    hasOwnerAvatar = false,
+                ),
+            )
+            assertNull(
+                "Unowned legacy normal ${channel.label} sentinel must filter to null",
+                resolveGlesNormalTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = null,
+                    legacyMaterial = legacyWithBomMaps,
+                    hasOwnerAvatar = false,
+                ),
+            )
+            assertNull(
+                "Unowned PBR MR ${channel.label} sentinel must filter to null",
+                resolveGlesMrOrSpecTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = pbrWithBomMr,
+                    legacyMaterial = null,
+                    hasOwnerAvatar = false,
+                ),
+            )
+            assertNull(
+                "Unowned legacy spec ${channel.label} sentinel must filter to null",
+                resolveGlesMrOrSpecTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = null,
+                    legacyMaterial = legacyWithBomMaps,
+                    hasOwnerAvatar = false,
+                ),
+            )
+
+            // Owned avatar attachments still resolve all 11 BoM sentinels to the owner's baked texture.
+            val expectedBaked = bakedBySlot[channel.bakedSlot]
+            assertEquals(
+                expectedBaked,
+                resolveGlesNormalTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = pbrWithBomNormal,
+                    legacyMaterial = null,
+                    hasOwnerAvatar = true,
+                    ownerAppearance = ownerAppearance,
+                ),
+            )
+            assertEquals(
+                expectedBaked,
+                resolveGlesMrOrSpecTextureId(
+                    isEs3 = true,
+                    isJelly = false,
+                    pbr = pbrWithBomMr,
+                    legacyMaterial = null,
+                    hasOwnerAvatar = true,
+                    ownerAppearance = ownerAppearance,
+                ),
+            )
+        }
     }
 }

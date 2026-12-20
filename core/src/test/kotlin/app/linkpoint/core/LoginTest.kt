@@ -13,6 +13,9 @@ import app.linkpoint.core.login.LoginRequest
 import app.linkpoint.core.login.XmlRpc
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1228,5 +1231,113 @@ class LoginTest {
         for (target in allowedTargets) {
             assertEquals(target, LoginClient.sanitizeOptionalHttpsUrl(target))
         }
+    }
+
+    @Test fun normalizeLoginUriStripsDefaultPortsAndPreservesCrossSchemeAndCustomPorts() {
+        // Explicit default ports are stripped on their matching schemes.
+        assertEquals("http://grid.example.org/", LoginClient.normalizeLoginUri("http://grid.example.org:80/"))
+        assertEquals("http://grid.example.org/", LoginClient.normalizeLoginUri("http://grid.example.org:80"))
+        assertEquals("http://grid.example.org/", LoginClient.normalizeLoginUri("grid.example.org:80"))
+        assertEquals("http://grid.example.org/login", LoginClient.normalizeLoginUri("HTTP://Grid.Example.Org:80/login"))
+        assertEquals("https://grid.example.org/", LoginClient.normalizeLoginUri("https://grid.example.org:443/"))
+        assertEquals("https://grid.example.org/", LoginClient.normalizeLoginUri("https://grid.example.org:443"))
+        assertEquals("https://grid.example.org/login", LoginClient.normalizeLoginUri("HTTPS://Grid.Example.Org:443/login"))
+        assertEquals("http://grid.example.org/", LoginClient.normalizeLoginUri("http://grid.example.org:80/get_grid_info"))
+        assertEquals("https://grid.example.org/get_grid_info", LoginClient.gridInfoUrlFor("https://grid.example.org:443/"))
+        assertEquals("http://grid.example.org/get_grid_info", LoginClient.gridInfoUrlFor("http://grid.example.org:80/"))
+
+        // Cross-scheme ports and non-default ports are preserved.
+        assertEquals("http://grid.example.org:443/", LoginClient.normalizeLoginUri("http://grid.example.org:443/"))
+        assertEquals("https://grid.example.org:80/", LoginClient.normalizeLoginUri("https://grid.example.org:80/"))
+        assertEquals("http://grid.example.org:8002/", LoginClient.normalizeLoginUri("http://grid.example.org:8002/"))
+        assertEquals("https://grid.example.org:9000/", LoginClient.normalizeLoginUri("https://grid.example.org:9000/"))
+
+        // customGridKey matches for default-port and portless variants, and stays distinct for cross-scheme ports.
+        assertEquals(
+            LoginClient.customGridKey("http://grid.example.org/", "mygrid"),
+            LoginClient.customGridKey("http://grid.example.org:80/", "mygrid"),
+        )
+        assertEquals(
+            LoginClient.customGridKey("https://grid.example.org/", "mygrid"),
+            LoginClient.customGridKey("https://grid.example.org:443/", "mygrid"),
+        )
+        assertNotEquals(
+            LoginClient.customGridKey("http://grid.example.org/", "mygrid"),
+            LoginClient.customGridKey("http://grid.example.org:443/", "mygrid"),
+        )
+        assertNotEquals(
+            LoginClient.customGridKey("https://grid.example.org/", "mygrid"),
+            LoginClient.customGridKey("https://grid.example.org:80/", "mygrid"),
+        )
+
+        // Legacy saved custom grid JSON preserves stored cleanKey while normalizing loginUrl and deduplicating duplicates.
+        val legacySingleJson = """
+            [
+              {
+                "key": "custom-legacy-port443",
+                "label": "Legacy HTTPS Grid",
+                "loginUrl": "https://legacy.example.org:443/"
+              }
+            ]
+        """.trimIndent()
+        val decodedSingle = Grid.decodeCustomList(legacySingleJson)
+        assertEquals(1, decodedSingle.size)
+        assertEquals("custom-legacy-port443", decodedSingle[0].key)
+        assertEquals("https://legacy.example.org/", decodedSingle[0].loginUrl)
+
+        val legacyDuplicateJson = """
+            [
+              {
+                "key": "custom-dup-portless",
+                "label": "Dup Portless",
+                "loginUrl": "http://dup.example.org/"
+              },
+              {
+                "key": "custom-dup-port80",
+                "label": "Dup Port 80",
+                "loginUrl": "http://dup.example.org:80/"
+              },
+              {
+                "key": "custom-dup-cross",
+                "label": "Dup Cross Scheme",
+                "loginUrl": "http://dup.example.org:443/"
+              }
+            ]
+        """.trimIndent()
+        val decodedDups = Grid.decodeCustomList(legacyDuplicateJson)
+        assertEquals(2, decodedDups.size)
+        assertEquals("custom-dup-portless", decodedDups[0].key)
+        assertEquals("http://dup.example.org/", decodedDups[0].loginUrl)
+        assertEquals("custom-dup-cross", decodedDups[1].key)
+        assertEquals("http://dup.example.org:443/", decodedDups[1].loginUrl)
+    }
+
+    @Test
+    fun resolveCustomGridPropagatesCancellationExceptionWithoutFallback() = runBlocking {
+        val probeStarted = CompletableDeferred<Unit>()
+        val neverCompletes = CompletableDeferred<HttpResponse>()
+        var resolvedGrid: Grid? = null
+        val http = FakeHttp { _, _ ->
+            val _ = probeStarted.complete(Unit)
+            neverCompletes.await()
+        }
+
+        val deferred = async {
+            LoginClient.resolveCustomGrid(http, "https://slow.grid.example:8002/", "Slow Grid").also {
+                resolvedGrid = it
+            }
+        }
+        probeStarted.await()
+        deferred.cancel()
+
+        var caughtCancellation = false
+        try {
+            val _ = deferred.await()
+            fail("Expected CancellationException when custom grid probe is cancelled")
+        } catch (_: CancellationException) {
+            caughtCancellation = true
+        }
+        assertTrue(caughtCancellation)
+        assertNull("Cancelled probe must not fall back to a resolved Grid", resolvedGrid)
     }
 }

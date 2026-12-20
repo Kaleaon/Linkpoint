@@ -7,6 +7,7 @@ import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.GridInfoClient
 import app.linkpoint.core.login.LoginClient
+import app.linkpoint.core.login.LoginFailure
 import app.linkpoint.core.login.LoginRequest
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.net.Caps
@@ -443,33 +444,197 @@ class EndpointPolicyAndTransportSecurityTest {
     }
 
     @Test
-    fun trustedGridHostMayResolveToPrivateProxyAddress() {
+    fun trustedGridHostMayResolveToPrivateProxyAddressOverHttpsOnly() {
         // Cloud device farms / split-DNS networks resolve public hostnames to
         // RFC 1918 proxy addresses (observed: login.agni.lindenlab.com ->
         // 10.20.13.21 on a Revyl cloud device, which blocked SL login outright).
         val proxy = InetAddress.getByAddress(byteArrayOf(10, 20, 13, 21))
         val policy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(proxy) }
 
-        assertTrue(policy.resolveAndValidate("login.agni.lindenlab.com").isNotEmpty())
-        assertTrue(policy.resolveAndValidate("sim1234.agni.lindenlab.com").isNotEmpty())
+        assertTrue(
+            policy.resolveAndValidate("login.agni.lindenlab.com", allowTrustedGridPrivateProxy = true).isNotEmpty(),
+        )
+        assertTrue(
+            policy.resolveAndValidate("sim1234.agni.lindenlab.com", allowTrustedGridPrivateProxy = true).isNotEmpty(),
+        )
         assertTrue(policy.validateUrl("https://login.agni.lindenlab.com/cgi-bin/login.cgi").host != null)
 
-        // Every other host, and suffix-spoofed lookalikes, stay blocked.
+        // Cleartext HTTP must not opt into the trusted-grid private-proxy exception.
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.validateUrl("http://login.agni.lindenlab.com/cgi-bin/login.cgi")
+        }
+
+        // Every other host, and suffix-spoofed lookalikes, stay blocked even with HTTPS opt-in.
         for (host in listOf("evil.example", "login.agni.lindenlab.com.evil.example", "notlindenlab.com")) {
             assertThrows(
                 "Expected resolveAndValidate to block $host",
                 EndpointBlockedException::class.java,
             ) {
-                policy.resolveAndValidate(host)
+                policy.resolveAndValidate(host, allowTrustedGridPrivateProxy = true)
             }
         }
 
-        // Loopback is never excused, even for a trusted grid hostname.
+        // Loopback is never excused, even for a trusted grid hostname over HTTPS.
         val loopbackPolicy = EndpointPolicy.withResolver(allowsLocal = false) {
             listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
         }
         assertThrows(EndpointBlockedException::class.java) {
-            loopbackPolicy.resolveAndValidate("login.agni.lindenlab.com")
+            loopbackPolicy.resolveAndValidate("login.agni.lindenlab.com", allowTrustedGridPrivateProxy = true)
         }
+    }
+
+    @Test
+    fun trustedGridHostResolvingToEmulatorLoopback10022IsRejected() {
+        val emulatorLoopback = InetAddress.getByAddress(byteArrayOf(10, 0, 2, 2))
+        val policy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(emulatorLoopback) }
+
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.validateAddress(
+                emulatorLoopback,
+                "login.agni.lindenlab.com",
+                allowTrustedGridPrivateProxy = true,
+            )
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.resolveAndValidate("login.agni.lindenlab.com", allowTrustedGridPrivateProxy = true)
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.validateUrl("https://login.agni.lindenlab.com/cgi-bin/login.cgi")
+        }
+        val redirectFailure = assertThrows(LoginFailure::class.java) {
+            LoginClient.validateLoginRedirectTarget(
+                initialUrl = "https://login.agni.lindenlab.com/cgi-bin/login.cgi",
+                candidateUrl = "https://login.agni.lindenlab.com/cgi-bin/login-next.cgi",
+                endpointPolicy = policy,
+            )
+        }
+        assertEquals("redirect_blocked", redirectFailure.code)
+    }
+
+    @Test
+    fun udpAndDefaultValidateAddressRejectPrivateIpsEvenForTrustedGridHostnames() {
+        val proxyBytes = byteArrayOf(10, 20, 13, 21)
+        val proxy = InetAddress.getByAddress(proxyBytes)
+        val policy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(proxy) }
+
+        // Default validateAddress and resolveAndValidate (without HTTPS opt-in) must reject private IPs.
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.validateAddress(proxy, "login.agni.lindenlab.com")
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.validateAddress(proxy, "sim1234.agni.lindenlab.com")
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.resolveAndValidate("login.agni.lindenlab.com")
+        }
+        assertThrows(EndpointBlockedException::class.java) {
+            policy.resolveAndValidate("sim1234.agni.lindenlab.com")
+        }
+
+        // Plain-UDP Circuit must reject private proxy IPs even when the remote hostname is a trusted grid host.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            assertThrows(EndpointBlockedException::class.java) {
+                Circuit.to(scope, "sim1234.agni.lindenlab.com", 13000, endpointPolicy = policy)
+            }
+            val trustedHostPrivateAddr = InetAddress.getByAddress("sim1234.agni.lindenlab.com", proxyBytes)
+            assertThrows(EndpointBlockedException::class.java) {
+                Circuit(
+                    scope = scope,
+                    remote = InetSocketAddress(trustedHostPrivateAddr, 13000),
+                    endpointPolicy = policy,
+                )
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun loginIndeterminateRedirectAllowsTrustedGridPrivateProxyAndBlocksUntrustedHost() = runBlocking {
+        val proxy = InetAddress.getByAddress(byteArrayOf(10, 10, 0, 5))
+        val proxyPolicy = EndpointPolicy.withResolver(allowsLocal = false) { listOf(proxy) }
+
+        val agniInitial = "https://login.agni.lindenlab.com/cgi-bin/login.cgi"
+        val agniNext = "https://login.agni.lindenlab.com/cgi-bin/login-step2.cgi"
+        assertEquals(
+            agniNext,
+            LoginClient.validateLoginRedirectTarget(
+                initialUrl = agniInitial,
+                candidateUrl = agniNext,
+                endpointPolicy = proxyPolicy,
+            ),
+        )
+
+        val untrustedErr = assertThrows(LoginFailure::class.java) {
+            LoginClient.validateLoginRedirectTarget(
+                initialUrl = "https://login.example.org/cgi-bin/login.cgi",
+                candidateUrl = "https://login2.example.org/cgi-bin/login-step2.cgi",
+                endpointPolicy = proxyPolicy,
+            )
+        }
+        assertEquals("redirect_blocked", untrustedErr.code)
+
+        // End-to-end indeterminate next_url login flow: trusted grid host resolving to 10.10.0.5 succeeds.
+        val agniSuccessXml =
+            """<?xml version="1.0"?><methodResponse><params><param><value><struct>
+                <member><name>login</name><value><string>true</string></value></member>
+                <member><name>agent_id</name><value><string>11111111-2222-3333-4444-555555555555</string></value></member>
+                <member><name>session_id</name><value><string>aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee</string></value></member>
+                <member><name>secure_session_id</name><value><string>ffffffff-1111-2222-3333-444444444444</string></value></member>
+                <member><name>circuit_code</name><value><i4>42</i4></value></member>
+                <member><name>sim_ip</name><value><string>216.82.51.10</string></value></member>
+                <member><name>sim_port</name><value><i4>13000</i4></value></member>
+                <member><name>seed_capability</name><value><string>https://sim1234.agni.lindenlab.com:12043/cap/seed</string></value></member>
+                <member><name>first_name</name><value><string>"Proxy"</string></value></member>
+                <member><name>last_name</name><value><string>Resident</string></value></member>
+                <member><name>region_x</name><value><i4>256000</i4></value></member>
+                <member><name>region_y</name><value><i4>256000</i4></value></member>
+            </struct></value></param></params></methodResponse>"""
+        val agniRedirectXml =
+            """<?xml version="1.0"?><methodResponse><params><param><value><struct>
+                <member><name>login</name><value><string>indeterminate</string></value></member>
+                <member><name>next_url</name><value><string>$agniNext</string></value></member>
+            </struct></value></param></params></methodResponse>"""
+        var agniCallCount = 0
+        val agniHttp = FakeHttp { _, _ ->
+            agniCallCount++
+            val xml = if (agniCallCount == 1) agniRedirectXml else agniSuccessXml
+            HttpResponse(200, xml.toByteArray(Charsets.UTF_8))
+        }
+        val agniResult = LoginClient.login(
+            http = agniHttp,
+            req = LoginRequest(Grid.AGNI, "Proxy Resident", "secret", deviceId = "proxy-test"),
+            endpointPolicy = proxyPolicy,
+        )
+        assertEquals(2, agniCallCount)
+        assertEquals(42, agniResult.circuitCode)
+        assertEquals(agniNext, agniHttp.requests[1].first)
+
+        // End-to-end indeterminate next_url login flow: untrusted host resolving to 10.10.0.5 returns redirect_blocked.
+        val untrustedGrid = Grid(
+            key = "untrusted-grid",
+            label = "Untrusted Grid",
+            loginUrl = "https://login.example.org/cgi-bin/login.cgi",
+        )
+        val untrustedRedirectXml =
+            """<?xml version="1.0"?><methodResponse><params><param><value><struct>
+                <member><name>login</name><value><string>indeterminate</string></value></member>
+                <member><name>next_url</name><value><string>https://login2.example.org/cgi-bin/login-step2.cgi</string></value></member>
+            </struct></value></param></params></methodResponse>"""
+        val untrustedHttp = FakeHttp { _, _ ->
+            HttpResponse(200, untrustedRedirectXml.toByteArray(Charsets.UTF_8))
+        }
+        val blockedFailure = assertThrows(LoginFailure::class.java) {
+            runBlocking {
+                LoginClient.login(
+                    http = untrustedHttp,
+                    req = LoginRequest(untrustedGrid, "Proxy Resident", "secret", deviceId = "proxy-test"),
+                    endpointPolicy = proxyPolicy,
+                )
+            }
+        }
+        assertEquals("redirect_blocked", blockedFailure.code)
+        assertEquals(1, untrustedHttp.requests.size)
     }
 }

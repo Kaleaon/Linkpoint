@@ -54,6 +54,8 @@ data class MediaVersion(val version: Long, val updateId: UUID)
 
 object ObjectMedia {
     const val VERSION_PREFIX = "x-mv:"
+    const val CONTROLS_STANDARD = 0
+    const val CONTROLS_MINI = 1
     val NULL_ID: UUID = UUID(0, 0)
 
     /** Parse `x-mv:<10-digit version>/<update uuid>`; garbage or empty is null. */
@@ -145,4 +147,34 @@ object ObjectMedia {
 
     /** The RequestGet payload for the ObjectMedia cap: `{object_id, media_version}`. */
     fun requestPayload(objectId: UUID, version: String): Map<String, Any?> = mapOf("object_id" to objectId, "media_version" to version)
+
+    /** Serialize one [MediaEntry] into an LLSD map covering all 15 `LLMediaEntry` fields. */
+    fun serializeEntry(entry: MediaEntry): Map<String, Any?> = linkedMapOf(
+        "home_url" to entry.homeUrl,
+        "current_url" to entry.currentUrl,
+        "auto_loop" to entry.autoLoop,
+        "auto_play" to entry.autoPlay,
+        "auto_scale" to entry.autoScale,
+        "auto_zoom" to entry.autoZoom,
+        "controls" to entry.controls,
+        "width_pixels" to entry.widthPx,
+        "height_pixels" to entry.heightPx,
+        "alt_image_enable" to entry.altImageEnable,
+        "first_click_interact" to entry.firstClickInteract,
+        "whitelist_enable" to entry.whitelistEnable,
+        "whitelist" to entry.whitelist,
+        "perms_interact" to entry.permsInteract,
+        "perms_control" to entry.permsControl,
+    )
+
+    /**
+     * The RequestUpdate payload for the ObjectMedia cap (`llmediadataclient.cpp:887-915`):
+     * `{verb: "UPDATE", object_id, object_media_data}` with one entry per face and `null`
+     * (encoded as LLSD `<undef />`) for faces without media.
+     */
+    fun updatePayload(objectId: UUID, entries: List<MediaEntry?>): Map<String, Any?> = linkedMapOf(
+        "verb" to "UPDATE",
+        "object_id" to objectId,
+        "object_media_data" to entries.map { it?.let(::serializeEntry) },
+    )
 }

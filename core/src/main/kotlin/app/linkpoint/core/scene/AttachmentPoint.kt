@@ -62,10 +62,23 @@ data class AttachmentPoint(
 
         private val byId: Map<Int, AttachmentPoint> = ALL.associateBy { it.id }
 
+        /**
+         * The 14 `mHead`-descendant attachment point IDs from [AvatarRig.ATTACHMENT_ANCHORS]:
+         * Skull (2), Mouth (11), Chin (12), Left Ear (13), Right Ear (14), Left Eyeball (15),
+         * Right Eyeball (16), Nose (17), Jaw (47), Alt Left Ear (48), Alt Right Ear (49),
+         * Alt Left Eye (50), Alt Right Eye (51), and Tongue (52).
+         */
+        val HEAD_REGION_IDS: Set<Int> = setOf(
+            2, 11, 12, 13, 14, 15, 16, 17, 47, 48, 49, 50, 51, 52,
+        )
+
         /** The point for [id], or null when the id names no point (0 = not attached). */
         fun of(id: Int): AttachmentPoint? = byId[id]
 
         fun isHud(id: Int): Boolean = byId[id]?.isHud == true
+
+        /** Returns true when [id] is one of the 14 head-region attachment points hidden in head-only Mouselook mode. */
+        fun isHeadRegion(id: Int): Boolean = id in HEAD_REGION_IDS
 
         /** Decode the attachment point from an ObjectUpdate State byte (nibble swap + 0x7F mask). */
         fun fromState(state: Int): Int {

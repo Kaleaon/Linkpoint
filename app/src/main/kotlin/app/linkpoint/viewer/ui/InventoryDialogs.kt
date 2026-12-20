@@ -2,8 +2,6 @@ package app.linkpoint.viewer.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -48,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -80,6 +79,7 @@ import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.delay
@@ -143,8 +143,10 @@ internal fun ResidentPickerDialog(
     }
 
     val query = searchQuery.trim()
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
     val friendOptions =
-        remember(friends, knownNames, query) {
+        remember(friends, knownNames, query, activeLocaleTags, defaultLocale) {
             friends
                 .map { f ->
                     val name = f.name?.takeIf { it.isNotBlank() } ?: knownNames[f.id] ?: "—"
@@ -159,12 +161,13 @@ internal fun ResidentPickerDialog(
                     query.isEmpty() || it.displayName.contains(query, ignoreCase = true)
                 }.sortedWith(
                     compareByDescending<ShareRecipientOption> { it.subtitle == "Online" }
-                        .thenBy { it.displayName.lowercase(Locale.ROOT) },
+                        .thenBy(LocaleFormatters.stringComparator(locale = defaultLocale)) { it.displayName }
+                        .thenBy { it.id },
                 )
         }
 
     val nearbyOptions =
-        remember(nearby, knownNames, query) {
+        remember(nearby, knownNames, query, activeLocaleTags, defaultLocale) {
             nearby
                 .map { n ->
                     val name = n.name?.takeIf { it.isNotBlank() } ?: knownNames[n.id] ?: "—"
@@ -172,11 +175,15 @@ internal fun ResidentPickerDialog(
                     ShareRecipientOption(id = n.id, displayName = name, subtitle = dist)
                 }.filter {
                     query.isEmpty() || it.displayName.contains(query, ignoreCase = true)
-                }.sortedBy { it.displayName.lowercase(Locale.ROOT) }
+                }.sortedWith(
+                    compareBy<ShareRecipientOption, String>(LocaleFormatters.stringComparator(locale = defaultLocale)) { it.displayName }
+                        .thenBy { it.id },
+                )
         }
 
+    val residentSourceLabels = residentSuggestionSourceLabels()
     val directoryOptions =
-        remember(query, gridSearch.people, nearby, friends, knownNames, host.session.selfId) {
+        remember(query, gridSearch.people, nearby, friends, knownNames, host.session.selfId, residentSourceLabels) {
             buildResidentSuggestions(
                 query = query,
                 directoryPeople = gridSearch.people,
@@ -184,6 +191,7 @@ internal fun ResidentPickerDialog(
                 friends = friends,
                 knownNames = knownNames,
                 selfId = host.session.selfId,
+                sourceLabels = residentSourceLabels,
             ).take(12).map { suggestion ->
                 ShareRecipientOption(
                     id = suggestion.agentId,
@@ -306,13 +314,11 @@ internal fun ResidentPickerDialog(
                         .linkpointPoliteStatus(),
                 )
             }
-            val shareTabs = remember {
-                listOf(
-                    SubViewEntry("friends", "Friends"),
-                    SubViewEntry("nearby", "Nearby"),
-                    SubViewEntry("search", "Search"),
-                )
-            }
+            val shareTabs = listOf(
+                SubViewEntry("friends", stringResource(R.string.commerce_inv_share_tab_friends)),
+                SubViewEntry("nearby", stringResource(R.string.commerce_inv_share_tab_nearby)),
+                SubViewEntry("search", stringResource(R.string.commerce_inv_share_tab_search)),
+            )
             ThemedSegmentedSubViewBar(
                 entries = shareTabs,
                 selectedId = when (selectedTab) {
@@ -417,7 +423,7 @@ internal fun ResidentPickerDialog(
                             Modifier
                                 .defaultMinSize(minHeight = 48.dp)
                                 .alpha(if (canConfirmRecipient) 1f else 0.5f)
-                                .clickable(enabled = canConfirmRecipient, role = Role.Button) {
+                                .audioClickable(enabled = canConfirmRecipient, role = Role.Button) {
                                     selectRecipient(option)
                                 },
                         )
@@ -643,7 +649,7 @@ internal fun InventoryPropertiesSheet(
     val assetUuidDisplay = item.assetId?.takeUnless { it == Messages.NULL_UUID }?.toString() ?: "—"
 
     fun copyUuidToClipboard(label: String, value: String) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return
         cm.setPrimaryClip(ClipData.newPlainText(label, value))
         onCopiedUuid(label)
     }
@@ -738,10 +744,17 @@ internal fun InventoryPropertiesSheet(
             }
         }
 
+    val dismissAction = InventoryPropertiesEditorLogic.dismissAction(saving = saving, isDirty = isDirty)
     ThemedBottomSheet(
         onDismissRequest = requestDismiss,
         sheetState = sheetState,
         paneTitleText = item.name,
+        canDismiss = dismissAction == InventoryPropertiesDismissAction.DISMISS,
+        onDismissBlocked = if (dismissAction == InventoryPropertiesDismissAction.CONFIRM_DISCARD) {
+            { showDiscardConfirm = true }
+        } else {
+            null
+        },
         modifier = Modifier.testTag("inventory_properties_sheet"),
     ) {
         Column(
@@ -946,21 +959,23 @@ internal fun InventoryPropertiesSheet(
                 text = stringResource(R.string.inventory_properties_identifiers),
                 style = MaterialTheme.typography.titleSmall,
             )
+            val creatorUuidLabel = stringResource(R.string.inventory_properties_creator_uuid)
             PropertyIdentifierRow(
-                label = stringResource(R.string.inventory_properties_creator_uuid),
+                label = creatorUuidLabel,
                 value = creatorUuidDisplay,
                 copyTestTag = "inventory_properties_copy_creator_uuid",
                 onCopy = if (creatorUuidDisplay != "—") {
-                    { copyUuidToClipboard("Creator UUID", creatorUuidDisplay) }
+                    { copyUuidToClipboard(creatorUuidLabel, creatorUuidDisplay) }
                 } else {
                     null
                 },
             )
+            val itemUuidLabel = stringResource(R.string.inventory_properties_item_uuid)
             PropertyIdentifierRow(
-                label = stringResource(R.string.inventory_properties_item_uuid),
+                label = itemUuidLabel,
                 value = itemUuidDisplay,
                 copyTestTag = "inventory_properties_copy_item_uuid",
-                onCopy = { copyUuidToClipboard("Item UUID", itemUuidDisplay) },
+                onCopy = { copyUuidToClipboard(itemUuidLabel, itemUuidDisplay) },
             )
             val assetOrTargetUuidLabel = stringResource(
                 if (item.isLink) {

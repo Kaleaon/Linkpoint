@@ -157,9 +157,18 @@ object Msg {
     val ObjectDelete = low(89)
     val ObjectDuplicate = low(90)
     val ObjectFlagUpdate = low(94)
+
+    /** ObjectClickAction: Low 95, NotTrusted, Unencoded (message_template.msg). Updates the default left-click action on selected objects. */
+    val ObjectClickAction = low(95)
     val ObjectImage = low(96)
     val ObjectShape = low(98)
     val ObjectExtraParams = low(99)
+
+    /** ObjectOwner: Low 100, NotTrusted, Zerocoded (message_template.msg). Transfers object ownership (including deeding to a group when OwnerID is null). */
+    val ObjectOwner = low(100)
+
+    /** ObjectGroup: Low 101, NotTrusted, Zerocoded (message_template.msg). Assigns or clears the group ID on selected objects. */
+    val ObjectGroup = low(101)
     val ObjectBuy = low(102)
     val ObjectPermissions = low(105)
     val ObjectSaleInfo = low(106)
@@ -198,6 +207,12 @@ object Msg {
 
     /** SimStats: Low 140, Trusted, Unencoded (message_template.msg). Periodic simulator FPS, time dilation, and workload metrics. */
     val SimStats = low(140)
+
+    /** RequestRegionInfo: Low 141, NotTrusted, Unencoded (message_template.msg). Request full region and estate metadata. */
+    val RequestRegionInfo = low(141)
+
+    /** RegionInfo: Low 142, Trusted, Zerocoded (message_template.msg). Simulator reply with region flags, estate ID, agent limit, and object bonus. */
+    val RegionInfo = low(142)
     val RegionHandshake = low(148)
     val RegionHandshakeReply = low(149)
 
@@ -657,9 +672,9 @@ class WireWriter {
 
     fun u64(v: Long) = apply { for (s in 0..56 step 8) out.write(((v ushr s) and 0xFF).toInt()) }
 
-    fun f32(v: Float) = s32(java.lang.Float.floatToIntBits(v))
+    fun f32(v: Float) = s32(v.toBits())
 
-    fun f64(v: Double) = u64(java.lang.Double.doubleToRawLongBits(v))
+    fun f64(v: Double) = u64(v.toRawBits())
 
     fun uuid(v: UUID) = apply {
         // UUIDs travel as 16 raw bytes, most significant first.

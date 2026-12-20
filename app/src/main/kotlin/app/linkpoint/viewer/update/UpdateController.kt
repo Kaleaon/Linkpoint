@@ -2,7 +2,9 @@ package app.linkpoint.viewer.update
 
 import android.app.Application
 import app.linkpoint.viewer.AppVersion
+import app.linkpoint.viewer.R
 import app.linkpoint.viewer.data.Prefs
+import app.linkpoint.viewer.ui.UiText
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +53,7 @@ sealed interface UpdateUiState {
     ) : UpdateUiState
 
     data class Failed(
-        val message: String,
+        val message: UiText,
         val release: ReleaseInfo? = null,
     ) : UpdateUiState
 }
@@ -83,9 +85,42 @@ class UpdateController(
     @Volatile
     private var pendingInstallFromNotification = false
 
+    @Volatile
+    private var autoCheckSuppressed = false
+
+    internal val isAutoCheckSuppressed: Boolean
+        get() = autoCheckSuppressed
+
+    internal fun setAutoCheckSuppressed(suppressed: Boolean) {
+        autoCheckSuppressed = suppressed
+        if (suppressed && _state.value is UpdateUiState.Available) {
+            _state.value = UpdateUiState.Idle
+        }
+    }
+
     companion object {
         /** Automatic checks hit the network at most once per 6 hours. */
         const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+
+        /**
+         * Resolve [assetName] strictly inside [updatesDir], rejecting unsafe filenames and
+         * verifying canonical parent containment so neither downloads nor error cleanup can
+         * ever touch paths outside [updatesDir].
+         */
+        internal fun resolveUpdateApkFile(
+            updatesDir: File,
+            assetName: String,
+        ): File {
+            require(isSafeApkAssetName(assetName)) {
+                "Rejected unsafe update asset filename"
+            }
+            val canonicalDir = updatesDir.canonicalFile
+            val dest = File(canonicalDir, assetName).canonicalFile
+            require(dest.parentFile == canonicalDir) {
+                "Update destination escapes updates directory"
+            }
+            return dest
+        }
 
         /**
          * Delete stale downloaded APKs (and partial files) in [updatesDir], optionally
@@ -139,7 +174,7 @@ class UpdateController(
      * nothing on screen.
      */
     fun checkAuto(nowMs: Long = System.currentTimeMillis()) {
-        if (busy()) return
+        if (autoCheckSuppressed || busy()) return
         val current = _state.value
         if (current is UpdateUiState.NeedsInstallPermission || current is UpdateUiState.ReadyToInstall) {
             return
@@ -152,7 +187,7 @@ class UpdateController(
         prefs.updateLastCheckMs = nowMs
         val _ = scope.launch {
             val release = checker.fetchLatest() ?: return@launch
-            if (isUpdateAvailable(release, currentRun(), prefs.updateSkippedTag)) {
+            if (!autoCheckSuppressed && isUpdateAvailable(release, currentRun(), prefs.updateSkippedTag)) {
                 _state.value = UpdateUiState.Available(release, currentVersion().versionName)
             }
         }
@@ -173,7 +208,7 @@ class UpdateController(
                 when {
                     release == null -> {
                         UpdateUiState.Failed(
-                            "Couldn't check for updates — GitHub didn't answer. Check your connection and try again.",
+                            UiText.StringResource(R.string.shell_update_failed_check),
                         )
                     }
 
@@ -193,16 +228,31 @@ class UpdateController(
         clearNotificationState()
         val asset =
             release.apk ?: run {
-                _state.value = UpdateUiState.Failed("That release has no APK to install.", release)
+                _state.value =
+                    UpdateUiState.Failed(
+                        UiText.StringResource(R.string.shell_update_failed_no_apk),
+                        release,
+                    )
                 return
             }
         _state.value = UpdateUiState.Downloading(release, 0L, asset.sizeBytes)
         val _ = scope.launch {
             val dir = updatesDir()
-            withContext(ioDispatcher) {
-                val _ = pruneUpdateApks(dir)
-            }
-            val dest = File(dir, asset.name)
+            val dest =
+                runCatching {
+                    withContext(ioDispatcher) {
+                        val resolved = resolveUpdateApkFile(dir, asset.name)
+                        val _ = pruneUpdateApks(dir)
+                        resolved
+                    }
+                }.getOrElse { _ ->
+                    _state.value =
+                        UpdateUiState.Failed(
+                            UiText.StringResource(R.string.shell_update_failed_invalid_file_name),
+                            release,
+                        )
+                    return@launch
+                }
             var lastPercent = -1
             val result =
                 checker.download(asset, dest) { downloaded, total ->
@@ -223,16 +273,23 @@ class UpdateController(
                         val _ = runCatching { file.delete() }
                         _state.value =
                             UpdateUiState.Failed(
-                                "The downloaded update isn't signed with Linkpoint's key, " +
-                                    "so it wasn't installed.",
+                                UiText.StringResource(R.string.shell_update_failed_signer_mismatch),
                                 release,
                             )
                     }
                 },
                 onFailure = { e ->
+                    val detail = e.message
                     _state.value =
                         UpdateUiState.Failed(
-                            e.message ?: "The update download failed.",
+                            if (detail.isNullOrBlank()) {
+                                UiText.StringResource(R.string.shell_update_failed_download)
+                            } else {
+                                UiText.StringResource(
+                                    R.string.shell_update_failed_download_detail,
+                                    UiText.DynamicString(detail),
+                                )
+                            },
                             release,
                         )
                 },
@@ -248,7 +305,7 @@ class UpdateController(
             clearNotificationState()
             _state.value =
                 UpdateUiState.Failed(
-                    "The downloaded update file is no longer available. Please download it again.",
+                    UiText.StringResource(R.string.shell_update_failed_file_missing),
                     release,
                 )
             return
@@ -267,7 +324,11 @@ class UpdateController(
                 .onFailure { e ->
                     _state.value =
                         UpdateUiState.Failed(
-                            "Couldn't open the installer: ${e.message ?: "unknown error"}",
+                            UiText.StringResource(
+                                R.string.shell_update_failed_open_installer,
+                                e.message?.let { UiText.DynamicString(it) }
+                                    ?: UiText.StringResource(R.string.shell_update_failed_unknown_error),
+                            ),
                             release,
                         )
                 }

@@ -6,7 +6,6 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -54,9 +54,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.TeleportHistoryEntry
 import app.linkpoint.core.model.TeleportHistoryFilter
+import app.linkpoint.core.net.MapBlockInfo
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.LocalLinkpointMotion
+import app.linkpoint.viewer.theme.opaqueContainerColors
 
 internal fun formatRecentTeleportAge(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
     if (timestampMs <= 0L) return ""
@@ -89,6 +92,8 @@ fun SearchableTeleportHistoryDropdown(
     panelTag: String = "teleport_history_dropdown_panel",
     searchTag: String = "teleport_history_search_input",
     itemTagPrefix: String = "teleport_history_item",
+    mapBlocks: Map<Pair<Int, Int>, MapBlockInfo> = emptyMap(),
+    mapBlocksFetchedAtMs: Long = 0L,
 ) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLinkpointLook.current
@@ -121,27 +126,35 @@ fun SearchableTeleportHistoryDropdown(
                 animationSpec = if (effectiveMotion.isMotionCollapsed) snap() else effectiveMotion.toggleSlideSpec(),
                 label = "teleportHistoryChevron",
             )
+            val expandedColors = cs.opaqueContainerColors(ContainerTone.PRIMARY)
             ThemedClickableSurface(
                 onClick = { setExpanded(!isExpanded) },
                 shape = look.cardShape,
-                color = if (isExpanded) cs.primaryContainer.copy(alpha = 0.55f) else cs.surfaceContainerHigh.copy(alpha = 0.78f),
-                contentColor = if (isExpanded) cs.onPrimaryContainer else cs.onSurface,
+                color = if (isExpanded) expandedColors.container else cs.surfaceContainerHigh.copy(alpha = 0.78f),
+                contentColor = if (isExpanded) expandedColors.content else cs.onSurface,
                 border = BorderStroke(
                     width = 1.dp,
                     color = if (isExpanded) cs.primary.copy(alpha = 0.65f) else cs.outlineVariant.copy(alpha = 0.65f),
                 ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .minimumInteractiveComponentSize()
-                    .semantics {
-                        contentDescription = if (isExpanded) {
-                            "Collapse recent teleport locations dropdown"
-                        } else {
-                            "Open recent teleport locations dropdown (${entries.size} saved)"
-                        }
+                modifier = run {
+                    val triggerCd = if (isExpanded) {
+                        stringResource(R.string.world_teleport_history_collapse_cd)
+                    } else {
+                        pluralStringResource(
+                            R.plurals.world_teleport_history_open_cd,
+                            entries.size,
+                            entries.size,
+                        )
                     }
-                    .testTag(triggerTag),
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .minimumInteractiveComponentSize()
+                        .semantics {
+                            contentDescription = triggerCd
+                        }
+                        .testTag(triggerTag)
+                },
             ) {
                 Row(
                     modifier = Modifier
@@ -153,7 +166,7 @@ fun SearchableTeleportHistoryDropdown(
                     Icon(
                         imageVector = Icons.Filled.History,
                         contentDescription = null,
-                        tint = cs.primary,
+                        tint = if (isExpanded) expandedColors.content else cs.primary,
                         modifier = Modifier.size(18.dp),
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -165,9 +178,14 @@ fun SearchableTeleportHistoryDropdown(
                         )
                         Text(
                             text = if (entries.isEmpty()) {
-                                "No locations visited yet"
+                                stringResource(R.string.world_teleport_history_empty)
                             } else {
-                                "${entries.size} recent · ${entries.first().displayLabel}"
+                                pluralStringResource(
+                                    R.plurals.world_teleport_history_recent_summary,
+                                    entries.size,
+                                    entries.size,
+                                    entries.first().displayLabel,
+                                )
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = cs.onSurfaceVariant,
@@ -245,7 +263,7 @@ fun SearchableTeleportHistoryDropdown(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Clear,
-                                            contentDescription = "Clear teleport search",
+                                            contentDescription = stringResource(R.string.world_tp_history_clear_search_cd),
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
@@ -264,7 +282,7 @@ fun SearchableTeleportHistoryDropdown(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.DeleteSweep,
-                                    contentDescription = "Clear recent teleport history",
+                                    contentDescription = stringResource(R.string.world_tp_history_clear_recent_cd),
                                     tint = cs.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -280,7 +298,7 @@ fun SearchableTeleportHistoryDropdown(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
-                                    contentDescription = "Close recent teleport history",
+                                    contentDescription = stringResource(R.string.world_tp_history_close_recent_cd),
                                     tint = cs.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp),
                                 )
@@ -363,7 +381,7 @@ fun SearchableTeleportHistoryDropdown(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .defaultMinSize(minHeight = 48.dp)
-                                            .clickable(role = Role.Button) {
+                                            .audioClickable(role = Role.Button) {
                                                 searchQuery = ""
                                                 setExpanded(false)
                                                 onSelectEntry(entry)
@@ -399,9 +417,14 @@ fun SearchableTeleportHistoryDropdown(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                        RegionHealthBadge(
+                                            block = mapBlocks[entry.gridX to entry.gridY],
+                                            fetchedAtMs = mapBlocksFetchedAtMs,
+                                            testTag = "teleport_region_health_badge",
+                                        )
                                         Icon(
                                             imageVector = Icons.Filled.NorthEast,
-                                            contentDescription = "Teleport to ${entry.displayLabel}",
+                                            contentDescription = stringResource(R.string.world_tp_history_teleport_to_cd, entry.displayLabel),
                                             tint = cs.primary,
                                             modifier = Modifier.size(16.dp),
                                         )

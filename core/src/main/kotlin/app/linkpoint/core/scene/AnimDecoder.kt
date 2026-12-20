@@ -519,7 +519,7 @@ object AnimDecoder {
             out.write((v ushr 16) and 0xFF)
             out.write((v ushr 24) and 0xFF)
         }
-        fun f32(v: Float) = s32(java.lang.Float.floatToRawIntBits(v))
+        fun f32(v: Float) = s32(v.toRawBits())
         fun cstr(s: String) {
             out.write(s.toByteArray(Charsets.UTF_8))
             out.write(0)
@@ -616,10 +616,6 @@ class AnimFetcher(
     maxPriorityConcurrent: Int = (maxConcurrent / 2).coerceAtLeast(2),
     maxResponseBytes: Int = Http.DEFAULT_MAX_RESPONSE_BYTES,
 ) {
-    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
-    val maxPriorityConcurrent: Int = maxPriorityConcurrent.coerceAtLeast(1)
-    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
-
     private val bundledCache = ConcurrentHashMap<UUID, KeyframeAnim>()
 
     private val cache = CapabilityAssetCache(
@@ -628,17 +624,30 @@ class AnimFetcher(
         capability = capability,
         queryParam = "animation_id",
         label = "Animation",
-        maxConcurrent = this.maxConcurrent,
+        maxConcurrent = maxConcurrent.coerceAtLeast(1),
         headers = emptyMap(),
         timeoutMs = 30_000,
-        maxResponseBytes = this.maxResponseBytes,
+        maxResponseBytes = maxResponseBytes.coerceAtLeast(1),
         diskCache = diskCache,
         cacheKeyPrefix = "anim",
         maxCachedBytes = maxCachedBytes,
         sizeOf = ::estimateAnimBytes,
-        maxPriorityConcurrent = this.maxPriorityConcurrent,
+        maxPriorityConcurrent = maxPriorityConcurrent.coerceAtLeast(1),
         decode = AnimDecoder::decode,
     )
+
+    val maxConcurrent: Int
+        get() = cache.maxConcurrent
+
+    val maxPriorityConcurrent: Int
+        get() = cache.maxPriorityConcurrent
+
+    val maxResponseBytes: Int
+        get() = cache.maxResponseBytes
+
+    /** Current in-memory animation cache ceiling in bytes. */
+    val maxCachedBytes: Long
+        get() = cache.maxCachedBytes
 
     private fun resolveBundled(id: UUID): KeyframeAnim? {
         if (!BundledAnims.contains(id)) return null
@@ -663,8 +672,17 @@ class AnimFetcher(
 
     fun failure(id: UUID): Throwable? = if (BundledAnims.contains(id)) null else cache.failure(id)
 
-    /** Current in-memory animation cache ceiling in bytes. */
-    val maxCachedBytes: Long get() = cache.maxCachedBytes
+    /**
+     * Update download concurrency and HTTP response byte limits live after runtime device-tier
+     * reclassification without cancelling in-flight animation downloads.
+     */
+    fun updateTierLimits(tier: AssetStreamingTier) {
+        cache.updateLimits(
+            maxConcurrent = tier.animMaxConcurrent,
+            maxPriorityConcurrent = tier.animMaxPriorityConcurrent,
+            maxResponseBytes = tier.animMaxResponseBytes,
+        )
+    }
 
     /** Update the in-memory animation cache ceiling and immediately evict oldest completed entries. */
     fun updateCacheLimits(maxCachedBytes: Long) = cache.updateMaxCachedBytes(maxCachedBytes)

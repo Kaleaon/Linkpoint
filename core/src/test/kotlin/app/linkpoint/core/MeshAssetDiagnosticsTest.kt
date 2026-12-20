@@ -20,6 +20,8 @@ import app.linkpoint.core.scene.Vec3
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -264,5 +266,125 @@ class MeshAssetDiagnosticsTest {
         assertTrue(md.contains("# 3D Asset Metadata & Mesh Integrity Scan"))
         assertTrue(md.contains("Mirrored Crate"))
         assertTrue(md.contains("Negative Object Scale"))
+    }
+
+    @Test
+    fun mirroredUvOnlyFixtureScansUnflaggedWhileTrackingInformationalCountAndReversedNormalsStillFlag() = runBlocking {
+        val positions = floatArrayOf(
+            0f, 0f, 0.5f,
+            1f, 0f, 0.5f,
+            0f, 1f, 0.5f,
+        )
+        val outwardNormals = floatArrayOf(
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+        )
+        val reversedNormals = floatArrayOf(
+            0f, 0f, -1f,
+            0f, 0f, -1f,
+            0f, 0f, -1f,
+        )
+        val normalUvs = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f)
+        val mirroredUvs = floatArrayOf(0f, 0f, 0f, 1f, 1f, 0f)
+        val indices = intArrayOf(0, 1, 2)
+
+        val mirroredFace = MeshFace(0, positions, outwardNormals, mirroredUvs, indices)
+        val reversedFace = MeshFace(0, positions, reversedNormals, normalUvs, indices)
+
+        val mirroredReport = MeshAssetDiagnostics.analyzeAsset(
+            assetId = "fixture-mirrored-uv-only",
+            name = "Mirrored UV Fixture",
+            sourceKind = MeshAssetSourceKind.LLMESH,
+            lod = "high_lod",
+            faces = listOf(mirroredFace),
+        )
+        assertTrue("Mirrored-UV-only asset must scan healthy/unflagged", mirroredReport.isHealthy)
+        assertTrue("Mirrored-UV-only asset must have no defect anomalies", mirroredReport.defectAnomalies.isEmpty())
+        assertTrue("Mirrored-UV-only asset must still report informational hasInvertedUvs", mirroredReport.hasInvertedUvs)
+        assertFalse(mirroredReport.hasReversedNormals)
+        assertFalse(mirroredReport.hasNegativeScaling)
+        assertTrue(mirroredReport.summaryMessage.startsWith("OK"))
+
+        val mirroredId = UUID.randomUUID()
+        val reversedId = UUID.randomUUID()
+        val decodedById = mapOf(
+            mirroredId to LlMesh.Decoded("high_lod", listOf(mirroredFace), hasSkin = false),
+            reversedId to LlMesh.Decoded("high_lod", listOf(reversedFace), hasSkin = false),
+        )
+        val fixtureHttp = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): app.linkpoint.core.net.HttpResponse {
+                val id = url.substringAfter("mesh_id=").substringBefore("&")
+                return app.linkpoint.core.net.HttpResponse(200, id.encodeToByteArray())
+            }
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+            override suspend fun put(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = app.linkpoint.core.net.HttpResponse(404, ByteArray(0))
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val meshFetcher = MeshFetcher(fixtureHttp, scope, { "https://example.invalid/mesh" }).apply {
+                meshDecoder = { bytes, _, _ ->
+                    decodedById.getValue(UUID.fromString(bytes.decodeToString()))
+                }
+            }
+            val sculptFetcher = SculptFetcher(fixtureHttp, scope, { null })
+
+            // 1. Scene with only mirrored-UV asset + system avatar rig: 0 flagged, 1 informational invertedUv.
+            val _ = meshFetcher.request(mirroredId)!!.await().getOrThrow()
+            assertTrue(meshFetcher.peek(mirroredId) != null)
+            val mirroredOnlyScene = SceneStore()
+            mirroredOnlyScene.putForTest(
+                SimObject(
+                    localId = 101L,
+                    fullId = UUID.randomUUID(),
+                    scale = Vec3(1f, 1f, 1f),
+                    sculpt = SculptInfo(mirroredId, 5),
+                ),
+            )
+            val mirroredOnlySummary = MeshAssetDiagnostics.scanSceneAndLoadedAssets(
+                scene = mirroredOnlyScene,
+                meshFetcher = meshFetcher,
+                sculptFetcher = sculptFetcher,
+                objectNames = mapOf(101L to "Mirrored Texture Prop"),
+                includePrimsAndAvatar = true,
+            )
+            assertEquals(2, mirroredOnlySummary.totalAssetsScanned)
+            assertEquals(2, mirroredOnlySummary.healthyCount)
+            assertEquals(0, mirroredOnlySummary.flaggedCount)
+            assertEquals(0, mirroredOnlySummary.reversedNormalsCount)
+            assertEquals(1, mirroredOnlySummary.invertedUvsCount)
+            assertEquals(0, mirroredOnlySummary.negativeScalingCount)
+            val mirroredMd = MeshAssetDiagnostics.formatMarkdownReport(mirroredOnlySummary)
+            assertFalse("Mirrored-UV-only scan must not tag assets as FLAGGED", mirroredMd.contains("## [FLAGGED"))
+
+            // 2. Add a reversed-normals asset to the scene: only the reversed-normals asset flags and sorts first.
+            val _ = meshFetcher.request(reversedId)!!.await().getOrThrow()
+            assertTrue(meshFetcher.peek(reversedId) != null)
+            mirroredOnlyScene.putForTest(
+                SimObject(
+                    localId = 102L,
+                    fullId = UUID.randomUUID(),
+                    scale = Vec3(1f, 1f, 1f),
+                    sculpt = SculptInfo(reversedId, 5),
+                ),
+            )
+            val mixedSummary = MeshAssetDiagnostics.scanSceneAndLoadedAssets(
+                scene = mirroredOnlyScene,
+                meshFetcher = meshFetcher,
+                sculptFetcher = sculptFetcher,
+                objectNames = mapOf(101L to "Mirrored Texture Prop", 102L to "Inside-Out Prop"),
+                includePrimsAndAvatar = true,
+            )
+            assertEquals(3, mixedSummary.totalAssetsScanned)
+            assertEquals(2, mixedSummary.healthyCount)
+            assertEquals(1, mixedSummary.flaggedCount)
+            assertEquals(1, mixedSummary.reversedNormalsCount)
+            assertEquals(1, mixedSummary.invertedUvsCount)
+            assertEquals(0, mixedSummary.negativeScalingCount)
+            assertEquals(reversedId.toString(), mixedSummary.reports.first().assetId)
+            assertFalse(mixedSummary.reports.first().isHealthy)
+        } finally {
+            scope.cancel()
+        }
     }
 }

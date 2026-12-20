@@ -1,5 +1,6 @@
 package app.linkpoint.core.env
 
+import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -149,7 +150,7 @@ object WaterGlint {
         // GGX / Trowbridge-Reitz microfacet distribution.
         val roughnessSq = alphaRoughness * alphaRoughness
         val ff = (nDotH * roughnessSq - nDotH) * nDotH + 1.0
-        val d = roughnessSq / (Math.PI * ff * ff)
+        val d = roughnessSq / (PI * ff * ff)
         val denom = 4.0 * nDotL * nDotV
         return Punctual(DoubleArray(3) { f[it] * g * d / denom }, nDotL)
     }

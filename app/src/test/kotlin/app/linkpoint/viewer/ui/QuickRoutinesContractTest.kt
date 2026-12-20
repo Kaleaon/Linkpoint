@@ -25,7 +25,7 @@ class QuickRoutinesContractTest {
         val drawer = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/QuickPrefsDrawer.kt")
 
         val routinesIdx = drawer.indexOf("QuickRoutinesSection(host = host)")
-        val presenceIdx = drawer.indexOf("ThemedSectionTitle(\"Presence\")")
+        val presenceIdx = drawer.indexOf("ThemedSectionTitle(stringResource(R.string.automation_step_presence))")
         assertTrue("QuickPrefsDrawer must render QuickRoutinesSection", routinesIdx >= 0)
         assertTrue("QuickRoutinesSection must appear above Presence controls", routinesIdx < presenceIdx)
         assertTrue(

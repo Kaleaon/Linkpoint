@@ -3,6 +3,7 @@ package app.linkpoint.core.sim
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -284,12 +285,12 @@ object LocalGridOarCodec {
             put(100, "0000644\u0000")
             put(108, "0000000\u0000")
             put(116, "0000000\u0000")
-            put(124, "%011o\u0000".format(data.size))
-            put(136, "%011o\u0000".format(System.currentTimeMillis() / 1000L))
+            put(124, String.format(Locale.ROOT, "%011o\u0000", data.size))
+            put(136, String.format(Locale.ROOT, "%011o\u0000", System.currentTimeMillis() / 1000L))
             put(156, "0")
             put(257, "ustar\u000000")
             for (i in 148 until 156) h[i] = ' '.code.toByte()
-            put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+            put(148, String.format(Locale.ROOT, "%06o\u0000 ", h.sumOf { it.toInt() and 0xFF }))
             out.write(h)
             out.write(data)
             val rem = (512 - data.size % 512) % 512

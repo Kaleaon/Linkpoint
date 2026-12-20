@@ -21,7 +21,7 @@ object DeviceCapabilityProbe {
 
     /** Probe physical RAM (`totalMemBytes`) and `ActivityManager.isLowRamDevice` safely. */
     fun probeMemory(context: Context): Pair<Long, Boolean> = runCatching {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val am = context.getSystemService(ActivityManager::class.java)
         if (am == null) return@runCatching 0L to false
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
@@ -30,7 +30,7 @@ object DeviceCapabilityProbe {
 
     fun probeHardwareProfile(context: Context): DeviceHardwareProfile {
         val am = runCatching {
-            context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            context.getSystemService(ActivityManager::class.java)
         }.getOrNull()
         val isLowRamDevice = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
         val totalRamBytes = runCatching {

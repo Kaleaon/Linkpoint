@@ -17,6 +17,7 @@ class ActiveExoPlayerRegistryTest {
         val appliedCaps = ArrayList<VideoTrackCaps>()
         var pauseAndClearCount = 0
         var stopCount = 0
+        var releaseForCacheResetCount = 0
 
         override fun applyVideoTrackCaps(caps: VideoTrackCaps) {
             val _ = appliedCaps.add(caps)
@@ -30,6 +31,12 @@ class ActiveExoPlayerRegistryTest {
         override fun stopPlayback() {
             stopCount++
             isPlaying = false
+        }
+
+        override fun releaseForCacheReset() {
+            releaseForCacheResetCount++
+            isPlaying = false
+            isAlive = false
         }
 
         override fun matchesPlayer(player: Any): Boolean = player === token
@@ -157,5 +164,32 @@ class ActiveExoPlayerRegistryTest {
 
         assertEquals(0, video.pauseAndClearCount)
         assertTrue(video.appliedCaps.isEmpty())
+    }
+
+    @Test
+    fun `releaseVideoOverlaysForCacheReset releases and unregisters overlays idempotently while keeping audio players`() {
+        val registry = ActiveExoPlayerRegistry(runOnMainThread = { it.run() })
+        val videoA = FakeManagedExoPlayer(role = MediaPlayerRole.VIDEO_OVERLAY, isPlaying = true)
+        val videoB = FakeManagedExoPlayer(role = MediaPlayerRole.VIDEO_OVERLAY, isPlaying = false)
+        val audio = FakeManagedExoPlayer(role = MediaPlayerRole.AUDIO_STREAM, isPrimaryAudio = true, isPlaying = true)
+
+        registry.register(videoA)
+        registry.register(videoB)
+        registry.register(audio)
+        assertEquals(3, registry.activeCount())
+
+        registry.releaseVideoOverlaysForCacheReset()
+
+        assertEquals(1, videoA.releaseForCacheResetCount)
+        assertEquals(1, videoB.releaseForCacheResetCount)
+        assertEquals(0, audio.releaseForCacheResetCount)
+        assertEquals(1, registry.activeCount())
+
+        // Calling a second time is idempotent and does not re-release already removed overlays.
+        registry.releaseVideoOverlaysForCacheReset()
+        assertEquals(1, videoA.releaseForCacheResetCount)
+        assertEquals(1, videoB.releaseForCacheResetCount)
+        assertEquals(0, audio.releaseForCacheResetCount)
+        assertEquals(1, registry.activeCount())
     }
 }

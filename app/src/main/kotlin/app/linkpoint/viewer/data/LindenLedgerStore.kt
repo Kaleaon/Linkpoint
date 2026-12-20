@@ -126,6 +126,10 @@ class LindenLedgerStore(
     }
 
     fun clearGrid(gridCacheKey: String) {
+        // Blank is "no grid named", not the default grid: sanitize("")
+        // resolves to DEFAULT, whose directory holds real accounts'
+        // history. Mirrors ChatLogStore.clearGrid's blank guard.
+        if (gridCacheKey.isBlank()) return
         val safeGrid = GridCacheKey.sanitize(gridCacheKey)
         synchronized(lock) {
             val gridDir = File(rootDir, safeGrid)

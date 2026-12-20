@@ -1,0 +1,118 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">Отошёл</string>
+    <string name="wear_action_back">Назад</string>
+    <string name="wear_action_busy">Занят</string>
+    <string name="wear_action_cancel">Отмена</string>
+    <string name="wear_action_confirm_tp">Телепорт</string>
+    <string name="wear_action_mute">Выкл. микрофон</string>
+    <string name="wear_action_online">В сети</string>
+    <string name="wear_action_shutter">Снимок</string>
+    <string name="wear_action_stop_routine">Остановить сценарий</string>
+    <string name="wear_action_sync">Синхр. телефон</string>
+    <string name="wear_action_teleport_home">Телепорт домой</string>
+    <string name="wear_action_unmute">Вкл. микрофон</string>
+    <string name="wear_camera_capturing">Съемка…</string>
+    <string name="wear_camera_countdown">Съемка через %1$d…</string>
+    <string name="wear_camera_error_viewport">Сначала откройте 3D-вид на телефоне</string>
+    <string name="wear_camera_ready_hint">Делает снимок активного 3D-вида на телефоне</string>
+    <string name="wear_camera_saved">Сохранено: %1$s</string>
+    <string name="wear_camera_take_snapshot">Сделать снимок</string>
+    <string name="wear_camera_timer_3s">Таймер 3 с</string>
+    <string name="wear_camera_title">Затвор камеры</string>
+    <string name="wear_command_error_failed">Ошибка команды</string>
+    <string name="wear_command_error_no_phone">Телефон не подключён</string>
+    <string name="wear_command_sending">Отправка…</string>
+    <string name="wear_command_sent">Отправлено на телефон</string>
+    <string name="wear_command_tap_to_retry">Нажмите, чтобы повторить</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="one">%1$d друг в сети</item>
+        <item quantity="few">%1$d друга в сети</item>
+        <item quantity="many">%1$d друзей в сети</item>
+        <item quantity="other">%1$d друзей в сети</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="one">%1$d друг в сети</item>
+        <item quantity="few">%1$d друга в сети</item>
+        <item quantity="many">%1$d друзей в сети</item>
+        <item quantity="other">%1$d друзей в сети</item>
+    </plurals>
+    <string name="wear_complication_friends_title">Друзья</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="one">%1$d непрочитанное ЛС</item>
+        <item quantity="few">%1$d непрочитанных ЛС</item>
+        <item quantity="many">%1$d непрочитанных ЛС</item>
+        <item quantity="other">%1$d непрочитанных ЛС</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="one">%1$d непрочитанное ЛС</item>
+        <item quantity="few">%1$d непрочитанных ЛС</item>
+        <item quantity="many">%1$d непрочитанных ЛС</item>
+        <item quantity="other">%1$d непрочитанных ЛС</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d ЛС</string>
+    <string name="wear_complication_im_title">ЛС</string>
+    <string name="wear_complication_label">Статус Linkpoint</string>
+    <string name="wear_complication_offline_cd">Linkpoint не в сети</string>
+    <string name="wear_complication_offline_long">Linkpoint не в сети</string>
+    <string name="wear_complication_offline_short">Выкл</string>
+    <plurals name="wear_friends_count">
+        <item quantity="one">%1$d друг</item>
+        <item quantity="few">%1$d друга</item>
+        <item quantity="many">%1$d друзей</item>
+        <item quantity="other">%1$d друзей</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">Голосовой ввод недоступен</string>
+    <string name="wear_im_empty">Нет непрочитанных IM</string>
+    <string name="wear_im_quick_reply_brb">Скоро вернусь</string>
+    <string name="wear_im_quick_reply_busy">Не могу говорить</string>
+    <string name="wear_im_quick_reply_omw">Уже в пути</string>
+    <string name="wear_im_quick_reply_thanks">Спасибо!</string>
+    <string name="wear_im_reply_dictate">Надиктовать ответ</string>
+    <string name="wear_im_reply_prompt">Ответить %1$s</string>
+    <string name="wear_im_title">Непрочитанные IM</string>
+    <string name="wear_nav_camera">Камера</string>
+    <string name="wear_nav_im_reply">IM</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="one">Непрочитано: %1$d</item>
+        <item quantity="few">Непрочитано: %1$d</item>
+        <item quantity="many">Непрочитано: %1$d</item>
+        <item quantity="other">Непрочитано: %1$d</item>
+    </plurals>
+    <string name="wear_nav_radar">Радар</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="one">Рядом: %1$d</item>
+        <item quantity="few">Рядом: %1$d</item>
+        <item quantity="many">Рядом: %1$d</item>
+        <item quantity="other">Рядом: %1$d</item>
+    </plurals>
+    <string name="wear_nav_routines">Сценарии</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="one">Доступно: %1$d</item>
+        <item quantity="few">Доступно: %1$d</item>
+        <item quantity="many">Доступно: %1$d</item>
+        <item quantity="other">Доступно: %1$d</item>
+    </plurals>
+    <string name="wear_presence_away">Отошёл</string>
+    <string name="wear_presence_busy">Занят</string>
+    <string name="wear_presence_offline">Не в сети</string>
+    <string name="wear_presence_online">В сети</string>
+    <string name="wear_radar_distance_m">%1$d м</string>
+    <string name="wear_radar_empty">Рядом нет аватаров</string>
+    <string name="wear_radar_title">Радар рядом</string>
+    <string name="wear_routines_cancelled">Отменено</string>
+    <string name="wear_routines_completed">Готово</string>
+    <string name="wear_routines_empty">Нет синхронизированных сценариев</string>
+    <string name="wear_routines_failed">Ошибка сценария</string>
+    <string name="wear_routines_running">Выполнение %1$d/%2$d</string>
+    <string name="wear_routines_title">Быстрые сценарии</string>
+    <string name="wear_status_disconnected_hint">Подключитесь на телефоне для управления сеансом</string>
+    <string name="wear_teleport_confirm_body">Покинуть текущий регион и телепортироваться домой?</string>
+    <string name="wear_teleport_confirm_title">Телепорт домой?</string>
+    <string name="wear_tile_description">Отслеживайте статус Second Life и переключайте микрофон или режим «Отошёл».</string>
+    <string name="wear_tile_label">Статус Linkpoint</string>
+    <string name="wear_unread_im_count">%1$d ЛС</string>
+    <string name="wear_voice_live">Микрофон вкл.</string>
+    <string name="wear_voice_muted">Без звука</string>
+    <string name="wear_voice_off">Голос выкл.</string>
+</resources>

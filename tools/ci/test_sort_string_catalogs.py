@@ -92,6 +92,90 @@ class SortStringCatalogsTest(unittest.TestCase):
             res = self._run("--check", "--res-dir", str(res_dir))
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
+    def test_repeatable_res_dir_checks_and_fixes_all_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_res = Path(tmp) / "app/src/main/res"
+            wear_res = Path(tmp) / "wear/src/main/res"
+            (app_res / "values").mkdir(parents=True)
+            (wear_res / "values").mkdir(parents=True)
+
+            (app_res / "values/strings.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                "<resources>\n"
+                '    <string name="app_a">A</string>\n'
+                '    <string name="app_b">B</string>\n'
+                "</resources>\n",
+                encoding="utf-8",
+            )
+            (wear_res / "values/strings.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                "<resources>\n"
+                '    <plurals name="wear_friends_count">\n'
+                '        <item quantity="one">%1$d friend</item>\n'
+                '        <item quantity="other">%1$d friends</item>\n'
+                "    </plurals>\n"
+                '    <string name="wear_action_away">Away</string>\n'
+                "</resources>\n",
+                encoding="utf-8",
+            )
+
+            check_before = self._run(
+                "--check",
+                "--res-dir",
+                str(app_res),
+                "--res-dir",
+                str(wear_res),
+            )
+            self.assertNotEqual(check_before.returncode, 0)
+            self.assertIn("1 of 2 string catalog(s)", check_before.stderr)
+            self.assertIn("wear_action_away", check_before.stderr)
+
+            fix_res = self._run(
+                "--fix",
+                "--res-dir",
+                str(app_res),
+                "--res-dir",
+                str(wear_res),
+            )
+            self.assertEqual(fix_res.returncode, 0, msg=fix_res.stderr)
+            self.assertIn("Sorted 1 of 2 string catalog(s).", fix_res.stdout)
+
+            check_after = self._run(
+                "--check",
+                "--res-dir",
+                str(app_res),
+                "--res-dir",
+                str(wear_res),
+            )
+            self.assertEqual(check_after.returncode, 0, msg=check_after.stderr)
+            self.assertIn("all 2 string catalog(s)", check_after.stdout)
+
+            sorted_wear = (wear_res / "values/strings.xml").read_text(encoding="utf-8")
+            self.assertLess(
+                sorted_wear.index('name="wear_action_away"'),
+                sorted_wear.index('name="wear_friends_count"'),
+            )
+
+    def test_explicit_missing_res_dir_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_res = Path(tmp) / "app/src/main/res"
+            missing_wear_res = Path(tmp) / "wear/src/main/res"
+            (app_res / "values").mkdir(parents=True)
+            (app_res / "values/strings.xml").write_text(
+                '<resources>\n    <string name="app_a">A</string>\n</resources>\n',
+                encoding="utf-8",
+            )
+
+            res = self._run(
+                "--check",
+                "--res-dir",
+                str(app_res),
+                "--res-dir",
+                str(missing_wear_res),
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no values*/strings*.xml files found under", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -21,6 +22,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,7 +42,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -56,7 +58,6 @@ import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -73,16 +74,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusEventModifierNode
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -95,7 +96,10 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -131,17 +135,21 @@ import androidx.compose.ui.window.DialogProperties
 import app.linkpoint.core.model.AutoPilotState
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
+import app.linkpoint.core.model.ConferenceChatEntry
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.scene.WaypointTarget
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.input.WorldInputController
 import app.linkpoint.viewer.theme.ColorContrast
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalFocusRingShape
 import app.linkpoint.viewer.theme.LocalLinkpoint
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.MAX_SUBTLE_CONTAINER_TINT_ALPHA
 import app.linkpoint.viewer.theme.SyncDialogWindowSystemBars
 import app.linkpoint.viewer.theme.linkpointFocusRingIndicator
+import app.linkpoint.viewer.theme.subtleContainerTint
 import java.text.DecimalFormatSymbols
 import java.util.Locale
 import java.util.UUID
@@ -321,6 +329,35 @@ object AccessibleControlsDefaults {
     }
 
     /**
+     * Select [KeyboardOptions] for slider numeric entry fields.
+     *
+     * Signed fields use [KeyboardType.Text] with autocorrect disabled because Android's
+     * [KeyboardType.Decimal] omits `TYPE_NUMBER_FLAG_SIGNED`, causing standard soft keyboards
+     * to hide the minus key. Non-negative fields retain numeric keypads.
+     */
+    fun sliderNumericKeyboardOptions(
+        allowsNegative: Boolean,
+        allowsDecimal: Boolean = true,
+        imeAction: ImeAction = ImeAction.Unspecified,
+    ): KeyboardOptions = when {
+        allowsNegative -> KeyboardOptions(
+            keyboardType = KeyboardType.Text,
+            autoCorrectEnabled = false,
+            imeAction = imeAction,
+        )
+
+        allowsDecimal -> KeyboardOptions(
+            keyboardType = KeyboardType.Decimal,
+            imeAction = imeAction,
+        )
+
+        else -> KeyboardOptions(
+            keyboardType = KeyboardType.Number,
+            imeAction = imeAction,
+        )
+    }
+
+    /**
      * Parse and clamp a user-entered string for [mode] into a normalized `0f..1f` float.
      * Returns `null` when [raw] is blank or cannot be parsed as a finite number.
      */
@@ -382,6 +419,40 @@ object AccessibleControlsDefaults {
             else -> cleanValue
         }
         stateDescription = if (expanded) expandedStateLabel else collapsedStateLabel
+    }
+
+    /**
+     * Exposes expanded/collapsed `stateDescription` for expandable triggers such as accordion rows,
+     * panel collapse buttons, and popup menu triggers (WCAG 2.2 SC 4.1.2, Techniques G10 & G135,
+     * avoiding Failure F15).
+     */
+    fun buildExpandableStateSemantics(
+        expanded: Boolean,
+        expandedStateLabel: String = "Expanded",
+        collapsedStateLabel: String = "Collapsed",
+    ): SemanticsPropertyReceiver.() -> Unit = {
+        stateDescription = if (expanded) expandedStateLabel else collapsedStateLabel
+    }
+
+    /**
+     * Exposes expanded/collapsed `stateDescription`, semantic [role], and optional [onClickLabel]
+     * for expandable triggers such as accordion rows, disclosure buttons, and dropdown selectors
+     * (WCAG 2.2 SC 4.1.2, SC 1.3.1, Techniques G10 & G135, avoiding Failure F15).
+     */
+    fun buildExpandableSemantics(
+        expanded: Boolean,
+        expandedStateLabel: String = "Expanded",
+        collapsedStateLabel: String = "Collapsed",
+        role: Role? = Role.Button,
+        onClickLabel: String? = null,
+    ): SemanticsPropertyReceiver.() -> Unit = {
+        stateDescription = if (expanded) expandedStateLabel else collapsedStateLabel
+        if (role != null) {
+            this.role = role
+        }
+        if (!onClickLabel.isNullOrBlank()) {
+            onClick(label = onClickLabel, action = null)
+        }
     }
 
     /**
@@ -449,10 +520,13 @@ object AccessibleControlsDefaults {
     fun buildMilestoneSemantics(
         label: String,
         state: String,
+        description: String = formatMilestoneDescription(label),
     ): SemanticsPropertyReceiver.() -> Unit = {
-        contentDescription = "Milestone $label"
+        contentDescription = description
         stateDescription = state
     }
+
+    private fun formatMilestoneDescription(label: String): String = "Milestone $label"
 
     /**
      * Formats an entity-qualified accessible name that ALWAYS begins with the exact visible
@@ -496,43 +570,31 @@ object AccessibleControlsDefaults {
     }
 
     /**
-     * Computes contrast-safe colors (`>= 4.5:1` text, `>= 3.0:1` icon and border) for
-     * [ThemedStatusBadge] across all palettes and layout packs (WCAG 2.2 G207).
+     * Computes contrast-safe colors (`>= 4.5:1` text, `>= 3.0:1` icon and border) for a
+     * self-tinted status pill or multi-line/key-value telemetry tile rendered over
+     * [parentSurface] with a translucent [tintSource] fill at [blendFraction].
      */
-    fun resolveStatusBadgeColors(
-        tone: StatusBadgeTone,
-        surface: Color,
-        surfaceVariant: Color,
-        onSurface: Color,
-        onSurfaceVariant: Color,
-        primary: Color,
-        error: Color,
-        ok: Color,
-        warn: Color,
-        outlineVariant: Color,
+    fun resolveTintedSurfaceColors(
+        parentSurface: Color,
+        tintSource: Color,
+        blendFraction: Float,
+        rawText: Color = tintSource,
+        rawIcon: Color = tintSource,
+        rawBorder: Color = tintSource,
     ): StatusBadgeColors {
-        val accent = when (tone) {
-            StatusBadgeTone.NEUTRAL -> onSurfaceVariant
-            StatusBadgeTone.PRIMARY -> primary
-            StatusBadgeTone.POSITIVE -> ok
-            StatusBadgeTone.WARNING -> warn
-            StatusBadgeTone.ERROR -> error
-        }
-        val blendFraction = if (tone == StatusBadgeTone.NEUTRAL) 0.35f else 0.16f
-        val tintSource = if (tone == StatusBadgeTone.NEUTRAL) surfaceVariant else accent
-        val containerColor = tintSource.copy(alpha = blendFraction)
-        val effectiveBg = ColorContrast.blend(surface, tintSource, blendFraction)
-        val rawBorder = if (tone == StatusBadgeTone.NEUTRAL) outlineVariant else accent
-        val rawText = if (tone == StatusBadgeTone.NEUTRAL) onSurface else accent
+        val opaqueParent = parentSurface.copy(alpha = 1f)
+        val clampedFraction = blendFraction.coerceIn(0f, 1f)
+        val containerColor = tintSource.copy(alpha = clampedFraction)
+        val effectiveBg = ColorContrast.blend(opaqueParent, tintSource, clampedFraction)
 
         val safeBorder = ColorContrast.ensureMinContrastAgainstBoth(
             fg = rawBorder,
-            bg1 = surface,
+            bg1 = opaqueParent,
             bg2 = effectiveBg,
             minRatio = ColorContrast.WCAG_AA_CHROME,
         )
         val safeIcon = ColorContrast.ensureMinContrast(
-            fg = accent,
+            fg = rawIcon,
             bg = effectiveBg,
             minRatio = ColorContrast.WCAG_AA_CHROME,
         )
@@ -548,6 +610,45 @@ object AccessibleControlsDefaults {
             borderColor = safeBorder,
             iconTint = safeIcon,
             textTint = safeText,
+        )
+    }
+
+    /**
+     * Computes contrast-safe colors (`>= 4.5:1` text, `>= 3.0:1` icon and border) for
+     * [ThemedStatusBadge] across all palettes and layout packs (WCAG 2.2 G207).
+     */
+    fun resolveStatusBadgeColors(
+        tone: StatusBadgeTone,
+        surface: Color,
+        surfaceVariant: Color,
+        onSurface: Color,
+        onSurfaceVariant: Color,
+        primary: Color,
+        error: Color,
+        ok: Color,
+        warn: Color,
+        outlineVariant: Color,
+        blendFraction: Float? = null,
+    ): StatusBadgeColors {
+        val accent = when (tone) {
+            StatusBadgeTone.NEUTRAL -> onSurfaceVariant
+            StatusBadgeTone.PRIMARY -> primary
+            StatusBadgeTone.POSITIVE -> ok
+            StatusBadgeTone.WARNING -> warn
+            StatusBadgeTone.ERROR -> error
+        }
+        val effectiveBlend = blendFraction ?: if (tone == StatusBadgeTone.NEUTRAL) 0.35f else 0.16f
+        val tintSource = if (tone == StatusBadgeTone.NEUTRAL) surfaceVariant else accent
+        val rawBorder = if (tone == StatusBadgeTone.NEUTRAL) outlineVariant else accent
+        val rawText = if (tone == StatusBadgeTone.NEUTRAL) onSurface else accent
+
+        return resolveTintedSurfaceColors(
+            parentSurface = surface,
+            tintSource = tintSource,
+            blendFraction = effectiveBlend,
+            rawText = rawText,
+            rawIcon = accent,
+            rawBorder = rawBorder,
         )
     }
 
@@ -645,15 +746,27 @@ object AccessibleControlsDefaults {
      * Non-color authorship prefix (`"You"` vs `"Incoming"`) so sender identity is never conveyed
      * by color alone (WCAG 1.4.1 / 1.3.1).
      */
-    fun chatAuthorshipPrefix(entry: ChatEntry): String = if (entry.outgoing) "You" else "Incoming"
+    fun chatAuthorshipPrefix(
+        entry: ChatEntry,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String = if (entry.outgoing) labels.youSender else labels.incomingSender
 
     const val MASTER_AUDIO_MUTE_LABEL: String = "Mute world audio"
 
-    fun masterAudioMuteStateDescription(muted: Boolean): String = if (muted) "Muted" else "Unmuted"
+    fun masterAudioMuteStateDescription(
+        muted: Boolean,
+        mutedLabel: String = "Muted",
+        unmutedLabel: String = "Unmuted",
+    ): String = if (muted) mutedLabel else unmutedLabel
 
-    fun buildMasterAudioMuteSemantics(muted: Boolean): SemanticsPropertyReceiver.() -> Unit = {
-        contentDescription = MASTER_AUDIO_MUTE_LABEL
-        stateDescription = masterAudioMuteStateDescription(muted)
+    fun buildMasterAudioMuteSemantics(
+        muted: Boolean,
+        label: String = MASTER_AUDIO_MUTE_LABEL,
+        mutedLabel: String = "Muted",
+        unmutedLabel: String = "Unmuted",
+    ): SemanticsPropertyReceiver.() -> Unit = {
+        contentDescription = label
+        stateDescription = masterAudioMuteStateDescription(muted, mutedLabel, unmutedLabel)
         role = Role.Switch
     }
 
@@ -675,7 +788,7 @@ object AccessibleControlsDefaults {
     ): MasterAudioMuteColors {
         val rawContainer = when {
             !muted && tonalFloating -> ColorContrast.blend(surface, primaryContainer, 0.25f).copy(alpha = 0.88f)
-            !muted -> primaryContainer.copy(alpha = 0.25f)
+            !muted -> primaryContainer.copy(alpha = MAX_SUBTLE_CONTAINER_TINT_ALPHA)
             tonalFloating -> surface.copy(alpha = 0.82f)
             else -> surfaceContainer
         }
@@ -706,21 +819,39 @@ object AccessibleControlsDefaults {
         )
     }
 
-    fun formatChatSenderHeader(fromName: String, outgoing: Boolean): String {
-        val prefix = if (outgoing) "You" else "Incoming"
+    fun formatChatSenderHeader(
+        fromName: String,
+        outgoing: Boolean,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String {
+        val prefix = if (outgoing) labels.youSender else labels.incomingSender
         val sender = fromName.trim()
         return if (sender.isEmpty() || sender.equals(prefix, ignoreCase = true)) {
             prefix
         } else {
-            "$prefix · $sender"
+            labels.senderHeader.announceFormat(prefix, sender)
         }
     }
 
-    fun formatChatSenderHeader(entry: ChatEntry): String = formatChatSenderHeader(fromName = entry.fromName, outgoing = entry.outgoing)
+    fun formatChatSenderHeader(
+        entry: ChatEntry,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String = formatChatSenderHeader(
+        fromName = entry.fromName,
+        outgoing = entry.outgoing,
+        labels = labels,
+    )
 
-    fun formatChatBodyText(entry: ChatEntry): String = when {
-        entry.kind == ChatKind.LOCAL && entry.chatType == 0 -> "(whispers) ${entry.text}"
-        entry.kind == ChatKind.LOCAL && entry.chatType == 2 -> "(shouts) ${entry.text}"
+    fun formatChatBodyText(
+        entry: ChatEntry,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String = when {
+        entry.kind == ChatKind.LOCAL && entry.chatType == 0 ->
+            labels.whispersBody.announceFormat(entry.text)
+
+        entry.kind == ChatKind.LOCAL && entry.chatType == 2 ->
+            labels.shoutsBody.announceFormat(entry.text)
+
         else -> entry.text
     }
 
@@ -728,28 +859,40 @@ object AccessibleControlsDefaults {
      * Full single-stop spoken description for a 3-part chat message row (`authorship + sender`,
      * `timestamp`, `message body`).
      */
-    fun formatChatRowAnnouncement(entry: ChatEntry, formattedTime: String): String {
-        val header = formatChatSenderHeader(entry)
-        val body = formatChatBodyText(entry)
-        return "$header, $formattedTime: $body"
+    fun formatChatRowAnnouncement(
+        entry: ChatEntry,
+        formattedTime: String,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String {
+        val header = formatChatSenderHeader(entry, labels)
+        val body = formatChatBodyText(entry, labels)
+        return labels.rowAnnouncement.announceFormat(header, formattedTime, body)
     }
 
     /**
      * Formats one or more newly arrived chat/IM entries coalesced within a single throttle window.
      */
-    fun formatCoalescedChatAnnouncement(entries: List<ChatEntry>): String {
+    fun formatCoalescedChatAnnouncement(
+        entries: List<ChatEntry>,
+        senderDisplay: ((ChatEntry) -> String)? = null,
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String {
         if (entries.isEmpty()) return ""
         val latest = entries.last()
-        val latestBody = formatChatBodyText(latest)
-        val sender = latest.fromName.ifBlank { "Unknown" }
+        val latestBody = formatChatBodyText(latest, labels)
+        val sender = senderDisplay?.invoke(latest)?.takeIf { it.isNotBlank() }
+            ?: latest.fromName.ifBlank { labels.unknownSender }
         if (entries.size == 1) {
             return when (latest.kind) {
-                ChatKind.IM -> "Incoming message from $sender: $latestBody"
-                ChatKind.SYSTEM -> "System notice: $latestBody"
-                ChatKind.LOCAL, ChatKind.OBJECT_IM -> "Incoming from $sender: $latestBody"
+                ChatKind.IM -> labels.incomingMessageFrom.announceFormat(sender, latestBody)
+
+                ChatKind.SYSTEM -> labels.systemNotice.announceFormat(latestBody)
+
+                ChatKind.LOCAL, ChatKind.OBJECT_IM ->
+                    labels.incomingFrom.announceFormat(sender, latestBody)
             }
         }
-        return "${entries.size} new messages. Latest from $sender: $latestBody"
+        return labels.newMessagesLatest(entries.size, sender, latestBody)
     }
 
     /**
@@ -759,22 +902,50 @@ object AccessibleControlsDefaults {
     fun formatCoalescedGroupChatAnnouncement(
         entries: List<GroupChatEntry>,
         groupNames: Map<UUID, String> = emptyMap(),
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
     ): String {
         if (entries.isEmpty()) return ""
         val latest = entries.last()
-        val sender = latest.fromName.ifBlank { "Unknown" }
+        val sender = latest.fromName.ifBlank { labels.unknownSender }
         val groupLabel = groupNames[latest.groupId]?.takeIf { it.isNotBlank() }
         if (entries.size == 1) {
             return if (groupLabel != null) {
-                "Incoming in $groupLabel from $sender: ${latest.text}"
+                labels.incomingInFrom.announceFormat(groupLabel, sender, latest.text)
             } else {
-                "Incoming group message from $sender: ${latest.text}"
+                labels.incomingGroupMessageFrom.announceFormat(sender, latest.text)
             }
         }
         return if (groupLabel != null) {
-            "${entries.size} new group messages. Latest in $groupLabel from $sender: ${latest.text}"
+            labels.newGroupMessagesLatestIn(entries.size, groupLabel, sender, latest.text)
         } else {
-            "${entries.size} new group messages. Latest from $sender: ${latest.text}"
+            labels.newGroupMessagesLatest(entries.size, sender, latest.text)
+        }
+    }
+
+    /**
+     * Formats one or more newly arrived [ConferenceChatEntry] messages coalesced within a single
+     * throttle window (WCAG 2.2 SC 4.1.3 / Technique ARIA23).
+     */
+    fun formatCoalescedConferenceChatAnnouncement(
+        entries: List<ConferenceChatEntry>,
+        conferenceTitles: Map<UUID, String> = emptyMap(),
+        labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
+    ): String {
+        if (entries.isEmpty()) return ""
+        val latest = entries.last()
+        val sender = latest.fromName.ifBlank { labels.unknownSender }
+        val conferenceLabel = conferenceTitles[latest.sessionId]?.takeIf { it.isNotBlank() }
+        if (entries.size == 1) {
+            return if (conferenceLabel != null) {
+                labels.incomingInFrom.announceFormat(conferenceLabel, sender, latest.text)
+            } else {
+                labels.incomingConferenceMessageFrom.announceFormat(sender, latest.text)
+            }
+        }
+        return if (conferenceLabel != null) {
+            labels.newConferenceMessagesLatestIn(entries.size, conferenceLabel, sender, latest.text)
+        } else {
+            labels.newConferenceMessagesLatest(entries.size, sender, latest.text)
         }
     }
 
@@ -914,6 +1085,182 @@ fun <T, K> rememberFrozenOrderList(
     }
 }
 
+/** Localized TalkBack chat-announcement templates; English defaults preserve tests. */
+data class ChatAnnouncementLabels(
+    val unknownSender: String = "Unknown",
+    val whispersBody: String = "(whispers) %1\$s",
+    val shoutsBody: String = "(shouts) %1\$s",
+    val incomingMessageFrom: String = "Incoming message from %1\$s: %2\$s",
+    val systemNotice: String = "System notice: %1\$s",
+    val incomingFrom: String = "Incoming from %1\$s: %2\$s",
+    val newMessagesLatest: (count: Int, sender: String, body: String) -> String =
+        { count, sender, body ->
+            if (count == 1) {
+                "%1\$d new message. Latest from %2\$s: %3\$s".announceFormat(count, sender, body)
+            } else {
+                "%1\$d new messages. Latest from %2\$s: %3\$s".announceFormat(count, sender, body)
+            }
+        },
+    val incomingInFrom: String = "Incoming in %1\$s from %2\$s: %3\$s",
+    val incomingGroupMessageFrom: String = "Incoming group message from %1\$s: %2\$s",
+    val newGroupMessagesLatestIn: (count: Int, group: String, sender: String, body: String) -> String =
+        { count, group, sender, body ->
+            if (count == 1) {
+                "%1\$d new group message. Latest in %2\$s from %3\$s: %4\$s"
+                    .announceFormat(count, group, sender, body)
+            } else {
+                "%1\$d new group messages. Latest in %2\$s from %3\$s: %4\$s"
+                    .announceFormat(count, group, sender, body)
+            }
+        },
+    val newGroupMessagesLatest: (count: Int, sender: String, body: String) -> String =
+        { count, sender, body ->
+            if (count == 1) {
+                "%1\$d new group message. Latest from %2\$s: %3\$s"
+                    .announceFormat(count, sender, body)
+            } else {
+                "%1\$d new group messages. Latest from %2\$s: %3\$s"
+                    .announceFormat(count, sender, body)
+            }
+        },
+    val incomingConferenceMessageFrom: String =
+        "Incoming conference message from %1\$s: %2\$s",
+    val newConferenceMessagesLatestIn: (count: Int, conference: String, sender: String, body: String) -> String =
+        { count, conference, sender, body ->
+            if (count == 1) {
+                "%1\$d new conference message. Latest in %2\$s from %3\$s: %4\$s"
+                    .announceFormat(count, conference, sender, body)
+            } else {
+                "%1\$d new conference messages. Latest in %2\$s from %3\$s: %4\$s"
+                    .announceFormat(count, conference, sender, body)
+            }
+        },
+    val newConferenceMessagesLatest: (count: Int, sender: String, body: String) -> String =
+        { count, sender, body ->
+            if (count == 1) {
+                "%1\$d new conference message. Latest from %2\$s: %3\$s"
+                    .announceFormat(count, sender, body)
+            } else {
+                "%1\$d new conference messages. Latest from %2\$s: %3\$s"
+                    .announceFormat(count, sender, body)
+            }
+        },
+    val youSender: String = "You",
+    val incomingSender: String = "Incoming",
+    val senderHeader: String = "%1\$s · %2\$s",
+    val rowAnnouncement: String = "%1\$s, %2\$s: %3\$s",
+)
+
+/**
+ * Production announcement labels from string resources. The counted
+ * announcements are `<plurals>` resources, resolved with the count at
+ * announcement time so each locale picks its CLDR quantity form. The
+ * result is remembered on the resolved strings (and resources) so the
+ * plural lambdas keep a stable identity across recompositions and
+ * identity-keyed coalescers are not recreated.
+ */
+@Composable
+fun chatAnnouncementLabels(): ChatAnnouncementLabels {
+    val resources = LocalContext.current.resources
+    val unknownSender = stringResource(R.string.social_chat_announce_unknown_sender)
+    val whispersBody = stringResource(R.string.social_chat_announce_whispers_body)
+    val shoutsBody = stringResource(R.string.social_chat_announce_shouts_body)
+    val incomingMessageFrom =
+        stringResource(R.string.social_chat_announce_incoming_message_from)
+    val systemNotice = stringResource(R.string.social_chat_announce_system_notice)
+    val incomingFrom = stringResource(R.string.social_chat_announce_incoming_from)
+    val incomingInFrom = stringResource(R.string.social_chat_announce_incoming_in_from)
+    val incomingGroupMessageFrom =
+        stringResource(R.string.social_chat_announce_incoming_group_message_from)
+    val incomingConferenceMessageFrom =
+        stringResource(R.string.social_chat_announce_incoming_conference_message_from)
+    val youSender = stringResource(R.string.social_chat_announce_you_sender)
+    val incomingSender = stringResource(R.string.social_chat_announce_incoming_sender)
+    val senderHeader = stringResource(R.string.social_chat_announce_sender_header)
+    val rowAnnouncement = stringResource(R.string.social_chat_announce_row_announcement)
+    return remember(
+        resources,
+        unknownSender,
+        whispersBody,
+        shoutsBody,
+        incomingMessageFrom,
+        systemNotice,
+        incomingFrom,
+        incomingInFrom,
+        incomingGroupMessageFrom,
+        incomingConferenceMessageFrom,
+        youSender,
+        incomingSender,
+        senderHeader,
+        rowAnnouncement,
+    ) {
+        ChatAnnouncementLabels(
+            unknownSender = unknownSender,
+            whispersBody = whispersBody,
+            shoutsBody = shoutsBody,
+            incomingMessageFrom = incomingMessageFrom,
+            systemNotice = systemNotice,
+            incomingFrom = incomingFrom,
+            newMessagesLatest = { count, sender, body ->
+                resources.getQuantityString(
+                    R.plurals.social_chat_announce_new_messages_latest,
+                    count,
+                    count,
+                    sender,
+                    body,
+                )
+            },
+            incomingInFrom = incomingInFrom,
+            incomingGroupMessageFrom = incomingGroupMessageFrom,
+            newGroupMessagesLatestIn = { count, group, sender, body ->
+                resources.getQuantityString(
+                    R.plurals.social_chat_announce_new_group_messages_latest_in,
+                    count,
+                    count,
+                    group,
+                    sender,
+                    body,
+                )
+            },
+            newGroupMessagesLatest = { count, sender, body ->
+                resources.getQuantityString(
+                    R.plurals.social_chat_announce_new_group_messages_latest,
+                    count,
+                    count,
+                    sender,
+                    body,
+                )
+            },
+            incomingConferenceMessageFrom = incomingConferenceMessageFrom,
+            newConferenceMessagesLatestIn = { count, conference, sender, body ->
+                resources.getQuantityString(
+                    R.plurals.social_chat_announce_new_conference_messages_latest_in,
+                    count,
+                    count,
+                    conference,
+                    sender,
+                    body,
+                )
+            },
+            newConferenceMessagesLatest = { count, sender, body ->
+                resources.getQuantityString(
+                    R.plurals.social_chat_announce_new_conference_messages_latest,
+                    count,
+                    count,
+                    sender,
+                    body,
+                )
+            },
+            youSender = youSender,
+            incomingSender = incomingSender,
+            senderHeader = senderHeader,
+            rowAnnouncement = rowAnnouncement,
+        )
+    }
+}
+
+private fun String.announceFormat(vararg args: Any): String = LocaleFormatters.format(this, *args)
+
 /**
  * Pure state machine that suppresses historical chat scrollback on mount, filters outgoing and
  * muted messages, and coalesces bursts of newly arrived chat/IM or group-chat messages into
@@ -921,16 +1268,20 @@ fun <T, K> rememberFrozenOrderList(
  */
 class ChatAnnouncementCoalescer(
     val throttleMs: Long = AccessibleControlsDefaults.CHAT_ANNOUNCE_THROTTLE_MS,
+    val labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
 ) {
     private sealed class PendingItem {
-        data class Chat(val entry: ChatEntry) : PendingItem()
+        data class Chat(val entry: ChatEntry, val displaySender: String? = null) : PendingItem()
         data class Group(val entry: GroupChatEntry, val groupName: String?) : PendingItem()
+        data class Conference(val entry: ConferenceChatEntry, val conferenceTitle: String?) : PendingItem()
     }
 
     private var initialized = false
     private var lastSeenId: Long = Long.MIN_VALUE
     private var initializedGroup = false
     private val lastSeenGroupIds = HashMap<UUID, Long>()
+    private var initializedConference = false
+    private val lastSeenConferenceIds = HashMap<UUID, Long>()
     private var lastEmitMs: Long = Long.MIN_VALUE
     private val pending = ArrayList<PendingItem>()
 
@@ -952,6 +1303,7 @@ class ChatAnnouncementCoalescer(
         entries: List<ChatEntry>,
         mutedIds: Set<UUID> = emptySet(),
         suppress: Boolean = false,
+        senderDisplay: ((ChatEntry) -> String)? = null,
     ): Boolean {
         if (!initialized) {
             initialized = true
@@ -967,7 +1319,7 @@ class ChatAnnouncementCoalescer(
             if (entry.outgoing) continue
             if (entry.fromId != null && entry.fromId in mutedIds) continue
             if (entry.text.isBlank()) continue
-            pending += PendingItem.Chat(entry)
+            pending += PendingItem.Chat(entry, senderDisplay?.invoke(entry))
             added = true
         }
         if (suppress) {
@@ -1017,6 +1369,43 @@ class ChatAnnouncementCoalescer(
     }
 
     /**
+     * Ingests a conference-chat transcript snapshot ([ConferenceChatEntry] list). On the first
+     * call, establishes per-conference high-water marks so scrollback is not re-announced.
+     */
+    fun ingestConferenceChat(
+        entries: List<ConferenceChatEntry>,
+        conferenceTitles: Map<UUID, String> = emptyMap(),
+        mutedIds: Set<UUID> = emptySet(),
+        suppress: Boolean = false,
+    ): Boolean {
+        if (!initializedConference) {
+            initializedConference = true
+            for (entry in entries) {
+                val prev = lastSeenConferenceIds[entry.sessionId] ?: Long.MIN_VALUE
+                if (entry.id > prev) lastSeenConferenceIds[entry.sessionId] = entry.id
+            }
+            return false
+        }
+        var added = false
+        for (entry in entries) {
+            val prev = lastSeenConferenceIds[entry.sessionId] ?: Long.MIN_VALUE
+            if (entry.id <= prev) continue
+            lastSeenConferenceIds[entry.sessionId] = entry.id
+            if (suppress) continue
+            if (entry.outgoing) continue
+            if (entry.fromId != null && entry.fromId in mutedIds) continue
+            if (entry.text.isBlank()) continue
+            pending += PendingItem.Conference(entry, conferenceTitles[entry.sessionId])
+            added = true
+        }
+        if (suppress) {
+            pending.clear()
+            return false
+        }
+        return added
+    }
+
+    /**
      * Remaining delay in milliseconds before the next announcement may be emitted at [nowMs].
      */
     fun remainingDelayMs(nowMs: Long): Long {
@@ -1039,8 +1428,15 @@ class ChatAnnouncementCoalescer(
         pending.clear()
         lastEmitMs = nowMs
         if (snapshot.all { it is PendingItem.Chat }) {
-            val chatEntries = snapshot.map { (it as PendingItem.Chat).entry }
-            return AccessibleControlsDefaults.formatCoalescedChatAnnouncement(chatEntries)
+            val chatItems = snapshot.map { it as PendingItem.Chat }
+            val displayById = chatItems.associate { it.entry.id to it.displaySender }
+            return AccessibleControlsDefaults.formatCoalescedChatAnnouncement(
+                chatItems.map { it.entry },
+                { entry ->
+                    displayById[entry.id] ?: entry.fromName.ifBlank { labels.unknownSender }
+                },
+                labels,
+            )
         }
         if (snapshot.all { it is PendingItem.Group }) {
             val groupEntries = snapshot.map { (it as PendingItem.Group).entry }
@@ -1050,22 +1446,62 @@ class ChatAnnouncementCoalescer(
                     if (!g.groupName.isNullOrBlank()) put(g.entry.groupId, g.groupName)
                 }
             }
-            return AccessibleControlsDefaults.formatCoalescedGroupChatAnnouncement(groupEntries, names)
+            return AccessibleControlsDefaults.formatCoalescedGroupChatAnnouncement(groupEntries, names, labels)
+        }
+        if (snapshot.all { it is PendingItem.Conference }) {
+            val conferenceEntries = snapshot.map { (it as PendingItem.Conference).entry }
+            val titles = buildMap {
+                for (item in snapshot) {
+                    val conf = item as PendingItem.Conference
+                    if (!conf.conferenceTitle.isNullOrBlank()) put(conf.entry.sessionId, conf.conferenceTitle)
+                }
+            }
+            return AccessibleControlsDefaults.formatCoalescedConferenceChatAnnouncement(conferenceEntries, titles, labels)
         }
         return when (val latest = snapshot.last()) {
             is PendingItem.Chat -> {
-                val sender = latest.entry.fromName.ifBlank { "Unknown" }
-                val body = AccessibleControlsDefaults.formatChatBodyText(latest.entry)
-                "${snapshot.size} new messages. Latest from $sender: $body"
+                val sender = latest.displaySender?.takeIf { it.isNotBlank() }
+                    ?: latest.entry.fromName.ifBlank { labels.unknownSender }
+                val body = AccessibleControlsDefaults.formatChatBodyText(latest.entry, labels)
+                labels.newMessagesLatest(snapshot.size, sender, body)
             }
 
             is PendingItem.Group -> {
-                val sender = latest.entry.fromName.ifBlank { "Unknown" }
-                "${snapshot.size} new messages. Latest from $sender: ${latest.entry.text}"
+                val sender = latest.entry.fromName.ifBlank { labels.unknownSender }
+                labels.newMessagesLatest(snapshot.size, sender, latest.entry.text)
+            }
+
+            is PendingItem.Conference -> {
+                val sender = latest.entry.fromName.ifBlank { labels.unknownSender }
+                labels.newMessagesLatest(snapshot.size, sender, latest.entry.text)
             }
         }
     }
 }
+
+/** Localized Auto-Pilot TalkBack announcement templates; English defaults preserve tests. */
+data class AutoPilotAnnouncementLabels(
+    val stopped: String = "Auto-Pilot stopped",
+    val following: String = "Following %1\$s",
+    val walkingTo: String = "Walking to %1\$s",
+    val arrived: String = "Arrived at %1\$s",
+    val walkingToWaypoint: String = "Walking to waypoint %1\$s",
+    val waypointEnded: String = "Waypoint navigation ended",
+)
+
+/** Production Auto-Pilot announcement labels from string resources. */
+@Composable
+fun autoPilotAnnouncementLabels(): AutoPilotAnnouncementLabels = AutoPilotAnnouncementLabels(
+    stopped = stringResource(R.string.world_minimap_autopilot_announce_stopped),
+    following = stringResource(R.string.world_minimap_autopilot_announce_following),
+    walkingTo = stringResource(R.string.world_minimap_autopilot_announce_walking_to),
+    arrived = stringResource(R.string.world_minimap_autopilot_announce_arrived),
+    walkingToWaypoint =
+    stringResource(R.string.world_minimap_autopilot_announce_walking_to_waypoint),
+    waypointEnded = stringResource(R.string.world_minimap_autopilot_announce_waypoint_ended),
+)
+
+private fun String.autoPilotAnnounceFormat(vararg args: Any): String = LocaleFormatters.format(this, *args)
 
 /**
  * Pure transition-key and announcement helpers for Auto-Pilot and Mini-Map waypoint strips so
@@ -1079,32 +1515,36 @@ object AutoPilotAnnouncementHelper {
         val stoppedAnnouncement: String,
     )
 
-    fun snapshotForAutoPilot(state: AutoPilotState): TransitionSnapshot = when (state) {
+    fun snapshotForAutoPilot(
+        state: AutoPilotState,
+        labels: AutoPilotAnnouncementLabels = AutoPilotAnnouncementLabels(),
+    ): TransitionSnapshot = when (state) {
         AutoPilotState.Idle -> TransitionSnapshot(
             key = "autopilot:idle",
             active = false,
             activeAnnouncement = null,
-            stoppedAnnouncement = "Auto-Pilot stopped",
+            stoppedAnnouncement = labels.stopped,
         )
 
         is AutoPilotState.Following -> TransitionSnapshot(
             key = "autopilot:following:${state.targetId}",
             active = true,
-            activeAnnouncement = "Following ${state.targetName}",
-            stoppedAnnouncement = "Auto-Pilot stopped",
+            activeAnnouncement = labels.following.autoPilotAnnounceFormat(state.targetName),
+            stoppedAnnouncement = labels.stopped,
         )
 
         is AutoPilotState.WalkingTo -> TransitionSnapshot(
             key = "autopilot:walking:${state.label}:${state.targetX.roundToInt()}:${state.targetY.roundToInt()}",
             active = true,
-            activeAnnouncement = "Walking to ${state.label}",
-            stoppedAnnouncement = "Arrived at ${state.label}",
+            activeAnnouncement = labels.walkingTo.autoPilotAnnounceFormat(state.label),
+            stoppedAnnouncement = labels.arrived.autoPilotAnnounceFormat(state.label),
         )
     }
 
     fun snapshotForWaypoint(
         waypoint: WaypointTarget?,
         autoPilotState: AutoPilotState,
+        labels: AutoPilotAnnouncementLabels = AutoPilotAnnouncementLabels(),
     ): TransitionSnapshot {
         if (waypoint != null) {
             val destLabel = waypoint.label?.takeIf { it.isNotBlank() }
@@ -1112,11 +1552,11 @@ object AutoPilotAnnouncementHelper {
             return TransitionSnapshot(
                 key = "waypoint:$destLabel:${waypoint.x.roundToInt()}:${waypoint.y.roundToInt()}",
                 active = true,
-                activeAnnouncement = "Walking to waypoint $destLabel",
-                stoppedAnnouncement = "Waypoint navigation ended",
+                activeAnnouncement = labels.walkingToWaypoint.autoPilotAnnounceFormat(destLabel),
+                stoppedAnnouncement = labels.waypointEnded,
             )
         }
-        return snapshotForAutoPilot(autoPilotState)
+        return snapshotForAutoPilot(autoPilotState, labels)
     }
 }
 
@@ -1207,15 +1647,16 @@ fun Modifier.linkpointFocusRing(
  * Makes a non-clickable interactive surface or custom control keyboard/D-pad/Switch-Access
  * focusable with a contrast-verified two-color focus ring (WCAG 2.2 SC 2.4.7, SC 1.4.11, F78).
  */
+@Composable
 fun Modifier.linkpointFocusable(
     shape: Shape? = null,
     enabled: Boolean = true,
     interactionSource: MutableInteractionSource? = null,
     ringWidth: Dp = 2.dp,
     haloWidth: Dp = 1.dp,
-): Modifier = composed {
+): Modifier {
     val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
-    this
+    return this
         .linkpointFocusRing(
             interactionSource = resolvedInteractionSource,
             shape = shape,
@@ -1233,6 +1674,7 @@ fun Modifier.linkpointFocusable(
  * `semantics { heading() }` so initial focus landings from [NonModalPanelFocusEffect] and Tab
  * navigation always display a visible focus ring (WCAG 2.2 SC 2.4.3, SC 2.4.7).
  */
+@Composable
 fun Modifier.linkpointFocusableHeader(
     focusRequester: FocusRequester,
     shape: Shape? = null,
@@ -1328,6 +1770,51 @@ fun Modifier.accessibleOverlayPane(
 )
 
 /**
+ * Exposes expanded/collapsed `stateDescription` semantics on an expandable trigger such as an
+ * accordion row, panel collapse button, or popup menu trigger (WCAG 2.2 SC 4.1.2, Techniques
+ * G10 & G135, avoiding Failure F15). Callers must pass localized labels (for example
+ * `R.string.a11y_state_expanded` / `R.string.a11y_state_collapsed`); there is deliberately no
+ * English default, so a trigger cannot silently announce English state in another locale.
+ */
+fun Modifier.linkpointExpandableState(
+    expanded: Boolean,
+    expandedStateLabel: String,
+    collapsedStateLabel: String,
+    mergeDescendants: Boolean = false,
+): Modifier = semantics(
+    mergeDescendants = mergeDescendants,
+    properties = AccessibleControlsDefaults.buildExpandableStateSemantics(
+        expanded = expanded,
+        expandedStateLabel = expandedStateLabel,
+        collapsedStateLabel = collapsedStateLabel,
+    ),
+)
+
+/**
+ * Composable modifier that exposes localized expanded/collapsed `stateDescription` (using
+ * `R.string.a11y_state_expanded` and `R.string.a11y_state_collapsed`), semantic [role], and
+ * optional [onClickLabel] on an expandable trigger (WCAG 2.2 SC 4.1.2, SC 1.3.1).
+ */
+@Composable
+fun Modifier.linkpointExpandableSemantics(
+    expanded: Boolean,
+    role: Role? = Role.Button,
+    onClickLabel: String? = null,
+    expandedStateLabel: String = stringResource(R.string.a11y_state_expanded),
+    collapsedStateLabel: String = stringResource(R.string.a11y_state_collapsed),
+    mergeDescendants: Boolean = false,
+): Modifier = semantics(
+    mergeDescendants = mergeDescendants,
+    properties = AccessibleControlsDefaults.buildExpandableSemantics(
+        expanded = expanded,
+        expandedStateLabel = expandedStateLabel,
+        collapsedStateLabel = collapsedStateLabel,
+        role = role,
+        onClickLabel = onClickLabel,
+    ),
+)
+
+/**
  * Pure key-event predicate for dismissing a modal overlay hosted in [AccessibleModalOverlayHost]
  * on hardware Escape when dismissal is permitted (WCAG 2.2 SC 2.1.2, Technique G21).
  */
@@ -1336,6 +1823,20 @@ internal fun shouldDismissOverlayOnKeyEvent(
     type: KeyEventType,
     canDismiss: Boolean,
 ): Boolean = canDismiss && type == KeyEventType.KeyDown && key == Key.Escape
+
+/**
+ * Pure key-event predicate for routing a hardware Escape press to a dialog's dismiss handler.
+ * Escape routes when Back dismissal is enabled (the handler then dismisses or reports blocked),
+ * and also whenever dismissal is currently locked ([canDismiss] false) so the handler can surface
+ * blocked feedback instead of swallowing the key silently. A dialog that disables Back dismissal
+ * while dismissal is otherwise allowed keeps Escape unrouted, exactly as before.
+ */
+internal fun shouldRouteOverlayEscapeToDismissHandler(
+    key: Key,
+    type: KeyEventType,
+    dismissOnBackPress: Boolean,
+    canDismiss: Boolean,
+): Boolean = type == KeyEventType.KeyDown && key == Key.Escape && (dismissOnBackPress || !canDismiss)
 
 /**
  * Shared modal overlay host backed by Compose [Dialog] so Android isolates keyboard, D-pad,
@@ -1367,21 +1868,13 @@ fun AccessibleModalOverlayHost(
 ) {
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentCanDismiss by rememberUpdatedState(canDismiss)
-    val performUiAudio = rememberUiAudioPerformer()
-    var openCueEmitted by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (playTransitionSound && !openCueEmitted) {
-            openCueEmitted = true
-            performUiAudio(UiInteractionSound.DRAWER_OPEN)
-        }
-    }
-    var closeCueEmitted by remember { mutableStateOf(false) }
+    val transitionAudio = rememberModalTransitionAudioController(
+        playTransitionSound = playTransitionSound,
+        canDismiss = canDismiss,
+    )
     val handleDismiss: () -> Unit = {
         if (currentCanDismiss) {
-            if (playTransitionSound && !closeCueEmitted) {
-                closeCueEmitted = true
-                performUiAudio(UiInteractionSound.DRAWER_CLOSE)
-            }
+            transitionAudio.emitCloseOnce()
             currentOnDismiss()
         }
     }
@@ -1400,43 +1893,45 @@ fun AccessibleModalOverlayHost(
         ),
     ) {
         SyncDialogWindowSystemBars()
-        NonModalPanelFocusEffect(
-            panelFocusRequester = headerFocusRequester,
-            restoreFocusRequester = restoreFocusRequester,
-            focusKey = focusKey,
-        )
-
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .imePadding()
-                .then(if (overlayTestTag != null) Modifier.testTag(overlayTestTag) else Modifier)
-                .accessibleOverlayPane(paneTitle)
-                .onPreviewKeyEvent { keyEvent ->
-                    if (shouldDismissOverlayOnKeyEvent(keyEvent.key, keyEvent.type, currentCanDismiss)) {
-                        handleDismiss()
-                        true
-                    } else {
-                        false
-                    }
-                },
-            contentAlignment = contentAlignment,
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(scrimColor)
-                    .pointerInput(Unit) {
-                        detectTapGestures {
-                            if (currentCanDismiss) {
-                                handleDismiss()
-                            }
-                        }
-                    }
-                    .then(if (scrimTestTag != null) Modifier.testTag(scrimTestTag) else Modifier),
+        ProvideModalTransitionAudioScope(transitionAudio) {
+            NonModalPanelFocusEffect(
+                panelFocusRequester = headerFocusRequester,
+                restoreFocusRequester = restoreFocusRequester,
+                focusKey = focusKey,
             )
 
-            content(headerFocusRequester, handleDismiss)
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .imePadding()
+                    .then(if (overlayTestTag != null) Modifier.testTag(overlayTestTag) else Modifier)
+                    .accessibleOverlayPane(paneTitle)
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (shouldDismissOverlayOnKeyEvent(keyEvent.key, keyEvent.type, currentCanDismiss)) {
+                            handleDismiss()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                contentAlignment = contentAlignment,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(scrimColor)
+                        .pointerInput(Unit) {
+                            detectTapGestures {
+                                if (currentCanDismiss) {
+                                    handleDismiss()
+                                }
+                            }
+                        }
+                        .then(if (scrimTestTag != null) Modifier.testTag(scrimTestTag) else Modifier),
+                )
+
+                content(headerFocusRequester, handleDismiss)
+            }
         }
     }
 }
@@ -1502,16 +1997,55 @@ internal class WorldTextInputFocusHandle(
 /**
  * Tracks focus on a Compose text input and updates [WorldInputController.textInputFocused] so
  * typing never triggers 3D movement keys (WASD / Space / E / C), while guaranteeing cleanup via
- * [DisposableEffect] if the field leaves composition while focused and guarding multi-field focus
- * handoffs with a reference counter.
+ * [Modifier.Node.onDetach] if the field leaves composition while focused and guarding multi-field
+ * focus handoffs with a reference counter.
  */
-fun Modifier.worldTextInputFocus(worldInput: WorldInputController): Modifier = composed {
-    val handle = remember(worldInput) { WorldTextInputFocusHandle(worldInput) }
-    DisposableEffect(handle) {
-        onDispose { handle.onDispose() }
+fun Modifier.worldTextInputFocus(worldInput: WorldInputController): Modifier = this then WorldTextInputFocusElement(worldInput = worldInput)
+
+private data class WorldTextInputFocusElement(
+    val worldInput: WorldInputController,
+) : ModifierNodeElement<WorldTextInputFocusNode>() {
+
+    override fun create(): WorldTextInputFocusNode = WorldTextInputFocusNode(worldInput = worldInput)
+
+    override fun update(node: WorldTextInputFocusNode) {
+        node.update(worldInput = worldInput)
     }
-    onFocusChanged { focusState ->
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "worldTextInputFocus"
+        properties["worldInput"] = worldInput
+    }
+}
+
+private class WorldTextInputFocusNode(
+    private var worldInput: WorldInputController,
+) : Modifier.Node(),
+    FocusEventModifierNode {
+
+    private var handle: WorldTextInputFocusHandle = WorldTextInputFocusHandle(worldInput)
+    private var lastFocused: Boolean = false
+
+    fun update(worldInput: WorldInputController) {
+        if (this.worldInput !== worldInput) {
+            val wasFocused = lastFocused
+            handle.onDispose()
+            this.worldInput = worldInput
+            handle = WorldTextInputFocusHandle(worldInput)
+            if (wasFocused && isAttached) {
+                handle.onFocusChanged(true)
+            }
+        }
+    }
+
+    override fun onFocusEvent(focusState: FocusState) {
+        lastFocused = focusState.isFocused
         handle.onFocusChanged(focusState.isFocused)
+    }
+
+    override fun onDetach() {
+        lastFocused = false
+        handle.onDispose()
     }
 }
 
@@ -1544,6 +2078,9 @@ fun MasterAudioMuteButton(
         tonalFloating = tonalFloating,
     )
     val shape = LocalLinkpointLook.current.buttonShape
+    val masterAudioMuteLabel = stringResource(R.string.shell_master_audio_mute_label)
+    val masterAudioMutedLabel = stringResource(R.string.shell_master_audio_mute_state_muted)
+    val masterAudioUnmutedLabel = stringResource(R.string.shell_master_audio_mute_state_unmuted)
 
     CompositionLocalProvider(LocalFocusRingShape provides shape) {
         Box(
@@ -1566,8 +2103,12 @@ fun MasterAudioMuteButton(
                     },
                 )
                 .semantics(mergeDescendants = true) {
-                    contentDescription = AccessibleControlsDefaults.MASTER_AUDIO_MUTE_LABEL
-                    stateDescription = AccessibleControlsDefaults.masterAudioMuteStateDescription(muted)
+                    contentDescription = masterAudioMuteLabel
+                    stateDescription = AccessibleControlsDefaults.masterAudioMuteStateDescription(
+                        muted,
+                        masterAudioMutedLabel,
+                        masterAudioUnmutedLabel,
+                    )
                 },
             contentAlignment = Alignment.Center,
         ) {
@@ -1599,10 +2140,12 @@ fun ThemedSwitchRow(
     invertAudioCue: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
+    val look = LocalLinkpointLook.current
     val view = LocalView.current
     val hapticsEnabled = LocalHapticsEnabled.current
     val performUiAudio = rememberUiAudioPerformer()
-    val rowShape = MaterialTheme.shapes.small
+    val rowShape = look.tileShape
+    val rowVerticalPadding = look.densityTokens.rowVerticalPadding
     CompositionLocalProvider(LocalFocusRingShape provides rowShape) {
         Row(
             modifier = modifier
@@ -1619,7 +2162,7 @@ fun ThemedSwitchRow(
                         LinkpointUiAudio.performToggle(performUiAudio, if (invertAudioCue) !next else next)
                     },
                 )
-                .padding(vertical = 6.dp),
+                .padding(vertical = rowVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1668,10 +2211,12 @@ fun ThemedCheckboxRow(
     enabled: Boolean = true,
 ) {
     val cs = MaterialTheme.colorScheme
+    val look = LocalLinkpointLook.current
     val view = LocalView.current
     val hapticsEnabled = LocalHapticsEnabled.current
     val performUiAudio = rememberUiAudioPerformer()
-    val rowShape = MaterialTheme.shapes.small
+    val rowShape = look.tileShape
+    val rowVerticalPadding = look.densityTokens.rowVerticalPadding
     CompositionLocalProvider(LocalFocusRingShape provides rowShape) {
         Row(
             modifier = modifier
@@ -1688,7 +2233,7 @@ fun ThemedCheckboxRow(
                         LinkpointUiAudio.performToggle(performUiAudio, next)
                     },
                 )
-                .padding(vertical = 6.dp),
+                .padding(vertical = rowVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SkinCheckboxIndicator(
@@ -1731,9 +2276,11 @@ fun ThemedRadioRow(
     titleAccessory: (@Composable () -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
+    val look = LocalLinkpointLook.current
     val performHaptic = rememberHapticPerformer()
     val performUiAudio = rememberUiAudioPerformer()
-    val rowShape = MaterialTheme.shapes.small
+    val rowShape = look.tileShape
+    val rowVerticalPadding = look.densityTokens.rowVerticalPadding
     CompositionLocalProvider(LocalFocusRingShape provides rowShape) {
         Row(
             modifier = modifier
@@ -1752,7 +2299,7 @@ fun ThemedRadioRow(
                         onClick()
                     },
                 )
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .padding(horizontal = 6.dp, vertical = rowVerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1814,7 +2361,7 @@ data class OverflowMenuAction(
 fun ThemedOverflowActionMenu(
     actions: List<OverflowMenuAction>,
     modifier: Modifier = Modifier,
-    contentDescription: String = "More actions",
+    contentDescription: String = stringResource(R.string.inventory_preview_more_actions),
     icon: ImageVector = Icons.Filled.MoreVert,
     iconTint: Color = LocalContentColor.current,
     triggerTestTag: String? = null,
@@ -1840,7 +2387,7 @@ fun ThemedOverflowActionMenu(
                 tint = iconTint,
             )
         }
-        DropdownMenu(
+        ThemedDropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = if (menuTestTag != null) Modifier.testTag(menuTestTag) else Modifier,
@@ -1898,14 +2445,102 @@ fun ThemedFlowActionRow(
     horizontalSpacing: Dp = 8.dp,
     verticalSpacing: Dp = 6.dp,
     horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(horizontalSpacing),
+    fillMaxWidth: Boolean = true,
     content: @Composable FlowRowScope.() -> Unit,
 ) {
     FlowRow(
-        modifier = modifier.fillMaxWidth(),
+        modifier = if (fillMaxWidth) modifier.fillMaxWidth() else modifier,
         horizontalArrangement = horizontalArrangement,
         verticalArrangement = Arrangement.spacedBy(verticalSpacing),
         content = content,
     )
+}
+
+/**
+ * Shared adaptive selection action bar pairing a [summary] slot with a wrapping [actions] slot.
+ *
+ * Measures available bar width via [BoxWithConstraints] and switches between:
+ * - A single horizontal row on wide viewports (`maxWidth >= singleRowMinWidth` at standard font
+ *   scale) with the summary on the start (`weight(1f)`) and a bounded wrapping action strip on the
+ *   end (`fillMaxWidth = false`) so actions never starve the summary column.
+ * - A stacked two-tier layout on compact viewports or high font scales (`>= 1.5x`) with full-width
+ *   [summary] above a wrapping [ThemedFlowActionRow] so controls never collapse to zero width.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ThemedSelectionActionBar(
+    summary: @Composable () -> Unit,
+    actions: @Composable FlowRowScope.() -> Unit,
+    modifier: Modifier = Modifier,
+    role: ThemedSurfaceRole = ThemedSurfaceRole.TILE,
+    shape: Shape? = null,
+    containerColor: Color? = null,
+    contentPadding: PaddingValues? = null,
+    horizontalSpacing: Dp? = null,
+    verticalSpacing: Dp? = null,
+    singleRowMinWidth: Dp = 480.dp,
+) {
+    val densityTokens = LocalLinkpointLook.current.densityTokens
+    val resolvedContentPadding = contentPadding ?: PaddingValues(
+        horizontal = densityTokens.cardPadding,
+        vertical = densityTokens.rowVerticalPadding,
+    )
+    val resolvedHorizontalSpacing = horizontalSpacing ?: densityTokens.listSpacing
+    val resolvedVerticalSpacing = verticalSpacing ?: densityTokens.listSpacing
+    val fontScale = LocalDensity.current.fontScale
+
+    ThemedSurface(
+        role = role,
+        shape = shape,
+        containerColor = containerColor,
+        contentPadding = resolvedContentPadding,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val availableWidth = maxWidth
+            val useSingleRow = availableWidth >= singleRowMinWidth && fontScale < 1.5f
+            if (useSingleRow) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(resolvedHorizontalSpacing),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        summary()
+                    }
+                    ThemedFlowActionRow(
+                        modifier = Modifier.widthIn(max = availableWidth * 0.6f),
+                        horizontalSpacing = resolvedHorizontalSpacing,
+                        verticalSpacing = resolvedVerticalSpacing,
+                        horizontalArrangement = Arrangement.spacedBy(resolvedHorizontalSpacing, Alignment.End),
+                        fillMaxWidth = false,
+                        content = actions,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(resolvedVerticalSpacing),
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        summary()
+                    }
+                    ThemedFlowActionRow(
+                        horizontalSpacing = resolvedHorizontalSpacing,
+                        verticalSpacing = resolvedVerticalSpacing,
+                        fillMaxWidth = true,
+                        content = actions,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -1931,7 +2566,7 @@ fun ThemedInlineStatusBanner(
     val look = LocalLinkpointLook.current
     val (containerColor, borderColor, contentColor) = when (tone) {
         StatusBadgeTone.ERROR -> Triple(
-            cs.errorContainer.copy(alpha = 0.45f),
+            cs.subtleContainerTint(ContainerTone.ERROR),
             cs.error.copy(alpha = 0.6f),
             cs.error,
         )
@@ -1949,7 +2584,7 @@ fun ThemedInlineStatusBanner(
         )
 
         StatusBadgeTone.PRIMARY -> Triple(
-            cs.primaryContainer.copy(alpha = 0.25f),
+            cs.subtleContainerTint(ContainerTone.PRIMARY),
             cs.primary.copy(alpha = 0.5f),
             cs.primary,
         )
@@ -2012,9 +2647,41 @@ fun ThemedInlineStatusBanner(
 }
 
 /**
+ * Compact theme-aware inline status text applying [Modifier.linkpointPoliteStatus]
+ * (`LiveRegionMode.Polite`, default) or [Modifier.linkpointAssertiveAlert]
+ * (`LiveRegionMode.Assertive`) per WCAG 2.2 SC 4.1.3 (Techniques ARIA22 & ARIA19) and
+ * SC 3.3.1 (Error Identification).
+ */
+@Composable
+fun ThemedInlineStatusText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.error,
+    style: TextStyle = MaterialTheme.typography.bodySmall,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    announcement: String? = null,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    val liveRegionModifier = when (liveRegionMode) {
+        LiveRegionMode.Assertive -> Modifier.linkpointAssertiveAlert(announcement = announcement)
+        else -> Modifier.linkpointPoliteStatus(announcement = announcement)
+    }
+    Text(
+        text = text,
+        style = style,
+        color = color,
+        maxLines = maxLines,
+        overflow = overflow,
+        modifier = modifier.then(liveRegionModifier),
+    )
+}
+
+/**
  * Shared accessible dropdown selector wrapping a clickable [Surface] and [DropdownMenu] with
- * `Role.Button`, explicit field [label] and [selectedValue] semantics, `"Expanded"` / `"Collapsed"`
- * `stateDescription` (WCAG 2.2 SC 4.1.2, Technique G10), `48.dp` minimum height, and
+ * `Role.Button`, explicit field [label] and [selectedValue] semantics, localized expanded/collapsed
+ * `stateDescription` (`R.string.a11y_state_expanded` / `R.string.a11y_state_collapsed`, WCAG 2.2
+ * SC 4.1.2, Technique G10), `48.dp` minimum height, and
  * [Modifier.linkpointFocusRingIndicator] (WCAG 2.2 SC 2.4.7, Techniques G195 & C40).
  */
 @Composable
@@ -2025,8 +2692,8 @@ fun ThemedDropdownSelector(
     onExpandedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    expandedStateLabel: String = "Expanded",
-    collapsedStateLabel: String = "Collapsed",
+    expandedStateLabel: String = stringResource(R.string.a11y_state_expanded),
+    collapsedStateLabel: String = stringResource(R.string.a11y_state_collapsed),
     menuContent: @Composable ColumnScope.() -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -2078,12 +2745,71 @@ fun ThemedDropdownSelector(
                 )
             }
         }
-        DropdownMenu(
+        ThemedDropdownMenu(
             expanded = expanded,
             onDismissRequest = { onExpandedChange(false) },
             content = menuContent,
         )
     }
+}
+
+/**
+ * Accessible >= 48.dp expandable disclosure row that merges descendant semantics, exposes
+ * localized expanded/collapsed `stateDescription` (`R.string.a11y_state_expanded` /
+ * `R.string.a11y_state_collapsed`), semantic [role], optional [onClickLabel], and a theme-aligned
+ * focus ring indicator (WCAG 2.2 SC 4.1.2, SC 1.3.1, SC 2.4.7, SC 2.5.8).
+ */
+@Composable
+fun ThemedExpandableRow(
+    expanded: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    role: Role = Role.Button,
+    onClickLabel: String? = null,
+    contentDescription: String? = null,
+    expandedStateLabel: String = stringResource(R.string.a11y_state_expanded),
+    collapsedStateLabel: String = stringResource(R.string.a11y_state_collapsed),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(8.dp),
+    verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    interactionSource: MutableInteractionSource? = null,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val look = LocalLinkpointLook.current
+    val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
+    val rowShape = look.tileShape
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT)
+            .linkpointFocusRingIndicator(resolvedInteractionSource, shape = rowShape)
+            .semantics(mergeDescendants = true) {
+                if (!contentDescription.isNullOrBlank()) {
+                    this.contentDescription = contentDescription
+                }
+            }
+            .linkpointExpandableSemantics(
+                expanded = expanded,
+                role = role,
+                onClickLabel = onClickLabel,
+                expandedStateLabel = expandedStateLabel,
+                collapsedStateLabel = collapsedStateLabel,
+                mergeDescendants = true,
+            )
+            .audioClickable(
+                interactionSource = resolvedInteractionSource,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                onClickLabel = onClickLabel,
+                role = role,
+                onClick = onClick,
+            )
+            .padding(contentPadding),
+        horizontalArrangement = horizontalArrangement,
+        verticalAlignment = verticalAlignment,
+        content = content,
+    )
 }
 
 /**
@@ -2284,13 +3010,11 @@ fun ThemedLabeledSlider(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = cs.surfaceContainer,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (canDecrease) cs.outlineVariant else cs.outlineVariant.copy(alpha = 0.4f),
-                        ),
+                    ThemedSurface(
+                        role = ThemedSurfaceRole.TILE,
+                        containerColor = cs.surfaceContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
                     ) {
                         ThemedIconButton(
                             onClick = {
@@ -2335,13 +3059,11 @@ fun ThemedLabeledSlider(
                                 ),
                             ),
                     )
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = cs.surfaceContainer,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (canIncrease) cs.outlineVariant else cs.outlineVariant.copy(alpha = 0.4f),
-                        ),
+                    ThemedSurface(
+                        role = ThemedSurfaceRole.TILE,
+                        containerColor = cs.surfaceContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
                     ) {
                         ThemedIconButton(
                             onClick = {
@@ -2429,6 +3151,20 @@ fun ThemedLabeledSlider(
         }
     }
 
+    fun resetToDefault() {
+        val target = defaultValue ?: return
+        editing = false
+        val clamped = target.coerceIn(valueRange.start, valueRange.endInclusive)
+        val config = numericInputConfig
+        if (config != null) {
+            performHaptic(HapticEffect.CONFIRM)
+            performUiAudio(UiInteractionSound.BUTTON_TAP)
+            config.onNumericCommit(clamped)
+        } else {
+            applyDiscreteValue(clamped, HapticEffect.CONFIRM)
+        }
+    }
+
     val chipDisplayText = if (numericInputConfig != null && numericInputConfig.mode == SliderNumericInputMode.INTEGER_0_TO_100) {
         AccessibleControlsDefaults.formatSliderNumericInput(value, numericInputConfig.mode)
     } else {
@@ -2482,13 +3218,11 @@ fun ThemedLabeledSlider(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = cs.surfaceContainer,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (canDecrease) cs.outlineVariant else cs.outlineVariant.copy(alpha = 0.4f),
-                        ),
+                    ThemedSurface(
+                        role = ThemedSurfaceRole.TILE,
+                        containerColor = cs.surfaceContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
                     ) {
                         ThemedIconButton(
                             onClick = {
@@ -2537,13 +3271,11 @@ fun ThemedLabeledSlider(
                                 ),
                             ),
                     )
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = cs.surfaceContainer,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (canIncrease) cs.outlineVariant else cs.outlineVariant.copy(alpha = 0.4f),
-                        ),
+                    ThemedSurface(
+                        role = ThemedSurfaceRole.TILE,
+                        containerColor = cs.surfaceContainer,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
                     ) {
                         ThemedIconButton(
                             onClick = {
@@ -2645,12 +3377,9 @@ fun ThemedLabeledSlider(
                         textAlign = TextAlign.Center,
                         fontFeatureSettings = "tnum",
                     ),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = if (numericInputConfig.mode == SliderNumericInputMode.SIGNED_METERS_2M) {
-                            KeyboardType.Decimal
-                        } else {
-                            KeyboardType.Number
-                        },
+                    keyboardOptions = AccessibleControlsDefaults.sliderNumericKeyboardOptions(
+                        allowsNegative = numericInputConfig.mode == SliderNumericInputMode.SIGNED_METERS_2M,
+                        allowsDecimal = numericInputConfig.mode == SliderNumericInputMode.SIGNED_METERS_2M,
                         imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(
@@ -2659,46 +3388,24 @@ fun ThemedLabeledSlider(
                     modifier = baseFieldModifier,
                 )
             } else {
-                val editCd = stringResource(R.string.settings_outfits_appearance_edit_slider_value_cd, label)
-                ThemedClickableSurface(
-                    onClick = {
-                        if (enabled) {
-                            draftText = AccessibleControlsDefaults.formatSliderNumericInput(value, numericInputConfig.mode)
-                            editing = true
-                        }
-                    },
+                SliderNumericValueChip(
+                    label = label,
+                    chipDisplayText = chipDisplayText,
+                    formattedValue = formattedValue,
                     enabled = enabled,
-                    shape = MaterialTheme.shapes.medium,
-                    color = cs.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, cs.outlineVariant),
-                    modifier = Modifier
-                        .defaultMinSize(
-                            minWidth = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
-                            minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
-                        )
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = editCd
-                            stateDescription = formattedValue
-                        }
-                        .then(valueChipTestTag?.let { Modifier.testTag(it) } ?: Modifier),
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            text = chipDisplayText,
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = if (enabled) cs.onSurface else cs.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                    }
-                }
+                    hasDefaultValue = defaultValue != null,
+                    valueChipTestTag = valueChipTestTag,
+                    onEdit = {
+                        draftText = AccessibleControlsDefaults.formatSliderNumericInput(value, numericInputConfig.mode)
+                        editing = true
+                    },
+                    onResetToDefault = ::resetToDefault,
+                )
             }
         }
 
         if (onResetToBaseline != null) {
+            val resetButtonShape = LocalLinkpointLook.current.buttonShape
             ThemedEntityIconButton(
                 icon = Icons.Filled.RestartAlt,
                 actionLabel = stringResource(R.string.settings_outfits_appearance_reset_slider_action),
@@ -2710,8 +3417,8 @@ fun ThemedLabeledSlider(
                 enabled = enabled,
                 tint = if (enabled) cs.onSurfaceVariant else cs.onSurfaceVariant.copy(alpha = 0.38f),
                 modifier = Modifier
-                    .border(BorderStroke(1.dp, cs.outlineVariant), CircleShape)
-                    .background(cs.surfaceContainerHigh, CircleShape)
+                    .border(BorderStroke(1.dp, cs.outlineVariant), resetButtonShape)
+                    .background(cs.surfaceContainerHigh, resetButtonShape)
                     .then(resetButtonTestTag?.let { Modifier.testTag(it) } ?: Modifier),
             )
         } else if (numericInputConfig != null) {
@@ -2731,6 +3438,129 @@ internal fun stepPrecisionSliderValue(
     if (stepAbs <= 0f) return raw
     val scaled = kotlin.math.round((raw - valueRange.start) / stepAbs) * stepAbs + valueRange.start
     return scaled.coerceIn(valueRange.start, valueRange.endInclusive)
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SliderNumericValueChip(
+    label: String,
+    chipDisplayText: String,
+    formattedValue: String,
+    enabled: Boolean,
+    hasDefaultValue: Boolean,
+    valueChipTestTag: String?,
+    onEdit: () -> Unit,
+    onResetToDefault: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val performUiAudio = rememberUiAudioPerformer()
+    val editCd = stringResource(R.string.settings_outfits_appearance_edit_slider_value_cd, label)
+    val chipBorder = BorderStroke(1.dp, cs.outlineVariant)
+    if (hasDefaultValue) {
+        val resetActionLabel = stringResource(R.string.shell_slider_reset_default_action, label)
+        val chipShape = MaterialTheme.shapes.medium
+        val chipInteractionSource = remember { MutableInteractionSource() }
+        val resolvedChipColors = resolveThemedClickableSurfaceColors(
+            enabled = enabled,
+            color = cs.surfaceContainerHigh,
+            contentColor = cs.onSurface,
+            border = chipBorder,
+        )
+        ThemedSurface(
+            shape = chipShape,
+            containerColor = resolvedChipColors.containerColor,
+            contentColor = resolvedChipColors.contentColor,
+            border = resolvedChipColors.border,
+            modifier = Modifier
+                .defaultMinSize(
+                    minWidth = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                    minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                )
+                .linkpointFocusRingIndicator(chipInteractionSource, shape = chipShape),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .defaultMinSize(
+                        minWidth = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                        minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                    )
+                    .combinedClickable(
+                        interactionSource = chipInteractionSource,
+                        indication = LocalIndication.current,
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = {
+                            if (enabled) {
+                                performUiAudio(UiInteractionSound.BUTTON_TAP)
+                                onEdit()
+                            }
+                        },
+                        onDoubleClick = {
+                            if (enabled) {
+                                onResetToDefault()
+                            }
+                        },
+                    )
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = editCd
+                        stateDescription = formattedValue
+                        if (enabled) {
+                            customActions = listOf(
+                                CustomAccessibilityAction(resetActionLabel) {
+                                    onResetToDefault()
+                                    true
+                                },
+                            )
+                        }
+                    }
+                    .then(valueChipTestTag?.let { Modifier.testTag(it) } ?: Modifier)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = chipDisplayText,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = if (enabled) cs.onSurface else cs.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    } else {
+        ThemedClickableSurface(
+            onClick = {
+                if (enabled) {
+                    onEdit()
+                }
+            },
+            enabled = enabled,
+            shape = MaterialTheme.shapes.medium,
+            color = cs.surfaceContainerHigh,
+            border = chipBorder,
+            modifier = Modifier
+                .defaultMinSize(
+                    minWidth = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                    minHeight = AccessibleControlsDefaults.MIN_CONTROL_ROW_HEIGHT,
+                )
+                .semantics {
+                    role = Role.Button
+                    contentDescription = editCd
+                    stateDescription = formattedValue
+                }
+                .then(valueChipTestTag?.let { Modifier.testTag(it) } ?: Modifier),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = chipDisplayText,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = if (enabled) cs.onSurface else cs.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -2785,7 +3615,7 @@ private fun SliderNumericEntryDialog(
         confirmButton = {
             ThemedButton(
                 onClick = {
-                    val parsed = text.trim().replace(',', '.').toFloatOrNull()
+                    val parsed = LocaleFormatters.parseDecimalFloat(text)
                     when {
                         parsed == null || parsed.isNaN() || parsed.isInfinite() -> {
                             errorMessage = invalidError
@@ -2824,7 +3654,9 @@ private fun SliderNumericEntryDialog(
             singleLine = true,
             isError = errorMessage != null,
             supportingText = errorMessage?.let { err -> { Text(err) } },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            keyboardOptions = AccessibleControlsDefaults.sliderNumericKeyboardOptions(
+                allowsNegative = valueRange.start < 0f,
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .then(if (worldInput != null) Modifier.worldTextInputFocus(worldInput) else Modifier)
@@ -2846,6 +3678,8 @@ fun ThemedUndoRedoHeaderActions(
     undoTestTag: String,
     redoTestTag: String,
     modifier: Modifier = Modifier,
+    undoContentDescription: String = stringResource(R.string.shell_undo_action),
+    redoContentDescription: String = stringResource(R.string.shell_redo_action),
 ) {
     val performHaptic = rememberHapticPerformer()
     Row(
@@ -2867,7 +3701,7 @@ fun ThemedUndoRedoHeaderActions(
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.Undo,
-                contentDescription = stringResource(R.string.shell_undo_action),
+                contentDescription = undoContentDescription,
             )
         }
         ThemedIconButton(
@@ -2885,7 +3719,7 @@ fun ThemedUndoRedoHeaderActions(
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.Redo,
-                contentDescription = stringResource(R.string.shell_redo_action),
+                contentDescription = redoContentDescription,
             )
         }
     }
@@ -3057,12 +3891,14 @@ fun ThemedStatusBadge(
     icon: ImageVector? = null,
     tone: StatusBadgeTone = StatusBadgeTone.NEUTRAL,
     stateDescriptionText: String? = null,
+    surface: Color = MaterialTheme.colorScheme.surface,
+    blendFraction: Float? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val colors = AccessibleControlsDefaults.resolveStatusBadgeColors(
         tone = tone,
-        surface = cs.surface,
+        surface = surface,
         surfaceVariant = cs.surfaceVariant,
         onSurface = cs.onSurface,
         onSurfaceVariant = cs.onSurfaceVariant,
@@ -3071,6 +3907,7 @@ fun ThemedStatusBadge(
         ok = lp.ok,
         warn = lp.warn,
         outlineVariant = cs.outlineVariant,
+        blendFraction = blendFraction,
     )
     Surface(
         modifier = modifier.semantics(

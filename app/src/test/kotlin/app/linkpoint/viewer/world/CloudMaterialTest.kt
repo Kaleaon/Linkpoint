@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -21,7 +22,7 @@ import java.io.File
  *   *10*d1.z ramp and double 1-x^2 smoothing, alpha2 with *2.5*d1.z
  *   (cloudsF:358-388);
  * - colour (cloudColorSun*(1-alpha2) + cloudColorAmbient), clamped, *2.0,
- *   tone-mapped like sky.mat (cloudsF:395-399);
+ *   output as linear HDR radiance scaled by getExposure() (cloudsF:395-399);
  * - the two noise textures mixed by uBlendFactor (cloudsF cloudNoise:127-139).
  *
  * The materials dir is passed as `-Dlinkpoint.materials.dir=<repo>/materials`
@@ -114,10 +115,10 @@ class CloudMaterialTest {
         assertTrue("colour clamped", src.contains("color = clamp(color, vec3(0.0), vec3(1.0));"))
         assertTrue("colour doubled", src.contains("color *= 2.0;"))
         assertTrue("hardware depth culling enabled", src.contains("depthCulling : true"))
+        assertFalse("clouds.mat must not call toneMapSky", src.contains("toneMapSky("))
         assertTrue(
-            "premultiplied exposed tone-mapped output for Filament transparent blending",
-            src.contains("vec3 mapped = toneMapSky(color);") &&
-                src.contains("material.baseColor = vec4(mapped * getExposure() * alpha1, alpha1);"),
+            "premultiplied exposed linear HDR output for Filament transparent blending",
+            src.contains("material.baseColor = vec4(color * getExposure() * alpha1, alpha1);"),
         )
     }
 

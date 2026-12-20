@@ -33,6 +33,22 @@ data class WearablePermissions(
         const val PERM_MOVE: Long = 0x00080000L
         const val PERM_ALL: Long = 0x7FFFFFFFL
         const val PERM_DEFAULT_NEXT_OWNER: Long = 0x00082000L // MOVE | TRANSFER
+
+        /** Permissions block for a newly created wearable copy owned and modifiable by [ownerId]. */
+        fun forNewOwnedCopy(
+            ownerId: UUID = NULL_UUID,
+            nextOwnerMask: Long = PERM_DEFAULT_NEXT_OWNER,
+        ): WearablePermissions = WearablePermissions(
+            baseMask = PERM_ALL,
+            ownerMask = PERM_ALL,
+            groupMask = 0L,
+            everyoneMask = 0L,
+            nextOwnerMask = nextOwnerMask and 0xFFFFFFFFL,
+            creatorId = ownerId,
+            ownerId = ownerId,
+            lastOwnerId = NULL_UUID,
+            groupId = NULL_UUID,
+        )
     }
 }
 
@@ -81,14 +97,41 @@ data class LLWearable(
         return copy(textures = next)
     }
 
-    /** Read the normalized `0f..1f` slider value for [spec] from [parameters], falling back to [ShapeSliderSpec.defaultNormalized]. */
-    fun readSliderNormalized(spec: ShapeSliderSpec): Float {
-        val raw = parameters[spec.wearableParamId] ?: return spec.defaultNormalized
+    /**
+     * Read the normalized `0f..1f` slider value for [spec] from [parameters], or `null` when
+     * [ShapeSliderSpec.wearableParamId] is absent from this wearable.
+     */
+    fun readSliderNormalizedOrNull(spec: ShapeSliderSpec): Float? {
+        val raw = parameters[spec.wearableParamId] ?: return null
         return VisualParams.wearableFloatToNormalized(spec, raw)
     }
 
+    /** Read the normalized `0f..1f` slider value for [spec] from [parameters], falling back to [ShapeSliderSpec.defaultNormalized]. */
+    fun readSliderNormalized(spec: ShapeSliderSpec): Float = readSliderNormalizedOrNull(spec) ?: spec.defaultNormalized
+
     /** Return a copy with [spec] updated from a normalized `0f..1f` slider value using official `avatar_lad.xml` bounds. */
     fun withSliderNormalized(spec: ShapeSliderSpec, normalized: Float): LLWearable = withParameter(spec.wearableParamId, VisualParams.normalizedToWearableFloat(spec, normalized))
+
+    /**
+     * Return a copy representing a newly saved owned wearable copy with full-modify permissions,
+     * clean sale info, and [newName] (keeping [name] when [newName] is null or blank).
+     */
+    fun asOwnedEditableCopy(
+        newName: String? = null,
+        ownerId: UUID = WearablePermissions.NULL_UUID,
+        nextOwnerMask: Long = WearablePermissions.PERM_DEFAULT_NEXT_OWNER,
+    ): LLWearable {
+        val resolvedName = newName?.trim()?.takeIf { it.isNotEmpty() }?.take(63) ?: name
+        return copy(
+            version = FORMAT_VERSION,
+            name = resolvedName,
+            permissions = WearablePermissions.forNewOwnedCopy(
+                ownerId = ownerId,
+                nextOwnerMask = nextOwnerMask,
+            ),
+            saleInfo = WearableSaleInfo(),
+        )
+    }
 
     /**
      * Apply the slider values encoded in [visualParams] onto this wearable using official
@@ -106,6 +149,24 @@ data class LLWearable(
                 merged[spec.wearableParamId] = VisualParams.normalizedToWearableFloat(spec, normalized)
             }
         }
+        return copy(version = FORMAT_VERSION, parameters = merged)
+    }
+
+    /**
+     * Apply all canonical `group="0"` wire parameters owned by [slot] encoded in [visualParams]
+     * onto this wearable using official `avatar_lad.xml` ranges (covering both curated sliders
+     * and uncurated wearable parameters), preserving all other parameters, permissions, sale info,
+     * description, and textures.
+     */
+    fun withSlotVisualParams(
+        visualParams: ByteArray,
+        slot: WearableType? = wearableType,
+    ): LLWearable {
+        val targetSlot = slot ?: return this
+        val extracted = VisualParams.extractWireParams(targetSlot, visualParams)
+        if (extracted.isEmpty()) return this
+        val merged = LinkedHashMap<Int, Float>(parameters)
+        merged.putAll(extracted)
         return copy(version = FORMAT_VERSION, parameters = merged)
     }
 
@@ -276,14 +337,14 @@ data class LLWearable(
             }
             idx++
 
-            val name = if (idx < lines.size && !isSectionHeader(lines[idx])) {
+            val name = if (idx < lines.size) {
                 lines[idx++].trimEnd()
             } else {
                 ""
             }
 
             // Optional description line before the `permissions` block (v22 writes a line even when empty).
-            val description = if (idx < lines.size && !isSectionHeader(lines[idx])) {
+            val description = if (idx < lines.size && !isStrictSectionStart(lines, idx)) {
                 lines[idx++].trimEnd()
             } else {
                 ""
@@ -381,14 +442,32 @@ data class LLWearable(
 
         private val WHITESPACE_REGEX = Regex("\\s+")
 
-        private fun isSectionHeader(rawLine: String): Boolean {
-            val t = rawLine.trim()
-            return t.startsWith("permissions") ||
-                t.startsWith("sale_info") ||
-                t.startsWith("type ") ||
-                t.startsWith("type\t") ||
-                t.startsWith("parameters") ||
-                t.startsWith("textures")
+        private fun isBracedSectionHeader(lines: List<String>, idx: Int): Boolean {
+            val trimmed = lines[idx].trim()
+            if (trimmed.isEmpty()) return false
+            val tokens = trimmed.split(WHITESPACE_REGEX)
+            if (tokens[0] != "permissions" && tokens[0] != "sale_info") return false
+            val validHeader = tokens.size == 1 || (tokens.size == 2 && tokens[1].toIntOrNull() != null)
+            if (!validHeader) return false
+            var next = idx + 1
+            while (next < lines.size && lines[next].trim().isEmpty()) next++
+            return next < lines.size && lines[next].trim() == "{"
+        }
+
+        private fun isStrictSectionStart(lines: List<String>, idx: Int): Boolean {
+            val trimmed = lines[idx].trim()
+            if (trimmed.isEmpty()) return false
+            val tokens = trimmed.split(WHITESPACE_REGEX)
+            return when (tokens[0]) {
+                "permissions", "sale_info" -> isBracedSectionHeader(lines, idx)
+
+                "type", "parameters", "textures" ->
+                    tokens.size == 2 &&
+                        tokens[1].toIntOrNull() != null &&
+                        ((idx + 1) until lines.size).none { isBracedSectionHeader(lines, it) }
+
+                else -> false
+            }
         }
 
         private fun ensureStandardParamArray(base: ByteArray): ByteArray = if (base.size >= VisualParams.STANDARD_PARAM_COUNT) {

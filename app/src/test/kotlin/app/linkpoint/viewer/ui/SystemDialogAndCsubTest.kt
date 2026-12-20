@@ -465,9 +465,18 @@ class SystemDialogAndCsubTest {
         registry.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "shape")
         registry.select(ScreenSubViewRegistry.SCREEN_OUTFITS, "studio")
         assertEquals("appearance", registry.activeSubView(ScreenSubViewRegistry.SCREEN_OUTFITS))
+        val outfitsEntries = registry.entriesFor(ScreenSubViewRegistry.SCREEN_OUTFITS)
         assertEquals(
-            listOf("outfits", "appearance"),
-            registry.entriesFor(ScreenSubViewRegistry.SCREEN_OUTFITS).map { it.id },
+            listOf("outfits", "saved", "appearance"),
+            outfitsEntries.map { it.id },
+        )
+        assertEquals(
+            listOf("WORN", "SAVED", "APP"),
+            outfitsEntries.map { it.shortLabel },
+        )
+        assertEquals(
+            listOf("01", "02", "03"),
+            outfitsEntries.map { it.code },
         )
 
         registry.reset()
@@ -513,7 +522,7 @@ class SystemDialogAndCsubTest {
         assertEquals(ScreenSubViewRegistry.SCREEN_OBJECTS, resolveSubViewKey(NavDestination.MORE, "AREA_SEARCH", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_PARCEL, resolveSubViewKey(NavDestination.MORE, "PARCEL", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_TRANSACTIONS, resolveSubViewKey(NavDestination.MORE, "TRANSACTIONS", null))
-        assertEquals(ScreenSubViewRegistry.SCREEN_TELEPORT, resolveSubViewKey(NavDestination.MORE, "TELEPORT", null))
+        assertNull(resolveSubViewKey(NavDestination.MORE, "TELEPORT", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_MUTE_LIST, resolveSubViewKey(NavDestination.MORE, "BLOCKED", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_SETTINGS, resolveSubViewKey(NavDestination.MORE, "SETTINGS", null))
         assertEquals(ScreenSubViewRegistry.SCREEN_DIAGNOSTICS, resolveSubViewKey(NavDestination.MORE, "DIAGNOSTICS", null))
@@ -530,11 +539,27 @@ class SystemDialogAndCsubTest {
         assertEquals("-5m", RadarElevationLogic.formatElevationDelta(-5))
         assertEquals("LEVEL", RadarElevationLogic.formatElevationDelta(0))
 
-        assertEquals("N", RadarElevationLogic.computeCompassBearing(0f, 10f))
-        assertEquals("E", RadarElevationLogic.computeCompassBearing(10f, 0f))
-        assertEquals("S", RadarElevationLogic.computeCompassBearing(0f, -10f))
-        assertEquals("W", RadarElevationLogic.computeCompassBearing(-10f, 0f))
-        assertEquals("NE", RadarElevationLogic.computeCompassBearing(10f, 10f))
+        assertEquals(R.string.social_radar_compass_north, RadarElevationLogic.computeCompassBearing(0f, 10f))
+        assertEquals(R.string.social_radar_compass_east, RadarElevationLogic.computeCompassBearing(10f, 0f))
+        assertEquals(R.string.social_radar_compass_south, RadarElevationLogic.computeCompassBearing(0f, -10f))
+        assertEquals(R.string.social_radar_compass_west, RadarElevationLogic.computeCompassBearing(-10f, 0f))
+        assertEquals(R.string.social_radar_compass_north_east, RadarElevationLogic.computeCompassBearing(10f, 10f))
+
+        // Non-finite wire values are unknown, never a crash or a
+        // fabricated LEVEL/North; extreme deltas saturate.
+        assertNull(RadarElevationLogic.computeElevationDeltaMeters(Float.NaN, 22.0f))
+        assertNull(RadarElevationLogic.computeElevationDeltaMeters(22.0f, Float.NaN))
+        assertEquals(
+            Int.MAX_VALUE,
+            RadarElevationLogic.computeElevationDeltaMeters(Float.POSITIVE_INFINITY, 22.0f),
+        )
+        assertEquals(
+            Int.MIN_VALUE,
+            RadarElevationLogic.computeElevationDeltaMeters(Float.NEGATIVE_INFINITY, 22.0f),
+        )
+        assertNull(RadarElevationLogic.computeCompassBearing(0f, 0f))
+        assertNull(RadarElevationLogic.computeCompassBearing(Float.NaN, 10f))
+        assertNull(RadarElevationLogic.computeCompassBearing(10f, Float.POSITIVE_INFINITY))
     }
 
     @Test
@@ -566,6 +591,7 @@ class SystemDialogAndCsubTest {
 
         val summary = GridConsoleLogic.summarize(logs)
         assertEquals(3, summary.entries)
+        assertEquals(1, summary.info)
         assertEquals(1, summary.warnings)
         assertEquals(1, summary.errors)
 
@@ -574,6 +600,73 @@ class SystemDialogAndCsubTest {
         assertEquals(listOf(warn), GridConsoleLogic.filterLogs(logs, "all", "handshake"))
         assertEquals(listOf(error), GridConsoleLogic.filterLogs(logs, "errors", "503"))
         assertTrue(GridConsoleLogic.filterLogs(logs, "errors", "handshake").isEmpty())
+
+        // Multi-severity filtering with explicit active level sets.
+        assertEquals(
+            listOf(warn, error),
+            GridConsoleLogic.filterLogs(logs, setOf(GridConsoleSeverity.WARN, GridConsoleSeverity.ERROR), ""),
+        )
+        assertEquals(
+            listOf(info),
+            GridConsoleLogic.filterLogs(logs, setOf(GridConsoleSeverity.INFO), ""),
+        )
+        assertTrue(GridConsoleLogic.filterLogs(logs, emptySet(), "").isEmpty())
+        assertEquals(
+            listOf(warn),
+            GridConsoleLogic.filterLogs(logs, setOf(GridConsoleSeverity.INFO, GridConsoleSeverity.WARN), "UDP"),
+        )
+
+        // Pause snapshot buffered-count tracking (newest-first storage).
+        val newest = TelemetryEntry(
+            timestamp = "12:00:04",
+            category = "NET",
+            code = "PING",
+            message = "Heartbeat",
+        )
+        val newest2 = TelemetryEntry(
+            timestamp = "12:00:05",
+            category = "NET",
+            code = "PONG",
+            message = "Heartbeat ack",
+        )
+        val snapshotNewestFirst = listOf(error, warn, info)
+        assertEquals(0, GridConsoleLogic.countBufferedSincePause(snapshotNewestFirst, snapshotNewestFirst))
+        assertEquals(
+            2,
+            GridConsoleLogic.countBufferedSincePause(listOf(newest2, newest, error, warn, info), snapshotNewestFirst),
+        )
+        assertEquals(
+            2,
+            GridConsoleLogic.countBufferedSincePause(listOf(newest2, newest), emptyList()),
+        )
+        // Evicted head (e.g. >100 entries rolled past buffer cap) reports full live buffer size.
+        assertEquals(
+            2,
+            GridConsoleLogic.countBufferedSincePause(listOf(newest2, newest), snapshotNewestFirst),
+        )
+        assertEquals(0, GridConsoleLogic.countBufferedSincePause(emptyList(), snapshotNewestFirst))
+
+        // Empty-state cause resolution.
+        assertEquals(
+            GridConsoleEmptyState.NO_LOGS,
+            GridConsoleLogic.resolveEmptyState(0, GridConsoleLogic.ALL_SEVERITIES, ""),
+        )
+        assertEquals(
+            GridConsoleEmptyState.ALL_SEVERITIES_OFF,
+            GridConsoleLogic.resolveEmptyState(3, emptySet(), ""),
+        )
+        assertEquals(
+            GridConsoleEmptyState.QUERY_NO_MATCH,
+            GridConsoleLogic.resolveEmptyState(3, GridConsoleLogic.ALL_SEVERITIES, "nomatch"),
+        )
+        assertEquals(
+            GridConsoleEmptyState.FILTER_NO_MATCH,
+            GridConsoleLogic.resolveEmptyState(3, setOf(GridConsoleSeverity.ERROR), ""),
+        )
+        assertEquals(
+            GridConsoleEmptyState.FILTER_NO_MATCH,
+            GridConsoleLogic.resolveEmptyState(3, setOf(GridConsoleSeverity.WARN), "nomatch"),
+        )
 
         val exported = GridConsoleLogic.formatLogsForExport(listOf(info, error))
         assertTrue(exported.contains("[12:00:01] [INFO] [CONNECTED] Circuit established"))
@@ -791,7 +884,7 @@ class SystemDialogAndCsubTest {
         assertTrue("GridConsoleScreen must provide download action", destinations.contains("grid_console_download_button"))
         assertTrue("GridConsoleScreen must provide clear action", destinations.contains("grid_console_clear_button"))
         assertTrue("TransactionsScreen must wire SCREEN_TRANSACTIONS", destinations.contains("ScreenSubViewRegistry.SCREEN_TRANSACTIONS"))
-        assertTrue("TeleportScreen must wire SCREEN_TELEPORT", destinations.contains("ScreenSubViewRegistry.SCREEN_TELEPORT"))
+        assertFalse("TransactionsScreen must not render duplicate in-body sub-view tabs", destinations.contains("transactions_subview_tabs"))
 
         assertTrue("Root must extract shared SubViewBarHost", root.contains("internal fun SubViewBarHost("))
         assertTrue("Root must gate shell and LCARS bars on hasLiveShellConsumer", root.contains("ScreenSubViewRegistry.hasLiveShellConsumer("))
@@ -813,7 +906,7 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.CSUB[ScreenSubViewRegistry.SCREEN_MUTE_LIST]?.map { it.id },
         )
         assertEquals(
-            listOf("general", "media", "permissions", "objects", "access", "terraform", "estate"),
+            listOf("general", "media", "permissions", "objects", "access", "terraform", "estate", "experiences"),
             ScreenSubViewRegistry.CSUB[ScreenSubViewRegistry.SCREEN_PARCEL]?.map { it.id },
         )
         assertEquals(
@@ -833,7 +926,6 @@ class SystemDialogAndCsubTest {
             "GROUPS",
             "PARCEL",
             "TRANSACTIONS",
-            "TELEPORT",
             "BLOCKED",
             "SETTINGS",
             "CACHE",
@@ -855,7 +947,7 @@ class SystemDialogAndCsubTest {
                 resolveSubViewKey(NavDestination.MORE, sub, null, null)?.let(::add)
             }
         }
-        assertEquals(20, mappedKeys.size)
+        assertEquals(19, mappedKeys.size)
         assertEquals(ScreenSubViewRegistry.LIVE_SHELL_SCREENS, mappedKeys)
 
         val consumerFilesByKey = mapOf(
@@ -873,7 +965,6 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.SCREEN_TRANSACTIONS to "app/linkpoint/viewer/ui/DestinationScreens.kt",
             ScreenSubViewRegistry.SCREEN_MUTE_LIST to "app/linkpoint/viewer/ui/BlockedListScreen.kt",
             ScreenSubViewRegistry.SCREEN_SEARCH to "app/linkpoint/viewer/ui/GridSearchScreen.kt",
-            ScreenSubViewRegistry.SCREEN_TELEPORT to "app/linkpoint/viewer/ui/DestinationScreens.kt",
             ScreenSubViewRegistry.SCREEN_SETTINGS to "app/linkpoint/viewer/ui/SettingsScreen.kt",
             ScreenSubViewRegistry.SCREEN_CACHE to "app/linkpoint/viewer/ui/MoreScreens.kt",
             ScreenSubViewRegistry.SCREEN_DIAGNOSTICS to "app/linkpoint/viewer/ui/MoreScreens.kt",
@@ -978,7 +1069,6 @@ class SystemDialogAndCsubTest {
             ScreenSubViewRegistry.SCREEN_TRANSACTIONS,
             ScreenSubViewRegistry.SCREEN_MUTE_LIST,
             ScreenSubViewRegistry.SCREEN_SEARCH,
-            ScreenSubViewRegistry.SCREEN_TELEPORT,
             ScreenSubViewRegistry.SCREEN_SETTINGS,
             ScreenSubViewRegistry.SCREEN_CACHE,
             ScreenSubViewRegistry.SCREEN_DIAGNOSTICS,
@@ -999,6 +1089,7 @@ class SystemDialogAndCsubTest {
         val excludedKeys = listOf(
             ScreenSubViewRegistry.SCREEN_WORLD,
             ScreenSubViewRegistry.SCREEN_BUILD,
+            ScreenSubViewRegistry.SCREEN_TELEPORT,
         )
         for (excludedKey in excludedKeys) {
             assertFalse(

@@ -2,6 +2,7 @@ package app.linkpoint.viewer.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -11,10 +12,15 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import app.linkpoint.core.voice.VoiceController
 import app.linkpoint.core.voice.VoiceSessionState
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.audio.AppAudioFocusCoordinator
+import app.linkpoint.viewer.audio.SystemAudioPolicyGate
+import app.linkpoint.viewer.ui.UiText
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * UI-observable state machine for push-to-dictate voice input in [app.linkpoint.viewer.ui.WorldChatBar].
@@ -34,7 +40,7 @@ sealed class DictationState {
 
     data class Error(
         val errorCode: Int,
-        val message: String,
+        val message: UiText,
         val recoverable: Boolean = true,
         val sequence: Long = 0L,
     ) : DictationState()
@@ -426,14 +432,23 @@ class AndroidSpeechRecognizerClient internal constructor(
 class ChatVoiceDictationController(
     private val clientFactory: () -> SpeechRecognizerClient,
     private val voiceMicCoordinator: VoiceMicCoordinator? = null,
+    private val onListeningStateChanged: (Boolean) -> Unit = {},
+    private val audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+    private val systemAudioPolicyGate: SystemAudioPolicyGate? = null,
 ) : DefaultLifecycleObserver {
 
     constructor(
         context: Context,
         voiceController: VoiceController? = null,
+        onListeningStateChanged: (Boolean) -> Unit = {},
+        audioFocusCoordinator: AppAudioFocusCoordinator? = null,
+        systemAudioPolicyGate: SystemAudioPolicyGate? = null,
     ) : this(
         clientFactory = { AndroidSpeechRecognizerClient(context) },
         voiceMicCoordinator = voiceController?.let { VoiceControllerMicCoordinator(it) },
+        onListeningStateChanged = onListeningStateChanged,
+        audioFocusCoordinator = audioFocusCoordinator,
+        systemAudioPolicyGate = systemAudioPolicyGate,
     )
 
     private val _state = MutableStateFlow<DictationState>(DictationState.Idle)
@@ -441,8 +456,16 @@ class ChatVoiceDictationController(
 
     private var client: SpeechRecognizerClient? = null
     private var voiceMicTemporarilyMuted = false
+    private var notifiedListening = false
     private var stopRequested = false
     private var sequenceCounter = 0L
+    private val activeFocusOwner = AtomicReference<Any?>(null)
+
+    private fun notifyListeningState(listening: Boolean) {
+        if (notifiedListening == listening) return
+        notifiedListening = listening
+        onListeningStateChanged(listening)
+    }
 
     private val callback = object : SpeechRecognitionCallback {
         override fun onReadyForSpeech() {
@@ -462,7 +485,9 @@ class ChatVoiceDictationController(
         override fun onResults(text: String) {
             if (_state.value !is DictationState.Listening) return
             stopRequested = false
+            abandonDictationFocus()
             restoreVoiceMicIfNeeded()
+            notifyListeningState(false)
             val trimmed = text.trim()
             if (trimmed.isEmpty()) {
                 _state.value = DictationState.Error(
@@ -482,7 +507,9 @@ class ChatVoiceDictationController(
         override fun onError(errorCode: Int) {
             if (_state.value !is DictationState.Listening) return
             stopRequested = false
+            abandonDictationFocus()
             restoreVoiceMicIfNeeded()
+            notifyListeningState(false)
             _state.value = DictationState.Error(
                 errorCode = errorCode,
                 message = mapErrorMessage(errorCode),
@@ -492,10 +519,42 @@ class ChatVoiceDictationController(
         }
     }
 
-    /** Begins listening for speech, temporarily muting live spatial voice if needed. */
+    /** Begins listening for speech, gating on OS call mode and dictation audio focus. */
     fun startListening(languageTag: String? = null) {
         if (_state.value is DictationState.Listening) return
         stopRequested = false
+
+        if (systemAudioPolicyGate?.isAudioModeNormal() == false) {
+            _state.value = DictationState.Error(
+                errorCode = SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
+                message = UiText.DynamicString(CALL_ACTIVE_ERROR_MESSAGE),
+                recoverable = true,
+                sequence = ++sequenceCounter,
+            )
+            return
+        }
+
+        val focusCoordinator = audioFocusCoordinator
+        var focusOwner: Any? = null
+        if (focusCoordinator != null) {
+            abandonDictationFocus()
+            val owner = Any()
+            activeFocusOwner.set(owner)
+            val result = focusCoordinator.requestDictationFocus(owner) { change ->
+                onDictationFocusChange(owner, change)
+            }
+            if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED || activeFocusOwner.get() !== owner) {
+                val _ = activeFocusOwner.compareAndSet(owner, null)
+                _state.value = DictationState.Error(
+                    errorCode = SpeechRecognizer.ERROR_AUDIO,
+                    message = UiText.DynamicString(FOCUS_DENIED_ERROR_MESSAGE),
+                    recoverable = true,
+                    sequence = ++sequenceCounter,
+                )
+                return
+            }
+            focusOwner = owner
+        }
 
         if (voiceMicCoordinator?.isVoiceMicLive() == true) {
             voiceMicCoordinator.setVoiceMicMuted(true)
@@ -508,12 +567,17 @@ class ChatVoiceDictationController(
             partialText = "",
             voiceMicTemporarilyMuted = voiceMicTemporarilyMuted,
         )
+        notifyListeningState(true)
 
         try {
             val activeClient = ensureClient()
             activeClient.startListening(languageTag)
         } catch (_: RuntimeException) {
+            if (focusOwner != null) {
+                abandonDictationFocus(expectedOwner = focusOwner)
+            }
             restoreVoiceMicIfNeeded()
+            notifyListeningState(false)
             _state.value = DictationState.Error(
                 errorCode = SpeechRecognizer.ERROR_CLIENT,
                 message = mapErrorMessage(SpeechRecognizer.ERROR_CLIENT),
@@ -544,10 +608,24 @@ class ChatVoiceDictationController(
 
     /** Immediately aborts any active dictation session and restores spatial voice mic state. */
     fun cancel() {
+        cancelInternal(externalLoss = false, transientExternalLoss = false)
+    }
+
+    private fun cancelInternal(
+        externalLoss: Boolean,
+        transientExternalLoss: Boolean,
+        expectedFocusOwner: Any? = null,
+    ) {
         val wasListening = _state.value is DictationState.Listening
         stopRequested = false
+        abandonDictationFocus(
+            expectedOwner = expectedFocusOwner,
+            externalLoss = externalLoss,
+            transientExternalLoss = transientExternalLoss,
+        )
         _state.value = DictationState.Idle
         restoreVoiceMicIfNeeded()
+        notifyListeningState(false)
         if (wasListening) {
             try {
                 client?.cancel()
@@ -566,8 +644,10 @@ class ChatVoiceDictationController(
     /** Releases the underlying [SpeechRecognizerClient] and restores any muted voice state. */
     fun release() {
         stopRequested = false
+        abandonDictationFocus()
         _state.value = DictationState.Idle
         restoreVoiceMicIfNeeded()
+        notifyListeningState(false)
         val active = client
         client = null
         if (active != null) {
@@ -576,6 +656,49 @@ class ChatVoiceDictationController(
                 active.destroy()
             } catch (_: RuntimeException) {
             }
+        }
+    }
+
+    private fun onDictationFocusChange(
+        owner: Any,
+        focusChange: Int,
+    ) {
+        if (activeFocusOwner.get() !== owner) return
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                cancelInternal(
+                    externalLoss = true,
+                    transientExternalLoss = false,
+                    expectedFocusOwner = owner,
+                )
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                cancelInternal(
+                    externalLoss = false,
+                    transientExternalLoss = true,
+                    expectedFocusOwner = owner,
+                )
+            }
+        }
+    }
+
+    private fun abandonDictationFocus(
+        expectedOwner: Any? = null,
+        externalLoss: Boolean = false,
+        transientExternalLoss: Boolean = false,
+    ) {
+        val owner = if (expectedOwner != null) {
+            if (activeFocusOwner.compareAndSet(expectedOwner, null)) expectedOwner else null
+        } else {
+            activeFocusOwner.getAndSet(null)
+        }
+        if (owner != null) {
+            audioFocusCoordinator?.abandonDictationFocus(
+                owner = owner,
+                externalLoss = externalLoss,
+                transientExternalLoss = transientExternalLoss,
+            )
         }
     }
 
@@ -605,35 +728,40 @@ class ChatVoiceDictationController(
     }
 
     companion object {
-        internal fun mapErrorMessage(errorCode: Int): String = when (errorCode) {
+        internal const val CALL_ACTIVE_ERROR_MESSAGE: String =
+            "Voice dictation is unavailable during an active call."
+        internal const val FOCUS_DENIED_ERROR_MESSAGE: String =
+            "Voice dictation could not acquire audio focus. Try again."
+
+        internal fun mapErrorMessage(errorCode: Int): UiText = when (errorCode) {
             SpeechRecognizer.ERROR_AUDIO ->
-                "Microphone audio error during dictation."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_audio)
 
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                "Microphone permission is required for voice dictation."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_permission_denied)
 
             SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                "Speech recognition network error. Try again."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_network)
 
             SpeechRecognizer.ERROR_NO_MATCH ->
-                "Didn't catch that. Tap the mic to try again."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_no_match)
 
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                "Speech recognizer is busy. Try again in a moment."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_busy)
 
             SpeechRecognizer.ERROR_SERVER ->
-                "Speech recognition service error. Try again."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_server)
 
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                "No speech heard. Tap the mic to try again."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_speech_timeout)
 
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
             ->
-                "Current language is unavailable for speech dictation."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_language_unavailable)
 
             else ->
-                "Voice dictation failed. Tap the mic to try again."
+                UiText.StringResource(R.string.world_world_chat_bar_dictate_error_failed)
         }
     }
 }

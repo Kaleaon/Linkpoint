@@ -16,10 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -60,17 +57,21 @@ import app.linkpoint.core.model.ParcelPurchaseValidationResult
 import app.linkpoint.core.model.ParcelPurchaseValidator
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.ui.components.CommerceConfirmationDialogDefaults
+import app.linkpoint.viewer.ui.components.CommerceLedgerBreakdownCard
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SkinCheckboxIndicator
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
-import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedCommerceConfirmationDialog
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedDropdownSelector
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
+import app.linkpoint.viewer.ui.components.audioSelectable
+import app.linkpoint.viewer.ui.components.audioToggleable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -108,37 +109,59 @@ object BuyLandModalDefaults {
         }
     }
 
-    /** Human-readable reason when a purchase validation fails. */
+    /** Localized reason when a purchase validation fails, or `null` when [reason] is [ParcelPurchaseValidationResult.Valid]. */
     fun validationSummary(
         reason: ParcelPurchaseValidationResult,
         locale: Locale = Locale.getDefault(),
-    ): String = when (reason) {
-        is ParcelPurchaseValidationResult.Valid -> ""
+    ): UiText? = when (reason) {
+        is ParcelPurchaseValidationResult.Valid -> null
 
-        ParcelPurchaseValidationResult.NoParcelSelected -> "No parcel is currently selected."
+        ParcelPurchaseValidationResult.NoParcelSelected ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_no_parcel)
 
-        ParcelPurchaseValidationResult.NotForSale -> "This parcel is not marked for sale."
+        ParcelPurchaseValidationResult.NotForSale ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_not_for_sale)
 
-        ParcelPurchaseValidationResult.InvalidPrice -> "Parcel sale price is invalid."
+        ParcelPurchaseValidationResult.InvalidPrice ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_invalid_price)
 
-        is ParcelPurchaseValidationResult.RestrictedToAnotherBuyer -> "This parcel is reserved for another buyer."
+        is ParcelPurchaseValidationResult.RestrictedToAnotherBuyer ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_restricted_buyer)
 
-        ParcelPurchaseValidationResult.BalanceUnavailable -> "Live L$ balance is currently unavailable."
+        ParcelPurchaseValidationResult.BalanceUnavailable ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_balance_unavailable)
 
         is ParcelPurchaseValidationResult.InsufficientBalance ->
-            "Insufficient L$ balance (short by L$ ${formatWholeNumber(reason.shortfall, locale)})."
+            UiText.StringResource(
+                R.string.commerce_buy_land_validation_insufficient_balance,
+                LocaleFormatters.formatLinden(reason.shortfall, locale = locale),
+            )
 
-        ParcelPurchaseValidationResult.CovenantNotLoaded -> "Estate covenant has not finished loading."
+        ParcelPurchaseValidationResult.CovenantNotLoaded ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_covenant_not_loaded)
 
-        ParcelPurchaseValidationResult.CovenantNotAccepted -> "You must accept the estate covenant before purchasing."
+        ParcelPurchaseValidationResult.CovenantNotAccepted ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_covenant_not_accepted)
 
-        ParcelPurchaseValidationResult.NoEligibleGroupSelected -> "Select an eligible group with land-deed powers."
+        ParcelPurchaseValidationResult.NoEligibleGroupSelected ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_no_eligible_group)
 
         is ParcelPurchaseValidationResult.MissingGroupLandDeedPower ->
-            "You lack land-deed powers in ${reason.groupName}."
+            UiText.StringResource(
+                R.string.commerce_buy_land_validation_missing_group_power,
+                reason.groupName,
+            )
 
-        ParcelPurchaseValidationResult.PassNotEnabled -> "Parcel access passes are not enabled."
+        ParcelPurchaseValidationResult.PassNotEnabled ->
+            UiText.StringResource(R.string.commerce_buy_land_validation_pass_not_enabled)
     }
+
+    /** Localized [validationSummary] for production UI. */
+    fun validationSummary(
+        context: Context,
+        reason: ParcelPurchaseValidationResult,
+        locale: Locale = Locale.getDefault(),
+    ): String = validationSummary(reason, locale)?.asString(context).orEmpty()
 }
 
 /** Open a validated `https://` URL in the system browser; returns false if rejected or unable to launch. */
@@ -198,8 +221,10 @@ fun rememberEstateCovenantState(
                 throw e
             } catch (e: Exception) {
                 state = CovenantLoadState.Failed(
-                    e.message?.takeIf { it.isNotBlank() }
-                        ?: context.getString(R.string.commerce_buy_land_covenant_request_failed),
+                    e.toUserFacingError(
+                        context = context,
+                        fallbackResId = R.string.commerce_buy_land_covenant_request_failed,
+                    ),
                 )
                 return@LaunchedEffect
             }
@@ -221,8 +246,10 @@ fun rememberEstateCovenantState(
             throw e
         } catch (e: Exception) {
             CovenantLoadState.Failed(
-                e.message?.takeIf { it.isNotBlank() }
-                    ?: context.getString(R.string.commerce_buy_land_covenant_request_failed),
+                e.toUserFacingError(
+                    context = context,
+                    fallbackResId = R.string.commerce_buy_land_covenant_request_failed,
+                ),
             )
         }
     }
@@ -417,13 +444,22 @@ fun BuyLandModal(
     val parcelTitle = parcel.name.ifBlank { "Parcel" }
     val formattedArea = BuyLandModalDefaults.formatWholeNumber(parcel.areaSqm)
     val formattedPrice = BuyLandModalDefaults.formatWholeNumber(parcel.salePrice)
-    val formattedBalance = balance?.let { "L$ ${BuyLandModalDefaults.formatWholeNumber(it)}" } ?: "L$ —"
+    val formattedBalance = balance?.let { LocaleFormatters.formatLinden(it) } ?: LocaleFormatters.isolateLtr("L$ —")
+    val projectedBalance = balance?.let { it - parcel.salePrice }
+    val formattedProjectedBalance = projectedBalance?.let {
+        CommerceConfirmationDialogDefaults.formatSignedLinden(it) { amount ->
+            BuyLandModalDefaults.formatWholeNumber(amount)
+        }
+    } ?: LocaleFormatters.isolateLtr("L$ —")
 
-    ThemedDialog(
+    ThemedCommerceConfirmationDialog(
         title = stringResource(R.string.commerce_buy_land_title),
-        subtitle = stringResource(R.string.commerce_buy_land_subtitle, parcelTitle, formattedArea),
+        subtitle = stringResource(
+            R.string.commerce_buy_land_subtitle,
+            LocaleFormatters.isolateBidi(parcelTitle),
+            LocaleFormatters.isolateLtr(formattedArea),
+        ),
         onDismissRequest = onDismiss,
-        accentColor = cs.primary,
         modifier = modifier.testTag("buy_land_modal"),
     ) {
         Column(
@@ -433,7 +469,7 @@ fun BuyLandModal(
             // 1. Segmented ownership toggle: Buy for Myself / Buy for Group
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Surface(
-                    shape = CircleShape,
+                    shape = MaterialTheme.shapes.medium,
                     color = cs.surfaceContainerLow,
                     border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.5f)),
                     modifier = Modifier.fillMaxWidth(),
@@ -504,101 +540,79 @@ fun BuyLandModal(
                 }
             }
 
-            // 2. Parcel Price & Current Balance summary card
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = cs.surfaceContainerLow,
-                border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.commerce_buy_land_sale_price),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = cs.onSurfaceVariant,
-                        )
-                        Text(
-                            text = "L$ $formattedPrice",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cs.primary,
-                            modifier = Modifier.testTag("buy_land_sale_price"),
-                        )
-                    }
-                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.commerce_linden_payment_modal_current_balance),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = cs.onSurfaceVariant,
-                            )
-                            Text(
-                                text = formattedBalance,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = if (balance != null && balance!! < parcel.salePrice) cs.error else cs.onSurface,
-                                modifier = Modifier.testTag("buy_land_current_balance"),
+            // 2. Parcel Price, Current Balance, and Projected Balance ledger card
+            val hasShortfall = balance != null && parcel.salePrice > 0 && balance!! < parcel.salePrice
+            val isBalanceUnavailable = balance == null && parcel.salePrice > 0
+            CommerceLedgerBreakdownCard(
+                amountLabel = stringResource(R.string.commerce_buy_land_sale_price),
+                amountValue = LocaleFormatters.formatLinden(parcel.salePrice),
+                amountTestTag = "buy_land_sale_price",
+                amountIsError = hasShortfall,
+                currentBalanceLabel = stringResource(R.string.commerce_linden_payment_modal_current_balance),
+                currentBalanceValue = formattedBalance,
+                currentBalanceTestTag = "buy_land_current_balance",
+                currentBalanceIsError = balance != null && balance!! < parcel.salePrice,
+                projectedBalanceLabel = stringResource(R.string.commerce_ledger_projected_balance),
+                projectedBalanceValue = formattedProjectedBalance,
+                projectedBalanceTestTag = "buy_land_projected_balance",
+                projectedBalanceIsError = projectedBalance != null && projectedBalance < 0,
+                currentBalanceTrailingAction = if (buyCurrencyUrl != null) {
+                    {
+                        ThemedButton(
+                            onClick = {
+                                val _ = launchValidatedHttpsUrl(context, buyCurrencyUrl)
+                            },
+                            variant = ThemedButtonVariant.OUTLINED,
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("buy_land_buy_l_btn"),
+                        ) {
+                            Text(stringResource(R.string.commerce_linden_payment_modal_buy_l))
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
                             )
                         }
-                        if (buyCurrencyUrl != null) {
-                            ThemedButton(
-                                onClick = { launchValidatedHttpsUrl(context, buyCurrencyUrl) },
-                                variant = ThemedButtonVariant.OUTLINED,
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("buy_land_buy_l_btn"),
-                            ) {
-                                Text(stringResource(R.string.commerce_linden_payment_modal_buy_l))
-                                Spacer(Modifier.width(4.dp))
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                    }
+                } else {
+                    null
+                },
+                warningCallout = if (hasShortfall || isBalanceUnavailable) {
+                    {
+                        when {
+                            hasShortfall -> {
+                                val shortfall = BuyLandModalDefaults.formatWholeNumber(parcel.salePrice - balance!!)
+                                Text(
+                                    text = stringResource(
+                                        R.string.commerce_buy_land_shortfall,
+                                        LocaleFormatters.isolateLtr(shortfall),
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.error,
+                                    modifier = Modifier
+                                        .linkpointPoliteStatus()
+                                        .testTag("buy_land_shortfall_error"),
+                                )
+                            }
+
+                            isBalanceUnavailable -> {
+                                Text(
+                                    text = stringResource(R.string.commerce_buy_land_balance_unavailable),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.error,
+                                    modifier = Modifier
+                                        .linkpointPoliteStatus()
+                                        .testTag("buy_land_balance_unavailable"),
                                 )
                             }
                         }
                     }
-                    when {
-                        balance != null && parcel.salePrice > 0 && balance!! < parcel.salePrice -> {
-                            val shortfall = BuyLandModalDefaults.formatWholeNumber(parcel.salePrice - balance!!)
-                            Text(
-                                text = stringResource(R.string.commerce_buy_land_shortfall, shortfall),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.error,
-                                modifier = Modifier
-                                    .linkpointPoliteStatus()
-                                    .testTag("buy_land_shortfall_error"),
-                            )
-                        }
-
-                        balance == null && parcel.salePrice > 0 -> {
-                            Text(
-                                text = stringResource(R.string.commerce_buy_land_balance_unavailable),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.error,
-                                modifier = Modifier
-                                    .linkpointPoliteStatus()
-                                    .testTag("buy_land_balance_unavailable"),
-                            )
-                        }
-                    }
-                }
-            }
+                } else {
+                    null
+                },
+            )
 
             // 3. Estate Covenant section
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -645,7 +659,7 @@ fun BuyLandModal(
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = 48.dp)
                             .clip(MaterialTheme.shapes.small)
-                            .toggleable(
+                            .audioToggleable(
                                 value = covenantAccepted,
                                 role = Role.Checkbox,
                                 onValueChange = {
@@ -709,7 +723,7 @@ fun BuyLandModal(
                                 onStatus(
                                     context.getString(
                                         R.string.commerce_buy_land_sent,
-                                        BuyLandModalDefaults.formatWholeNumber(result.notice.amount),
+                                        LocaleFormatters.isolateLtr(BuyLandModalDefaults.formatWholeNumber(result.notice.amount)),
                                     ),
                                 )
                                 onDismiss()
@@ -718,7 +732,7 @@ fun BuyLandModal(
                             is ParcelPurchaseSubmissionResult.Rejected -> {
                                 val message = context.getString(
                                     R.string.commerce_buy_land_rejected,
-                                    BuyLandModalDefaults.validationSummary(result.reason),
+                                    BuyLandModalDefaults.validationSummary(context, result.reason),
                                 )
                                 submissionError = message
                                 onStatus(message)
@@ -740,7 +754,10 @@ fun BuyLandModal(
                         .testTag("buy_land_confirm_btn"),
                 ) {
                     Text(
-                        text = stringResource(R.string.commerce_buy_land_confirm_price, formattedPrice),
+                        text = stringResource(
+                            R.string.commerce_buy_land_confirm_price,
+                            LocaleFormatters.isolateLtr(formattedPrice),
+                        ),
                     )
                 }
             }
@@ -759,9 +776,9 @@ private fun OwnershipTogglePill(
     Box(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
-            .clip(CircleShape)
+            .clip(MaterialTheme.shapes.medium)
             .background(if (selected) cs.primaryContainer else cs.surfaceContainerLow)
-            .selectable(
+            .audioSelectable(
                 selected = selected,
                 role = Role.RadioButton,
                 onClick = onClick,

@@ -249,6 +249,19 @@ class FollowCamSourceStack(
         return activeParams()
     }
 
+    /**
+     * Retain only entries whose source object ID is in [keepIds], preserving recency order of
+     * surviving entries, and return the remaining active snapshot (or null).
+     */
+    fun retainObjects(keepIds: Set<UUID>): FollowCamParams? {
+        if (keepIds.isEmpty()) {
+            entries.clear()
+            return null
+        }
+        val _ = entries.keys.retainAll(keepIds)
+        return activeParams()
+    }
+
     /** Clear all follow-camera sources from the stack. */
     fun clearAll() {
         entries.clear()

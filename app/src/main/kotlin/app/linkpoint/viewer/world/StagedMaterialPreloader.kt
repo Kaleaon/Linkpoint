@@ -146,6 +146,7 @@ internal object StagedMaterialPreloader {
         shouldPreloadCore: () -> Boolean = { needsCorePreload },
         prepareAttempt: suspend () -> Unit = {},
         optionalNames: List<String> = Materials.OPTIONAL_MATERIAL_NAMES,
+        resolveOptionalNames: () -> List<String> = { optionalNames },
         preloadCore: suspend () -> Map<String, PreparedMaterialPayload>,
         createEngine: (Map<String, PreparedMaterialPayload>?) -> E,
         requiresFirstFrame: (E) -> Boolean,
@@ -228,7 +229,7 @@ internal object StagedMaterialPreloader {
                     prepareAttempt()
                     val engine = initializeAndStageOptional(
                         needsCorePreload = shouldPreloadCore(),
-                        optionalNames = optionalNames,
+                        optionalNames = resolveOptionalNames(),
                         preloadCore = preloadCore,
                         createEngine = createEngine,
                         onEngineReady = { activeEngine ->
@@ -301,30 +302,62 @@ internal object StagedMaterialPreloader {
         onEngineReady(engine)
 
         if (shouldStageOptional(engine)) {
-            try {
-                for (name in optionalNames) {
-                    currentCoroutineContext().ensureActive()
-                    try {
-                        val payload = prepareOptional(name)
-                        currentCoroutineContext().ensureActive()
-                        if (attachOptional(engine, name, payload)) {
-                            currentCoroutineContext().ensureActive()
-                            warmOptionalVariant(engine, name)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (t: Throwable) {
-                        // An optional material must never take the whole viewport
-                        // down: skip it and keep staging the rest. The engine is
-                        // already published and renders without this material.
-                        onOptionalFailure(name, t)
-                    }
-                }
-            } catch (e: CancellationException) {
-                cancelPendingWarmups(engine)
-                throw e
-            }
+            val _ = stageMissingMaterials(
+                engine = engine,
+                missingNames = optionalNames,
+                prepareMaterial = prepareOptional,
+                attachMaterial = attachOptional,
+                warmMaterialVariant = warmOptionalVariant,
+                cancelPendingWarmups = cancelPendingWarmups,
+                onMaterialFailure = onOptionalFailure,
+            )
         }
         return engine
+    }
+
+    /**
+     * Incrementally prepare off-main-thread payloads, attach each material in [missingNames] on
+     * the caller's dispatcher, and schedule background shader variant warmup immediately after
+     * each successful attach. Returns the list of material names that were newly attached.
+     *
+     * Used both for initial optional material staging and for runtime [app.linkpoint.core.DeviceTier]
+     * upgrades that enable previously skipped optional materials or `prim_mirror`.
+     */
+    suspend fun <E> stageMissingMaterials(
+        engine: E,
+        missingNames: List<String>,
+        prepareMaterial: suspend (String) -> PreparedMaterialPayload,
+        attachMaterial: (E, String, PreparedMaterialPayload) -> Boolean,
+        warmMaterialVariant: (E, String) -> Unit = { _, _ -> },
+        cancelPendingWarmups: (E) -> Unit = {},
+        onMaterialFailure: (String, Throwable) -> Unit = { _, _ -> },
+    ): List<String> {
+        if (missingNames.isEmpty()) return emptyList()
+        val attached = mutableListOf<String>()
+        try {
+            for (name in missingNames) {
+                currentCoroutineContext().ensureActive()
+                try {
+                    val payload = prepareMaterial(name)
+                    currentCoroutineContext().ensureActive()
+                    if (attachMaterial(engine, name, payload)) {
+                        attached += name
+                        currentCoroutineContext().ensureActive()
+                        warmMaterialVariant(engine, name)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // An optional or deferred material must never take the whole viewport
+                    // down: skip it and keep staging the rest. The engine is already
+                    // published and renders without this material.
+                    onMaterialFailure(name, t)
+                }
+            }
+        } catch (e: CancellationException) {
+            cancelPendingWarmups(engine)
+            throw e
+        }
+        return attached
     }
 }

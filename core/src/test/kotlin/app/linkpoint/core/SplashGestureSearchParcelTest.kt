@@ -10,6 +10,7 @@ import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.WireWriter
 import app.linkpoint.core.scene.MeshSkinner
 import app.linkpoint.core.tools.ActiveGesture
+import app.linkpoint.core.tools.ChatTriggerMatch
 import app.linkpoint.core.tools.GestureEngine
 import app.linkpoint.core.tools.GestureStep
 import org.junit.Assert.assertEquals
@@ -232,6 +233,185 @@ class SplashGestureSearchParcelTest {
 
         assertNull(GestureEngine.matchChatTrigger("/waving", active))
         assertNull(GestureEngine.matchChatTrigger("just chatting", active))
+    }
+
+    @Test
+    fun matchChatTriggerPreservesNonSlashBlankReplacementAndMatchesWordBoundaries() {
+        val helloGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "StarterHello",
+            trigger = "hello",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val lolGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "StarterLol",
+            trigger = "lol",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val bowGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "SlashBow",
+            trigger = "/bow",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val active = listOf(helloGesture, lolGesture, bowGesture)
+
+        // Non-slash triggers with blank replaceWith preserve the full chat text.
+        assertEquals(helloGesture to "hello", GestureEngine.matchChatTrigger("hello", active))
+        assertEquals(helloGesture to "hello everyone", GestureEngine.matchChatTrigger("hello everyone", active))
+        assertEquals(helloGesture to "Oh hello there!", GestureEngine.matchChatTrigger("Oh hello there!", active))
+        assertEquals(helloGesture to "Oh, HELLO!", GestureEngine.matchChatTrigger("Oh, HELLO!", active))
+        assertEquals(lolGesture to "That was lol!", GestureEngine.matchChatTrigger("That was lol!", active))
+        assertEquals(helloGesture to "(hello)", GestureEngine.matchChatTrigger("(hello)", active))
+
+        // False-positive substring followed by a real word-boundary match still matches.
+        assertEquals(helloGesture to "helloworld hello", GestureEngine.matchChatTrigger("helloworld hello", active))
+
+        // Slash trigger with blank replaceWith strips exact, prefix, and mid-sentence occurrences.
+        assertEquals(bowGesture to "", GestureEngine.matchChatTrigger("/bow", active))
+        assertEquals(bowGesture to "good evening", GestureEngine.matchChatTrigger("/bow good evening", active))
+        assertEquals(bowGesture to "say now", GestureEngine.matchChatTrigger("say /bow now", active))
+
+        // Word-boundary enforcement prevents matching inside larger words.
+        assertNull(GestureEngine.matchChatTrigger("shell", active))
+        assertNull(GestureEngine.matchChatTrigger("helloworld", active))
+        assertNull(GestureEngine.matchChatTrigger("lollipops", active))
+        assertNull(GestureEngine.matchChatTrigger("/bowing", active))
+        assertNull(GestureEngine.matchChatTrigger("foo/bow", active))
+        assertNull(GestureEngine.matchChatTrigger("//bow", active))
+
+        // Non-blank replaceWith substitutes the matched mid-sentence trigger span and preserves surrounding text.
+        val howdyGesture = helloGesture.copy(replaceWith = "howdy")
+        assertEquals(
+            howdyGesture to "Oh howdy there!",
+            GestureEngine.matchChatTrigger("Oh hello there!", listOf(howdyGesture)),
+        )
+        assertEquals(
+            howdyGesture to "(howdy)!",
+            GestureEngine.matchChatTrigger("(HELLO)!", listOf(howdyGesture)),
+        )
+    }
+
+    @Test
+    fun matchChatTriggersMatchesMultipleTriggersDuplicateTriggersAndPreventsCascading() {
+        val helloGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "StarterHello",
+            trigger = "hello",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val bowGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "SlashBow",
+            trigger = "/bow",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val waveGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "SlashWave",
+            trigger = "/wave",
+            replaceWith = "",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val cheerGesture = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "SlashCheer",
+            trigger = "/cheer",
+            replaceWith = "cheers loudly",
+            steps = emptyList(),
+            loaded = true,
+        )
+
+        // Non-slash + slash trigger in one line: both match, slash trigger is stripped, non-slash text stays.
+        assertEquals(
+            ChatTriggerMatch(listOf(helloGesture, bowGesture), "hello"),
+            GestureEngine.matchChatTriggers("hello /bow", listOf(helloGesture, bowGesture)),
+        )
+
+        // Two blank slash triggers in one line strip cleanly to blank or single-spaced surrounding text.
+        assertEquals(
+            ChatTriggerMatch(listOf(waveGesture, bowGesture), ""),
+            GestureEngine.matchChatTriggers("/wave /bow", listOf(waveGesture, bowGesture)),
+        )
+        assertEquals(
+            ChatTriggerMatch(listOf(waveGesture, bowGesture), "say now"),
+            GestureEngine.matchChatTriggers("say /wave /bow now", listOf(waveGesture, bowGesture)),
+        )
+
+        // Mixed replacement and slash stripping in one line apply right-to-left without corrupting indices.
+        val waveReplace = waveGesture.copy(replaceWith = "waves warmly")
+        assertEquals(
+            ChatTriggerMatch(listOf(waveReplace, bowGesture, cheerGesture), "waves warmly and cheers loudly!"),
+            GestureEngine.matchChatTriggers("/wave /bow and /cheer!", listOf(waveReplace, bowGesture, cheerGesture)),
+        )
+
+        // Duplicate active triggers both match; first claimed edit wins for the shared span.
+        val bowFirst = bowGesture.copy(itemId = UUID.randomUUID(), name = "BowFirst", replaceWith = "bows deeply")
+        val bowSecond = bowGesture.copy(itemId = UUID.randomUUID(), name = "BowSecond", replaceWith = "curtsies")
+        assertEquals(
+            ChatTriggerMatch(listOf(bowFirst, bowSecond), "bows deeply everyone"),
+            GestureEngine.matchChatTriggers("/bow everyone", listOf(bowFirst, bowSecond)),
+        )
+
+        // Duplicate blank slash triggers both match and strip once cleanly.
+        val bowBlankSecond = bowGesture.copy(itemId = UUID.randomUUID(), name = "BowBlankSecond")
+        assertEquals(
+            ChatTriggerMatch(listOf(bowGesture, bowBlankSecond), "everyone"),
+            GestureEngine.matchChatTriggers("/bow everyone", listOf(bowGesture, bowBlankSecond)),
+        )
+
+        // Replacement text that equals another gesture's trigger does not cascade-trigger the second gesture.
+        val hiToBow = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "HiToBow",
+            trigger = "/hi",
+            replaceWith = "/bow",
+            steps = emptyList(),
+            loaded = true,
+        )
+        val hiToHello = ActiveGesture(
+            itemId = UUID.randomUUID(),
+            assetId = UUID.randomUUID(),
+            name = "HiToHello",
+            trigger = "/hi",
+            replaceWith = "hello",
+            steps = emptyList(),
+            loaded = true,
+        )
+        assertEquals(
+            ChatTriggerMatch(listOf(hiToBow), "/bow"),
+            GestureEngine.matchChatTriggers("/hi", listOf(hiToBow, bowGesture)),
+        )
+        assertEquals(
+            ChatTriggerMatch(listOf(hiToHello), "hello"),
+            GestureEngine.matchChatTriggers("/hi", listOf(hiToHello, helloGesture)),
+        )
+
+        // matchChatTrigger wrapper preserves first gesture with cumulative revised text.
+        assertEquals(
+            helloGesture to "hello",
+            GestureEngine.matchChatTrigger("hello /bow", listOf(helloGesture, bowGesture)),
+        )
     }
 
     @Test

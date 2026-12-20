@@ -233,6 +233,7 @@ object AlertEventClassifier {
         backgroundChannel = AlertBackgroundChannel.RADAR_ALERTS,
         senderId = event.avatarId,
         respectDoNotDisturb = true,
+        cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
     )
 
     fun classifyMcpApproval(approval: McpPendingApproval): AlertClassification = AlertClassification(

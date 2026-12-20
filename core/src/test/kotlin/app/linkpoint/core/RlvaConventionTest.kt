@@ -396,4 +396,122 @@ class RlvaConventionTest {
             }
         }
     }
+
+    @Test
+    fun `canShowHud and canTouchHud enforce showhud, touchhud, touchall, per-HUD exceptions, and restoration`() {
+        val controllerA = UUID.randomUUID()
+        val controllerB = UUID.randomUUID()
+        val hudAlpha = UUID.randomUUID()
+        val hudBeta = UUID.randomUUID()
+
+        // Disabled RLVa always permits HUD display and touch
+        val disabledEngine = RlvaEngine(enabled = false)
+        assertTrue(disabledEngine.processCommand(controllerA, "Collar", "@showhud=n,touchhud=n").isEmpty())
+        assertTrue(disabledEngine.canShowHud())
+        assertTrue(disabledEngine.canTouchHud())
+        assertTrue(disabledEngine.canTouchHud(hudAlpha))
+
+        val engine = RlvaEngine(enabled = true)
+        assertTrue(engine.canShowHud())
+        assertTrue(engine.canTouchHud())
+        assertTrue(engine.canTouchHud(hudAlpha))
+
+        // @showhud=n blocks both visibility and touch (even with a @touchhud:<uuid>=add exception)
+        assertTrue(engine.processCommand(controllerA, "Blindfold", "@showhud=n").isEmpty())
+        assertTrue(engine.processCommand(controllerB, "Helper", "@touchhud:$hudAlpha=add").isEmpty())
+        assertFalse(engine.canShowHud())
+        assertFalse(engine.canTouchHud())
+        assertFalse(engine.canTouchHud(hudAlpha))
+        assertFalse(engine.canTouchHud(hudBeta))
+
+        // Lifting @showhud=y restores visibility and touch immediately
+        assertTrue(engine.processCommand(controllerA, "Blindfold", "@showhud=y").isEmpty())
+        assertTrue(engine.canShowHud())
+        assertTrue(engine.canTouchHud())
+        assertTrue(engine.canTouchHud(hudAlpha))
+
+        // @touchhud=n keeps HUDs visible, blocks locked HUDs, and honors @touchhud:<uuid>=add exception
+        assertTrue(engine.processCommand(controllerA, "Cuffs", "@touchhud=n").isEmpty())
+        assertTrue(engine.canShowHud())
+        assertFalse(engine.canTouchHud())
+        assertTrue("Expected @touchhud:<uuid>=add exception to allow hudAlpha", engine.canTouchHud(hudAlpha))
+        assertFalse("Expected non-excepted hudBeta to remain locked", engine.canTouchHud(hudBeta))
+
+        // Removing the exception locks hudAlpha too
+        assertTrue(engine.processCommand(controllerB, "Helper", "@touchhud:$hudAlpha=rem").isEmpty())
+        assertFalse(engine.canTouchHud(hudAlpha))
+
+        // @clear restores touchhud
+        assertTrue(engine.processCommand(controllerA, "Cuffs", "@clear").isEmpty())
+        assertTrue(engine.canTouchHud())
+        assertTrue(engine.canTouchHud(hudAlpha))
+
+        // @touchall=n also blocks HUD touch unless excepted by @touchhud:<uuid>=add
+        assertTrue(engine.processCommand(controllerA, "Lock", "@touchall=n").isEmpty())
+        assertTrue(engine.canShowHud())
+        assertFalse(engine.canTouchHud(hudAlpha))
+        assertTrue(engine.processCommand(controllerB, "Helper", "@touchhud:$hudAlpha=add").isEmpty())
+        assertTrue(engine.canTouchHud(hudAlpha))
+        assertFalse(engine.canTouchHud(hudBeta))
+
+        // releaseObject clears the controller's restrictions
+        engine.releaseObject(controllerA)
+        assertTrue(engine.canTouchHud(hudBeta))
+    }
+
+    @Test
+    fun `canRez and canShare enforce rez and share restrictions with per-resident exceptions`() {
+        val controllerA = UUID.fromString("aaaa0000-0000-4000-8000-000000000011")
+        val controllerB = UUID.fromString("bbbb0000-0000-4000-8000-000000000022")
+        val exemptResident = UUID.fromString("11111111-1111-4111-8111-111111111111")
+        val otherResident = UUID.fromString("22222222-2222-4222-8222-222222222222")
+
+        // Disabled engine never restricts
+        val disabled = RlvaEngine(enabled = false)
+        assertTrue(disabled.canRez())
+        assertTrue(disabled.canShare())
+        assertTrue(disabled.canShare(exemptResident))
+        assertTrue(disabled.canShareWithAnyResident())
+
+        val engine = RlvaEngine(enabled = true)
+        assertTrue(engine.canRez())
+        assertTrue(engine.canShare())
+        assertTrue(engine.canShare(exemptResident))
+        assertTrue(engine.canShareWithAnyResident())
+
+        // @rez=n blocks rezzing until lifted with @rez=y
+        assertTrue(engine.processCommand(controllerA, "Collar", "@rez=n").isEmpty())
+        assertFalse(engine.canRez())
+        assertTrue(engine.processCommand(controllerA, "Collar", "@rez=y").isEmpty())
+        assertTrue(engine.canRez())
+
+        // @share=n blocks all recipients and canShareWithAnyResident()
+        assertTrue(engine.processCommand(controllerA, "Collar", "@share=n").isEmpty())
+        assertFalse(engine.canShare())
+        assertFalse(engine.canShare(exemptResident))
+        assertFalse(engine.canShare(otherResident))
+        assertFalse(engine.canShareWithAnyResident())
+
+        // Non-UUID @share:<invalid>=add does not unlock canShareWithAnyResident()
+        assertTrue(engine.processCommand(controllerB, "Helper", "@share:not-a-uuid=add").isEmpty())
+        assertFalse(engine.canShareWithAnyResident())
+
+        // @share:<uuid>=add unlocks only the exempted resident and keeps canShareWithAnyResident() true
+        assertTrue(engine.processCommand(controllerB, "Helper", "@share:$exemptResident=add").isEmpty())
+        assertTrue(engine.canShare(exemptResident))
+        assertFalse(engine.canShare(otherResident))
+        assertFalse(engine.canShare(null))
+        assertTrue(engine.canShareWithAnyResident())
+
+        // Removing the exception re-blocks both the resident and canShareWithAnyResident()
+        assertTrue(engine.processCommand(controllerB, "Helper", "@share:$exemptResident=rem").isEmpty())
+        assertFalse(engine.canShare(exemptResident))
+        assertFalse(engine.canShareWithAnyResident())
+
+        // Lifting @share=y restores unrestricted sharing
+        assertTrue(engine.processCommand(controllerA, "Collar", "@share=y").isEmpty())
+        assertTrue(engine.canShare())
+        assertTrue(engine.canShare(otherResident))
+        assertTrue(engine.canShareWithAnyResident())
+    }
 }

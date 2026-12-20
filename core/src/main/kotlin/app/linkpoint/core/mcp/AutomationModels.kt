@@ -1,5 +1,6 @@
 package app.linkpoint.core.mcp
 
+import app.linkpoint.core.net.NetworkTransport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.util.Locale
 
 /** Trigger event categories supported by [AutomationRuleEngine]. */
 enum class AutomationTriggerType {
@@ -23,6 +25,10 @@ enum class AutomationTriggerType {
     THERMAL_THROTTLE,
     BATTERY_OR_THERMAL,
     APP_BACKGROUND,
+    BLUETOOTH_AUDIO_CONNECTED,
+    BLUETOOTH_AUDIO_DISCONNECTED,
+    NETWORK_WIFI,
+    NETWORK_CELLULAR,
     ;
 
     val requiresLocationMatch: Boolean
@@ -36,12 +42,16 @@ enum class AutomationTriggerType {
             REGION_ENTER, PARCEL_ENTER -> DEFAULT_LOCATION_DEBOUNCE_MS
             BATTERY_SAVER, THERMAL_THROTTLE, BATTERY_OR_THERMAL -> DEFAULT_POWER_DEBOUNCE_MS
             APP_BACKGROUND -> DEFAULT_BACKGROUND_DEBOUNCE_MS
+            BLUETOOTH_AUDIO_CONNECTED, BLUETOOTH_AUDIO_DISCONNECTED -> DEFAULT_BLUETOOTH_DEBOUNCE_MS
+            NETWORK_WIFI, NETWORK_CELLULAR -> DEFAULT_NETWORK_DEBOUNCE_MS
         }
 
     companion object {
         const val DEFAULT_LOCATION_DEBOUNCE_MS: Long = 3_000L
         const val DEFAULT_POWER_DEBOUNCE_MS: Long = 5_000L
         const val DEFAULT_BACKGROUND_DEBOUNCE_MS: Long = 15_000L
+        const val DEFAULT_BLUETOOTH_DEBOUNCE_MS: Long = 3_000L
+        const val DEFAULT_NETWORK_DEBOUNCE_MS: Long = 5_000L
         const val DEFAULT_COOLDOWN_MS: Long = 60_000L
         const val MIN_DEBOUNCE_MS: Long = 0L
         const val MAX_DEBOUNCE_MS: Long = 120_000L
@@ -62,6 +72,7 @@ data class AutomationRule(
     val enabled: Boolean = true,
     val debounceMs: Long = triggerType.defaultDebounceMs,
     val cooldownMs: Long = AutomationTriggerType.DEFAULT_COOLDOWN_MS,
+    val gridScope: String = "",
 ) {
     fun sanitized(): AutomationRule = copy(
         id = id.trim().take(64).ifBlank { "rule_${System.currentTimeMillis()}" },
@@ -76,12 +87,13 @@ data class AutomationRule(
             AutomationTriggerType.MIN_COOLDOWN_MS,
             AutomationTriggerType.MAX_COOLDOWN_MS,
         ),
+        gridScope = gridScope.trim().lowercase(Locale.ROOT).take(64),
     )
 }
 
 /**
- * Immutable snapshot of live session, parcel, power/thermal, and lifecycle context fed into
- * [AutomationRuleEngine].
+ * Immutable snapshot of live session, parcel, power/thermal, device audio, network transport,
+ * and lifecycle context fed into [AutomationRuleEngine].
  */
 data class AutomationContextSnapshot(
     val regionName: String? = null,
@@ -91,6 +103,10 @@ data class AutomationContextSnapshot(
     val batterySaverActive: Boolean = false,
     val thermalThrottlingActive: Boolean = false,
     val appInForeground: Boolean = true,
+    val gridScope: String? = null,
+    val bluetoothAudioConnected: Boolean = false,
+    val bluetoothAudioDeviceLabel: String? = null,
+    val networkTransport: NetworkTransport = NetworkTransport.NONE,
 )
 
 /**
@@ -443,6 +459,9 @@ object AutomationStorageCodec {
                                 put("enabled", rule.enabled)
                                 put("debounceMs", rule.debounceMs)
                                 put("cooldownMs", rule.cooldownMs)
+                                if (rule.gridScope.isNotEmpty()) {
+                                    put("gridScope", rule.gridScope)
+                                }
                             },
                         )
                     }
@@ -484,6 +503,7 @@ object AutomationStorageCodec {
                         ?: triggerType.defaultDebounceMs,
                     cooldownMs = obj["cooldownMs"]?.jsonPrimitive?.longOrNull
                         ?: AutomationTriggerType.DEFAULT_COOLDOWN_MS,
+                    gridScope = obj["gridScope"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 ).sanitized()
             }
         }.getOrDefault(emptyList())

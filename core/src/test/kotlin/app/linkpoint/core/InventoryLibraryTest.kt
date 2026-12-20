@@ -1,33 +1,55 @@
 package app.linkpoint.core
 
+import app.linkpoint.core.inventory.AisLinkRequest
+import app.linkpoint.core.inventory.AisOperations
+import app.linkpoint.core.inventory.InventoryRepository
+import app.linkpoint.core.inventory.UdpInventoryDataSource
+import app.linkpoint.core.inventory.UdpInventoryPacketSender
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.login.LoginRequest
+import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryItemPropertiesUpdate
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.OutfitActionResult
+import app.linkpoint.core.model.ViewerNotice
+import app.linkpoint.core.model.WearableType
+import app.linkpoint.core.model.WornWearable
 import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.net.Messages
+import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.sim.LocalGridServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 
 class InventoryLibraryTest {
 
@@ -234,12 +256,20 @@ class InventoryLibraryTest {
             assertTrue(login.librarySkeleton.size >= 3)
 
             session.connect(login)
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (
-                System.currentTimeMillis() < deadline &&
-                (session.state.value != ConnectionState.CONNECTED || "FetchLibDescendents2" !in session.capabilities.value)
-            ) {
-                delay(25)
+            // State-driven wait on the two StateFlows the poll read, same combined
+            // 5_000ms guard: wakes on the CONNECTED / capability emissions instead
+            // of delay(25) polling, and labels the last state/caps on timeout.
+            try {
+                val _ = combine(session.state, session.capabilities) { state, caps -> state to caps }
+                    .awaitFirst(timeoutMs = 5_000L, what = "CONNECTED with FetchLibDescendents2 cap") { (state, caps) ->
+                        state == ConnectionState.CONNECTED && "FetchLibDescendents2" in caps
+                    }
+            } catch (e: AssertionError) {
+                throw AssertionError(
+                    "session did not connect with FetchLibDescendents2 " +
+                        "(state=${session.state.value}, caps=${session.capabilities.value.keys})",
+                    e,
+                )
             }
             assertEquals(ConnectionState.CONNECTED, session.state.value)
             assertTrue("FetchLibDescendents2" in session.capabilities.value)
@@ -254,13 +284,13 @@ class InventoryLibraryTest {
 
             // 1. Background crawl must skip Library folders and exclude them from InventoryCrawlProgress.
             session.startInventoryCrawl()
-            val crawlDeadline = System.currentTimeMillis() + 4_000L
-            while (
-                System.currentTimeMillis() < crawlDeadline &&
-                (session.inventoryCrawlProgress.value.totalFolders == 0 || session.inventoryCrawlProgress.value.isCrawling)
-            ) {
-                delay(25)
-            }
+            // totalFolders>0 cannot hold before the crawl publishes progress, and
+            // isCrawling=false after that is terminal, so the Library-exclusion
+            // assertions below see the finished crawl. Same 4_000ms guard.
+            val _ = session.inventoryCrawlProgress.awaitState(
+                timeoutMs = 4_000L,
+                what = "library-excluding crawl to finish",
+            ) { it.totalFolders > 0 && !it.isCrawling }
             val crawlProgress = session.inventoryCrawlProgress.value
             assertEquals(session.inventory.value.personalFolderCount(), crawlProgress.totalFolders)
             assertFalse("Library root should not be auto-crawled", libRoot in session.inventory.value.loaded)
@@ -297,16 +327,23 @@ class InventoryLibraryTest {
                 )
             }
             assertThrowsIllegalArgument { session.createNotecardAsync(clothingLib.id, "Blocked", "text") }
+            assertThrowsIllegalArgument { session.createScriptAsync(clothingLib.id, "Blocked Script") }
+            assertThrowsIllegalArgument {
+                session.createWearableAsync(
+                    wearableType = app.linkpoint.core.model.WearableType.SHIRT,
+                    folderId = clothingLib.id,
+                    name = "Blocked Shirt",
+                )
+            }
 
             // 5. Copy Library item into personal folder (sends oldAgentId = libraryOwnerId).
             session.copyInventoryItemAsync(starterItem.id, personalObjects.id)
-            val copiedDeadline = System.currentTimeMillis() + 3_000L
-            while (
-                System.currentTimeMillis() < copiedDeadline &&
-                session.inventory.value.items[personalObjects.id].orEmpty().none { it.name == starterItem.name }
-            ) {
-                delay(25)
-            }
+            // Inventory StateFlow emission is the wakeup; same 3_000ms guard, with
+            // the last inventory value in the timeout diagnostic.
+            val _ = session.inventory.awaitState(
+                timeoutMs = 3_000L,
+                what = "copied Library item '${starterItem.name}' in personal Objects",
+            ) { it.items[personalObjects.id].orEmpty().any { item -> item.name == starterItem.name } }
             assertTrue(
                 "Copied Library item should appear in personal Objects folder",
                 session.inventory.value.items[personalObjects.id].orEmpty().any { it.name == starterItem.name },
@@ -418,6 +455,636 @@ class InventoryLibraryTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun wearOutfitFolderResultCopiesLinkedLibraryWearableAttachmentAndGestureToDefaultFolders() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val clothingId = UUID.randomUUID()
+        val objectsId = UUID.randomUUID()
+        val gesturesId = UUID.randomUUID()
+        val myOutfitsId = UUID.randomUUID()
+        val personalOutfitId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libOutfitId = UUID.randomUUID()
+        val libSubfolderId = UUID.randomUUID()
+        val libOwnerId = UUID.fromString("11111111-1111-0000-0000-000100bba000")
+
+        val libShirtId = UUID.randomUUID()
+        val libPantsId = UUID.randomUUID()
+        val libHatId = UUID.randomUUID()
+        val libWaveId = UUID.randomUUID()
+        val personalSocksId = UUID.randomUUID()
+
+        val copiedShirtId = UUID.randomUUID()
+        val copiedPantsId = UUID.randomUUID()
+        val copiedHatId = UUID.randomUUID()
+        val copiedWaveId = UUID.randomUUID()
+        val copiedIdsBySource = mapOf(
+            libShirtId.toString() to copiedShirtId,
+            libPantsId.toString() to copiedPantsId,
+            libHatId.toString() to copiedHatId,
+            libWaveId.toString() to copiedWaveId,
+        )
+
+        val ais = RecordingLibraryAis(
+            onCopyItem = { itemId, _, _ -> copiedIdsBySource.getValue(itemId).toString() },
+        )
+
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = connectLibraryOutfitSession(
+                sim = sim,
+                scope = scope,
+                rootId = rootId,
+                cofId = cofId,
+                clothingId = clothingId,
+                objectsId = objectsId,
+                gesturesId = gesturesId,
+                myOutfitsId = myOutfitsId,
+                personalOutfitId = personalOutfitId,
+                libRootId = libRootId,
+                libOutfitId = libOutfitId,
+                libSubfolderId = libSubfolderId,
+                libOwnerId = libOwnerId,
+                ais = ais,
+            )
+            try {
+                val libShirt = InventoryItem(
+                    id = libShirtId,
+                    parentId = libOutfitId,
+                    name = "Library Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHIRT.code,
+                    ownerId = libOwnerId,
+                )
+                val libPants = InventoryItem(
+                    id = libPantsId,
+                    parentId = libSubfolderId,
+                    name = "Library Pants",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.PANTS.code,
+                    ownerId = libOwnerId,
+                )
+                val libHat = InventoryItem(
+                    id = libHatId,
+                    parentId = libOutfitId,
+                    name = "Library Hat",
+                    assetType = 6,
+                    invType = 6,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    ownerId = libOwnerId,
+                )
+                val libWave = InventoryItem(
+                    id = libWaveId,
+                    parentId = libOutfitId,
+                    name = "Library Wave",
+                    assetType = ViewerSession.AT_GESTURE,
+                    invType = 20,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    ownerId = libOwnerId,
+                )
+                val personalSocks = InventoryItem(
+                    id = personalSocksId,
+                    parentId = clothingId,
+                    name = "Personal Socks",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SOCKS.code,
+                )
+                val shirtLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Library Shirt",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 18,
+                    description = "",
+                    assetId = libShirtId,
+                    flags = WearableType.SHIRT.code,
+                )
+                val hatLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Library Hat",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 6,
+                    description = "",
+                    assetId = libHatId,
+                )
+                val waveLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Library Wave",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 20,
+                    description = "",
+                    assetId = libWaveId,
+                )
+                val subfolderLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Library Subfolder",
+                    assetType = ViewerSession.AT_LINK_FOLDER,
+                    invType = 8,
+                    description = "",
+                    assetId = libSubfolderId,
+                )
+                val socksLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Personal Socks",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 18,
+                    description = "",
+                    assetId = personalSocksId,
+                    flags = WearableType.SOCKS.code,
+                )
+
+                setLibraryTestInventory(
+                    session,
+                    session.inventory.value.copy(
+                        items = mapOf(
+                            cofId to emptyList(),
+                            clothingId to listOf(personalSocks),
+                            personalOutfitId to listOf(shirtLink, hatLink, waveLink, subfolderLink, socksLink),
+                            libOutfitId to listOf(libShirt, libHat, libWave),
+                            libSubfolderId to listOf(libPants),
+                        ),
+                        loaded = setOf(
+                            rootId,
+                            cofId,
+                            clothingId,
+                            objectsId,
+                            gesturesId,
+                            myOutfitsId,
+                            personalOutfitId,
+                            libOutfitId,
+                            libSubfolderId,
+                        ),
+                    ),
+                )
+
+                val result = session.wearOutfitFolderResult(personalOutfitId, replace = true)
+                assertTrue("Expected Success, got $result", result is OutfitActionResult.Success)
+                assertEquals(5, (result as OutfitActionResult.Success).itemCount)
+
+                // Personal outfit folder must NOT create a duplicate folder under My Outfits.
+                assertTrue("Must not create folder under My Outfits for personal outfit", ais.createdFolders.isEmpty())
+
+                // Each Library item copies into its default personal folder; personal items are not copied.
+                val copiesBySource = ais.copiedItems.associate { (src, dest, _) -> src to dest }
+                assertEquals(
+                    mapOf(
+                        libShirtId.toString() to clothingId.toString(),
+                        libPantsId.toString() to clothingId.toString(),
+                        libHatId.toString() to objectsId.toString(),
+                        libWaveId.toString() to gesturesId.toString(),
+                    ),
+                    copiesBySource,
+                )
+                assertFalse("Personal item must not be copied", personalSocksId.toString() in copiesBySource)
+
+                // Worn wearables and transmitted AgentIsNowWearing contain ONLY personal UUIDs.
+                assertEquals(listOf(copiedShirtId), session.wornWearables.value[WearableType.SHIRT]?.map { it.itemId })
+                assertEquals(listOf(copiedPantsId), session.wornWearables.value[WearableType.PANTS]?.map { it.itemId })
+                assertEquals(listOf(personalSocksId), session.wornWearables.value[WearableType.SOCKS]?.map { it.itemId })
+
+                val transmittedWearableIds = sim.awaitState(what = "AgentIsNowWearing with copied wearables") { f ->
+                    f.packets.lastOrNull { it.first == Msg.AgentIsNowWearing }?.let { (_, body) ->
+                        val r = WireReader(body)
+                        val _ = r.uuid()
+                        val _ = r.uuid()
+                        val count = r.u8()
+                        List(count) { r.uuid().also { val _ = r.u8() } }
+                            .filter { it != Messages.NULL_UUID }
+                            .toSet()
+                    }
+                }
+                assertEquals(setOf(copiedShirtId, copiedPantsId, personalSocksId), transmittedWearableIds)
+                assertFalse(libShirtId in transmittedWearableIds)
+                assertFalse(libPantsId in transmittedWearableIds)
+
+                // Attachments rez ONLY personal copy UUID.
+                val rezzedIds = sim.awaitState(what = "RezMultipleAttachmentsFromInv for copied hat") { f ->
+                    f.packets.filter { it.first == Msg.RezMultipleAttachmentsFromInv }
+                        .takeIf { it.isNotEmpty() }
+                        ?.flatMap { (_, body) ->
+                            val r = WireReader(body)
+                            val _ = r.uuid()
+                            val _ = r.uuid()
+                            val _ = r.uuid()
+                            val _ = r.u8()
+                            val _ = r.bool()
+                            val count = r.u8()
+                            List(count) {
+                                val itemId = r.uuid()
+                                val _ = r.uuid()
+                                val _ = r.u8()
+                                val _ = r.u32()
+                                val _ = r.u32()
+                                val _ = r.u32()
+                                val _ = r.u32()
+                                val _ = r.str1()
+                                val _ = r.str1()
+                                itemId
+                            }
+                        }
+                }
+                assertEquals(listOf(copiedHatId), rezzedIds)
+                assertFalse(libHatId in rezzedIds)
+
+                // Gestures activate ONLY personal copy UUID.
+                val activatedGestureIds = sim.awaitState(what = "ActivateGestures for copied gesture") { f ->
+                    f.packets.filter { it.first == Msg.ActivateGestures }
+                        .takeIf { it.isNotEmpty() }
+                        ?.flatMap { (_, body) ->
+                            val r = WireReader(body)
+                            val _ = r.uuid()
+                            val _ = r.uuid()
+                            val _ = r.u32()
+                            val count = r.u8()
+                            List(count) {
+                                val itemId = r.uuid()
+                                val _ = r.uuid()
+                                val _ = r.u32()
+                                itemId
+                            }
+                        }
+                }
+                assertEquals(listOf(copiedWaveId), activatedGestureIds)
+                assertFalse(libWaveId in activatedGestureIds)
+
+                // COF item links contain ONLY personal UUIDs and base outfit link points to personalOutfitId.
+                val linkedItemTargets = ais.createdLinks
+                    .filter { it.assetType == ViewerSession.AT_LINK }
+                    .map { it.targetId }
+                    .toSet()
+                assertEquals(
+                    setOf(
+                        copiedShirtId.toString(),
+                        copiedPantsId.toString(),
+                        personalSocksId.toString(),
+                        copiedHatId.toString(),
+                        copiedWaveId.toString(),
+                    ),
+                    linkedItemTargets,
+                )
+                val folderLinks = ais.createdLinks.filter { it.assetType == ViewerSession.AT_LINK_FOLDER }
+                assertEquals(1, folderLinks.size)
+                assertEquals(personalOutfitId.toString(), folderLinks.single().targetId)
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun wearOutfitFolderResultSkipsNonCopyableAndFailedLibraryLinksWithoutCorruptingBodyParts() = runBlocking {
+        val rootId = UUID.randomUUID()
+        val cofId = UUID.randomUUID()
+        val clothingId = UUID.randomUUID()
+        val objectsId = UUID.randomUUID()
+        val gesturesId = UUID.randomUUID()
+        val myOutfitsId = UUID.randomUUID()
+        val personalOutfitId = UUID.randomUUID()
+        val libRootId = UUID.randomUUID()
+        val libOutfitId = UUID.randomUUID()
+        val libSubfolderId = UUID.randomUUID()
+        val libOwnerId = UUID.fromString("11111111-1111-0000-0000-000100bba000")
+
+        val existingShapeId = UUID.randomUUID()
+        val existingShapeAssetId = UUID.randomUUID()
+        val existingWornShape = WornWearable(WearableType.SHAPE, existingShapeId, existingShapeAssetId, "My Shape")
+
+        val noCopyLibShapeId = UUID.randomUUID()
+        val failingLibShirtId = UUID.randomUUID()
+        val personalPantsId = UUID.randomUUID()
+
+        val ais = RecordingLibraryAis(
+            onCopyItem = { _, _, _ -> throw IOException("Copy rejected by server") },
+        )
+
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = connectLibraryOutfitSession(
+                sim = sim,
+                scope = scope,
+                rootId = rootId,
+                cofId = cofId,
+                clothingId = clothingId,
+                objectsId = objectsId,
+                gesturesId = gesturesId,
+                myOutfitsId = myOutfitsId,
+                personalOutfitId = personalOutfitId,
+                libRootId = libRootId,
+                libOutfitId = libOutfitId,
+                libSubfolderId = libSubfolderId,
+                libOwnerId = libOwnerId,
+                ais = ais,
+                initialWearables = mapOf(WearableType.SHAPE to listOf(existingWornShape)),
+            )
+            try {
+                val noCopyLibShape = InventoryItem(
+                    id = noCopyLibShapeId,
+                    parentId = libOutfitId,
+                    name = "No-Copy Library Shape",
+                    assetType = 13,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHAPE.code,
+                    ownerMask = 0,
+                    ownerId = libOwnerId,
+                )
+                val failingLibShirt = InventoryItem(
+                    id = failingLibShirtId,
+                    parentId = libOutfitId,
+                    name = "Failing Library Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.SHIRT.code,
+                    ownerId = libOwnerId,
+                )
+                val personalPants = InventoryItem(
+                    id = personalPantsId,
+                    parentId = clothingId,
+                    name = "Personal Pants",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                    flags = WearableType.PANTS.code,
+                )
+                val shapeLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "No-Copy Library Shape",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 18,
+                    description = "",
+                    assetId = noCopyLibShapeId,
+                    flags = WearableType.SHAPE.code,
+                )
+                val shirtLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Failing Library Shirt",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 18,
+                    description = "",
+                    assetId = failingLibShirtId,
+                    flags = WearableType.SHIRT.code,
+                )
+                val pantsLink = InventoryItem(
+                    id = UUID.randomUUID(),
+                    parentId = personalOutfitId,
+                    name = "Personal Pants",
+                    assetType = ViewerSession.AT_LINK,
+                    invType = 18,
+                    description = "",
+                    assetId = personalPantsId,
+                    flags = WearableType.PANTS.code,
+                )
+
+                // Part 1: mixed outfit skips non-copyable + failed Library items, keeps prior Shape, wears personal Pants.
+                setLibraryTestInventory(
+                    session,
+                    session.inventory.value.copy(
+                        items = mapOf(
+                            cofId to emptyList(),
+                            clothingId to listOf(personalPants),
+                            personalOutfitId to listOf(shapeLink, shirtLink, pantsLink),
+                            libOutfitId to listOf(noCopyLibShape, failingLibShirt),
+                        ),
+                        loaded = setOf(
+                            rootId,
+                            cofId,
+                            clothingId,
+                            objectsId,
+                            gesturesId,
+                            myOutfitsId,
+                            personalOutfitId,
+                            libOutfitId,
+                        ),
+                    ),
+                )
+
+                val partialNotice = CompletableDeferred<ViewerNotice.Error>()
+                val partialCollector = launch(start = CoroutineStart.UNDISPATCHED) {
+                    val err = session.notices.first { it is ViewerNotice.Error } as ViewerNotice.Error
+                    val _ = partialNotice.complete(err)
+                }
+                val partialResult = session.wearOutfitFolderResult(personalOutfitId, replace = true)
+                val receivedPartial = withTimeout(5_000L) { partialNotice.await() }
+                partialCollector.cancel()
+
+                assertTrue("Expected Success for surviving personal item, got $partialResult", partialResult is OutfitActionResult.Success)
+                assertEquals(1, (partialResult as OutfitActionResult.Success).itemCount)
+                assertTrue("Expected skipped items notice, got ${receivedPartial.text}", receivedPartial.text.contains("Skipped 2 items"))
+                assertEquals(listOf(existingShapeId), session.wornWearables.value[WearableType.SHAPE]?.map { it.itemId })
+                assertEquals(listOf(personalPantsId), session.wornWearables.value[WearableType.PANTS]?.map { it.itemId })
+                assertNull(session.wornWearables.value[WearableType.SHIRT])
+                assertEquals(
+                    setOf(personalPantsId.toString()),
+                    ais.createdLinks.filter { it.assetType == ViewerSession.AT_LINK }.map { it.targetId }.toSet(),
+                )
+
+                // Part 2: outfit with ONLY a non-copyable Library item fails cleanly without mutating worn wearables.
+                setLibraryTestInventory(
+                    session,
+                    session.inventory.value.copy(
+                        items = session.inventory.value.items + (personalOutfitId to listOf(shapeLink)),
+                    ),
+                )
+                val failNotice = CompletableDeferred<ViewerNotice.Error>()
+                val failCollector = launch(start = CoroutineStart.UNDISPATCHED) {
+                    val err = session.notices.first { it is ViewerNotice.Error } as ViewerNotice.Error
+                    val _ = failNotice.complete(err)
+                }
+                val failResult = session.wearOutfitFolderResult(personalOutfitId, replace = true)
+                val receivedFail = withTimeout(5_000L) { failNotice.await() }
+                failCollector.cancel()
+
+                assertTrue("Expected Failed when zero items remain, got $failResult", failResult is OutfitActionResult.Failed)
+                assertTrue("Expected copy permission notice, got ${receivedFail.text}", receivedFail.text.contains("copy permission"))
+                assertEquals(listOf(existingShapeId), session.wornWearables.value[WearableType.SHAPE]?.map { it.itemId })
+                assertEquals(listOf(personalPantsId), session.wornWearables.value[WearableType.PANTS]?.map { it.itemId })
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    private class RecordingLibraryAis(
+        private val onCopyItem: suspend (itemId: String, targetFolderId: String, newName: String) -> String = { _, _, _ ->
+            UUID.randomUUID().toString()
+        },
+    ) : AisOperations {
+        val createdFolders = CopyOnWriteArrayList<Triple<String, String, Int>>()
+        val copiedItems = CopyOnWriteArrayList<Triple<String, String, String>>()
+        val createdLinks = CopyOnWriteArrayList<CreatedLink>()
+
+        data class CreatedLink(
+            val folderId: String,
+            val targetId: String,
+            val assetType: Int,
+            val invType: Int,
+            val name: String,
+            val description: String,
+        )
+
+        override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+        override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+        override suspend fun createFolder(parentId: String, name: String, folderType: Int): String {
+            val _ = createdFolders.add(Triple(parentId, name, folderType))
+            return UUID.randomUUID().toString()
+        }
+        override suspend fun renameFolder(folderId: String, newName: String): String = error("unused")
+        override suspend fun deleteFolder(folderId: String): Boolean = true
+        override suspend fun purgeFolder(folderId: String): Boolean = true
+        override suspend fun moveItem(itemId: String, targetFolderId: String, newName: String): String = error("unused")
+        override suspend fun copyItem(itemId: String, targetFolderId: String, newName: String): String {
+            val _ = copiedItems.add(Triple(itemId, targetFolderId, newName))
+            return onCopyItem(itemId, targetFolderId, newName)
+        }
+        override suspend fun renameItem(itemId: String, newName: String): String = error("unused")
+        override suspend fun deleteItem(itemId: String): Boolean = true
+        override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+        override suspend fun createLink(
+            folderId: String,
+            targetId: String,
+            assetType: Int,
+            invType: Int,
+            name: String,
+            description: String,
+        ): String {
+            val _ = createdLinks.add(CreatedLink(folderId, targetId, assetType, invType, name, description))
+            return UUID.randomUUID().toString()
+        }
+
+        override suspend fun createLinks(folderId: String, links: List<AisLinkRequest>): List<String?> = links.map { link ->
+            createLink(folderId, link.targetId, link.assetType, link.invType, link.name, link.description)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun setLibraryTestInventory(session: ViewerSession, state: InventoryState) {
+        val invField = ViewerSession::class.java.getDeclaredField("_inventory").apply { isAccessible = true }
+        (invField.get(session) as MutableStateFlow<InventoryState>).value = state
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun connectLibraryOutfitSession(
+        sim: FakeSim,
+        scope: CoroutineScope,
+        rootId: UUID,
+        cofId: UUID,
+        clothingId: UUID,
+        objectsId: UUID,
+        gesturesId: UUID,
+        myOutfitsId: UUID,
+        personalOutfitId: UUID,
+        libRootId: UUID,
+        libOutfitId: UUID,
+        libSubfolderId: UUID,
+        libOwnerId: UUID,
+        ais: RecordingLibraryAis,
+        initialWearables: Map<WearableType, List<WornWearable>> = emptyMap(),
+    ): ViewerSession {
+        val http = object : Http {
+            override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("GET", url, null, null, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = request("POST", url, body, contentType, headers, timeoutMs, maxResponseBytes)
+
+            override suspend fun request(
+                method: String,
+                url: String,
+                body: ByteArray?,
+                contentType: String?,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse = if (url.endsWith("/seed")) {
+                HttpResponse(200, Llsd.toXml(mapOf("InventoryAPIv3" to "http://sim.test/ais")).toByteArray(Charsets.UTF_8))
+            } else {
+                HttpResponse(404, ByteArray(0))
+            }
+        }
+        val session = createTestViewerSession(http, scope)
+        val login = LoginResult(
+            agentId = sim.agent.toString(),
+            sessionId = UUID.randomUUID().toString(),
+            secureSessionId = "",
+            circuitCode = 42,
+            simIp = "127.0.0.1",
+            simPort = sim.socket.localPort,
+            seedCapability = "http://sim.test/seed",
+            firstName = "Ava",
+            lastName = "Tester",
+            regionX = 256000,
+            regionY = 256000,
+            message = "",
+            buddies = emptyList(),
+            inventoryRootId = rootId.toString(),
+            libraryRootId = libRootId.toString(),
+            libraryOwnerId = libOwnerId.toString(),
+            mfaHash = null,
+            raw = emptyMap(),
+            inventorySkeleton = listOf(
+                InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 1),
+                InventoryFolder(clothingId, rootId, "Clothing", 5, 1),
+                InventoryFolder(objectsId, rootId, "Objects", 6, 1),
+                InventoryFolder(gesturesId, rootId, "Gestures", 21, 1),
+                InventoryFolder(myOutfitsId, rootId, "My Outfits", 48, 1),
+                InventoryFolder(personalOutfitId, myOutfitsId, "Personal Mix", 47, 1),
+            ),
+            librarySkeleton = listOf(
+                InventoryFolder(libRootId, null, "Library", 8, 1),
+                InventoryFolder(libOutfitId, libRootId, "Starter Outfit", 5, 1),
+                InventoryFolder(libSubfolderId, libRootId, "Library Subfolder", -1, 1),
+            ),
+        )
+        session.connect(login)
+        withTimeout(5_000L) {
+            session.state.first { it == ConnectionState.CONNECTED }
+            session.capabilities.first { "InventoryAPIv3" in it }
+        }
+        val udpSender = object : UdpInventoryPacketSender {
+            override fun createFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int) = Unit
+            override fun updateFolder(folderId: UUID, parentId: UUID, name: String, folderType: Int) = Unit
+            override fun moveFolder(folderId: UUID, targetFolderId: UUID) = Unit
+            override fun removeFolder(folderId: UUID) = Unit
+            override fun purgeFolder(folderId: UUID) = Unit
+            override fun moveItem(itemId: UUID, targetFolderId: UUID, newName: String) = Unit
+            override fun removeItem(itemId: UUID) = Unit
+            override suspend fun copyItem(
+                itemId: UUID,
+                targetFolderId: UUID,
+                newName: String,
+                oldAgentId: UUID?,
+            ): String = ais.copyItem(itemId.toString(), targetFolderId.toString(), newName)
+        }
+        val repo = InventoryRepository(aisClient = ais, udpDataSource = UdpInventoryDataSource(packetSender = udpSender))
+        ViewerSession::class.java.getDeclaredField("cachedInventoryRepo").apply { isAccessible = true }.set(session, repo)
+        ViewerSession::class.java.getDeclaredField("cachedInventoryAisUrl").apply { isAccessible = true }.set(session, "http://sim.test/ais")
+        session.wornWearablesStore.seedForTest(initialWearables, syncedFromServer = true)
+        return session
     }
 
     private suspend fun assertThrowsIllegalArgument(block: suspend () -> Unit) {

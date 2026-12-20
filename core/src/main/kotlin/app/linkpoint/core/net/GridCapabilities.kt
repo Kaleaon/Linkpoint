@@ -1,8 +1,10 @@
 package app.linkpoint.core.net
 
 import app.linkpoint.core.cache.GridCacheKey
+import app.linkpoint.core.llsd.asLlsdList
 import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.login.Grid
+import app.linkpoint.core.model.ScriptTarget
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -102,6 +104,14 @@ data class GridCapabilityProfile(
     val supportsFetchInventory2: Boolean
         get() = hasCapability("FetchInventoryDescendents2") || hasCapability("FetchInventory2")
 
+    /**
+     * Legacy UDP `FetchInventoryDescendents` folder fetch fallback support.
+     * Second Life simulators no longer answer UDP folder fetches, whereas OpenSimulator,
+     * LocalGrid, and untagged test profiles still support UDP fallback.
+     */
+    val supportsUdpInventoryFolderFetch: Boolean
+        get() = platform != GridPlatform.SECOND_LIFE
+
     /** Unified `ViewerAsset` capability (textures/materials/sounds/animations). */
     val supportsViewerAsset: Boolean get() = hasCapability("ViewerAsset")
 
@@ -127,6 +137,11 @@ data class GridCapabilityProfile(
     /** HTTP offline message retrieval (`ReadOfflineMsgs`). */
     val supportsOfflineMsgsCap: Boolean get() = hasCapability("ReadOfflineMsgs")
 
+    /** Second Life 26.5 server-side one-to-one direct message history capabilities. */
+    val supportsServerChatHistoryCap: Boolean
+        get() = hasCapability(Caps.CAP_PERSISTENT_CHAT_CONVERSATIONS) &&
+            hasCapability(Caps.CAP_PERSISTENT_CHAT_HISTORY)
+
     /** World map layer capability (`MapLayer`). */
     val supportsMapLayerCap: Boolean get() = hasCapability("MapLayer")
 
@@ -140,6 +155,75 @@ data class GridCapabilityProfile(
     val supportsOpenSimExport: Boolean
         get() = platform == GridPlatform.OPENSIM &&
             openSimExtras["export-supported"]?.equals("true", ignoreCase = true) == true
+
+    /**
+     * Whether the active region advertises SLua (Luau) script compilation in `SimulatorFeatures`.
+     *
+     * Recognizes boolean/integer flags (`SLuaEnabled`, `LuauEnabled`, `SluaEnabled`) as well as
+     * explicit target/language lists (`ScriptTargets`, `SupportedScriptTargets`, `ScriptLanguages`)
+     * containing `"luau"` or `"slua"`. Regions that omit these flags (including OpenSim and
+     * legacy Second Life regions) return `false`.
+     */
+    val supportsSlua: Boolean
+        get() {
+            if (isTruthyFeatureFlag(simulatorFeatures["SLuaEnabled"]) ||
+                isTruthyFeatureFlag(simulatorFeatures["LuauEnabled"]) ||
+                isTruthyFeatureFlag(simulatorFeatures["SluaEnabled"])
+            ) {
+                return true
+            }
+            val advertisedTargets = advertisedScriptTargets()
+            return advertisedTargets.any { it == "luau" || it == "slua" }
+        }
+
+    /**
+     * Exact wire `target` string expected by `UpdateScriptTask` / `UpdateScriptAgent` when
+     * compiling SLua on this region (`"luau"` or `"slua"`), defaulting to `"luau"`.
+     */
+    val sluaTargetWireValue: String
+        get() {
+            val explicitTarget = (simulatorFeatures["SLuaTarget"] ?: simulatorFeatures["ScriptTargetSLua"])
+                ?.toString()
+                ?.trim()
+                ?.lowercase(Locale.US)
+                ?.takeIf { it.isNotEmpty() }
+            if (explicitTarget != null) return explicitTarget
+
+            val advertised = advertisedScriptTargets()
+            if ("luau" in advertised) return "luau"
+            if ("slua" in advertised) return "slua"
+            if (isTruthyFeatureFlag(simulatorFeatures["LuauEnabled"])) return "luau"
+            if (isTruthyFeatureFlag(simulatorFeatures["SLuaEnabled"]) ||
+                isTruthyFeatureFlag(simulatorFeatures["SluaEnabled"])
+            ) {
+                return "luau"
+            }
+            return ScriptTarget.SLUA.wireValue
+        }
+
+    /** Script compiler targets supported on this region. */
+    val supportedScriptTargets: List<ScriptTarget>
+        get() = if (supportsSlua) {
+            listOf(ScriptTarget.MONO, ScriptTarget.LSL2, ScriptTarget.SLUA)
+        } else {
+            listOf(ScriptTarget.MONO, ScriptTarget.LSL2)
+        }
+
+    private fun advertisedScriptTargets(): List<String> {
+        val listKeys = listOf("ScriptTargets", "SupportedScriptTargets", "ScriptLanguages")
+        return listKeys.flatMap { key ->
+            simulatorFeatures[key].asLlsdList().orEmpty().mapNotNull { entry ->
+                entry?.toString()?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            }
+        }
+    }
+
+    private fun isTruthyFeatureFlag(value: Any?): Boolean = when (value) {
+        is Boolean -> value
+        is Number -> value.toInt() != 0
+        is String -> value.trim().equals("true", ignoreCase = true) || value.trim() == "1"
+        else -> false
+    }
 
     /** Returns the non-blank capability URL for [name], or null if not granted on this grid. */
     fun capability(name: String): String? = capabilities[name]?.takeIf { it.isNotBlank() }

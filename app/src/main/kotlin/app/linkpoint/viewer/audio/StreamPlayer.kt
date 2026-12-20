@@ -49,6 +49,31 @@ data class StreamMeta(
 )
 
 /**
+ * Metadata to carry into opening [url] as the current candidate.
+ *
+ * A different candidate URL is a different endpoint (fallback mirror or a
+ * reconnect that fell back to the primary), so the previous endpoint's
+ * track, station, and bitrate must not keep showing until — or unless —
+ * the new endpoint sends its own ICY metadata. The first candidate keeps
+ * the probe-discovered station because [StreamMeta.resolvedUrl] already
+ * names it. Reopening the same endpoint after an error keeps the station
+ * and bitrate but drops the track, which may have changed during the
+ * outage.
+ */
+internal fun StreamMeta.forCandidate(url: String, reopening: Boolean): StreamMeta = when {
+    url != resolvedUrl -> StreamMeta(resolvedUrl = url)
+    reopening -> copy(nowPlaying = null)
+    else -> this
+}
+
+/**
+ * Applies one ICY `StreamTitle` update. An empty title is an explicit
+ * "nothing playing" from the station (track ended, DJ talk break), so it
+ * clears [StreamMeta.nowPlaying] instead of leaving the last track up.
+ */
+internal fun StreamMeta.withIcyTitle(rawTitle: String?): StreamMeta = copy(nowPlaying = rawTitle?.trim()?.takeIf { it.isNotEmpty() })
+
+/**
  * Production Jetpack Media3 / ExoPlayer internet audio stream engine for Second Life parcel music
  * and parcel audio media.
  *
@@ -369,7 +394,7 @@ internal class StreamPlayer(
 
             null -> when {
                 sawBlockedTarget -> "Blocked non-public stream URL"
-                sawCleartextBlocked -> "Stream requires HTTPS (cleartext HTTP blocked)"
+                sawCleartextBlocked -> "Stream blocked by network security policy"
                 else -> "No playable stream URL found"
             }
 
@@ -418,10 +443,10 @@ internal class StreamPlayer(
             emit(StreamStatus.ERROR, "No playable stream URL found", meta)
             return
         }
-        meta = meta.copy(resolvedUrl = url)
+        val previousPlayer = player
+        meta = meta.forCandidate(url, reopening = previousPlayer != null)
         emit(StreamStatus.PREPARING, null, meta)
 
-        val previousPlayer = player
         player = null
         if (previousPlayer != null) {
             onPlayerChanged(null)
@@ -492,10 +517,7 @@ internal class StreamPlayer(
                 var next = meta
                 for (i in 0 until metadata.length()) {
                     when (val entry = metadata.get(i)) {
-                        is IcyInfo -> {
-                            val title = entry.title?.trim()?.takeIf { it.isNotEmpty() }
-                            if (title != null) next = next.copy(nowPlaying = title)
-                        }
+                        is IcyInfo -> next = next.withIcyTitle(entry.title)
 
                         is IcyHeaders -> {
                             val name = entry.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -537,7 +559,7 @@ internal class StreamPlayer(
                 }
                 // 2. Never retry permanent policy or HTTP errors (cleartext blocked, 404/410/403).
                 if (isCleartextBlocked(error)) {
-                    emit(StreamStatus.ERROR, "Stream requires HTTPS (cleartext HTTP blocked)", meta)
+                    emit(StreamStatus.ERROR, "Stream blocked by network security policy", meta)
                     return
                 }
                 if (httpCode != null && StreamUrlResolver.isPermanentHttpFailure(httpCode)) {

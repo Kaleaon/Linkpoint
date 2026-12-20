@@ -261,4 +261,27 @@ class DestructiveActionGuardsTest {
             updateAccessFn.contains("_parcelAllowedList.value ="),
         )
     }
+
+    @Test
+    fun undoSnackbarTimeoutRegistryPreservesShellResolverAfterDrawerOverlayUnregisters() {
+        val hostState = SnackbarHostState()
+        val shellResolver: (Long) -> Long = { baseMs -> baseMs + 4_000L }
+        val drawerResolver: (Long) -> Long = { baseMs -> baseMs + 2_000L }
+        app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.register(hostState, shellResolver)
+        app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.register(hostState, drawerResolver)
+        assertEquals(
+            7_000L,
+            app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.resolve(hostState, UNDO_SNACKBAR_TIMEOUT_MS),
+        )
+        app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.unregister(hostState, drawerResolver)
+        assertEquals(
+            9_000L,
+            app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.resolve(hostState, UNDO_SNACKBAR_TIMEOUT_MS),
+        )
+        app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.unregister(hostState, shellResolver)
+        assertEquals(
+            UNDO_SNACKBAR_TIMEOUT_MS,
+            app.linkpoint.viewer.ui.components.UndoSnackbarTimeoutRegistry.resolve(hostState, UNDO_SNACKBAR_TIMEOUT_MS),
+        )
+    }
 }

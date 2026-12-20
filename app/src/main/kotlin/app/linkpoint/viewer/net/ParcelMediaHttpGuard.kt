@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.net
 
 import app.linkpoint.core.audio.StreamUrlResolver
+import app.linkpoint.core.net.EndpointPolicy
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -47,13 +48,27 @@ object ParcelMediaHttpGuard {
         }
     }
 
+    /** True when [url] is a playable public parcel-media URL within the cleartext scope. */
+    internal fun isAllowedParcelMediaUrl(url: String): Boolean = StreamUrlResolver.isPlayableHttpUrl(url) && EndpointPolicy.isParcelMediaUrlAllowed(url)
+
+    /**
+     * True when a redirect from [fromScheme] to [targetUrl] stays within the
+     * parcel-media scope: target must be an allowed public media URL and an
+     * `https` stream must never be downgraded to cleartext `http`.
+     */
+    internal fun isAllowedParcelMediaRedirect(fromScheme: String, targetUrl: String): Boolean {
+        if (!isAllowedParcelMediaUrl(targetUrl)) return false
+        val targetScheme = targetUrl.substringBefore("://", "").lowercase()
+        return !(fromScheme.equals("https", ignoreCase = true) && targetScheme == "http")
+    }
+
     /**
      * Application interceptor that rejects non-playable/private initial URLs before hitting cache
      * or network layers.
      */
     val requestGuardInterceptor: Interceptor = Interceptor { chain ->
         val request = chain.request()
-        if (!StreamUrlResolver.isPlayableHttpUrl(request.url.toString())) {
+        if (!isAllowedParcelMediaUrl(request.url.toString())) {
             throw BlockedMediaTargetException("Blocked non-public media URL: ${request.url.host}")
         }
         chain.proceed(request)
@@ -65,7 +80,7 @@ object ParcelMediaHttpGuard {
      */
     val redirectGuardNetworkInterceptor: Interceptor = Interceptor { chain ->
         val request = chain.request()
-        if (!StreamUrlResolver.isPlayableHttpUrl(request.url.toString())) {
+        if (!isAllowedParcelMediaUrl(request.url.toString())) {
             throw BlockedMediaTargetException("Blocked non-public media URL: ${request.url.host}")
         }
         val peerAddress = chain.connection()?.route()?.socketAddress?.address
@@ -77,7 +92,9 @@ object ParcelMediaHttpGuard {
             val location = response.header("Location")
             if (location != null) {
                 val resolved = request.url.resolve(location)
-                if (resolved == null || !StreamUrlResolver.isPlayableHttpUrl(resolved.toString())) {
+                if (resolved == null ||
+                    !isAllowedParcelMediaRedirect(request.url.scheme, resolved.toString())
+                ) {
                     response.close()
                     throw BlockedMediaTargetException("Blocked redirect to non-public media URL")
                 }

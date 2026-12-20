@@ -23,6 +23,8 @@ internal interface PerformanceHintSessionAdapter {
 
     fun setThreads(tids: IntArray) {}
 
+    fun setPreferPowerEfficiency(enabled: Boolean) {}
+
     fun close()
 }
 
@@ -31,8 +33,9 @@ internal interface PerformanceHintSessionAdapter {
  * and registered background frame-prep worker TIDs so the OS scheduler can tune CPU/GPU clocks
  * smoothly from per-frame CPU, GPU, and total work durations.
  *
- * - API 35+: reports structured [WorkDuration] (CPU, GPU, total, and start timestamp) and updates
- *   session thread sets via [PerformanceHintManager.Session.setThreads].
+ * - API 35+: reports structured [WorkDuration] (CPU, GPU, total, and start timestamp), signals
+ *   power-efficiency preference via [PerformanceHintManager.Session.setPreferPowerEfficiency], and
+ *   updates session thread sets via [PerformanceHintManager.Session.setThreads].
  * - API 34: updates session thread sets via `setThreads` and reports total effective durations via
  *   `reportActualWorkDuration(Long)`.
  * - API 31–33: reports total effective durations via `reportActualWorkDuration(Long)` and skips
@@ -49,6 +52,10 @@ class RenderPerformanceHintController internal constructor(
     private var primaryTid: Int = 0
     private val workerTids = LinkedHashSet<Int>()
     private var appliedTids: IntArray = IntArray(0)
+    private var threadsDirty: Boolean = false
+    private var frameSetThreadsRetryAttempts: Int = 0
+    private var desiredPreferPowerEfficiency: Boolean = false
+    private var appliedPreferPowerEfficiency: Boolean? = null
     private var creationAttempted: Boolean = false
     private var closed: Boolean = false
 
@@ -69,6 +76,9 @@ class RenderPerformanceHintController internal constructor(
                 createSessionLocked(targetNanos)
             }
             return
+        }
+        if (threadsDirty) {
+            syncThreadsLocked(existing)
         }
         if (targetNanos != lastTargetDurationNanos) {
             val updated = runCatching {
@@ -91,17 +101,35 @@ class RenderPerformanceHintController internal constructor(
     @Synchronized
     fun registerWorkerThread(tid: Int) {
         if (closed || sdkInt < Build.VERSION_CODES.S || tid <= 0) return
-        if (!workerTids.add(tid)) return
+        val added = workerTids.add(tid)
+        if (!added && !threadsDirty) return
+        if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            threadsDirty = true
+            frameSetThreadsRetryAttempts = 0
+        }
         val activeSession = session ?: return
-        if (sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
-        val nextTids = buildActiveTidsLocked()
-        if (nextTids.isEmpty() || nextTids.contentEquals(appliedTids)) return
+        syncThreadsLocked(activeSession)
+    }
+
+    /**
+     * Signals whether the ADPF session should prefer power efficiency over peak clock frequency
+     * (API 35+).
+     *
+     * Caches the desired flag if called before session creation, deduplicates unchanged values,
+     * swallows platform binder exceptions, and no-ops cleanly on API 34 and below.
+     */
+    @Synchronized
+    fun setPreferPowerEfficiency(enabled: Boolean) {
+        if (closed || sdkInt < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
+        desiredPreferPowerEfficiency = enabled
+        val activeSession = session ?: return
+        if (appliedPreferPowerEfficiency == enabled) return
         val updated = runCatching {
-            activeSession.setThreads(nextTids)
+            activeSession.setPreferPowerEfficiency(enabled)
             true
         }.getOrDefault(false)
         if (updated) {
-            appliedTids = nextTids
+            appliedPreferPowerEfficiency = enabled
         }
     }
 
@@ -116,6 +144,9 @@ class RenderPerformanceHintController internal constructor(
             createSessionLocked(targetWorkDurationNanosForFps(targetFps))
         }
         val activeSession = session ?: return
+        if (threadsDirty) {
+            syncThreadsForFrameLocked(activeSession)
+        }
         val _ = runCatching {
             activeSession.reportActualWorkDuration(actualWorkDurationNanos)
         }
@@ -141,6 +172,9 @@ class RenderPerformanceHintController internal constructor(
             createSessionLocked(targetWorkDurationNanosForFps(targetFps))
         }
         val activeSession = session ?: return
+        if (threadsDirty) {
+            syncThreadsForFrameLocked(activeSession)
+        }
         val safeTotal = totalDurationNanos.coerceAtLeast(1L)
         if (sdkInt >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             val safeCpu = cpuDurationNanos.coerceAtLeast(0L)
@@ -171,9 +205,41 @@ class RenderPerformanceHintController internal constructor(
         lastTargetDurationNanos = 0L
         primaryTid = 0
         appliedTids = IntArray(0)
+        threadsDirty = false
+        frameSetThreadsRetryAttempts = 0
         workerTids.clear()
+        desiredPreferPowerEfficiency = false
+        appliedPreferPowerEfficiency = null
         if (activeSession != null) {
             val _ = runCatching { activeSession.close() }
+        }
+    }
+
+    private fun syncThreadsForFrameLocked(activeSession: PerformanceHintSessionAdapter) {
+        if (!threadsDirty || sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (frameSetThreadsRetryAttempts >= MAX_FRAME_SET_THREADS_RETRIES) return
+        syncThreadsLocked(activeSession)
+        if (threadsDirty) {
+            frameSetThreadsRetryAttempts++
+        }
+    }
+
+    private fun syncThreadsLocked(activeSession: PerformanceHintSessionAdapter) {
+        if (!threadsDirty || sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val nextTids = buildActiveTidsLocked()
+        if (nextTids.isEmpty() || nextTids.contentEquals(appliedTids)) {
+            threadsDirty = false
+            frameSetThreadsRetryAttempts = 0
+            return
+        }
+        val updated = runCatching {
+            activeSession.setThreads(nextTids)
+            true
+        }.getOrDefault(false)
+        if (updated) {
+            appliedTids = nextTids
+            threadsDirty = false
+            frameSetThreadsRetryAttempts = 0
         }
     }
 
@@ -191,6 +257,19 @@ class RenderPerformanceHintController internal constructor(
             session = created
             lastTargetDurationNanos = targetWorkDurationNanos
             appliedTids = tids
+            threadsDirty = false
+            frameSetThreadsRetryAttempts = 0
+            if (sdkInt >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                if (desiredPreferPowerEfficiency) {
+                    val updated = runCatching {
+                        created.setPreferPowerEfficiency(true)
+                        true
+                    }.getOrDefault(false)
+                    appliedPreferPowerEfficiency = updated
+                } else {
+                    appliedPreferPowerEfficiency = false
+                }
+            }
         }
     }
 
@@ -208,6 +287,8 @@ class RenderPerformanceHintController internal constructor(
     }
 
     companion object {
+        internal const val MAX_FRAME_SET_THREADS_RETRIES = 3
+
         fun targetWorkDurationNanosForFps(targetFps: Float): Long {
             val fps = AdaptiveVSyncController.sanitizeRefreshHz(targetFps)
             return (1_000_000_000.0 / fps).toLong().coerceAtLeast(1L)
@@ -273,6 +354,12 @@ class RenderPerformanceHintController internal constructor(
                 override fun setThreads(tids: IntArray) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         platformSession.setThreads(tids)
+                    }
+                }
+
+                override fun setPreferPowerEfficiency(enabled: Boolean) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        platformSession.setPreferPowerEfficiency(enabled)
                     }
                 }
 

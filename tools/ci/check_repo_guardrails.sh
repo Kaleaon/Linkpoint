@@ -15,6 +15,8 @@
 #      .github/rulesets/sync-branches-protection.json (deletion protection on
 #      import-build and tests-only without pull_request or non_fast_forward rules,
 #      matching BASE_PROTECTED_BRANCHES in tools/ci/prune_merged_branches.py),
+#      single-writer non-force sync workflow uniqueness (.github/workflows/sync-branches.yml
+#      with a non-empty concurrency group and cancel-in-progress: false),
 #      .coderabbit.yaml request_changes_workflow, and .githooks/pre-push ancestry checks.
 #   6. Validates every .github/workflows/*.yml actions/upload-artifact step scopes
 #      its artifact name with github.run_attempt (directly or via a step output)
@@ -31,8 +33,9 @@
 #      publish.yml has no push trigger).
 #   8. Validates .github/workflows/publish.yml gates the build job behind
 #      needs: [verify], if: github.ref == 'refs/heads/main', and
+#      environment: production-release, and also binds jobs.release to
 #      environment: production-release so unreviewed branches cannot access
-#      production signing secrets.
+#      production signing secrets or publish releases.
 #   9. Rejects any .github/workflows/*.yml declaring pull_request_target under on.
 #  10. Verifies every workflow installing or caching Android SDK packages uses
 #      ./.github/actions/setup-android-sdk instead of inline sdkmanager/cache steps.
@@ -40,9 +43,14 @@
 #      .github/actions/*/action.yml pin one uniform 40-character commit SHA.
 #  12. Verifies XML well-formedness for app/src/main/AndroidManifest.xml,
 #      all *.xml files under app/src/main/res/, and gradle/verification-metadata.xml
-#      using Python's xml.etree.ElementTree.
+#      using Python's xml.etree.ElementTree, and validates AAPT2 string escaping
+#      and per-locale duplicate keys across app/ and wear/ resource catalogs via
+#      tools/ci/check_android_string_escapes.py and
+#      tools/ci/check_android_string_escaping.py.
 #  13. Enforces the source-scraping unit test ratchet allowlist via
-#      tools/ci/check_source_scraping_tests.py and tools/ci/source_scraping_test_allowlist.txt.
+#      tools/ci/check_source_scraping_tests.py and tools/ci/source_scraping_test_allowlist.txt,
+#      and enforces static Kotlin production source invariants via
+#      tools/ci/check_kotlin_source_invariants.py.
 #  14. Enforces the repository no-R8 build policy (Dec 15, 2026 directive): rejects
 #      isMinifyEnabled = true, isShrinkResources = true, proguardFiles, testProguardFile,
 #      minifiedDebug in Gradle scripts (after stripping comments), tracked/working *.pro
@@ -55,31 +63,64 @@
 #      keeps top-level permissions at contents: read, pins every external action by
 #      40-character SHA, defaults dry_run to true, restricts execution to
 #      refs/heads/main, and targets the ruleset-admin environment for live apply.
+#  18. Rejects secret/credential template placeholders under pr_review in
+#      .revyl/config.yaml via tools/ci/check_revyl_config.py.
+#  19. Enforces the @Composable function line-count ratchet allowlist (default 600 lines)
+#      via tools/ci/check_composable_size.py and tools/ci/composable_size_allowlist.txt.
+#  20. Verifies wear/build.gradle.kts aligns Robolectric unit test memory/fork caps
+#      with app/build.gradle.kts (no hardcoded "2g" heap, no eager availableProcessors()
+#      outside doFirst, G1GC/metaspace/soft-ref JVM flags, and linkpoint.maxTestForks support).
+#  21. Validates tools/ci/benchmark_baseline.json schema and threshold invariants via
+#      tools/ci/report_benchmarks.py --validate-baseline.
 
 set -euo pipefail
+
+RULESET_ONLY=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --ruleset-only)
+            RULESET_ONLY=true
+            shift
+            ;;
+        *)
+            echo "check_repo_guardrails error: unknown option '$1'." >&2
+            exit 2
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
+if [ "$RULESET_ONLY" != true ]; then
 REQUIRED_EXECUTABLES=(
     "gradlew"
     ".githooks/pre-commit"
     ".githooks/pre-push"
     "tools/compile_materials.sh"
+    "tools/ci/install_ccache.sh"
     "tools/ci/setup_filament_matc.sh"
     "tools/ci/check_pinned_actions.sh"
     "tools/ci/check_repo_guardrails.sh"
     "tools/ci/apply_main_ruleset.sh"
     "tools/ci/check_main_merge_commit.sh"
+    "tools/ci/merge_strings_xml.py"
+    "tools/ci/merge_verification_metadata_xml.py"
     "tools/ci/sort_string_catalogs.py"
     "tools/ci/audit_open_prs.py"
+    "tools/ci/check_android_string_escapes.py"
+    "tools/ci/check_android_string_escaping.py"
+    "tools/ci/check_composable_size.py"
     "tools/ci/check_import_build_budget.py"
+    "tools/ci/check_kotlin_source_invariants.py"
+    "tools/ci/check_revyl_config.py"
     "tools/ci/check_source_scraping_tests.py"
     "tools/ci/prune_merged_branches.py"
     "tools/ci/prune_merged_branches.sh"
     "tools/ci/summarize_verification_diff.py"
     "tools/ci/verify_apk_native_alignment.py"
+    "tools/ci/verify_gradle_memory_budget.py"
     "tools/opensim/install_libgdiplus.sh"
 )
 
@@ -183,7 +224,7 @@ fi
 
 echo "[check_repo_guardrails] OK: Gradle wrapper distributionSha256Sum and gradle-wrapper.jar SHA-256 verified."
 
-# Verify XML well-formedness for AndroidManifest.xml, app/src/main/res/**/*.xml, and gradle/verification-metadata.xml.
+# Verify XML well-formedness for AndroidManifest.xml, app/src/main/res/**/*.xml, gradle/verification-metadata.xml, and Wear XML when wear/build.gradle.kts exists.
 if ! command -v python3 >/dev/null 2>&1; then
     echo "check_repo_guardrails error: python3 is required to validate XML files but was not found on PATH." >&2
     exit 1
@@ -192,11 +233,15 @@ if ! python3 -c 'import sys, xml.etree.ElementTree as ET
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
-required_files = (
+has_wear = (repo_root / "wear/build.gradle.kts").is_file()
+required_files = [
     "app/src/main/AndroidManifest.xml",
     "gradle/verification-metadata.xml",
-)
-res_rel = "app/src/main/res"
+]
+res_dirs = ["app/src/main/res"]
+if has_wear:
+    required_files.append("wear/src/main/AndroidManifest.xml")
+    res_dirs.append("wear/src/main/res")
 
 errors: list[str] = []
 xml_files: list[Path] = []
@@ -208,18 +253,19 @@ for rel in required_files:
     else:
         xml_files.append(path)
 
-res_dir = repo_root / res_rel
-if not res_dir.is_dir():
-    errors.append(f"check_repo_guardrails error: required directory '\''{res_rel}'\'' is missing.")
-else:
-    res_xml = sorted(
-        (p for p in res_dir.rglob("*.xml") if not p.is_dir()),
-        key=lambda p: p.relative_to(repo_root).as_posix(),
-    )
-    if not res_xml:
-        errors.append(f"check_repo_guardrails error: required directory '\''{res_rel}'\'' contains no XML files.")
+for res_rel in res_dirs:
+    res_dir = repo_root / res_rel
+    if not res_dir.is_dir():
+        errors.append(f"check_repo_guardrails error: required directory '\''{res_rel}'\'' is missing.")
     else:
-        xml_files.extend(res_xml)
+        res_xml = sorted(
+            (p for p in res_dir.rglob("*.xml") if not p.is_dir()),
+            key=lambda p: p.relative_to(repo_root).as_posix(),
+        )
+        if not res_xml:
+            errors.append(f"check_repo_guardrails error: required directory '\''{res_rel}'\'' contains no XML files.")
+        else:
+            xml_files.extend(res_xml)
 
 xml_files.sort(key=lambda p: p.relative_to(repo_root).as_posix())
 
@@ -243,24 +289,275 @@ if errors:
         sys.stderr.write(f"{err}\n")
     sys.exit(1)
 
+checked_scope = (
+    "app/src/main/AndroidManifest.xml, app/src/main/res/**/*.xml, "
+    "wear/src/main/AndroidManifest.xml, wear/src/main/res/**/*.xml, "
+    "gradle/verification-metadata.xml"
+    if has_wear
+    else "app/src/main/AndroidManifest.xml, app/src/main/res/**/*.xml, gradle/verification-metadata.xml"
+)
 print(
-    f"[check_repo_guardrails] OK: {len(xml_files)} XML files are well-formed "
-    "(app/src/main/AndroidManifest.xml, app/src/main/res/**/*.xml, gradle/verification-metadata.xml)."
+    f"[check_repo_guardrails] OK: {len(xml_files)} XML files are well-formed ({checked_scope})."
 )
 ' "$REPO_ROOT"; then
     exit 1
 fi
 
+# Verify direct [libraries] versions in gradle/libs.versions.toml have matching coverage in gradle/verification-metadata.xml.
+python3 - "$REPO_ROOT" <<'PY'
+import re
+import sys
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+catalog_path = repo_root / "gradle/libs.versions.toml"
+metadata_path = repo_root / "gradle/verification-metadata.xml"
+
+if not catalog_path.is_file():
+    sys.stderr.write("check_repo_guardrails error: required file 'gradle/libs.versions.toml' is missing.\n")
+    sys.exit(1)
+
+try:
+    catalog = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
+except tomllib.TOMLDecodeError as exc:
+    sys.stderr.write(f"check_repo_guardrails error: gradle/libs.versions.toml is not valid TOML: {exc}\n")
+    sys.exit(1)
+
+def local_tag(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+tree = ET.parse(metadata_path)
+root = tree.getroot()
+
+components: set[tuple[str, str, str]] = set()
+component_versions_by_module: dict[tuple[str, str], list[str]] = {}
+unpinned_trusted_scopes: list[tuple[str, str | None, bool]] = []
+errors: list[str] = []
+
+for child in root:
+    tag = local_tag(child.tag)
+    if tag == "components":
+        for comp in child:
+            if local_tag(comp.tag) != "component":
+                continue
+            group = comp.attrib.get("group", "").strip()
+            name = comp.attrib.get("name", "").strip()
+            version = comp.attrib.get("version", "").strip()
+            if group and name and version:
+                components.add((group, name, version))
+                component_versions_by_module.setdefault((group, name), []).append(version)
+    elif tag == "configuration":
+        for cfg in child:
+            if local_tag(cfg.tag) != "trusted-keys":
+                continue
+            for tk in cfg:
+                if local_tag(tk.tag) != "trusted-key":
+                    continue
+                scope_elems: list[ET.Element] = []
+                if "group" in tk.attrib or "name" in tk.attrib:
+                    scope_elems.append(tk)
+                scope_elems.extend(sub for sub in tk if local_tag(sub.tag) == "trusting")
+                for elem in scope_elems:
+                    group_pat = elem.attrib.get("group", "").strip()
+                    name_pat = elem.attrib.get("name", "").strip() or None
+                    version_attr = elem.attrib.get("version", "").strip()
+                    file_attr = elem.attrib.get("file", "").strip()
+                    is_regex = elem.attrib.get("regex", "").strip().lower() == "true"
+                    # Only unpinned scopes (no version/file pin) cover arbitrary version bumps.
+                    if not group_pat or version_attr or file_attr:
+                        continue
+                    unpinned_trusted_scopes.append((group_pat, name_pat, is_regex))
+
+def covered_by_unpinned_trusted_key(group: str, name: str) -> bool:
+    for group_pat, name_pat, is_regex in unpinned_trusted_scopes:
+        if is_regex:
+            try:
+                if not re.fullmatch(group_pat, group):
+                    continue
+                if name_pat is not None and not re.fullmatch(name_pat, name):
+                    continue
+            except re.error as exc:
+                errors.append(
+                    f"check_repo_guardrails error: gradle/verification-metadata.xml contains invalid trusted-key regex ({group_pat!r}, {name_pat!r}): {exc}"
+                )
+                continue
+        else:
+            if group_pat != group:
+                continue
+            if name_pat is not None and name_pat != name:
+                continue
+        return True
+    return False
+
+def resolve_version_value(raw_version: object, versions_table: dict[str, object], alias: str) -> str | None:
+    if raw_version is None:
+        return None
+    if isinstance(raw_version, str):
+        stripped = raw_version.strip()
+        return stripped or None
+    if isinstance(raw_version, dict):
+        if "ref" in raw_version:
+            ref_key = str(raw_version["ref"]).strip()
+            if ref_key not in versions_table:
+                errors.append(
+                    f"check_repo_guardrails error: gradle/libs.versions.toml library '{alias}' references unknown version.ref '{ref_key}'."
+                )
+                return None
+            return resolve_version_value(versions_table[ref_key], versions_table, alias)
+        for field in ("strictly", "require", "prefer"):
+            if field in raw_version and isinstance(raw_version[field], str):
+                stripped = raw_version[field].strip()
+                if stripped:
+                    return stripped
+        return None
+    return None
+
+versions_table = catalog.get("versions", {})
+if not isinstance(versions_table, dict):
+    versions_table = {}
+libraries_table = catalog.get("libraries", {})
+if not isinstance(libraries_table, dict):
+    libraries_table = {}
+
+total_versioned = 0
+skipped_bom = 0
+covered_by_component = 0
+covered_by_trusted_key = 0
+drifted: list[str] = []
+
+for alias, spec in libraries_table.items():
+    group = ""
+    name = ""
+    version: str | None = None
+
+    if isinstance(spec, str):
+        parts = spec.split(":")
+        if len(parts) == 3:
+            group, name, version = parts[0].strip(), parts[1].strip(), parts[2].strip() or None
+        elif len(parts) == 2:
+            skipped_bom += 1
+            continue
+        else:
+            continue
+    elif isinstance(spec, dict):
+        if "module" in spec and isinstance(spec["module"], str) and ":" in spec["module"]:
+            group, name = (part.strip() for part in spec["module"].split(":", 1))
+        else:
+            group = str(spec.get("group", "")).strip()
+            name = str(spec.get("name", "")).strip()
+        if "version" not in spec:
+            skipped_bom += 1
+            continue
+        version = resolve_version_value(spec.get("version"), versions_table, alias)
+        if version is None:
+            skipped_bom += 1
+            continue
+    else:
+        continue
+
+    if not group or not name or not version:
+        continue
+
+    total_versioned += 1
+    if (group, name, version) in components:
+        covered_by_component += 1
+    elif covered_by_unpinned_trusted_key(group, name):
+        covered_by_trusted_key += 1
+    else:
+        existing_versions = sorted(set(component_versions_by_module.get((group, name), [])))
+        existing_note = (
+            f" (found <component> version(s): {', '.join(existing_versions)})"
+            if existing_versions
+            else " (no <component> entry found)"
+        )
+        drifted.append(
+            f"check_repo_guardrails error: verification-metadata drift for catalog library '{alias}' ({group}:{name}:{version}): "
+            f"missing matching <component> entry and not covered by an unpinned <trusted-key> scope in gradle/verification-metadata.xml{existing_note}."
+        )
+
+if errors or drifted:
+    for err in errors:
+        sys.stderr.write(f"{err}\n")
+    for err in drifted:
+        sys.stderr.write(f"{err}\n")
+    if drifted:
+        sys.stderr.write(
+            "check_repo_guardrails hint: refresh gradle/verification-metadata.xml by running "
+            "'gh workflow run refresh-verification-metadata.yml -f pr_number=<PR>' (or triggering workflow_dispatch from the Actions tab) "
+            "or running the local '--write-verification-metadata pgp,sha256 --export-keys' command in AGENTS.md.\n"
+        )
+    sys.exit(1)
+
+print(
+    f"[check_repo_guardrails] OK: all {total_versioned} versioned [libraries] entries in gradle/libs.versions.toml "
+    f"are covered by gradle/verification-metadata.xml ({covered_by_component} via <component>, "
+    f"{covered_by_trusted_key} via unpinned <trusted-key>; {skipped_bom} BOM-managed skipped)."
+)
+PY
+
 ./tools/ci/check_pinned_actions.sh
+./tools/ci/check_android_string_escapes.py --repo-root "$REPO_ROOT"
+./tools/ci/check_android_string_escaping.py --repo-root "$REPO_ROOT"
+./tools/ci/check_revyl_config.py --repo-root "$REPO_ROOT"
 ./tools/ci/check_source_scraping_tests.py --repo-root "$REPO_ROOT"
+./tools/ci/check_kotlin_source_invariants.py --repo-root "$REPO_ROOT"
+./tools/ci/check_composable_size.py --repo-root "$REPO_ROOT"
 ./tools/ci/check_import_build_budget.py --repo-root "$REPO_ROOT"
 
 python3 ./tools/ci/sort_string_catalogs.py --check
+python3 ./tools/ci/report_benchmarks.py --validate-baseline tools/ci/benchmark_baseline.json
+
+# Verify .gitattributes declares the XML merge drivers for string catalogs and verification metadata.
+python3 -c 'import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+gitattributes = repo_root / ".gitattributes"
+if not gitattributes.is_file():
+    print("check_repo_guardrails error: required file \".gitattributes\" is missing.", file=sys.stderr)
+    sys.exit(1)
+
+required_rules = [
+    ("app/src/main/res/values*/strings*.xml", "merge=android-strings"),
+    ("gradle/verification-metadata.xml", "merge=gradle-verification-metadata"),
+]
+if (repo_root / "wear/build.gradle.kts").is_file():
+    required_rules.append(("wear/src/main/res/values*/strings*.xml", "merge=android-strings"))
+found_rules = set()
+for raw_line in gitattributes.read_text(encoding="utf-8").splitlines():
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    tokens = stripped.split()
+    if len(tokens) >= 2:
+        for pattern, attr in required_rules:
+            if tokens[0] == pattern and attr in tokens[1:]:
+                found_rules.add((pattern, attr))
+
+missing = [rule for rule in required_rules if rule not in found_rules]
+if missing:
+    for pattern, attr in missing:
+        print(
+            f"check_repo_guardrails error: .gitattributes must declare \"{pattern} {attr}\".",
+            file=sys.stderr,
+        )
+    sys.exit(1)
+
+print(
+    "[check_repo_guardrails] OK: .gitattributes declares merge=android-strings "
+    "and merge=gradle-verification-metadata."
+)
+' "$REPO_ROOT"
+fi
 
 ruby -ryaml -rjson -e '
 repo_root = ARGV[0]
+ruleset_only = ARGV[1] == "true"
 errors = []
 
+unless ruleset_only
 # 1. Validate .github/dependabot.yml
 dependabot_path = File.join(repo_root, ".github", "dependabot.yml")
 dependabot = YAML.safe_load(File.read(dependabot_path), permitted_classes: [], aliases: false)
@@ -361,8 +658,7 @@ if updates.is_a?(Array)
       "org.jetbrains.kotlinx:kotlinx-serialization-json" => "kotlinx",
       "io.coil-kt.coil3:coil-compose" => "app-libraries",
       "io.getstream:stream-webrtc-android" => "app-libraries",
-      "junit:junit" => "app-libraries",
-      "org.json:json" => "app-libraries"
+      "junit:junit" => "app-libraries"
     }
     expected_grouped.each do |dep, expected_group|
       matched = matching_groups.call(dep)
@@ -483,6 +779,7 @@ if updates.is_a?(Array)
     end
   end
 end
+end
 
 # 2. Validate .github/rulesets/main-protection.json against workflows
 ruleset_path = File.join(repo_root, ".github", "rulesets", "main-protection.json")
@@ -540,7 +837,7 @@ if rsc
   end
 
   workflow_job_names = []
-  %w[ci.yml opensim-live.yml].each do |wf_name|
+  %w[ci.yml sensitive-path-gate.yml opensim-live.yml].each do |wf_name|
     wf = YAML.safe_load(File.read(File.join(repo_root, ".github", "workflows", wf_name)), permitted_classes: [Symbol], aliases: true)
     (wf["jobs"] || {}).each do |job_id, job|
       next unless job.is_a?(Hash)
@@ -563,7 +860,7 @@ if rsc
   end
 
   expected_contexts = [
-    "verify / Sensitive Path Gate",
+    "Sensitive Path Gate",
     "verify / Verify Gate",
     "OpenSim Live Gate"
   ]
@@ -574,7 +871,7 @@ if rsc
   end
   actual_contexts.each do |ctx|
     unless workflow_job_names.include?(ctx)
-      errors << "main-protection.json: required status check #{ctx.inspect} does not match any job name in ci.yml/reusable-verify.yml/opensim-live.yml"
+      errors << "main-protection.json: required status check #{ctx.inspect} does not match any job name in ci.yml/reusable-verify.yml/sensitive-path-gate.yml/opensim-live.yml"
     end
   end
 end
@@ -664,6 +961,81 @@ else
       end
     end
   end
+end
+
+unless ruleset_only
+# 2b3. Validate single non-force workflow publishing import-build / tests-only
+sync_writer_workflows = []
+sync_workflow_candidates = Dir.glob(File.join(repo_root, ".github", "workflows", "*.{yml,yaml}")).sort
+sync_workflow_candidates.each do |wf_path|
+  wf_rel = wf_path.sub(%r{\A#{Regexp.escape(repo_root)}/}, "")
+  begin
+    wf_doc = YAML.safe_load(File.read(wf_path, encoding: "UTF-8"), permitted_classes: [], aliases: true)
+  rescue StandardError
+    next
+  end
+  next unless wf_doc.is_a?(Hash)
+
+  writes_sync_branches = false
+  force_pushes_sync_branches = false
+  jobs_map = wf_doc["jobs"]
+  if jobs_map.is_a?(Hash)
+    jobs_map.each_value do |job_cfg|
+      next unless job_cfg.is_a?(Hash)
+      steps = job_cfg["steps"]
+      next unless steps.is_a?(Array)
+      steps.each do |step_cfg|
+        next unless step_cfg.is_a?(Hash)
+        run_script = step_cfg["run"]
+        next unless run_script.is_a?(String)
+
+        # Strip shell comments and join backslash line continuations.
+        cleaned_lines = run_script.lines.map { |l| l.sub(/^\s*#.*$/, "") }.join
+        joined_script = cleaned_lines.gsub(/\\\r?\n/, " ")
+
+        if joined_script.include?("export_sync_branches.py") && joined_script.include?("--publish-from-staging")
+          writes_sync_branches = true
+        end
+
+        joined_script.each_line do |cmd_line|
+          next unless cmd_line.match?(/\bgit\s+push\b/)
+          targets_sync_branch = cmd_line.match?(%r{(?:\A|[\s:+])(?:refs/heads/)?(?:import-build|tests-only)(?:[\s"\x27]|\z)})
+          next unless targets_sync_branch
+
+          writes_sync_branches = true
+          uses_force_flag = cmd_line.match?(/(?:\A|\s)(?:--force|-f|--force-with-lease)(?:=|\s|\z)/)
+          uses_plus_refspec = cmd_line.match?(%r{(?:\A|\s)\+(?:[^\s:]*:)?(?:refs/heads/)?(?:import-build|tests-only)(?:[\s"\x27]|\z)})
+          if uses_force_flag || uses_plus_refspec
+            force_pushes_sync_branches = true
+          end
+        end
+      end
+    end
+  end
+
+  sync_writer_workflows << wf_rel if writes_sync_branches
+  if force_pushes_sync_branches
+    errors << "sync-branches workflow guardrail: #{wf_rel} must not use git push --force on import-build or tests-only"
+  end
+
+  if wf_rel == ".github/workflows/sync-branches.yml"
+    conc = wf_doc["concurrency"]
+    conc_group = conc.is_a?(Hash) ? conc["group"] : nil
+    unless conc_group.is_a?(String) && !conc_group.strip.empty?
+      errors << "sync-branches workflow guardrail: .github/workflows/sync-branches.yml must set a non-empty concurrency.group"
+    end
+    unless conc.is_a?(Hash) && conc["cancel-in-progress"] == false
+      errors << "sync-branches workflow guardrail: .github/workflows/sync-branches.yml must set concurrency.cancel-in-progress: false"
+    end
+  end
+end
+
+if sync_writer_workflows.empty?
+  errors << "sync-branches workflow guardrail: expected .github/workflows/sync-branches.yml to publish import-build/tests-only, found none"
+elsif sync_writer_workflows.length > 1
+  errors << "sync-branches workflow guardrail: multiple workflows publish import-build/tests-only (#{sync_writer_workflows.join(", ")}); only .github/workflows/sync-branches.yml may write to these branches"
+elsif sync_writer_workflows != [".github/workflows/sync-branches.yml"]
+  errors << "sync-branches workflow guardrail: unexpected sync writer workflow #{sync_writer_workflows.first}; expected .github/workflows/sync-branches.yml"
 end
 
 # 2c. Validate .coderabbit.yaml review gating settings
@@ -784,8 +1156,12 @@ else
           .github/workflows/
           .github/actions/
           .github/rulesets/
+          .github/dependabot.yml
           .revyl/
-          tools/ci/
+          .githooks/
+          tools/ci/*.py
+          tools/ci/*.sh
+          tools/ci/filament_matc.sha256
           tools/opensim/
           tools/compile_materials.sh
           build.gradle.kts
@@ -795,8 +1171,11 @@ else
           gradle/wrapper/
           gradle/verification-metadata.xml
           gradle/verification-keyring.keys
+          gradle/signing.gradle.kts
           core/build.gradle.kts
           mockgrid/build.gradle.kts
+          wear/build.gradle.kts
+          macrobenchmark/build.gradle.kts
           .github/CODEOWNERS
           .github/sensitive-paths.json
         ].each do |req_sec_path|
@@ -891,7 +1270,7 @@ if File.exist?(detect_script_path)
   end
 end
 # 3. Validate every .github/workflows/*.yml triggers, Android SDK cache keys, and rerun-safe artifact uploads
-expected_sdk_cache_key = "android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-v1"
+expected_sdk_cache_key = "android-sdk-linux-37.0-37.0.0-ndk-28.2.13676358-cmake-3.22.1-v2"
 workflow_paths = Dir.glob(File.join(repo_root, ".github", "workflows", "*.yml")).sort
 errors << "workflows: no .github/workflows/*.yml files found" if workflow_paths.empty?
 
@@ -930,7 +1309,7 @@ workflow_paths.each do |wf_path|
                   else []
                   end
   if trigger_names.include?("pull_request_target")
-    errors << "#{wf_name}: must not use pull_request_target trigger (blocked on public repos by default; use issue_comment or workflow_dispatch)"
+    errors << "#{wf_name}: must not use pull_request_target trigger (blocked on public repos by default; use workflow_dispatch)"
   end
 
   (wf["jobs"] || {}).each do |job_id, job|
@@ -993,6 +1372,39 @@ else
         end
       end
     end
+    preflight_gate_steps = preflight_steps.select do |step|
+      step.is_a?(Hash) && step["run"].to_s.include?("tools/ci/detect_ci_changes.py --check-gate")
+    end
+    unless preflight_gate_steps.empty?
+      errors << "reusable-verify.yml (job preflight): must not inline tools/ci/detect_ci_changes.py --check-gate (keep sensitive-path-gate separate so unapproved sensitive PRs still run downstream verification jobs)"
+    end
+  end
+
+  if reusable_jobs.key?("sensitive-path-gate")
+    errors << "reusable-verify.yml: must not define a duplicate sensitive-path-gate job (owned by .github/workflows/sensitive-path-gate.yml)"
+  end
+
+  sensitive_gate_wf_path = File.join(repo_root, ".github", "workflows", "sensitive-path-gate.yml")
+  if !File.exist?(sensitive_gate_wf_path)
+    errors << ".github/workflows/sensitive-path-gate.yml: missing dedicated Sensitive Path Gate workflow"
+  else
+    sensitive_gate_wf = YAML.safe_load(File.read(sensitive_gate_wf_path, encoding: "UTF-8"), permitted_classes: [Symbol], aliases: true)
+    sensitive_gate_jobs = sensitive_gate_wf.is_a?(Hash) && sensitive_gate_wf["jobs"].is_a?(Hash) ? sensitive_gate_wf["jobs"] : {}
+    sensitive_gate_job = sensitive_gate_jobs["sensitive-path-gate"]
+    if !sensitive_gate_job.is_a?(Hash)
+      errors << "sensitive-path-gate.yml: must define a sensitive-path-gate job"
+    else
+      unless sensitive_gate_job["name"] == "Sensitive Path Gate"
+        errors << "sensitive-path-gate.yml (job sensitive-path-gate): display name must be \"Sensitive Path Gate\" (got #{sensitive_gate_job["name"].inspect})"
+      end
+      sensitive_gate_steps = sensitive_gate_job["steps"].is_a?(Array) ? sensitive_gate_job["steps"] : []
+      has_check_gate = sensitive_gate_steps.any? do |step|
+        step.is_a?(Hash) && step["run"].to_s.include?("tools/ci/detect_ci_changes.py --check-gate")
+      end
+      unless has_check_gate
+        errors << "sensitive-path-gate.yml (job sensitive-path-gate): must include the fail-closed Sensitive Path Gate check step running tools/ci/detect_ci_changes.py --check-gate"
+      end
+    end
   end
 
   reusable_jobs.each do |job_id, job|
@@ -1019,6 +1431,56 @@ else
       errors << "reusable-verify.yml (job verify-gate): must declare a job-level \"if\" condition using !cancelled() (got #{verify_gate_if.inspect})"
     elsif verify_gate_if.match?(/\balways\s*\(\s*\)/) || !verify_gate_if.match?(/!\s*cancelled\s*\(\s*\)/)
       errors << "reusable-verify.yml (job verify-gate): job-level \"if\" condition must use !cancelled() and must not use always() (got #{verify_gate_if.inspect})"
+    end
+  end
+
+  app_test_and_lint_job = reusable_jobs["app-test-and-lint"]
+  if !app_test_and_lint_job.is_a?(Hash)
+    errors << "reusable-verify.yml: must define an app-test-and-lint job"
+  else
+    app_steps = app_test_and_lint_job["steps"].is_a?(Array) ? app_test_and_lint_job["steps"] : []
+    app_tests_step = app_steps.find { |s| s.is_a?(Hash) && s["id"] == "app-tests" }
+    if app_tests_step.nil?
+      errors << "reusable-verify.yml (job app-test-and-lint): must define an app-tests step"
+    else
+      app_tests_run = app_tests_step["run"].to_s
+      unless app_tests_run.match?(/(?:^|\s)--continue(?:\s|$)/)
+        errors << "reusable-verify.yml (job app-test-and-lint, step app-tests): must pass --continue so all test and guardrail tasks run before failing"
+      end
+    end
+  end
+
+  app_lint_debug_job = reusable_jobs["app-lint-debug"]
+  if !app_lint_debug_job.is_a?(Hash)
+    errors << "reusable-verify.yml: must define a parallel app-lint-debug job running :app:lintDebug"
+  else
+    lint_needs = Array(app_lint_debug_job["needs"])
+    if lint_needs != ["preflight"]
+      errors << "reusable-verify.yml (job app-lint-debug): needs must be [\"preflight\"] so :app:lintDebug runs in parallel independent of app-test-and-lint (got #{lint_needs.inspect})"
+    end
+    lint_if = app_lint_debug_job["if"].to_s
+    unless lint_if.include?("needs.preflight.outputs.app == '\''true'\''")
+      errors << "reusable-verify.yml (job app-lint-debug): \"if\" condition must gate on needs.preflight.outputs.app == '\''true'\'' (got #{lint_if.inspect})"
+    end
+    lint_steps = app_lint_debug_job["steps"].is_a?(Array) ? app_lint_debug_job["steps"] : []
+    has_lint_debug_run = lint_steps.any? do |step|
+      step.is_a?(Hash) && step["run"].to_s.match?(/(?:^|\s):app:lintDebug(?:\s|$)/)
+    end
+    unless has_lint_debug_run
+      errors << "reusable-verify.yml (job app-lint-debug): must run :app:lintDebug"
+    end
+    lint_upload_steps = lint_steps.select do |s|
+      s.is_a?(Hash) && s["uses"].to_s.start_with?("actions/upload-artifact@")
+    end
+    has_lint_report_upload = lint_upload_steps.any? do |step|
+      with_cfg = step["with"].is_a?(Hash) ? step["with"] : {}
+      upload_path = with_cfg["path"].to_s
+      upload_if = step["if"].to_s
+      upload_path.include?("app/build/reports/lint-results-*.*") &&
+        upload_if.include?("failure()")
+    end
+    unless has_lint_report_upload
+      errors << "reusable-verify.yml (job app-lint-debug): must upload app/build/reports/lint-results-*.* on failure() so debug lint reports are collected even when lint fails"
     end
   end
 end
@@ -1070,6 +1532,7 @@ else
 end
 
 required_ci_tasks = %w[
+  :core:settingsTest
   :core:compileBenchmarkTestKotlin
   :core:compileLiveTestKotlin
   :mockgrid:test
@@ -1077,6 +1540,7 @@ required_ci_tasks = %w[
   :app:verifyDesignTokensParity
   :app:testNativeTexcomp
   :app:testNativeJ2k
+  :app:testNativeVorbis
   :app:compileDebugAndroidTestKotlin
 ]
 required_ci_tasks.each do |task|
@@ -1084,6 +1548,14 @@ required_ci_tasks.each do |task|
     errors << "reusable-verify.yml: expected active CI task #{task.inspect} not found in workflow steps"
   end
 end
+
+required_wear_local_tasks = %w[
+  :wear:testDebugUnitTest
+  :wear:checkDebugAarMetadata
+  :wear:checkReleaseAarMetadata
+  :wear:lintDebug
+  :wear:lintRelease
+]
 
 required_local_checks = [
   "python3 -m unittest discover -s tools/ci",
@@ -1095,6 +1567,11 @@ required_local_checks = [
   required_ci_tasks.each do |task|
     unless file_text.include?(task)
       errors << "#{rel_path}: missing required CI task #{task.inspect}"
+    end
+  end
+  required_wear_local_tasks.each do |task|
+    unless file_text.include?(task)
+      errors << "#{rel_path}: missing required Wear local task #{task.inspect}"
     end
   end
   required_local_checks.each do |check|
@@ -1110,6 +1587,11 @@ required_local_checks = [
   end
 end
 
+agents_md_text = File.read(File.join(repo_root, "AGENTS.md"), encoding: "UTF-8")
+unless agents_md_text.include?("app-lint-debug") && agents_md_text.include?(":app:lintDebug") && agents_md_text.include?("--continue")
+  errors << "AGENTS.md: must document that app-tests passes --continue and app-lint-debug runs :app:lintDebug independently of unit test failures"
+end
+
 pre_commit_text = File.read(File.join(repo_root, ".githooks", "pre-commit"), encoding: "UTF-8")
 pre_commit_uncommented = pre_commit_text.lines.reject { |line| line.lstrip.start_with?("#") }.join
 if pre_commit_uncommented.match?(/\bgrep\b[^\n#]*(?:\s-[A-Za-z]*P[A-Za-z]*\b|\s--perl-regexp\b)/)
@@ -1117,9 +1599,19 @@ if pre_commit_uncommented.match?(/\bgrep\b[^\n#]*(?:\s-[A-Za-z]*P[A-Za-z]*\b|\s-
 end
 
 required_verification_tasks = %w[
+  :core:settingsTest
   :core:compileBenchmarkTestKotlin
   :core:compileLiveTestKotlin
+  :app:lintRelease
   :app:assembleDebugAndroidTest
+  :wear:testDebugUnitTest
+  :wear:checkDebugAarMetadata
+  :wear:checkReleaseAarMetadata
+  :wear:lintDebug
+  :wear:lintRelease
+  :wear:assembleDebug
+  :wear:assembleRelease
+  :macrobenchmark:assembleBenchmark
 ]
 
 ["AGENTS.md", "docs/AUTO-PUBLISH.md"].each do |rel_path|
@@ -1186,84 +1678,148 @@ unless publish_trigger_names.include?("push")
     end
   end
 end
-build_job = publish_wf.is_a?(Hash) ? (publish_wf["jobs"] || {})["build"] : nil
-release_upload_names = []
-if !build_job.is_a?(Hash)
-  errors << "publish.yml: missing build job"
+verify_job = publish_wf.is_a?(Hash) ? (publish_wf["jobs"] || {})["verify"] : nil
+verify_conc_group = nil
+if !verify_job.is_a?(Hash)
+  errors << "publish.yml: missing verify job"
 else
-  raw_needs = build_job["needs"]
+  verify_conc = verify_job["concurrency"]
+  verify_conc_group = verify_conc.is_a?(Hash) ? verify_conc["group"] : nil
+  unless verify_conc_group.is_a?(String) && !verify_conc_group.strip.empty?
+    errors << "publish.yml (job verify): must set a non-empty concurrency.group"
+  end
+end
+
+publish_jobs = publish_wf.is_a?(Hash) && publish_wf["jobs"].is_a?(Hash) ? publish_wf["jobs"] : {}
+build_conc_groups = {}
+release_upload_names = []
+%w[build build-wear].each do |job_id|
+  job = publish_jobs[job_id]
+  if !job.is_a?(Hash)
+    errors << "publish.yml: missing #{job_id} job"
+    next
+  end
+
+  job_conc = job["concurrency"]
+  job_conc_group = job_conc.is_a?(Hash) ? job_conc["group"] : nil
+  unless job_conc_group.is_a?(String) && !job_conc_group.strip.empty?
+    errors << "publish.yml (job #{job_id}): must set a non-empty concurrency.group"
+  else
+    build_conc_groups[job_id] = job_conc_group.strip
+  end
+  unless job_conc.is_a?(Hash) && job_conc["cancel-in-progress"] == false
+    errors << "publish.yml (job #{job_id}): must set concurrency.cancel-in-progress: false"
+  end
+  if verify_conc_group.is_a?(String) && !verify_conc_group.strip.empty? &&
+     job_conc_group.is_a?(String) && !job_conc_group.strip.empty? &&
+     verify_conc_group.strip == job_conc_group.strip
+    errors << "publish.yml: jobs verify and #{job_id} must use distinct concurrency.group values (both use #{job_conc_group.strip.inspect})"
+  end
+
+  raw_needs = job["needs"]
   needs_list = case raw_needs
                when Array then raw_needs.map(&:to_s)
                when String then [raw_needs]
                else []
                end
   unless needs_list.include?("verify")
-    errors << "publish.yml (job build): must declare needs: [verify] (got #{raw_needs.inspect})"
+    errors << "publish.yml (job #{job_id}): must declare needs: [verify] (got #{raw_needs.inspect})"
   end
 
-  build_if = build_job["if"].to_s.strip
-  unless build_if == "github.ref == '\''refs/heads/main'\''"
-    errors << "publish.yml (job build): must guard with if: github.ref == '\''refs/heads/main'\'' (got #{build_job["if"].inspect})"
+  job_if = job["if"].to_s.strip
+  unless job_if == "github.ref == '\''refs/heads/main'\''"
+    errors << "publish.yml (job #{job_id}): must guard with if: github.ref == '\''refs/heads/main'\'' (got #{job["if"].inspect})"
   end
 
-  raw_env = build_job["environment"]
+  raw_env = job["environment"]
   env_name = raw_env.is_a?(Hash) ? raw_env["name"].to_s.strip : raw_env.to_s.strip
   unless env_name == "production-release"
-    errors << "publish.yml (job build): must target environment: production-release (got #{raw_env.inspect})"
+    errors << "publish.yml (job #{job_id}): must target environment: production-release (got #{raw_env.inspect})"
   end
 
-  build_outputs = build_job["outputs"]
-  if build_outputs.is_a?(Hash) && !build_outputs.empty?
-    errors << "publish.yml (job build): must not export job outputs (found #{build_outputs.keys.map(&:to_s).sort.inspect}; secret-bearing job outputs risk GitHub Actions masking and must be derived deterministically in jobs.release)"
-  elsif !build_outputs.nil? && !build_outputs.is_a?(Hash)
-    errors << "publish.yml (job build): must not define outputs (got #{build_outputs.inspect})"
+  job_perms = job["permissions"]
+  unless job_perms.is_a?(Hash) && job_perms == { "contents" => "read" }
+    errors << "publish.yml (job #{job_id}): permissions must be strictly {contents: read} (got #{job_perms.inspect})"
   end
 
-  build_steps = build_job["steps"].is_a?(Array) ? build_job["steps"] : []
-  release_upload_steps = build_steps.each_with_index.select do |step, _idx|
+  job_outputs = job["outputs"]
+  if job_outputs.is_a?(Hash) && !job_outputs.empty?
+    errors << "publish.yml (job #{job_id}): must not export job outputs (found #{job_outputs.keys.map(&:to_s).sort.inspect}; secret-bearing job outputs risk GitHub Actions masking and must be derived deterministically in jobs.release)"
+  elsif !job_outputs.nil? && !job_outputs.is_a?(Hash)
+    errors << "publish.yml (job #{job_id}): must not define outputs (got #{job_outputs.inspect})"
+  end
+
+  job_steps = job["steps"].is_a?(Array) ? job["steps"] : []
+  release_upload_steps = job_steps.each_with_index.select do |step, _idx|
     step.is_a?(Hash) &&
       step["uses"].to_s.start_with?("actions/upload-artifact@") &&
       !step["if"].to_s.include?("failure()")
   end
   if release_upload_steps.empty?
-    errors << "publish.yml (job build): missing release actions/upload-artifact step"
+    errors << "publish.yml (job #{job_id}): missing release actions/upload-artifact step"
   else
     release_upload_steps.each do |step, idx|
       step_label = step["name"] || "step ##{idx + 1}"
       with_cfg = step["with"].is_a?(Hash) ? step["with"] : {}
       upload_name = with_cfg["name"].to_s.strip
       if upload_name.empty?
-        errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact must specify a non-empty name"
+        errors << "publish.yml (job #{job_id}, #{step_label.inspect}): release actions/upload-artifact must specify a non-empty name"
       else
         release_upload_names << upload_name
-        preceding_steps = build_steps[0...idx]
+        preceding_steps = job_steps[0...idx]
         encoded_in_output = upload_name.scan(/\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}/).any? do |step_id, output_key|
           step_output_encodes_run_attempt.call(preceding_steps, step_id, output_key)
         end
         if upload_name.include?("github.run_attempt") || encoded_in_output
-          errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact name must not include github.run_attempt (got #{upload_name.inspect}); use a run-scoped name with overwrite: true so Re-run failed jobs can download the artifact from attempt 1"
+          errors << "publish.yml (job #{job_id}, #{step_label.inspect}): release actions/upload-artifact name must not include github.run_attempt (got #{upload_name.inspect}); use a run-scoped name with overwrite: true so Re-run failed jobs can download the artifact from attempt 1"
         end
       end
 
       overwrite = with_cfg["overwrite"]
       unless overwrite == true || overwrite.to_s.strip.downcase == "true"
-        errors << "publish.yml (job build, #{step_label.inspect}): release actions/upload-artifact must set overwrite: true so full workflow reruns replace the cross-job artifact cleanly"
+        errors << "publish.yml (job #{job_id}, #{step_label.inspect}): release actions/upload-artifact must set overwrite: true so full workflow reruns replace the cross-job artifact cleanly"
       end
     end
   end
 end
 
-release_job = publish_wf.is_a?(Hash) ? (publish_wf["jobs"] || {})["release"] : nil
+if build_conc_groups["build"] && build_conc_groups["build-wear"] &&
+   build_conc_groups["build"] == build_conc_groups["build-wear"]
+  errors << "publish.yml: jobs build and build-wear must use distinct concurrency.group values (both use #{build_conc_groups["build"].inspect})"
+end
+
+release_job = publish_jobs["release"]
 if !release_job.is_a?(Hash)
   errors << "publish.yml: missing release job"
 else
-  if release_job["if"].to_s.include?("needs.build.outputs.")
-    errors << "publish.yml (job release): if must not reference needs.build.outputs. (got #{release_job["if"].inspect})"
+  raw_release_needs = release_job["needs"]
+  release_needs_list = case raw_release_needs
+                       when Array then raw_release_needs.map(&:to_s)
+                       when String then [raw_release_needs]
+                       else []
+                       end
+  %w[verify build build-wear].each do |required_need|
+    unless release_needs_list.include?(required_need)
+      errors << "publish.yml (job release): must declare needs including #{required_need} (got #{raw_release_needs.inspect})"
+    end
   end
-  if release_job["env"].is_a?(Hash)
-    release_job["env"].each do |env_key, env_val|
-      if env_val.to_s.include?("needs.build.outputs.")
-        errors << "publish.yml (job release, env.#{env_key}): must not reference needs.build.outputs. (got #{env_val.inspect})"
+
+  raw_release_env = release_job["environment"]
+  release_env_name = raw_release_env.is_a?(Hash) ? raw_release_env["name"].to_s.strip : raw_release_env.to_s.strip
+  unless release_env_name == "production-release"
+    errors << "publish.yml (job release): must target environment: production-release (got #{raw_release_env.inspect})"
+  end
+
+  forbidden_output_refs = %w[needs.build.outputs. needs.build-wear.outputs.]
+  forbidden_output_refs.each do |ref|
+    if release_job["if"].to_s.include?(ref)
+      errors << "publish.yml (job release): if must not reference #{ref} (got #{release_job["if"].inspect})"
+    end
+    if release_job["env"].is_a?(Hash)
+      release_job["env"].each do |env_key, env_val|
+        if env_val.to_s.include?(ref)
+          errors << "publish.yml (job release, env.#{env_key}): must not reference #{ref} (got #{env_val.inspect})"
+        end
       end
     end
   end
@@ -1273,23 +1829,25 @@ else
     next unless step.is_a?(Hash)
 
     step_label = step["name"] || "step ##{idx + 1}"
-    if step["if"].to_s.include?("needs.build.outputs.")
-      errors << "publish.yml (job release, #{step_label.inspect}): if must not reference needs.build.outputs. (got #{step["if"].inspect})"
-    end
-    if step["run"].to_s.include?("needs.build.outputs.")
-      errors << "publish.yml (job release, #{step_label.inspect}): run must not reference needs.build.outputs."
-    end
-    if step["env"].is_a?(Hash)
-      step["env"].each do |env_key, env_val|
-        if env_val.to_s.include?("needs.build.outputs.")
-          errors << "publish.yml (job release, #{step_label.inspect}, env.#{env_key}): must not reference needs.build.outputs. (got #{env_val.inspect})"
+    forbidden_output_refs.each do |ref|
+      if step["if"].to_s.include?(ref)
+        errors << "publish.yml (job release, #{step_label.inspect}): if must not reference #{ref} (got #{step["if"].inspect})"
+      end
+      if step["run"].to_s.include?(ref)
+        errors << "publish.yml (job release, #{step_label.inspect}): run must not reference #{ref}"
+      end
+      if step["env"].is_a?(Hash)
+        step["env"].each do |env_key, env_val|
+          if env_val.to_s.include?(ref)
+            errors << "publish.yml (job release, #{step_label.inspect}, env.#{env_key}): must not reference #{ref} (got #{env_val.inspect})"
+          end
         end
       end
-    end
-    if step["with"].is_a?(Hash)
-      step["with"].each do |with_key, with_val|
-        if with_val.to_s.include?("needs.build.outputs.")
-          errors << "publish.yml (job release, #{step_label.inspect}, with.#{with_key}): must not reference needs.build.outputs. (got #{with_val.inspect})"
+      if step["with"].is_a?(Hash)
+        step["with"].each do |with_key, with_val|
+          if with_val.to_s.include?(ref)
+            errors << "publish.yml (job release, #{step_label.inspect}, with.#{with_key}): must not reference #{ref} (got #{with_val.inspect})"
+          end
         end
       end
     end
@@ -1298,6 +1856,7 @@ else
   download_steps = release_steps.each_with_index.select do |step, _idx|
     step.is_a?(Hash) && step["uses"].to_s.start_with?("actions/download-artifact@")
   end
+  release_download_names = []
   if download_steps.empty?
     errors << "publish.yml (job release): missing actions/download-artifact step"
   else
@@ -1308,6 +1867,7 @@ else
       if download_name.empty?
         errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact must specify a non-empty name"
       else
+        release_download_names << download_name
         preceding_steps = release_steps[0...idx]
         encoded_in_output = download_name.scan(/\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}/).any? do |step_id, output_key|
           step_output_encodes_run_attempt.call(preceding_steps, step_id, output_key)
@@ -1315,9 +1875,14 @@ else
         if download_name.include?("github.run_attempt") || encoded_in_output
           errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name must not include github.run_attempt (got #{download_name.inspect}); use a run-scoped name so Re-run failed jobs can download the artifact from attempt 1"
         end
-        if !download_name.include?("needs.build.outputs.") && !release_upload_names.empty? && !release_upload_names.include?(download_name)
-          errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name #{download_name.inspect} must match jobs.build release upload name (#{release_upload_names.map(&:inspect).join(", ")})"
+        if forbidden_output_refs.none? { |ref| download_name.include?(ref) } && !release_upload_names.empty? && !release_upload_names.include?(download_name)
+          errors << "publish.yml (job release, #{step_label.inspect}): actions/download-artifact name #{download_name.inspect} must match jobs.build release upload name or jobs.build-wear release upload name (#{release_upload_names.map(&:inspect).join(", ")})"
         end
+      end
+    end
+    release_upload_names.uniq.each do |expected_upload|
+      unless release_download_names.include?(expected_upload)
+        errors << "publish.yml (job release): missing actions/download-artifact step for release upload #{expected_upload.inspect}"
       end
     end
   end
@@ -1357,9 +1922,9 @@ end
 
 # 6. Enforce shared ./.github/actions/setup-android-sdk usage instead of inline sdkmanager/cache steps.
 expected_sdk_action_jobs = {
-  "refresh-verification-metadata.yml" => ["refresh-verification"],
-  "reusable-verify.yml" => ["app-test-and-lint", "app-build", "app-instrumentation"],
-  "publish.yml" => ["build"]
+  "refresh-verification-metadata.yml" => ["compute-refresh"],
+  "reusable-verify.yml" => ["app-test-and-lint", "app-lint-debug", "app-lint-release", "app-build", "app-instrumentation", "app-macrobenchmark", "wear-test-and-lint", "import-build-compile"],
+  "publish.yml" => ["build", "build-wear"]
 }
 
 workflow_paths.each do |wf_path|
@@ -1410,38 +1975,176 @@ workflow_paths.each do |wf_path|
   end
 end
 
-# 7. Ensure refresh-verification-metadata.yml resolves and strictly re-verifies required test/compile tasks.
+# 7. Ensure refresh-verification-metadata.yml declares only workflow_dispatch, isolates read-only compute-refresh from privileged commit-and-comment, and resolves/re-verifies required tasks.
 refresh_wf_path = File.join(repo_root, ".github", "workflows", "refresh-verification-metadata.yml")
 refresh_wf = YAML.safe_load(File.read(refresh_wf_path, encoding: "UTF-8"), permitted_classes: [Symbol], aliases: true)
-refresh_job = refresh_wf.is_a?(Hash) ? (refresh_wf["jobs"] || {})["refresh-verification"] : nil
-if !refresh_job.is_a?(Hash) || !refresh_job["steps"].is_a?(Array)
-  errors << "refresh-verification-metadata.yml: missing refresh-verification job steps"
+refresh_jobs = refresh_wf.is_a?(Hash) && refresh_wf["jobs"].is_a?(Hash) ? refresh_wf["jobs"] : {}
+
+refresh_triggers = if refresh_wf.is_a?(Hash)
+                     raw_triggers = refresh_wf.key?("on") ? refresh_wf["on"] : refresh_wf[true]
+                     case raw_triggers
+                     when Hash then raw_triggers.keys.map(&:to_s)
+                     when Array then raw_triggers.map(&:to_s)
+                     when String, Symbol then [raw_triggers.to_s]
+                     else []
+                     end
+                   else
+                     []
+                   end
+if refresh_triggers.include?("issue_comment")
+  errors << "refresh-verification-metadata.yml: must not use issue_comment trigger (use workflow_dispatch to avoid skipped runs on main)"
+end
+unless refresh_triggers == ["workflow_dispatch"]
+  errors << "refresh-verification-metadata.yml: must declare only workflow_dispatch under on (got #{refresh_triggers.inspect})"
+end
+
+gradlew_invocations = lambda do |script|
+  uncommented = script.lines.reject { |line| line.lstrip.start_with?("#") }.join
+  unfolded = uncommented.gsub(/\\\r?\n/, " ")
+  unfolded.lines.map(&:strip).select { |line| line.match?(/(?:^|&&|\|\||;)\s*\.\/gradlew\b/) }
+end
+
+compute_job = refresh_jobs["compute-refresh"]
+if !compute_job.is_a?(Hash) || !compute_job["steps"].is_a?(Array)
+  errors << "refresh-verification-metadata.yml: missing compute-refresh job steps"
 else
-  gradlew_invocations = lambda do |script|
-    uncommented = script.lines.reject { |line| line.lstrip.start_with?("#") }.join
-    unfolded = uncommented.gsub(/\\\r?\n/, " ")
-    unfolded.lines.map(&:strip).select { |line| line.match?(/(?:^|&&|\|\||;)\s*\.\/gradlew\b/) }
+  compute_perms = compute_job["permissions"]
+  if !compute_perms.is_a?(Hash) || compute_perms != { "contents" => "read" }
+    errors << "refresh-verification-metadata.yml (job compute-refresh): permissions must be strictly {contents: read} (got #{compute_perms.inspect})"
+  end
+
+  compute_outputs = compute_job["outputs"]
+  if !compute_outputs.is_a?(Hash) ||
+     compute_outputs["head_sha"].to_s.strip != "${{ steps.validate.outputs.head_sha }}" ||
+     compute_outputs["head_ref"].to_s.strip != "${{ steps.validate.outputs.head_ref }}"
+    errors << "refresh-verification-metadata.yml (job compute-refresh): outputs must export head_sha and head_ref from steps.validate.outputs (got #{compute_outputs.inspect})"
+  end
+
+  if compute_job["env"].is_a?(Hash) && compute_job["env"].values.any? { |val| val.to_s.include?("VERIFICATION_REFRESH_TOKEN") }
+    errors << "refresh-verification-metadata.yml (job compute-refresh): job env must not reference VERIFICATION_REFRESH_TOKEN"
   end
 
   write_cmds = []
   strict_cmds = []
-  refresh_job["steps"].each do |step|
+  has_checkout = false
+  has_setup_gradle = false
+  has_upload = false
+  compute_job["steps"].each_with_index do |step, idx|
     next unless step.is_a?(Hash)
+
+    step_label = step["name"] || "step ##{idx + 1}"
+    uses = step["uses"].to_s.strip
+    with_cfg = step["with"].is_a?(Hash) ? step["with"] : {}
+
+    if uses.start_with?("actions/checkout@")
+      has_checkout = true
+      persist = with_cfg["persist-credentials"]
+      unless persist == false || persist.to_s.strip.downcase == "false"
+        errors << "refresh-verification-metadata.yml (job compute-refresh, #{step_label.inspect}): actions/checkout must set persist-credentials: false (got #{persist.inspect})"
+      end
+    end
+    if uses.start_with?("gradle/actions/setup-gradle@")
+      has_setup_gradle = true
+      cache_ro = with_cfg["cache-read-only"]
+      unless cache_ro == true || cache_ro.to_s.strip.downcase == "true"
+        errors << "refresh-verification-metadata.yml (job compute-refresh, #{step_label.inspect}): gradle/actions/setup-gradle must set cache-read-only: true (got #{cache_ro.inspect})"
+      end
+    end
+    has_upload = true if uses.start_with?("actions/upload-artifact@")
+
+    step_refs_token = [step["run"], step["if"], with_cfg.values, step["env"].is_a?(Hash) ? step["env"].values : []]
+      .flatten
+      .any? { |val| val.to_s.include?("VERIFICATION_REFRESH_TOKEN") }
+    if step_refs_token
+      errors << "refresh-verification-metadata.yml (job compute-refresh, #{step_label.inspect}): must not reference VERIFICATION_REFRESH_TOKEN"
+    end
 
     cmds = gradlew_invocations.call(step["run"].to_s)
     write_cmds.concat(cmds.select { |cmd| cmd.include?("--write-verification-metadata") })
     strict_cmds.concat(cmds.select { |cmd| cmd.include?("--dependency-verification=strict") })
   end
 
+  unless has_checkout
+    errors << "refresh-verification-metadata.yml (job compute-refresh): missing actions/checkout step"
+  end
+  unless has_setup_gradle
+    errors << "refresh-verification-metadata.yml (job compute-refresh): missing gradle/actions/setup-gradle step"
+  end
+  unless has_upload
+    errors << "refresh-verification-metadata.yml (job compute-refresh): missing actions/upload-artifact step"
+  end
+
   required_verification_tasks.each do |task|
     task_re = /(?:^|\s)#{Regexp.escape(task)}(?:\s|$)/
     if write_cmds.none? { |cmd| cmd.match?(task_re) }
-      errors << "refresh-verification-metadata.yml (job refresh-verification): write-verification-metadata step must include #{task}"
+      errors << "refresh-verification-metadata.yml (job compute-refresh): write-verification-metadata step must include #{task}"
     end
 
     if strict_cmds.none? { |cmd| cmd.match?(task_re) }
-      errors << "refresh-verification-metadata.yml (job refresh-verification): strict re-verification step must include #{task}"
+      errors << "refresh-verification-metadata.yml (job compute-refresh): strict re-verification step must include #{task}"
     end
+  end
+end
+
+commit_job = refresh_jobs["commit-and-comment"]
+if !commit_job.is_a?(Hash) || !commit_job["steps"].is_a?(Array)
+  errors << "refresh-verification-metadata.yml: missing commit-and-comment job steps"
+else
+  commit_needs = case commit_job["needs"]
+                 when Array then commit_job["needs"].map(&:to_s)
+                 when String, Symbol then [commit_job["needs"].to_s]
+                 else []
+                 end
+  unless commit_needs.include?("compute-refresh")
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): needs must include compute-refresh (got #{commit_job["needs"].inspect})"
+  end
+
+  commit_perms = commit_job["permissions"]
+  if !commit_perms.is_a?(Hash) || commit_perms["contents"] != "write" || commit_perms["pull-requests"] != "write"
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): permissions must grant contents: write and pull-requests: write (got #{commit_perms.inspect})"
+  end
+
+  has_download = false
+  has_summarizer = false
+  has_head_sha_check = false
+  has_head_ref_check = false
+  commit_job["steps"].each_with_index do |step, idx|
+    next unless step.is_a?(Hash)
+
+    step_label = step["name"] || "step ##{idx + 1}"
+    uses = step["uses"].to_s.strip
+    has_download = true if uses.start_with?("actions/download-artifact@")
+
+    run_script = step["run"].to_s
+    step_env = step["env"].is_a?(Hash) ? step["env"] : {}
+    sha_env_keys = step_env.select { |_k, v| v.to_s.include?("needs.compute-refresh.outputs.head_sha") }.keys
+    if run_script.include?("needs.compute-refresh.outputs.head_sha") ||
+       sha_env_keys.any? { |k| run_script.include?(k.to_s) }
+      has_head_sha_check = true
+    end
+    ref_env_keys = step_env.select { |_k, v| v.to_s.include?("needs.compute-refresh.outputs.head_ref") }.keys
+    if run_script.include?("needs.compute-refresh.outputs.head_ref") ||
+       ref_env_keys.any? { |k| run_script.include?(k.to_s) }
+      has_head_ref_check = true
+    end
+
+    has_summarizer = true if run_script.include?("summarize_verification_diff.py")
+    unless gradlew_invocations.call(run_script).empty?
+      errors << "refresh-verification-metadata.yml (job commit-and-comment, #{step_label.inspect}): must not invoke ./gradlew"
+    end
+  end
+
+  unless has_download
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): missing actions/download-artifact step"
+  end
+  unless has_summarizer
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): must run summarize_verification_diff.py"
+  end
+  unless has_head_sha_check
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): must verify PR head SHA against needs.compute-refresh.outputs.head_sha"
+  end
+  unless has_head_ref_check
+    errors << "refresh-verification-metadata.yml (job commit-and-comment): must verify PR head ref against needs.compute-refresh.outputs.head_ref"
   end
 end
 
@@ -1572,6 +2275,7 @@ if check_release_builds == "false"
     end
   end
 end
+end
 
 # 10. Validate .github/workflows/ruleset-drift-check.yml runs live ruleset drift verification on schedule and workflow_dispatch.
 drift_wf_path = File.join(repo_root, ".github", "workflows", "ruleset-drift-check.yml")
@@ -1648,6 +2352,22 @@ else
       end
       unless dry_run_input["default"] == true
         errors << "ruleset-sync.yml: workflow_dispatch.inputs.dry_run.default must be true (got #{dry_run_input["default"].inspect})"
+      end
+    end
+
+    phase_input = wd_cfg.is_a?(Hash) && wd_cfg["inputs"].is_a?(Hash) ? wd_cfg["inputs"]["phase"] : nil
+    if !phase_input.is_a?(Hash)
+      errors << "ruleset-sync.yml: workflow_dispatch.inputs.phase must be defined"
+    else
+      unless phase_input["type"].to_s == "choice"
+        errors << "ruleset-sync.yml: workflow_dispatch.inputs.phase.type must be choice (got #{phase_input["type"].inspect})"
+      end
+      phase_options = phase_input["options"].is_a?(Array) ? phase_input["options"].map(&:to_s) : []
+      unless phase_options.sort == %w[phase1 phase2]
+        errors << "ruleset-sync.yml: workflow_dispatch.inputs.phase.options must be [\"phase1\", \"phase2\"] (got #{phase_options.inspect})"
+      end
+      unless phase_input["default"].to_s == "phase2"
+        errors << "ruleset-sync.yml: workflow_dispatch.inputs.phase.default must be \"phase2\" (got #{phase_input["default"].inspect})"
       end
     end
 
@@ -1755,11 +2475,20 @@ unless errors.empty?
   exit 1
 end
 
-puts "[check_repo_guardrails] OK: Dependabot risk-tiered groups, main branch ruleset definition, workflow trigger/cache/artifact guardrails, pre-push hook, pre-commit/docs CI parity, publish.yml build gate, shared Android SDK action, verification refresh instrumentation task, and uniform actions/cache SHA pin verified."
-' "$REPO_ROOT"
+if ruleset_only
+  puts "[check_repo_guardrails] OK: ruleset definitions, prune allowlist parity, and ruleset workflow contracts verified."
+else
+  puts "[check_repo_guardrails] OK: Dependabot risk-tiered groups, main branch ruleset definition, workflow trigger/cache/artifact guardrails, pre-push hook, pre-commit/docs CI parity, publish.yml build gate, shared Android SDK action, verification refresh instrumentation task, and uniform actions/cache SHA pin verified."
+end
+' "$REPO_ROOT" "$RULESET_ONLY"
 
-# Verify runtime parity between .github/sensitive-paths.json, tools/ci/audit_open_prs.py, and tools/ci/detect_ci_changes.py.
-python3 -c 'import sys
+if [ "$RULESET_ONLY" = true ]; then
+    exit 0
+fi
+
+# Verify runtime parity between .github/sensitive-paths.json, tools/ci/audit_open_prs.py, and tools/ci/detect_ci_changes.py,
+# and verify all tracked *.gradle and *.gradle.kts scripts are protected under categories.security.paths.
+python3 -c 'import os, subprocess, sys
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
@@ -1820,13 +2549,50 @@ for category, patterns in policy.items():
                 f"check_repo_guardrails error: detect_ci_changes.classify_sensitive_paths did not mark {sample!r} sensitive for pattern {pattern!r} ({category})."
             )
 
+security_patterns = policy.get("security", [])
+skip_dirs = {".git", ".gradle", "build", ".idea"}
+gradle_scripts: list[str] = []
+if (repo_root / ".git").exists():
+    proc = subprocess.run(
+        ["git", "ls-files", "--", "*.gradle", "*.gradle.kts"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        errors.append(
+            f"check_repo_guardrails error: failed to list tracked Gradle scripts via git ls-files (exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+    else:
+        gradle_scripts = sorted(
+            {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+        )
+else:
+    found_scripts: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        for name in sorted(filenames):
+            if name.endswith(".gradle") or name.endswith(".gradle.kts"):
+                found_scripts.add((Path(dirpath) / name).relative_to(repo_root).as_posix())
+    gradle_scripts = sorted(found_scripts)
+
+for script_path in gradle_scripts:
+    if not any(
+        sensitive_paths.path_matches_pattern(script_path, pattern)
+        for pattern in security_patterns
+    ):
+        errors.append(
+            f"check_repo_guardrails error: .github/sensitive-paths.json: security category must protect Gradle script {script_path!r} (add it to categories.security.paths and .github/CODEOWNERS)."
+        )
+
 if errors:
     for err in errors:
         print(err, file=sys.stderr)
     sys.exit(1)
 
 print(
-    f"[check_repo_guardrails] OK: audit_open_prs.py and detect_ci_changes.py enforce all {pattern_count} sensitive-path pattern(s) from .github/sensitive-paths.json."
+    f"[check_repo_guardrails] OK: audit_open_prs.py and detect_ci_changes.py enforce all {pattern_count} sensitive-path pattern(s) from .github/sensitive-paths.json (and {len(gradle_scripts)} Gradle script(s) covered by security)."
 )
 ' "$REPO_ROOT"
 
@@ -2066,4 +2832,157 @@ print(
     f"[check_repo_guardrails] OK: no-R8 policy verified ({len(gradle_files)} Gradle script(s), "
     f"{len(gradle_properties_files)} gradle.properties file(s), 0 *.pro files, {len(workflow_files)} workflow(s))."
 )
+' "$REPO_ROOT"
+
+# Verify wear/build.gradle.kts aligns unit test memory, GC flags, and fork capping with app/build.gradle.kts.
+python3 -c 'import re, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+wear_gradle = repo_root / "wear" / "build.gradle.kts"
+if not wear_gradle.is_file():
+    print("[check_repo_guardrails] OK: wear/build.gradle.kts not present; skipping :wear unit test guardrail.")
+    sys.exit(0)
+
+SINGLE_QUOTE = chr(39)
+
+
+def strip_gradle_comments(source: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if source.startswith("\"\"\"", i):
+            out.append("\"\"\"")
+            i += 3
+            while i < n:
+                if source.startswith("\"\"\"", i):
+                    while i + 3 < n and source[i + 3] == "\"":
+                        out.append(source[i])
+                        i += 1
+                    out.append("\"\"\"")
+                    i += 3
+                    break
+                out.append(source[i])
+                i += 1
+            continue
+        if ch == "\"" or ch == SINGLE_QUOTE:
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(source[i])
+                    i += 1
+                elif c == quote:
+                    break
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            i += 2
+            out.append(" ")
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def find_do_first_spans(source: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    n = len(source)
+    for match in re.finditer(r"\bdoFirst\b", source):
+        i = match.end()
+        while i < n and source[i].isspace():
+            i += 1
+        if i >= n or source[i] not in ("(", "{"):
+            continue
+        opener = source[i]
+        closer = ")" if opener == "(" else "}"
+        start = i
+        depth = 0
+        while i < n:
+            ch = source[i]
+            if ch == "\"" or ch == SINGLE_QUOTE:
+                quote = ch
+                i += 1
+                while i < n:
+                    if source[i] == "\\" and i + 1 < n:
+                        i += 2
+                    elif source[i] == quote:
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    spans.append((start, i + 1))
+                    break
+            i += 1
+    return spans
+
+
+raw = wear_gradle.read_text(encoding="utf-8")
+stripped = strip_gradle_comments(raw)
+errors: list[str] = []
+
+hardcoded_2g = re.search(r"\bmaxHeapSize\s*=\s*\"2[gG]\"", stripped)
+if hardcoded_2g:
+    line_no = stripped.count("\n", 0, hardcoded_2g.start()) + 1
+    errors.append(
+        f"check_repo_guardrails error: wear/build.gradle.kts:{line_no}: must not hardcode maxHeapSize = \"2g\"; use linkpoint.wearTestMaxHeapSize with 1536m default."
+    )
+
+do_first_spans = find_do_first_spans(stripped)
+for match in re.finditer(r"\bavailableProcessors\s*\(\s*\)", stripped):
+    pos = match.start()
+    if not any(start <= pos < end for start, end in do_first_spans):
+        line_no = stripped.count("\n", 0, pos) + 1
+        errors.append(
+            f"check_repo_guardrails error: wear/build.gradle.kts:{line_no}: availableProcessors() must be evaluated inside doFirst to keep the Gradle configuration cache portable."
+        )
+
+required_tokens = (
+    ("-XX:+UseG1GC", "G1GC flag (-XX:+UseG1GC)"),
+    ("-XX:MaxMetaspaceSize=512m", "metaspace cap (-XX:MaxMetaspaceSize=512m)"),
+    ("-XX:SoftRefLRUPolicyMSPerMB=50", "soft-reference cap (-XX:SoftRefLRUPolicyMSPerMB=50)"),
+    ("linkpoint.maxTestForks", "-Plinkpoint.maxTestForks support"),
+    ("linkpoint.wearTestMaxParallelForks", "-Plinkpoint.wearTestMaxParallelForks support"),
+    ("linkpoint.wearTestMaxHeapSize", "-Plinkpoint.wearTestMaxHeapSize support"),
+)
+for token, label in required_tokens:
+    if f"\"{token}\"" not in stripped:
+        errors.append(
+            f"check_repo_guardrails error: wear/build.gradle.kts: missing required {label}."
+        )
+
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    sys.exit(1)
+
+print("[check_repo_guardrails] OK: wear/build.gradle.kts unit test memory, GC flags, and doFirst fork caps verified.")
 ' "$REPO_ROOT"

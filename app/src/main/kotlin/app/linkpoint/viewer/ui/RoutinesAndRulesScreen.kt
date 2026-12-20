@@ -1,7 +1,10 @@
 package app.linkpoint.viewer.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.nfc.NfcAdapter
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,7 +27,9 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -33,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,6 +49,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -67,11 +75,22 @@ import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.TeleportHistoryEntry
 import app.linkpoint.core.tools.MapTiles
+import app.linkpoint.core.tools.PairingPayloadCodec
 import app.linkpoint.core.tools.ResolvedLandmark
 import app.linkpoint.viewer.AutomationBannerState
+import app.linkpoint.viewer.DefaultNfcAvailabilityChecker
+import app.linkpoint.viewer.LauncherShortcutPublisher
+import app.linkpoint.viewer.NfcAvailabilityChecker
+import app.linkpoint.viewer.NfcPairingHelper
+import app.linkpoint.viewer.NfcWriteResult
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.SubViewEntry
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.ResponsiveScreenContainer
 import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedAlertDialog
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
@@ -80,6 +99,7 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
@@ -87,6 +107,7 @@ import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedSwitch
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import java.util.Locale
 import java.util.UUID
 
 /** Saved outfit option shown as a quick-pick chip in [RoutineBuilderSheet]. */
@@ -94,6 +115,32 @@ data class RoutineOutfitOption(
     val name: String,
     val folderUuid: String? = null,
 )
+
+internal fun buildRoutineOutfitOptions(
+    inventory: InventoryState,
+    myOutfitsId: UUID?,
+    locale: Locale = Locale.getDefault(),
+): List<RoutineOutfitOption> {
+    val nameComparator = LocaleFormatters.stringComparator(locale = locale)
+    return myOutfitsId
+        ?.let { inventory.children(it) }
+        .orEmpty()
+        .filter { it.name.isNotBlank() }
+        .sortedWith { a, b ->
+            val nameA = a.name.trim()
+            val nameB = b.name.trim()
+            val nameCmp = nameComparator.compare(nameA, nameB)
+            if (nameCmp != 0) return@sortedWith nameCmp
+            val exactCmp = nameA.compareTo(nameB)
+            if (exactCmp != 0) exactCmp else a.id.toString().compareTo(b.id.toString())
+        }
+        .map { folder ->
+            RoutineOutfitOption(
+                name = folder.name.trim(),
+                folderUuid = folder.id.toString(),
+            )
+        }
+}
 
 /** Landmark or recent teleport destination shown as a quick-pick chip in [RoutineBuilderSheet]. */
 data class RoutineLandmarkOption(
@@ -183,18 +230,14 @@ fun RoutinesAndRulesDialog(
         }
     }
 
-    val availableOutfits = remember(inv, myOutfitsId) {
-        myOutfitsId
-            ?.let { inv.children(it) }
-            .orEmpty()
-            .filter { it.name.isNotBlank() }
-            .sortedBy { it.name.lowercase() }
-            .map { folder ->
-                RoutineOutfitOption(
-                    name = folder.name.trim(),
-                    folderUuid = folder.id.toString(),
-                )
-            }
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    val availableOutfits = remember(inv, myOutfitsId, activeLocaleTags, defaultLocale) {
+        buildRoutineOutfitOptions(
+            inventory = inv,
+            myOutfitsId = myOutfitsId,
+            locale = defaultLocale,
+        )
     }
     val availableLandmarks = remember(
         favoriteLandmarks,
@@ -280,8 +323,13 @@ fun RoutinesAndRulesContent(
     showTopBar: Boolean = true,
     availableOutfits: List<RoutineOutfitOption> = emptyList(),
     availableLandmarks: List<RoutineLandmarkOption> = emptyList(),
+    nfcAvailabilityChecker: NfcAvailabilityChecker = DefaultNfcAvailabilityChecker,
 ) {
     val cs = MaterialTheme.colorScheme
+    val screenContext = LocalContext.current
+    val nfcAvailable = remember(screenContext, nfcAvailabilityChecker) {
+        nfcAvailabilityChecker.isNfcAvailable(screenContext)
+    }
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var editingRoutine by remember { mutableStateOf<QuickRoutine?>(null) }
     var showRoutineBuilder by remember { mutableStateOf(false) }
@@ -289,6 +337,10 @@ fun RoutinesAndRulesContent(
     var showRuleEditor by remember { mutableStateOf(false) }
     var pendingDeleteRoutine by remember { mutableStateOf<QuickRoutine?>(null) }
     var pendingDeleteRule by remember { mutableStateOf<AutomationRule?>(null) }
+    var nfcWriteTargetRoutine by remember { mutableStateOf<QuickRoutine?>(null) }
+    var nfcStatusMessage by remember { mutableStateOf<String?>(null) }
+    var nfcStatusIsError by remember { mutableStateOf(false) }
+    var shortcutNotice by remember { mutableStateOf<String?>(null) }
 
     val routinesTabLabel = stringResource(R.string.automation_tab_routines)
     val autoRulesTabLabel = stringResource(R.string.automation_tab_auto_rules)
@@ -300,309 +352,391 @@ fun RoutinesAndRulesContent(
     }
     val running = routineStatus as? QuickRoutineStatus.Running
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("routines_rules_screen"),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ResponsiveScreenContainer(
+        modifier = modifier.fillMaxWidth(),
+        fillMaxHeight = false,
+        contentModifier = Modifier.testTag("routines_rules_screen"),
+        contentPadding = PaddingValues(0.dp), // guardrail-allow-zero-padding: embedded container inherits parent sheet padding
     ) {
-        // Header row (+ New button always visible; back arrow when rendered standalone)
-        Row(
+        val density = LocalLinkpointLook.current.densityTokens
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(density.cardPadding),
         ) {
-            if (showTopBar) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    ThemedIconButton(
-                        onClick = onBack,
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("routines_rules_back_button"),
+            // Header row (+ New button always visible; back arrow when rendered standalone)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (showTopBar) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.automation_back_cd),
+                        ThemedIconButton(
+                            onClick = onBack,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("routines_rules_back_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.automation_back_cd),
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.automation_studio_title),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                } else {
                     Text(
-                        text = stringResource(R.string.automation_studio_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        text = stringResource(
+                            if (selectedTab == TAB_ROUTINES) {
+                                R.string.automation_routines_subtitle
+                            } else {
+                                R.string.automation_rules_subtitle
+                            },
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-            } else {
-                Text(
-                    text = stringResource(
+
+                ThemedButton(
+                    onClick = {
                         if (selectedTab == TAB_ROUTINES) {
-                            R.string.automation_routines_subtitle
+                            editingRoutine = null
+                            showRoutineBuilder = true
                         } else {
-                            R.string.automation_rules_subtitle
-                        },
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                            editingRule = null
+                            showRuleEditor = true
+                        }
+                    },
+                    variant = ThemedButtonVariant.TEXT,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("routines_rules_new_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.automation_new_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
-            ThemedButton(
-                onClick = {
-                    if (selectedTab == TAB_ROUTINES) {
-                        editingRoutine = null
-                        showRoutineBuilder = true
-                    } else {
-                        editingRule = null
-                        showRuleEditor = true
-                    }
-                },
-                variant = ThemedButtonVariant.TEXT,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("routines_rules_new_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = stringResource(R.string.automation_new_button),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
+            // Two-segment control: Routines | Auto Rules
+            ThemedSegmentedSubViewBar(
+                entries = tabEntries,
+                selectedId = selectedTab,
+                onSelect = { selectedTab = it },
+                hideOnLcars = false,
+                scrollable = false,
+                testTagProvider = { "automation_tab_${it.id}" },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (killSwitchEngaged) {
+                Surface(
+                    color = cs.opaqueContainerColors(ContainerTone.ERROR).container,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, cs.error.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .linkpointPoliteStatus(stringResource(R.string.quick_routines_kill_switch_notice))
+                        .testTag("automation_kill_switch_banner"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.quick_routines_kill_switch_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
             }
-        }
 
-        // Two-segment control: Routines | Auto Rules
-        ThemedSegmentedSubViewBar(
-            entries = tabEntries,
-            selectedId = selectedTab,
-            onSelect = { selectedTab = it },
-            hideOnLcars = false,
-            scrollable = false,
-            testTagProvider = { "automation_tab_${it.id}" },
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (killSwitchEngaged) {
-            Surface(
-                color = cs.errorContainer.copy(alpha = 0.45f),
-                shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, cs.error.copy(alpha = 0.5f)),
+            // Scrollable tab content
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .linkpointPoliteStatus(stringResource(R.string.quick_routines_kill_switch_notice))
-                    .testTag("automation_kill_switch_banner"),
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
-                Text(
-                    text = stringResource(R.string.quick_routines_kill_switch_notice),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onErrorContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                )
-            }
-        }
-
-        // Scrollable tab content
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (selectedTab == TAB_AUTO_RULES) {
-                if (rules.isEmpty()) {
-                    ThemedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.automation_rules_empty_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = stringResource(R.string.automation_rules_empty_body),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = cs.onSurfaceVariant,
+                if (selectedTab == TAB_AUTO_RULES) {
+                    if (rules.isEmpty()) {
+                        ThemedCard(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(density.listSpacing),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.automation_rules_empty_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = stringResource(R.string.automation_rules_empty_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    } else {
+                        for (rule in rules) {
+                            val routine = allRoutines.firstOrNull { it.id == rule.routineId }
+                            AutomationRuleCard(
+                                rule = rule,
+                                routine = routine,
+                                enabled = !killSwitchEngaged,
+                                onToggle = { next -> onToggleRule(rule.id, next) },
+                                onEdit = {
+                                    editingRule = rule
+                                    showRuleEditor = true
+                                },
+                                onDelete = { pendingDeleteRule = rule },
                             )
                         }
                     }
                 } else {
-                    for (rule in rules) {
-                        val routine = allRoutines.firstOrNull { it.id == rule.routineId }
-                        AutomationRuleCard(
-                            rule = rule,
-                            routine = routine,
-                            enabled = !killSwitchEngaged,
-                            onToggle = { next -> onToggleRule(rule.id, next) },
-                            onEdit = {
-                                editingRule = rule
-                                showRuleEditor = true
+                    val notice = shortcutNotice ?: nfcStatusMessage
+                    if (notice != null) {
+                        ThemedInlineStatusBanner(
+                            message = notice,
+                            tone = if (nfcStatusIsError && shortcutNotice == null) {
+                                StatusBadgeTone.ERROR
+                            } else {
+                                StatusBadgeTone.PRIMARY
                             },
-                            onDelete = { pendingDeleteRule = rule },
+                            liveRegionMode = LiveRegionMode.Polite,
+                            modifier = Modifier.testTag("automation_routine_action_notice"),
                         )
                     }
-                }
-            } else {
-                // Custom routines first (editable, reorderable, deletable)
-                if (customRoutines.isNotEmpty()) {
-                    ThemedSectionTitle(stringResource(R.string.automation_custom_routines_heading))
-                    customRoutines.forEachIndexed { idx, routine ->
+                    // Custom routines first (editable, reorderable, deletable)
+                    if (customRoutines.isNotEmpty()) {
+                        ThemedSectionTitle(stringResource(R.string.automation_custom_routines_heading))
+                        customRoutines.forEachIndexed { idx, routine ->
+                            RoutineManageCard(
+                                routine = routine,
+                                isRunning = running?.routineId == routine.id,
+                                canRun = running == null && !killSwitchEngaged,
+                                canMoveUp = idx > 0,
+                                canMoveDown = idx < customRoutines.lastIndex,
+                                nfcAvailable = nfcAvailable,
+                                onRun = { onRunRoutine(routine) },
+                                onWriteNfcTag = if (nfcAvailable) {
+                                    {
+                                        shortcutNotice = null
+                                        nfcStatusMessage = null
+                                        nfcStatusIsError = false
+                                        nfcWriteTargetRoutine = routine
+                                    }
+                                } else {
+                                    null
+                                },
+                                onPinShortcut = {
+                                    val pinned = LauncherShortcutPublisher.requestPinRoutineShortcut(screenContext, routine)
+                                    val displayName = LocalizedQuickRoutines.localizedName(screenContext, routine)
+                                    shortcutNotice = if (pinned) {
+                                        screenContext.getString(R.string.automation_pin_shortcut_requested, displayName)
+                                    } else {
+                                        screenContext.getString(R.string.automation_pin_shortcut_unsupported)
+                                    }
+                                },
+                                onEdit = {
+                                    editingRoutine = routine
+                                    showRoutineBuilder = true
+                                },
+                                onMoveUp = { onMoveCustomRoutine(routine.id, -1) },
+                                onMoveDown = { onMoveCustomRoutine(routine.id, 1) },
+                                onDelete = { pendingDeleteRoutine = routine },
+                            )
+                        }
+                        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+                    }
+
+                    // Built-in routines (runnable and duplicatable as custom)
+                    val context = LocalContext.current
+                    ThemedSectionTitle(stringResource(R.string.automation_builtin_routines_heading))
+                    for (routine in allRoutines.filter { it.isBuiltIn }) {
                         RoutineManageCard(
                             routine = routine,
                             isRunning = running?.routineId == routine.id,
                             canRun = running == null && !killSwitchEngaged,
-                            canMoveUp = idx > 0,
-                            canMoveDown = idx < customRoutines.lastIndex,
+                            canMoveUp = false,
+                            canMoveDown = false,
+                            nfcAvailable = nfcAvailable,
                             onRun = { onRunRoutine(routine) },
+                            onWriteNfcTag = if (nfcAvailable) {
+                                {
+                                    shortcutNotice = null
+                                    nfcStatusMessage = null
+                                    nfcStatusIsError = false
+                                    nfcWriteTargetRoutine = routine
+                                }
+                            } else {
+                                null
+                            },
+                            onPinShortcut = {
+                                val pinned = LauncherShortcutPublisher.requestPinRoutineShortcut(context, routine)
+                                val displayName = LocalizedQuickRoutines.localizedName(context, routine)
+                                shortcutNotice = if (pinned) {
+                                    context.getString(R.string.automation_pin_shortcut_requested, displayName)
+                                } else {
+                                    context.getString(R.string.automation_pin_shortcut_unsupported)
+                                }
+                            },
                             onEdit = {
-                                editingRoutine = routine
+                                // Duplicate built-in as a new custom routine
+                                editingRoutine = routine.copy(
+                                    id = "custom_${UUID.randomUUID().toString().take(8)}",
+                                    name = context.getString(
+                                        R.string.automation_routine_copy_name,
+                                        LocalizedQuickRoutines.localizedName(context, routine),
+                                    ),
+                                    isBuiltIn = false,
+                                )
                                 showRoutineBuilder = true
                             },
-                            onMoveUp = { onMoveCustomRoutine(routine.id, -1) },
-                            onMoveDown = { onMoveCustomRoutine(routine.id, 1) },
-                            onDelete = { pendingDeleteRoutine = routine },
+                            onMoveUp = {},
+                            onMoveDown = {},
+                            onDelete = null,
                         )
                     }
-                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-                }
-
-                // Built-in routines (runnable and duplicatable as custom)
-                ThemedSectionTitle(stringResource(R.string.automation_builtin_routines_heading))
-                for (routine in allRoutines.filter { it.isBuiltIn }) {
-                    RoutineManageCard(
-                        routine = routine,
-                        isRunning = running?.routineId == routine.id,
-                        canRun = running == null && !killSwitchEngaged,
-                        canMoveUp = false,
-                        canMoveDown = false,
-                        onRun = { onRunRoutine(routine) },
-                        onEdit = {
-                            // Duplicate built-in as a new custom routine
-                            editingRoutine = routine.copy(
-                                id = "custom_${UUID.randomUUID().toString().take(8)}",
-                                name = "${routine.name} Copy",
-                                isBuiltIn = false,
-                            )
-                            showRoutineBuilder = true
-                        },
-                        onMoveUp = {},
-                        onMoveDown = {},
-                        onDelete = null,
-                    )
                 }
             }
-        }
 
-        // Pinned execution / Undo confirmation banner at bottom (matching Stitch mockup)
-        if (running != null) {
-            val runningText = stringResource(
-                R.string.quick_routines_running_banner,
-                running.routineName,
-                running.stepIndex,
-                running.totalSteps,
-                running.stepLabel,
-            )
-            Surface(
-                color = cs.primaryContainer.copy(alpha = 0.22f),
-                shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .linkpointPoliteStatus(runningText)
-                    .testTag("routines_studio_running_banner"),
-            ) {
-                Row(
+            nfcWriteTargetRoutine?.let { target ->
+                RoutineNfcWriteDialog(
+                    routine = target,
+                    statusMessage = nfcStatusMessage,
+                    statusIsError = nfcStatusIsError,
+                    onWriteFeedback = { message, isError, dismiss ->
+                        nfcStatusMessage = message
+                        nfcStatusIsError = isError
+                        if (dismiss) nfcWriteTargetRoutine = null
+                    },
+                    onDismiss = { nfcWriteTargetRoutine = null },
+                )
+            }
+
+            // Pinned execution / Undo confirmation banner at bottom (matching Stitch mockup)
+            if (running != null) {
+                val bannerContext = LocalContext.current
+                val runningText = stringResource(
+                    R.string.quick_routines_running_banner,
+                    LocalizedQuickRoutines.localizedName(bannerContext, running.routineId, running.routineName),
+                    running.stepIndex,
+                    running.totalSteps,
+                    LocalizedQuickRoutines.localizedStepLabelByRunningBanner(
+                        context = bannerContext,
+                        routineId = running.routineId,
+                        oneBasedStepIndex = running.stepIndex,
+                        fallbackLabel = running.stepLabel,
+                    ),
+                )
+                Surface(
+                    color = cs.primaryContainer.copy(alpha = 0.22f),
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .linkpointPoliteStatus(runningText)
+                        .testTag("routines_studio_running_banner"),
                 ) {
-                    Text(
-                        text = runningText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = cs.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    ThemedButton(
-                        onClick = onStopRoutine,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = cs.errorContainer,
-                            contentColor = cs.onErrorContainer,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    Row(
                         modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("routines_studio_stop_button"),
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(stringResource(R.string.quick_routines_stop_button))
+                        Text(
+                            text = runningText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cs.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ThemedButton(
+                            onClick = onStopRoutine,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = cs.errorContainer,
+                                contentColor = cs.onErrorContainer,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("routines_studio_stop_button"),
+                        ) {
+                            Text(stringResource(R.string.quick_routines_stop_button))
+                        }
                     }
                 }
-            }
-        } else if (bannerState != null) {
-            Surface(
-                color = cs.surfaceContainerHigh,
-                shape = MaterialTheme.shapes.medium,
-                border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .linkpointPoliteStatus(bannerState.message)
-                    .testTag("routines_studio_undo_banner"),
-            ) {
-                Row(
+            } else if (bannerState != null) {
+                Surface(
+                    color = cs.surfaceContainerHigh,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .linkpointPoliteStatus(bannerState.message)
+                        .testTag("routines_studio_undo_banner"),
                 ) {
-                    Text(
-                        text = bannerState.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = cs.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (bannerState.canUndo) {
-                        ThemedButton(
-                            onClick = onUndoBanner,
-                            variant = ThemedButtonVariant.TEXT,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("routines_studio_undo_button"),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.automation_undo_button),
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    } else {
-                        ThemedButton(
-                            onClick = onDismissBanner,
-                            variant = ThemedButtonVariant.TEXT,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("routines_studio_dismiss_button"),
-                        ) {
-                            Text(stringResource(R.string.quick_routines_dismiss_button))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = bannerState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cs.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (bannerState.canUndo) {
+                            ThemedButton(
+                                onClick = onUndoBanner,
+                                variant = ThemedButtonVariant.TEXT,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("routines_studio_undo_button"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.automation_undo_button),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        } else {
+                            ThemedButton(
+                                onClick = onDismissBanner,
+                                variant = ThemedButtonVariant.TEXT,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("routines_studio_dismiss_button"),
+                            ) {
+                                Text(stringResource(R.string.quick_routines_dismiss_button))
+                            }
                         }
                     }
                 }
@@ -721,8 +855,9 @@ private fun AutomationRuleCard(
     onDelete: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val context = LocalContext.current
     val triggerText = formatTriggerDescription(rule)
-    val stepsSummary = routine?.let { AutomationStepBuilders.summarizeSteps(it.steps) }
+    val stepsSummary = routine?.let { LocalizedQuickRoutines.localizedStepsSummary(context, it) }
         ?: stringResource(R.string.automation_rule_missing_routine)
 
     ThemedCard(
@@ -731,10 +866,8 @@ private fun AutomationRuleCard(
             .testTag("automation_rule_card_${rule.id}"),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(LocalLinkpointLook.current.densityTokens.listSpacing),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -812,13 +945,17 @@ private fun RoutineManageCard(
     canRun: Boolean,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
+    nfcAvailable: Boolean,
     onRun: () -> Unit,
+    onWriteNfcTag: (() -> Unit)?,
+    onPinShortcut: (() -> Unit)?,
     onEdit: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     val cs = MaterialTheme.colorScheme
+    val context = LocalContext.current
     val stepCountLabel = if (isRunning) {
         pluralStringResource(R.plurals.quick_routines_step_count_running, routine.steps.size, routine.steps.size)
     } else {
@@ -830,16 +967,15 @@ private fun RoutineManageCard(
             .fillMaxWidth()
             .testTag("automation_routine_card_${routine.id}"),
     ) {
+        val density = LocalLinkpointLook.current.densityTokens
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(density.listSpacing),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(density.listSpacing),
             ) {
                 Icon(
                     imageVector = routine.icon.toMaterialIcon(),
@@ -849,14 +985,14 @@ private fun RoutineManageCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = routine.name,
+                        text = routine.localizedName(),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "$stepCountLabel · ${AutomationStepBuilders.summarizeSteps(routine.steps)}",
+                        text = "$stepCountLabel · ${LocalizedQuickRoutines.localizedStepsSummary(context, routine)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         maxLines = 2,
@@ -877,11 +1013,36 @@ private fun RoutineManageCard(
                 }
             }
 
-            Row(
+            ThemedFlowActionRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalSpacing = 4.dp,
             ) {
+                if (nfcAvailable && onWriteNfcTag != null) {
+                    ThemedButton(
+                        onClick = onWriteNfcTag,
+                        variant = ThemedButtonVariant.TEXT,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("automation_routine_nfc_${routine.id}"),
+                    ) {
+                        Icon(Icons.Filled.Nfc, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(stringResource(R.string.automation_nfc_write_button))
+                    }
+                }
+                if (onPinShortcut != null) {
+                    ThemedButton(
+                        onClick = onPinShortcut,
+                        variant = ThemedButtonVariant.TEXT,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("automation_routine_pin_${routine.id}"),
+                    ) {
+                        Icon(Icons.Filled.PushPin, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(stringResource(R.string.automation_pin_shortcut_button))
+                    }
+                }
                 if (!routine.isBuiltIn) {
                     ThemedIconButton(
                         onClick = onMoveUp,
@@ -1128,12 +1289,7 @@ private fun RoutineBuilderSheet(
             )
 
             ThemedSectionTitle(stringResource(R.string.automation_icon_section_title))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            ThemedFlowActionRow {
                 for (icon in QuickRoutineIcon.entries) {
                     ThemedChip(
                         selected = selectedIcon == icon,
@@ -1156,11 +1312,8 @@ private fun RoutineBuilderSheet(
                     stringResource(R.string.automation_edit_step_section_title, idx + 1)
                 } ?: stringResource(R.string.automation_add_step_section_title),
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                horizontalSpacing = 6.dp,
             ) {
                 for (kind in builderKinds) {
                     ThemedChip(
@@ -1181,11 +1334,8 @@ private fun RoutineBuilderSheet(
             when (selectedStepKind) {
                 AutomationStepKind.OUTFIT -> {
                     if (availableOutfits.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ThemedFlowActionRow(
+                            horizontalSpacing = 6.dp,
                         ) {
                             for (outfit in availableOutfits) {
                                 val isSelected = if (selectedOutfitFolderUuid != null && outfit.folderUuid != null) {
@@ -1226,11 +1376,8 @@ private fun RoutineBuilderSheet(
 
                 AutomationStepKind.AO_SET -> {
                     if (availableAoSetNames.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ThemedFlowActionRow(
+                            horizontalSpacing = 6.dp,
                         ) {
                             for (setName in availableAoSetNames) {
                                 ThemedChip(
@@ -1255,11 +1402,8 @@ private fun RoutineBuilderSheet(
 
                 AutomationStepKind.EEP_ENVIRONMENT -> {
                     val eepOptions = listOf("Region", "Sunrise", "Midday", "Sunset", "Midnight")
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         for (opt in eepOptions) {
                             ThemedChip(
@@ -1273,11 +1417,8 @@ private fun RoutineBuilderSheet(
                 }
 
                 AutomationStepKind.LANDMARK -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         ThemedChip(
                             selected = isHomeTeleportSelected,
@@ -1345,11 +1486,8 @@ private fun RoutineBuilderSheet(
                 }
 
                 AutomationStepKind.CAMERA -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         for (opt in listOf("behind", "shoulder", "front", "overhead", "reset")) {
                             ThemedChip(
@@ -1363,11 +1501,8 @@ private fun RoutineBuilderSheet(
                 }
 
                 AutomationStepKind.WEATHER -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         for (opt in listOf("clear", "light_rain", "thunderstorm", "gentle_snow", "misty_fog", "northern_lights")) {
                             ThemedChip(
@@ -1381,11 +1516,8 @@ private fun RoutineBuilderSheet(
                 }
 
                 AutomationStepKind.GRAPHICS -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         for (opt in listOf("low", "medium", "high", "ultra")) {
                             ThemedChip(
@@ -1396,11 +1528,8 @@ private fun RoutineBuilderSheet(
                             )
                         }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ThemedFlowActionRow(
+                        horizontalSpacing = 6.dp,
                     ) {
                         for (dist in listOf(64, 96, 128, 256)) {
                             ThemedChip(
@@ -1550,14 +1679,12 @@ private fun RoutineBuilderSheet(
                             .testTag("routine_step_card_$idx"),
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "${idx + 1}. ${step.label}",
+                                text = "${idx + 1}. ${step.localizedLabel(initialRoutine?.id, idx)}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isEditingThis) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isEditingThis) cs.primary else cs.onSurface,
@@ -1704,6 +1831,38 @@ private const val MAX_DEBOUNCE_SEC = (AutomationTriggerType.MAX_DEBOUNCE_MS / 1_
 private const val MIN_COOLDOWN_SEC = (AutomationTriggerType.MIN_COOLDOWN_MS / 1_000L).toInt()
 private const val MAX_COOLDOWN_SEC = (AutomationTriggerType.MAX_COOLDOWN_MS / 1_000L).toInt()
 
+private data class AutomationRuleEditorDefaults(
+    val name: String,
+    val triggerType: AutomationTriggerType,
+    val matchValue: String,
+    val selectedRoutineId: String,
+    val debounceMs: Long,
+    val cooldownMs: Long,
+    val enabled: Boolean,
+)
+
+private fun resolveAutomationRuleEditorDefaults(
+    initialRule: AutomationRule?,
+    allRoutines: List<QuickRoutine>,
+): AutomationRuleEditorDefaults {
+    val triggerType = initialRule?.triggerType ?: AutomationTriggerType.REGION_ENTER
+    return AutomationRuleEditorDefaults(
+        name = initialRule?.name.orEmpty(),
+        triggerType = triggerType,
+        matchValue = initialRule?.matchValue.orEmpty(),
+        selectedRoutineId = initialRule?.routineId ?: allRoutines.firstOrNull()?.id.orEmpty(),
+        debounceMs = (initialRule?.debounceMs ?: triggerType.defaultDebounceMs).coerceIn(
+            AutomationTriggerType.MIN_DEBOUNCE_MS,
+            AutomationTriggerType.MAX_DEBOUNCE_MS,
+        ),
+        cooldownMs = (initialRule?.cooldownMs ?: AutomationTriggerType.DEFAULT_COOLDOWN_MS).coerceIn(
+            AutomationTriggerType.MIN_COOLDOWN_MS,
+            AutomationTriggerType.MAX_COOLDOWN_MS,
+        ),
+        enabled = initialRule?.enabled ?: true,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AutomationRuleEditorSheet(
@@ -1713,30 +1872,13 @@ private fun AutomationRuleEditorSheet(
     onSave: (AutomationRule) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    var name by remember(initialRule) { mutableStateOf(initialRule?.name.orEmpty()) }
-    var triggerType by remember(initialRule) {
-        mutableStateOf(initialRule?.triggerType ?: AutomationTriggerType.REGION_ENTER)
-    }
-    var matchValue by remember(initialRule) { mutableStateOf(initialRule?.matchValue.orEmpty()) }
-    var selectedRoutineId by remember(initialRule, allRoutines) {
-        mutableStateOf(initialRule?.routineId ?: allRoutines.firstOrNull()?.id.orEmpty())
-    }
-    var debounceMs by remember(initialRule) {
-        mutableLongStateOf(
-            (initialRule?.debounceMs ?: triggerType.defaultDebounceMs).coerceIn(
-                AutomationTriggerType.MIN_DEBOUNCE_MS,
-                AutomationTriggerType.MAX_DEBOUNCE_MS,
-            ),
-        )
-    }
-    var cooldownMs by remember(initialRule) {
-        mutableLongStateOf(
-            (initialRule?.cooldownMs ?: AutomationTriggerType.DEFAULT_COOLDOWN_MS).coerceIn(
-                AutomationTriggerType.MIN_COOLDOWN_MS,
-                AutomationTriggerType.MAX_COOLDOWN_MS,
-            ),
-        )
-    }
+    val defaults = resolveAutomationRuleEditorDefaults(initialRule, allRoutines)
+    var name by remember(initialRule) { mutableStateOf(defaults.name) }
+    var triggerType by remember(initialRule) { mutableStateOf(defaults.triggerType) }
+    var matchValue by remember(initialRule) { mutableStateOf(defaults.matchValue) }
+    var selectedRoutineId by remember(initialRule, allRoutines) { mutableStateOf(defaults.selectedRoutineId) }
+    var debounceMs by remember(initialRule) { mutableLongStateOf(defaults.debounceMs) }
+    var cooldownMs by remember(initialRule) { mutableLongStateOf(defaults.cooldownMs) }
     var showCustomDebounceInput by remember(initialRule) { mutableStateOf(false) }
     var customDebounceText by remember(initialRule) {
         mutableStateOf((debounceMs / 1_000L).toString())
@@ -1745,7 +1887,7 @@ private fun AutomationRuleEditorSheet(
     var customCooldownText by remember(initialRule) {
         mutableStateOf((cooldownMs / 1_000L).toString())
     }
-    var enabled by remember(initialRule) { mutableStateOf(initialRule?.enabled ?: true) }
+    var enabled by remember(initialRule) { mutableStateOf(defaults.enabled) }
 
     val debounceSec = (debounceMs / 1_000L).toInt()
     val isCustomDebounce = debounceSec.toLong() !in DEBOUNCE_PRESET_SECONDS
@@ -1808,11 +1950,8 @@ private fun AutomationRuleEditorSheet(
             )
 
             ThemedSectionTitle(stringResource(R.string.automation_trigger_section_title))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                horizontalSpacing = 6.dp,
             ) {
                 for (type in AutomationTriggerType.entries) {
                     ThemedChip(
@@ -1831,17 +1970,20 @@ private fun AutomationRuleEditorSheet(
                 }
             }
 
-            if (triggerType.requiresLocationMatch) {
+            if (triggerType.requiresLocationMatch ||
+                triggerType == AutomationTriggerType.BLUETOOTH_AUDIO_CONNECTED ||
+                triggerType == AutomationTriggerType.BLUETOOTH_AUDIO_DISCONNECTED
+            ) {
                 ThemedTextField(
                     value = matchValue,
                     onValueChange = { matchValue = it.take(96) },
                     label = {
                         Text(
                             stringResource(
-                                if (triggerType == AutomationTriggerType.REGION_ENTER) {
-                                    R.string.automation_match_region_label
-                                } else {
-                                    R.string.automation_match_parcel_label
+                                when (triggerType) {
+                                    AutomationTriggerType.REGION_ENTER -> R.string.automation_match_region_label
+                                    AutomationTriggerType.PARCEL_ENTER -> R.string.automation_match_parcel_label
+                                    else -> R.string.automation_match_bt_device_label
                                 },
                             ),
                         )
@@ -1854,17 +1996,14 @@ private fun AutomationRuleEditorSheet(
             }
 
             ThemedSectionTitle(stringResource(R.string.automation_target_routine_section_title))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                horizontalSpacing = 6.dp,
             ) {
                 for (routine in allRoutines) {
                     ThemedChip(
                         selected = selectedRoutineId == routine.id,
                         onClick = { selectedRoutineId = routine.id },
-                        label = { Text(routine.name) },
+                        label = { Text(routine.localizedName()) },
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("rule_routine_pick_${routine.id}"),
@@ -1882,11 +2021,8 @@ private fun AutomationRuleEditorSheet(
             }
 
             ThemedSectionTitle(stringResource(R.string.automation_debounce_section_title))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                horizontalSpacing = 6.dp,
             ) {
                 for (sec in DEBOUNCE_PRESET_SECONDS) {
                     val ms = sec * 1_000L
@@ -1962,11 +2098,8 @@ private fun AutomationRuleEditorSheet(
             }
 
             ThemedSectionTitle(stringResource(R.string.automation_cooldown_section_title))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                horizontalSpacing = 6.dp,
             ) {
                 for (sec in COOLDOWN_PRESET_SECONDS) {
                     val ms = sec * 1_000L
@@ -2071,13 +2204,14 @@ private fun AutomationRuleEditorSheet(
                 ) {
                     Text(stringResource(R.string.automation_cancel_button))
                 }
+                val defaultAutoRuleName = stringResource(R.string.settings_automation_default_rule_name)
                 ThemedButton(
                     onClick = {
                         val ruleId = initialRule?.id ?: "rule_${UUID.randomUUID().toString().take(8)}"
                         onSave(
                             AutomationRule(
                                 id = ruleId,
-                                name = name.trim().ifBlank { selectedRoutine?.name ?: "Auto Rule" },
+                                name = name.trim().ifBlank { selectedRoutine?.name ?: defaultAutoRuleName },
                                 routineId = selectedRoutineId,
                                 triggerType = triggerType,
                                 matchValue = if (triggerType.requiresLocationMatch) matchValue.trim() else "",
@@ -2139,6 +2273,26 @@ private fun formatTriggerDescription(rule: AutomationRule): String = when (rule.
         R.string.automation_trigger_desc_background,
         (rule.debounceMs / 1_000L).toInt(),
     )
+
+    AutomationTriggerType.BLUETOOTH_AUDIO_CONNECTED -> {
+        if (rule.matchValue.isNotBlank()) {
+            stringResource(R.string.automation_trigger_desc_bt_connected_device, rule.matchValue)
+        } else {
+            stringResource(R.string.automation_trigger_desc_bt_connected)
+        }
+    }
+
+    AutomationTriggerType.BLUETOOTH_AUDIO_DISCONNECTED -> {
+        if (rule.matchValue.isNotBlank()) {
+            stringResource(R.string.automation_trigger_desc_bt_disconnected_device, rule.matchValue)
+        } else {
+            stringResource(R.string.automation_trigger_desc_bt_disconnected)
+        }
+    }
+
+    AutomationTriggerType.NETWORK_WIFI -> stringResource(R.string.automation_trigger_desc_network_wifi)
+
+    AutomationTriggerType.NETWORK_CELLULAR -> stringResource(R.string.automation_trigger_desc_network_cellular)
 }
 
 @Composable
@@ -2149,6 +2303,125 @@ private fun triggerTypeLabel(type: AutomationTriggerType): String = when (type) 
     AutomationTriggerType.THERMAL_THROTTLE -> stringResource(R.string.automation_trigger_thermal)
     AutomationTriggerType.BATTERY_OR_THERMAL -> stringResource(R.string.automation_trigger_battery_thermal)
     AutomationTriggerType.APP_BACKGROUND -> stringResource(R.string.automation_trigger_background)
+    AutomationTriggerType.BLUETOOTH_AUDIO_CONNECTED -> stringResource(R.string.automation_trigger_bt_connected)
+    AutomationTriggerType.BLUETOOTH_AUDIO_DISCONNECTED -> stringResource(R.string.automation_trigger_bt_disconnected)
+    AutomationTriggerType.NETWORK_WIFI -> stringResource(R.string.automation_trigger_network_wifi)
+    AutomationTriggerType.NETWORK_CELLULAR -> stringResource(R.string.automation_trigger_network_cellular)
+}
+
+private tailrec fun Context.findActivityForRoutineNfc(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivityForRoutineNfc()
+    else -> null
+}
+
+@Composable
+private fun RoutineNfcWriteDialog(
+    routine: QuickRoutine,
+    statusMessage: String?,
+    statusIsError: Boolean,
+    onWriteFeedback: (message: String, isError: Boolean, dismiss: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val targetUri = remember(routine.id) { PairingPayloadCodec.encodeRoutineTrigger(routine.id).orEmpty() }
+
+    DisposableEffect(routine.id, targetUri, context) {
+        val activity = context.findActivityForRoutineNfc()
+        val adapter = runCatching { NfcAdapter.getDefaultAdapter(context) }.getOrNull()
+        if (activity != null && adapter != null && targetUri.isNotEmpty()) {
+            val _ = runCatching {
+                adapter.enableReaderMode(
+                    activity,
+                    { tag ->
+                        val result = NfcPairingHelper.writeUriToTag(tag, targetUri)
+                        activity.runOnUiThread {
+                            when (result) {
+                                NfcWriteResult.Success -> onWriteFeedback(
+                                    context.getString(R.string.qr_nfc_write_success),
+                                    false,
+                                    true,
+                                )
+
+                                NfcWriteResult.InvalidPayload -> onWriteFeedback(
+                                    context.getString(R.string.qr_nfc_error_invalid_payload),
+                                    true,
+                                    false,
+                                )
+
+                                NfcWriteResult.TagNotWritable -> onWriteFeedback(
+                                    context.getString(R.string.qr_nfc_error_not_writable),
+                                    true,
+                                    false,
+                                )
+
+                                is NfcWriteResult.TagTooSmall -> onWriteFeedback(
+                                    context.resources.getQuantityString(
+                                        R.plurals.qr_nfc_error_too_small,
+                                        result.requiredBytes,
+                                        result.requiredBytes,
+                                        result.maxBytes,
+                                    ),
+                                    true,
+                                    false,
+                                )
+
+                                is NfcWriteResult.IoError -> onWriteFeedback(
+                                    context.getString(R.string.qr_nfc_error_failed, result.message),
+                                    true,
+                                    false,
+                                )
+                            }
+                        }
+                    },
+                    NfcPairingHelper.READER_MODE_FLAGS,
+                    null,
+                )
+            }
+        }
+        onDispose {
+            if (activity != null && adapter != null) {
+                val _ = runCatching { adapter.disableReaderMode(activity) }
+            }
+        }
+    }
+
+    ThemedAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.automation_nfc_write_dialog_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(
+                        R.string.automation_nfc_write_dialog_summary,
+                        routine.localizedName(),
+                        targetUri,
+                    ),
+                )
+                Text(
+                    text = stringResource(R.string.qr_nfc_waiting_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.primary,
+                )
+                statusMessage?.let { status ->
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (statusIsError) cs.error else cs.primary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            ThemedButton(
+                onClick = onDismiss,
+                variant = ThemedButtonVariant.TEXT,
+            ) {
+                Text(stringResource(R.string.automation_cancel_button))
+            }
+        },
+    )
 }
 
 @Composable

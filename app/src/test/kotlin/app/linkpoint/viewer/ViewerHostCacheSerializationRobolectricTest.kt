@@ -11,16 +11,22 @@ import app.linkpoint.core.env.EnvironmentSerializer
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.TeleportHistoryEntry
+import app.linkpoint.core.model.ViewerNotice
+import app.linkpoint.core.net.AutoReconnectState
 import app.linkpoint.core.scene.AssetBlacklistEntry
 import app.linkpoint.core.scene.AssetBlacklistType
 import app.linkpoint.core.tools.AoProfile
 import app.linkpoint.core.tools.AoRuntimeState
 import app.linkpoint.core.tools.AoSet
+import app.linkpoint.viewer.data.CachedOutfitMetadata
+import app.linkpoint.viewer.data.GroupSilenceDuration
 import app.linkpoint.viewer.data.WebViewProfileBackend
+import app.linkpoint.viewer.world.WorldRenderEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -38,6 +44,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
 import java.io.File
+import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -335,6 +342,72 @@ class ViewerHostCacheSerializationRobolectricTest {
             switchOnIoBlocking(host, Grid.AGNI)
             assertArrayEquals(agniPayload, host.caches.textures.get("tex_agni_keep"))
             assertEquals(1, host.prefs.loadRecentTeleportLocations(Grid.AGNI.key).size)
+        } finally {
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun refreshCacheOverviewSerializesBehindActiveClearAndPublishesPostClearTotals() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        try {
+            val agniPayload = "agni-refresh-serialization-bytes".toByteArray()
+            seedGridData(host, Grid.AGNI, "tex_agni_refresh", agniPayload)
+            backend.profiles.add("grid_agni")
+            backend.clearedProfiles.clear()
+
+            host.refreshCacheOverview()
+            val initialRefreshJob = requireNotNull(host.lastCacheOverviewRefreshJob)
+            runBlocking { withTimeout(10_000L) { initialRefreshJob.join() } }
+            val preClearTexturesBytes = host.cacheOverview.value.buckets
+                .first { it.bucket == CacheBucket.TEXTURES }
+                .bytesUsed
+            assertTrue(
+                "Pre-clear cacheOverview must include seeded AGNI texture bytes",
+                preClearTexturesBytes >= agniPayload.size.toLong(),
+            )
+
+            // Pause clearAllCaches while it holds gridCacheMutex and trigger refreshCacheOverview concurrently.
+            val (clearEntered, releaseClear) = backend.armPauseOnClearProfile("grid_agni")
+            host.clearAllCaches()
+            assertTrue(
+                "clearAllCaches must enter clearProfileData for grid_agni",
+                clearEntered.await(10, TimeUnit.SECONDS),
+            )
+
+            host.refreshCacheOverview()
+            val concurrentRefreshJob = requireNotNull(host.lastCacheOverviewRefreshJob)
+            assertFalse(
+                "refreshCacheOverview must wait on gridCacheMutex while clearAllCaches holds it",
+                concurrentRefreshJob.isCompleted,
+            )
+
+            releaseClear.countDown()
+            runBlocking { withTimeout(10_000L) { concurrentRefreshJob.join() } }
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val postClearOverview = host.cacheOverview.value
+            val postClearTexturesBytes = postClearOverview.buckets
+                .first { it.bucket == CacheBucket.TEXTURES }
+                .bytesUsed
+            assertEquals(
+                "Post-clear cacheOverview must report 0 bytes in TEXTURES bucket",
+                0L,
+                postClearTexturesBytes,
+            )
+            assertEquals(
+                "Post-clear cacheOverview activeGridBytesUsed must match caches.overview()",
+                host.caches.overview().activeGridBytesUsed,
+                postClearOverview.activeGridBytesUsed,
+            )
+            assertNull("Seeded AGNI texture must be cleared from disk", host.caches.textures.get("tex_agni_refresh"))
         } finally {
             host.webViewStorage.backend = originalBackend
         }
@@ -876,6 +949,11 @@ class ViewerHostCacheSerializationRobolectricTest {
             // 1. Logout clears in-memory account flows while keeping persisted prefs intact.
             val _ = seedPopulatedAccountFlows(host)
             host.logout()
+            runBlocking {
+                withTimeout(10_000L) {
+                    host.logoutJob?.join()
+                }
+            }
             assertAccountFlowsCleared(host)
             assertEquals(listOf(persistedEntry), host.prefs.loadAssetBlacklist(accountKey))
             assertEquals(persistedProfile, host.prefs.loadAoProfile(accountKey))
@@ -886,6 +964,7 @@ class ViewerHostCacheSerializationRobolectricTest {
 
             @Suppress("UNCHECKED_CAST")
             val sessionStateFlow = stateField.get(host.session) as MutableStateFlow<ConnectionState>
+            sessionStateFlow.value = ConnectionState.DISCONNECTED
             sessionStateFlow.value = ConnectionState.CONNECTING
             runBlocking {
                 withTimeout(10_000L) {
@@ -968,6 +1047,67 @@ class ViewerHostCacheSerializationRobolectricTest {
         } finally {
             host.prefs.clearRecentTeleportLocations(customGrid.key)
             val _ = host.prefs.removeCustomGrid(customGrid.key)
+            switchOnIoBlocking(host, Grid.AGNI)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun clearSoundBucketAndClearAllCachesDeleteStagedOggFilesAndZeroCacheOverviewImmediately() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        try {
+            host.caches.setDiskSpacePolicy(host.caches.diskSpacePolicy().copy(autoPurgeEnabled = false))
+            switchOnIoBlocking(host, Grid.AGNI)
+
+            // 1. Clear CacheBucket.SOUNDS: staged .ogg files are deleted before caches.overview() runs.
+            val agniSoundStage = File(host.caches.rootDirectory(), "sound_stage").apply { mkdirs() }
+            val agniOgg1 = File(agniSoundStage, "${UUID.randomUUID()}.ogg").apply { writeBytes(ByteArray(256) { 1 }) }
+            val agniOgg2 = File(agniSoundStage, "${UUID.randomUUID()}.ogg").apply { writeBytes(ByteArray(128) { 2 }) }
+            assertEquals(384L, host.soundController.stagedBytesUsed())
+
+            host.clearCacheBucket(CacheBucket.SOUNDS)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertFalse("First staged .ogg must be deleted by clearCacheBucket(SOUNDS)", agniOgg1.exists())
+            assertFalse("Second staged .ogg must be deleted by clearCacheBucket(SOUNDS)", agniOgg2.exists())
+            assertEquals(0L, host.soundController.stagedBytesUsed())
+            assertEquals(
+                "cacheOverview must report 0 bytes for SOUNDS immediately after clearCacheBucket(SOUNDS)",
+                0L,
+                host.cacheOverview.value.buckets.first { it.bucket == CacheBucket.SOUNDS }.bytesUsed,
+            )
+
+            // Switching grids immediately afterward must not leave orphaned .ogg files behind.
+            switchOnIoBlocking(host, Grid.OSGRID)
+            assertTrue(
+                "AGNI sound_stage must remain empty after grid switch",
+                agniSoundStage.listFiles().orEmpty().isEmpty(),
+            )
+
+            // 2. Clear active grid via clearAllCaches(): staged .ogg files are deleted and overview is zero.
+            val osgridSoundStage = File(host.caches.rootDirectory(), "sound_stage").apply { mkdirs() }
+            val osgridOgg = File(osgridSoundStage, "${UUID.randomUUID()}.ogg").apply { writeBytes(ByteArray(512) { 3 }) }
+            assertEquals(512L, host.soundController.stagedBytesUsed())
+
+            host.clearAllCaches()
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertFalse("Staged .ogg must be deleted by clearAllCaches()", osgridOgg.exists())
+            assertEquals(0L, host.soundController.stagedBytesUsed())
+            assertEquals(
+                "cacheOverview must report 0 bytes for SOUNDS immediately after clearAllCaches()",
+                0L,
+                host.cacheOverview.value.buckets.first { it.bucket == CacheBucket.SOUNDS }.bytesUsed,
+            )
+        } finally {
             switchOnIoBlocking(host, Grid.AGNI)
             host.webViewStorage.backend = originalBackend
         }
@@ -1146,6 +1286,543 @@ class ViewerHostCacheSerializationRobolectricTest {
             val _ = lockedDir?.deleteRecursively()
             host.setCacheLocationExternal(false)
             awaitCacheOperationNotRunning(host)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun setCacheLocationExternalSwitchesStreamingAndAudioRootsBeforeDeletingOldRoot() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        var previousDeleteTreeAction: ((File) -> Boolean)? = null
+        try {
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val oldBaseRoot = host.caches.baseRootDirectory()
+            val oldGridRoot = host.caches.rootDirectory()
+            val activeGridKey = host.caches.activeGridKey()
+            val expectedExternalBaseRoot = File(requireNotNull(app.externalCacheDir), "linkpoint_cache")
+            val expectedNextGridRoot = File(File(expectedExternalBaseRoot, "grids"), activeGridKey)
+
+            File(File(oldGridRoot, CacheBucket.STREAMING.dirName).apply { mkdirs() }, "seg.ts")
+                .writeBytes("stream-data".toByteArray())
+            File(File(oldGridRoot, "sound_stage").apply { mkdirs() }, "staged.ogg")
+                .writeBytes("ogg-data".toByteArray())
+
+            // Remove old extra download dirs before relocation so we can assert they are never recreated in oldBaseRoot.
+            val oldHttpDir = File(oldGridRoot, "downloads_http")
+            val oldCoilDir = File(oldGridRoot, "downloads_coil")
+            val _ = oldHttpDir.deleteRecursively()
+            val _ = oldCoilDir.deleteRecursively()
+            assertFalse(oldHttpDir.exists())
+            assertFalse(oldCoilDir.exists())
+
+            val deleteObserved = AtomicReference<String?>(null)
+            val streamingRootDuringDelete = AtomicReference<String?>(null)
+            val soundDirDuringDelete = AtomicReference<String?>(null)
+            val previewPlayingDuringDelete = AtomicReference<UUID?>(null)
+            val oldHttpRecreatedDuringDelete = AtomicReference<Boolean?>(null)
+            val oldCoilRecreatedDuringDelete = AtomicReference<Boolean?>(null)
+
+            previousDeleteTreeAction = host.caches.setDeleteTreeActionForTesting { target ->
+                if (target.absolutePath == oldBaseRoot.absolutePath) {
+                    deleteObserved.set(target.absolutePath)
+                    streamingRootDuringDelete.set(host.streamingCache.currentRootDir().absolutePath)
+                    soundDirDuringDelete.set(host.soundController.currentCacheDirectory().absolutePath)
+                    previewPlayingDuringDelete.set(host.inventorySoundPreview.playingSoundId.value)
+                    oldHttpRecreatedDuringDelete.set(oldHttpDir.exists())
+                    oldCoilRecreatedDuringDelete.set(oldCoilDir.exists())
+                }
+                target.deleteRecursively()
+            }
+
+            host.setCacheLocationExternal(true)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            val state = host.cacheOperationState.value
+            assertTrue("Expected relocation to succeed, got: $state", state is CacheOperationState.Succeeded)
+            assertFalse(
+                "Expected clean old-root removal without warnings, got: ${(state as CacheOperationState.Succeeded).message}",
+                state.message.contains("Failed to remove previous cache directory"),
+            )
+            assertEquals(oldBaseRoot.absolutePath, deleteObserved.get())
+            assertEquals(
+                "streamingCache.currentRootDir() must already point to nextGridRoot before oldBaseRoot deletion",
+                expectedNextGridRoot.absolutePath,
+                streamingRootDuringDelete.get(),
+            )
+            assertEquals(
+                "soundController.currentCacheDirectory() must already point to nextGridRoot/sound_stage before oldBaseRoot deletion",
+                File(expectedNextGridRoot, "sound_stage").absolutePath,
+                soundDirDuringDelete.get(),
+            )
+            assertNull(
+                "inventorySoundPreview must be stopped before oldBaseRoot deletion",
+                previewPlayingDuringDelete.get(),
+            )
+            assertEquals(
+                "downloads_http must not be recreated in oldBaseRoot during relocation",
+                false,
+                oldHttpRecreatedDuringDelete.get(),
+            )
+            assertEquals(
+                "downloads_coil must not be recreated in oldBaseRoot during relocation",
+                false,
+                oldCoilRecreatedDuringDelete.get(),
+            )
+            assertFalse("oldBaseRoot should be removed cleanly", oldBaseRoot.exists())
+        } finally {
+            previousDeleteTreeAction?.let { original ->
+                val _ = host.caches.setDeleteTreeActionForTesting(original)
+            }
+            host.setCacheLocationExternal(false)
+            awaitCacheOperationNotRunning(host)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun clearGltfAssetsBucketDispatchesGpuTextureInvalidation() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        val flushCalls = CopyOnWriteArrayList<Triple<Boolean, Boolean, Boolean>>()
+        val engine = Proxy.newProxyInstance(
+            WorldRenderEngine::class.java.classLoader,
+            arrayOf(WorldRenderEngine::class.java),
+        ) { _, method, args ->
+            if (method.name == "invalidateGpuCaches" && args != null && args.size == 3) {
+                flushCalls.add(Triple(args[0] as Boolean, args[1] as Boolean, args[2] as Boolean))
+                Unit
+            } else {
+                when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    java.lang.Double.TYPE -> 0.0
+                    else -> null
+                }
+            }
+        } as WorldRenderEngine
+
+        try {
+            switchOnIoBlocking(host, Grid.AGNI)
+            awaitIdleBlocking(host)
+            host.registerActiveRenderEngine(engine)
+
+            host.clearCacheBucket(CacheBucket.GLTF_ASSETS)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertEquals(
+                "clearCacheBucket(GLTF_ASSETS) must dispatch texture-only GPU cache invalidation without flushing media",
+                listOf(Triple(true, false, false)),
+                flushCalls.toList(),
+            )
+
+            flushCalls.clear()
+            host.clearCacheBucket(CacheBucket.TEXTURES)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+
+            assertEquals(
+                "clearCacheBucket(TEXTURES) must dispatch texture and media GPU cache invalidation",
+                listOf(Triple(true, false, true)),
+                flushCalls.toList(),
+            )
+        } finally {
+            host.unregisterActiveRenderEngine(engine)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun switchActiveGridCachePreservesMeteredAudioAndUntilRelogOnlyOnSameGridAutoReconnect() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        val untilRelogGroup = UUID.randomUUID()
+        val indefiniteGroup = UUID.randomUUID()
+        try {
+            switchOnIoBlocking(host, Grid.AGNI)
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(untilRelogGroup, GroupSilenceDuration.UNTIL_RELOG)
+            host.silenceGroup(indefiniteGroup, GroupSilenceDuration.INDEFINITE)
+            assertTrue(untilRelogGroup in host.groupChatSilence.value.untilRelog)
+            assertTrue(indefiniteGroup in host.groupChatSilence.value.persisted)
+
+            // Same-grid auto-reconnect cache switch must preserve both metered audio override and until-relog snooze.
+            runBlocking {
+                withTimeout(10_000L) {
+                    host.switchActiveGridCache(Grid.AGNI, clearUntilRelogGroupSnoozes = false)
+                }
+            }
+            assertTrue(
+                "Same-grid auto-reconnect must preserve meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "Same-grid auto-reconnect must preserve untilRelog group snooze",
+                untilRelogGroup in host.groupChatSilence.value.untilRelog,
+            )
+            assertTrue(
+                "Same-grid auto-reconnect must preserve persisted indefinite group mute",
+                indefiniteGroup in host.groupChatSilence.value.persisted,
+            )
+
+            // Default same-grid cache switch (manual relog) clears untilRelog snoozes while preserving persisted mutes.
+            switchOnIoBlocking(host, Grid.AGNI)
+            assertFalse(
+                "Default same-grid switchActiveGridCache must clear untilRelog group snoozes",
+                untilRelogGroup in host.groupChatSilence.value.untilRelog,
+            )
+            assertTrue(
+                "Default same-grid switchActiveGridCache must keep persisted indefinite mute",
+                indefiniteGroup in host.groupChatSilence.value.persisted,
+            )
+
+            // Re-enable both states and verify that an actual grid switch clears both even when
+            // clearUntilRelogGroupSnoozes = false is passed.
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(untilRelogGroup, GroupSilenceDuration.UNTIL_RELOG)
+            assertTrue(untilRelogGroup in host.groupChatSilence.value.untilRelog)
+
+            runBlocking {
+                withTimeout(10_000L) {
+                    host.switchActiveGridCache(Grid.OSGRID, clearUntilRelogGroupSnoozes = false)
+                }
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { !it.meteredOverrideActive }
+                }
+            }
+            assertFalse(
+                "Actual grid switch must clear meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "Actual grid switch must clear untilRelog group snoozes even when clearUntilRelogGroupSnoozes = false",
+                host.groupChatSilence.value.untilRelog.isEmpty(),
+            )
+        } finally {
+            host.unmuteGroup(untilRelogGroup)
+            host.unmuteGroup(indefiniteGroup)
+            host.parcelAudio.resetMeteredAudioOverride()
+            switchOnIoBlocking(host, Grid.AGNI)
+            host.unmuteGroup(untilRelogGroup)
+            host.unmuteGroup(indefiniteGroup)
+            host.webViewStorage.backend = originalBackend
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun logoutAndCancelLoginWhileDisconnectedClearMeteredAudioOverrideAndUntilRelogSnoozes() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val groupId = UUID.randomUUID()
+
+        try {
+            assertEquals(ConnectionState.DISCONNECTED, host.session.state.value)
+
+            // 1. Explicit logout() while already DISCONNECTED (e.g. during auto-reconnect backoff).
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(groupId, GroupSilenceDuration.UNTIL_RELOG)
+            assertTrue(groupId in host.groupChatSilence.value.untilRelog)
+
+            host.logout()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { !it.meteredOverrideActive }
+                }
+            }
+            assertFalse(
+                "logout() while DISCONNECTED must reset meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "logout() while DISCONNECTED must clear untilRelog group snoozes",
+                host.groupChatSilence.value.untilRelog.isEmpty(),
+            )
+
+            // 2. cancelLogin() while DISCONNECTED (e.g. user cancels an in-progress auto-reconnect).
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(groupId, GroupSilenceDuration.UNTIL_RELOG)
+            assertTrue(groupId in host.groupChatSilence.value.untilRelog)
+
+            host.cancelLogin()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { !it.meteredOverrideActive }
+                }
+            }
+            assertFalse(
+                "cancelLogin() while DISCONNECTED must reset meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "cancelLogin() while DISCONNECTED must clear untilRelog group snoozes",
+                host.groupChatSilence.value.untilRelog.isEmpty(),
+            )
+        } finally {
+            host.unmuteGroup(groupId)
+            host.parcelAudio.resetMeteredAudioOverride()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun disconnectHandlerPreservesMeteredAudioAndUntilRelogOnAutoReconnectAndClearsOnTerminalDisconnectAndKick() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val groupId = UUID.randomUUID()
+
+        val stateField = host.session.javaClass.getDeclaredField("_state").apply { isAccessible = true }
+        val sessionStateFlow = stateField.get(host.session) as MutableStateFlow<ConnectionState>
+        val noticesField = host.session.javaClass.getDeclaredField("_notices").apply { isAccessible = true }
+        val noticesFlow = noticesField.get(host.session) as MutableSharedFlow<ViewerNotice>
+
+        val retainedGridField = ViewerHost::class.java.getDeclaredField("retainedGrid").apply { isAccessible = true }
+        val retainedNameField = ViewerHost::class.java.getDeclaredField("retainedName").apply { isAccessible = true }
+        val retainedSecretField = ViewerHost::class.java.getDeclaredField("retainedSecret").apply { isAccessible = true }
+        val userWantsConnectedField = ViewerHost::class.java.getDeclaredField("_userWantsConnected").apply { isAccessible = true }
+        val userWantsConnectedFlow = userWantsConnectedField.get(host) as MutableStateFlow<Boolean>
+
+        val originalAutoReconnect = host.autoReconnect.value
+        try {
+            // 1. Transient disconnect when auto-reconnect is eligible (willAutoReconnect = true) must preserve both states.
+            host.setAutoReconnect(true)
+            retainedGridField.set(host, Grid.AGNI)
+            retainedNameField.set(host, "Test Resident")
+            retainedSecretField.set(host, "secret-pass")
+            userWantsConnectedFlow.value = true
+
+            sessionStateFlow.value = ConnectionState.CONNECTED
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(groupId, GroupSilenceDuration.UNTIL_RELOG)
+            assertTrue(groupId in host.groupChatSilence.value.untilRelog)
+
+            sessionStateFlow.value = ConnectionState.DISCONNECTED
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.autoReconnectState.first { it !is AutoReconnectState.Idle }
+                }
+            }
+            assertTrue(
+                "Transient disconnect with willAutoReconnect = true must preserve meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "Transient disconnect with willAutoReconnect = true must preserve untilRelog group snooze",
+                groupId in host.groupChatSilence.value.untilRelog,
+            )
+
+            // 2. Kick notice arriving even after DISCONNECTED must clear both states.
+            val _ = noticesFlow.tryEmit(ViewerNotice.Disconnected("Kicked by estate manager", kicked = true))
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { !it.meteredOverrideActive }
+                }
+                val _ = withTimeout(5_000L) {
+                    host.groupChatSilence.first { it.untilRelog.isEmpty() }
+                }
+            }
+            assertFalse(
+                "Kick disconnect must reset meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "Kick disconnect must clear untilRelog group snoozes",
+                host.groupChatSilence.value.untilRelog.isEmpty(),
+            )
+
+            // 3. Real disconnect when auto-reconnect is disabled (willAutoReconnect = false) must clear both states.
+            host.setAutoReconnect(false)
+            sessionStateFlow.value = ConnectionState.CONNECTED
+            host.parcelAudio.allowPlaybackOnMeteredNetwork()
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { it.meteredOverrideActive }
+                }
+            }
+            host.silenceGroup(groupId, GroupSilenceDuration.UNTIL_RELOG)
+            assertTrue(groupId in host.groupChatSilence.value.untilRelog)
+
+            sessionStateFlow.value = ConnectionState.DISCONNECTED
+            runBlocking {
+                val _ = withTimeout(5_000L) {
+                    host.parcelAudio.state.first { !it.meteredOverrideActive }
+                }
+                val _ = withTimeout(5_000L) {
+                    host.groupChatSilence.first { it.untilRelog.isEmpty() }
+                }
+            }
+            assertFalse(
+                "Non-reconnecting disconnect must reset meteredAudioOverride",
+                host.parcelAudio.state.value.meteredOverrideActive,
+            )
+            assertTrue(
+                "Non-reconnecting disconnect must clear untilRelog group snoozes",
+                host.groupChatSilence.value.untilRelog.isEmpty(),
+            )
+        } finally {
+            host.cancelLogin()
+            sessionStateFlow.value = ConnectionState.DISCONNECTED
+            retainedGridField.set(host, null)
+            retainedNameField.set(host, "")
+            retainedSecretField.set(host, "")
+            host.setAutoReconnect(originalAutoReconnect)
+            host.unmuteGroup(groupId)
+            host.parcelAudio.resetMeteredAudioOverride()
+        }
+    }
+
+    @LooperMode(LooperMode.Mode.INSTRUMENTATION_TEST)
+    @Test
+    fun cacheClearsPurgeOutfitMetadataAndRefreshLookbookState() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val backend = ControllableWebViewBackend()
+        val originalBackend = host.webViewStorage.backend
+        host.webViewStorage.backend = backend
+
+        val agniScope = host.prefs.canonicalAccountScope(Grid.AGNI.key, "Jane Resident")
+        val aditiScope = host.prefs.canonicalAccountScope(Grid.ADITI.key, "Jane Resident")
+        val agniOutfitId = UUID.randomUUID()
+        val aditiOutfitId = UUID.randomUUID()
+
+        try {
+            switchOnIoBlocking(host, Grid.AGNI)
+            awaitIdleBlocking(host)
+
+            host.prefs.saveCachedOutfitMetadata(
+                agniScope,
+                listOf(CachedOutfitMetadata(agniOutfitId, "Agni Look", 5)),
+            )
+            host.prefs.savePinnedOutfitIds(agniScope, setOf(agniOutfitId))
+            host.prefs.saveCachedOutfitMetadata(
+                aditiScope,
+                listOf(CachedOutfitMetadata(aditiOutfitId, "Aditi Look", 3)),
+            )
+            host.prefs.savePinnedOutfitIds(aditiScope, setOf(aditiOutfitId))
+
+            // 1. Clearing an inactive grid purges only that grid's cached outfit metadata and bumps revision.
+            val beforeInactive = host.outfitThumbnailRevision.value
+            host.clearGridCache(Grid.ADITI.key)
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+            assertTrue(
+                "clearGridCache(inactive) must increment outfitThumbnailRevision",
+                host.outfitThumbnailRevision.value > beforeInactive,
+            )
+            assertTrue(
+                "clearGridCache(inactive) must purge inactive grid outfit metadata",
+                host.prefs.loadCachedOutfitMetadata(aditiScope).isEmpty(),
+            )
+            assertEquals(
+                "clearGridCache(inactive) must preserve inactive grid pinned outfits",
+                setOf(aditiOutfitId),
+                host.prefs.loadPinnedOutfitIds(aditiScope),
+            )
+            assertEquals(
+                "clearGridCache(inactive) must leave active grid outfit metadata intact",
+                1,
+                host.prefs.loadCachedOutfitMetadata(agniScope).size,
+            )
+
+            // 2. Clearing the active grid purges active grid outfit metadata and bumps revision.
+            val beforeActive = host.outfitThumbnailRevision.value
+            host.clearAllCaches()
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+            assertTrue(
+                "clearAllCaches() must increment outfitThumbnailRevision",
+                host.outfitThumbnailRevision.value > beforeActive,
+            )
+            assertTrue(
+                "clearAllCaches() must purge active grid outfit metadata",
+                host.prefs.loadCachedOutfitMetadata(agniScope).isEmpty(),
+            )
+            assertEquals(
+                "clearAllCaches() must preserve active grid pinned outfits",
+                setOf(agniOutfitId),
+                host.prefs.loadPinnedOutfitIds(agniScope),
+            )
+
+            // 3. Clearing all grid caches purges outfit metadata across all grids and bumps revision.
+            host.prefs.saveCachedOutfitMetadata(
+                agniScope,
+                listOf(CachedOutfitMetadata(agniOutfitId, "Agni Look 2", 4)),
+            )
+            host.prefs.saveCachedOutfitMetadata(
+                aditiScope,
+                listOf(CachedOutfitMetadata(aditiOutfitId, "Aditi Look 2", 2)),
+            )
+            val beforeAll = host.outfitThumbnailRevision.value
+            host.clearAllGridCaches()
+            awaitCacheOperationNotRunning(host)
+            awaitIdleBlocking(host)
+            assertTrue(
+                "clearAllGridCaches() must increment outfitThumbnailRevision",
+                host.outfitThumbnailRevision.value > beforeAll,
+            )
+            assertTrue(
+                "clearAllGridCaches() must purge Agni outfit metadata",
+                host.prefs.loadCachedOutfitMetadata(agniScope).isEmpty(),
+            )
+            assertTrue(
+                "clearAllGridCaches() must purge Aditi outfit metadata",
+                host.prefs.loadCachedOutfitMetadata(aditiScope).isEmpty(),
+            )
+            assertEquals(setOf(agniOutfitId), host.prefs.loadPinnedOutfitIds(agniScope))
+            assertEquals(setOf(aditiOutfitId), host.prefs.loadPinnedOutfitIds(aditiScope))
+        } finally {
+            host.prefs.clearCachedOutfitMetadata(agniScope)
+            host.prefs.clearCachedOutfitMetadata(aditiScope)
+            host.prefs.clearPinnedOutfitIds(agniScope)
+            host.prefs.clearPinnedOutfitIds(aditiScope)
             host.webViewStorage.backend = originalBackend
         }
     }

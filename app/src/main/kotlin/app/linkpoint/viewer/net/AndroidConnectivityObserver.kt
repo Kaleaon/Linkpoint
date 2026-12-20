@@ -11,27 +11,29 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
-import app.linkpoint.core.net.BasicNetworkMonitor
+import app.linkpoint.core.net.NetworkMonitor
+import app.linkpoint.core.net.NetworkTransport
 import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Bridges Android [ConnectivityManager] default-network callbacks into Linkpoint's
- * [BasicNetworkMonitor] so offline queueing, interface handoff detection (Wi-Fi <-> cellular),
+ * [NetworkMonitor] so offline queueing, interface handoff detection (Wi-Fi <-> cellular),
  * and automatic reconnect recovery/bug-report flushes react in real time. Requires only normal
  * install-time `ACCESS_NETWORK_STATE`.
  */
 class AndroidConnectivityObserver internal constructor(
     private val connectivityAccess: ConnectivityAccess?,
-    private val networkMonitor: BasicNetworkMonitor,
+    private val networkMonitor: NetworkMonitor,
     private val registrar: NetworkCallbackRegistrar?,
     private val capabilityReader: (NetworkCapabilities, Int) -> Boolean = { caps, cap -> caps.hasCapability(cap) },
+    private val transportReader: (NetworkCapabilities, Int) -> Boolean = { caps, transport -> caps.hasTransport(transport) },
     private val dozeStateAccess: DozeStateAccess? = null,
     private val dozeReceiverRegistrar: DozeReceiverRegistrar? = null,
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
 ) {
     internal constructor(
         cm: ConnectivityManager?,
-        networkMonitor: BasicNetworkMonitor,
+        networkMonitor: NetworkMonitor,
         registrar: NetworkCallbackRegistrar?,
     ) : this(
         connectivityAccess = cm?.let(::SystemConnectivityAccess),
@@ -41,15 +43,15 @@ class AndroidConnectivityObserver internal constructor(
 
     constructor(
         context: Context?,
-        networkMonitor: BasicNetworkMonitor,
+        networkMonitor: NetworkMonitor,
     ) : this(
         connectivityAccess = runCatching {
-            (context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.let(::SystemConnectivityAccess)
+            context?.getSystemService(ConnectivityManager::class.java)?.let(::SystemConnectivityAccess)
         }.getOrNull(),
         networkMonitor = networkMonitor,
         registrar = null,
         dozeStateAccess = runCatching {
-            (context?.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.let(::SystemDozeStateAccess)
+            context?.getSystemService(PowerManager::class.java)?.let(::SystemDozeStateAccess)
         }.getOrNull(),
         dozeReceiverRegistrar = context?.applicationContext?.let(::SystemDozeReceiverRegistrar),
     )
@@ -175,10 +177,10 @@ class AndroidConnectivityObserver internal constructor(
         onDozeExit?.invoke()
     }
 
-    /** Monotonic handover / connectivity-restoration counter backed by [BasicNetworkMonitor.networkGeneration]. */
+    /** Monotonic handover / connectivity-restoration counter backed by [NetworkMonitor.networkGeneration]. */
     val handoverCount: StateFlow<Long> get() = networkMonitor.networkGeneration
 
-    /** Reactive metered-network indicator backed by [BasicNetworkMonitor.isMetered]. */
+    /** Reactive metered-network indicator backed by [NetworkMonitor.isMetered]. */
     val isMetered: StateFlow<Boolean> get() = networkMonitor.isMetered
 
     /**
@@ -202,6 +204,18 @@ class AndroidConnectivityObserver internal constructor(
         return !capabilityReader(capabilities, NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
+    /**
+     * Resolves the active [NetworkTransport] from [capabilities] when [online] is `true`.
+     */
+    internal fun resolveNetworkTransport(capabilities: NetworkCapabilities?, online: Boolean): NetworkTransport {
+        if (!online || capabilities == null) return NetworkTransport.NONE
+        return when {
+            transportReader(capabilities, NetworkCapabilities.TRANSPORT_WIFI) -> NetworkTransport.WIFI
+            transportReader(capabilities, NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkTransport.CELLULAR
+            else -> NetworkTransport.OTHER
+        }
+    }
+
     internal val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             // Rely on the immediately following onCapabilitiesChanged callback for authoritative
@@ -211,11 +225,18 @@ class AndroidConnectivityObserver internal constructor(
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ready = isNetworkCapabilitiesReady(networkCapabilities)
             val metered = ready && isNetworkCapabilitiesMetered(networkCapabilities)
-            onNetworkSnapshot(network.networkHandle, online = ready, forceOffline = true, metered = metered)
+            val transport = resolveNetworkTransport(networkCapabilities, ready)
+            onNetworkSnapshot(
+                network.networkHandle,
+                online = ready,
+                forceOffline = true,
+                metered = metered,
+                transport = transport,
+            )
         }
 
         override fun onLost(network: Network) {
-            onNetworkSnapshot(network.networkHandle, online = false, metered = false)
+            onNetworkSnapshot(network.networkHandle, online = false, metered = false, transport = NetworkTransport.NONE)
         }
 
         override fun onUnavailable() {
@@ -223,6 +244,7 @@ class AndroidConnectivityObserver internal constructor(
                 activeNetworkHandle = null
                 networkMonitor.setOnlineStatus(false)
                 networkMonitor.setMeteredStatus(false)
+                networkMonitor.setNetworkTransport(NetworkTransport.NONE)
             }
         }
     }
@@ -237,6 +259,7 @@ class AndroidConnectivityObserver internal constructor(
         online: Boolean,
         forceOffline: Boolean = false,
         metered: Boolean? = null,
+        transport: NetworkTransport? = null,
     ) {
         if (!online) {
             synchronized(handleLock) {
@@ -249,6 +272,7 @@ class AndroidConnectivityObserver internal constructor(
                     activeNetworkHandle = null
                     networkMonitor.setOnlineStatus(false)
                     networkMonitor.setMeteredStatus(false)
+                    networkMonitor.setNetworkTransport(NetworkTransport.NONE)
                 }
             }
             return
@@ -260,6 +284,9 @@ class AndroidConnectivityObserver internal constructor(
             val switched = prev != null && networkHandle != null && prev != networkHandle
             if (metered != null) {
                 networkMonitor.setMeteredStatus(metered)
+            }
+            if (transport != null) {
+                networkMonitor.setNetworkTransport(transport)
             }
             if (switched) {
                 networkMonitor.notifyNetworkHandover()
@@ -346,22 +373,43 @@ class AndroidConnectivityObserver internal constructor(
     fun refreshNow() {
         val access = connectivityAccess ?: return
         val snapshotResult = runCatching {
-            val active = access.activeNetwork() ?: return@runCatching Triple(null, false, false)
-            val caps = access.getNetworkCapabilities(active) ?: return@runCatching Triple(active.networkHandle, false, false)
+            val active = access.activeNetwork() ?: return@runCatching NetworkSnapshot(null, false, false, NetworkTransport.NONE)
+            val caps = access.getNetworkCapabilities(active)
+                ?: return@runCatching NetworkSnapshot(active.networkHandle, false, false, NetworkTransport.NONE)
             val ready = isNetworkCapabilitiesReady(caps)
             val metered = ready && isNetworkCapabilitiesMetered(caps)
-            Triple(active.networkHandle, ready, metered)
+            val transport = resolveNetworkTransport(caps, ready)
+            NetworkSnapshot(active.networkHandle, ready, metered, transport)
         }
         snapshotResult.fold(
-            onSuccess = { (handle, ready, metered) ->
-                onNetworkSnapshot(handle, online = ready, forceOffline = true, metered = metered)
+            onSuccess = { snapshot ->
+                onNetworkSnapshot(
+                    snapshot.handle,
+                    online = snapshot.ready,
+                    forceOffline = true,
+                    metered = snapshot.metered,
+                    transport = snapshot.transport,
+                )
             },
             onFailure = { t ->
                 val _ = runCatching { Log.w(TAG, "Failed to refresh network connectivity state", t) }
-                onNetworkSnapshot(networkHandle = null, online = false, forceOffline = true, metered = false)
+                onNetworkSnapshot(
+                    networkHandle = null,
+                    online = false,
+                    forceOffline = true,
+                    metered = false,
+                    transport = NetworkTransport.NONE,
+                )
             },
         )
     }
+
+    private data class NetworkSnapshot(
+        val handle: Long?,
+        val ready: Boolean,
+        val metered: Boolean,
+        val transport: NetworkTransport,
+    )
 
     companion object {
         private const val TAG = "ConnectivityObserver"

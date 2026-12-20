@@ -121,19 +121,51 @@ class NearbyLightFader {
     /** Per-light fade state: `fade` is a TIME in seconds (>= 0 fading in, < 0 fading out). */
     private data class Entry(var fade: Float, var distance: Float)
 
+    private class FreshEntry(var localId: Long = 0L, var distance: Float = 0f)
+
     private val entries = HashMap<Long, Entry>()
+    private val byIdScratch = HashMap<Long, LightCandidate>()
+    private val freshPool = ArrayList<FreshEntry>()
+    private val freshScratch = ArrayList<FreshEntry>()
+    private val sortedEntriesScratch = ArrayList<MutableMap.MutableEntry<Long, Entry>>()
+
+    private val freshDistanceComparator = Comparator<FreshEntry> { a, b -> a.distance.compareTo(b.distance) }
+    private val entryDistanceComparator = Comparator<MutableMap.MutableEntry<Long, Entry>> { a, b ->
+        a.value.distance.compareTo(b.value.distance)
+    }
+
+    /** True when at least one tracked light is still fading in or out (`fade < LIGHT_FADE_TIME`). */
+    var hasActiveFades: Boolean = false
+        private set
 
     /** The stored fade time for a light (seconds; >= 0 fading in, < 0 fading out, null when not in the set). */
     fun fade(localId: Long): Float? = entries[localId]?.fade
 
     /** Forget one light's fade state (its object was killed, or its update carried no PARAMS_LIGHT block). */
     fun forget(localId: Long) {
-        entries.remove(localId)
+        val removed = entries.remove(localId)
+        if (removed != null && removed.fade < LIGHT_FADE_TIME) {
+            recomputeHasActiveFades()
+        }
     }
 
     /** Clear all fade state (logout / region change). */
     fun reset() {
         entries.clear()
+        byIdScratch.clear()
+        freshScratch.clear()
+        sortedEntriesScratch.clear()
+        hasActiveFades = false
+    }
+
+    private fun recomputeHasActiveFades() {
+        for (entry in entries.values) {
+            if (entry.fade < LIGHT_FADE_TIME) {
+                hasActiveFades = true
+                return
+            }
+        }
+        hasActiveFades = false
     }
 
     /**
@@ -150,19 +182,48 @@ class NearbyLightFader {
         frameIntervalSeconds: Float,
         localLightCount: Int = LOCAL_LIGHT_COUNT_DEFAULT,
     ): List<FadedNearbyLight> {
+        val shown = ArrayList<FadedNearbyLight>(entries.size.coerceAtLeast(candidates.size))
+        updateInto(shown, candidates, cameraPos, farClip, deferred, frameIntervalSeconds, localLightCount)
+        return shown
+    }
+
+    /**
+     * Scratch-buffer variant of [update] that populates [out] in place to avoid allocating a
+     * fresh output list on every frame.
+     */
+    fun updateInto(
+        out: MutableList<FadedNearbyLight>,
+        candidates: List<LightCandidate>,
+        cameraPos: Vec3,
+        farClip: Float,
+        deferred: Boolean,
+        frameIntervalSeconds: Float,
+        localLightCount: Int = LOCAL_LIGHT_COUNT_DEFAULT,
+    ) {
+        out.clear()
         if (localLightCount < 1) {
             entries.clear()
-            return emptyList()
+            hasActiveFades = false
+            return
         }
         val maxDistance = if (deferred) farClip else min(farClip, LIGHT_MAX_RADIUS * 4f)
-        val byId = candidates.associateBy { it.localId }
+        byIdScratch.clear()
+        for (i in 0 until candidates.size) {
+            val c = candidates[i]
+            byIdScratch[c.localId] = c
+        }
 
-        // UPDATE the existing nearby set (`calcNearbyLights`).
-        val kept = HashMap<Long, Entry>()
-        for ((localId, entry) in entries.entries.sortedBy { it.value.distance }) {
-            val candidate = byId[localId] ?: continue // object gone / light block gone: dropped.
+        // UPDATE the existing nearby set (`calcNearbyLights`), mutating Entry in place.
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            val mapEntry = iter.next()
+            val candidate = byIdScratch[mapEntry.key]
+            val entry = mapEntry.value
             var fade = entry.fade
-            if (fade <= -LIGHT_FADE_TIME) continue // fully faded out: dropped.
+            if (candidate == null || fade <= -LIGHT_FADE_TIME) {
+                iter.remove()
+                continue
+            }
             val dist = lightDistance(
                 candidate.params,
                 candidate.position,
@@ -180,13 +241,16 @@ class NearbyLightFader {
                     fade -= LIGHT_FADE_TIME // reverse: keep visibility, fade out.
                 }
             }
-            kept[localId] = Entry(fade, dist)
+            entry.fade = fade
+            entry.distance = dist
         }
-        entries.clear()
-        entries.putAll(kept)
 
         // FIND new in-range lights (`calcNearbyLights`).
-        var fresh = candidates.filter { entries[it.localId] == null }.mapNotNull { candidate ->
+        freshScratch.clear()
+        var freshPoolIndex = 0
+        for (i in 0 until candidates.size) {
+            val candidate = candidates[i]
+            if (entries.containsKey(candidate.localId)) continue
             val dist = lightDistance(
                 candidate.params,
                 candidate.position,
@@ -195,37 +259,67 @@ class NearbyLightFader {
                 candidate.isSelected,
                 maxDistance,
             )
-            if (dist < maxDistance) NearbyLight(candidate.localId, candidate.position, candidate.params, dist, candidate.rotation, candidate.lightImage) else null
-        }.sortedBy { it.distance }
-        if (!deferred && fresh.size > MAX_LOCAL_LIGHTS) fresh = fresh.take(MAX_LOCAL_LIGHTS)
+            if (dist < maxDistance) {
+                val slot = if (freshPoolIndex < freshPool.size) {
+                    freshPool[freshPoolIndex]
+                } else {
+                    FreshEntry().also { freshPool += it }
+                }
+                freshPoolIndex++
+                slot.localId = candidate.localId
+                slot.distance = dist
+                freshScratch += slot
+            }
+        }
+        if (freshScratch.size > 1) {
+            freshScratch.sortWith(freshDistanceComparator)
+        }
+        val freshLimit = if (!deferred && freshScratch.size > MAX_LOCAL_LIGHTS) MAX_LOCAL_LIGHTS else freshScratch.size
 
         // INSERT (`calcNearbyLights`): deferred takes every new light;
         // non-deferred takes them while the set has room, else a closer
         // newcomer marks the farthest to fade out — and waits for it to
         // drop before joining (see the file header).
-        for (light in fresh) {
+        for (i in 0 until freshLimit) {
+            val light = freshScratch[i]
             if (deferred || entries.size < MAX_LOCAL_LIGHTS) {
                 entries[light.localId] = Entry(0f, light.distance)
                 continue
             }
-            val farthest = entries.maxByOrNull { it.value.distance } ?: continue
-            if (light.distance < farthest.value.distance) {
-                var fade = farthest.value.fade
+            var farthest: Entry? = null
+            for (entry in entries.values) {
+                if (farthest == null || entry.distance > farthest.distance) {
+                    farthest = entry
+                }
+            }
+            if (farthest == null) continue
+            if (light.distance < farthest.distance) {
+                var fade = farthest.fade
                 if (fade >= LIGHT_FADE_TIME) {
                     fade = FADE_OUT_START
                 } else if (fade >= 0f) {
                     fade -= LIGHT_FADE_TIME
                 }
-                entries[farthest.key] = Entry(fade, farthest.value.distance)
+                farthest.fade = fade
             } else {
                 break // sorted closest first: none of the rest can displace.
             }
         }
 
         // TICK + visibility (`setupHWLights` `:5876-5892`).
-        val shown = ArrayList<FadedNearbyLight>()
-        for ((localId, entry) in entries.entries.sortedBy { it.value.distance }) {
-            val candidate = byId[localId] ?: continue
+        sortedEntriesScratch.clear()
+        for (mapEntry in entries.entries) {
+            sortedEntriesScratch += mapEntry
+        }
+        if (sortedEntriesScratch.size > 1) {
+            sortedEntriesScratch.sortWith(entryDistanceComparator)
+        }
+        var anyActiveFades = false
+        for (i in 0 until sortedEntriesScratch.size) {
+            val mapEntry = sortedEntriesScratch[i]
+            val localId = mapEntry.key
+            val entry = mapEntry.value
+            val candidate = byIdScratch[localId] ?: continue
             var fade = entry.fade
             val visibility: Float
             if (fade < LIGHT_FADE_TIME) {
@@ -239,10 +333,11 @@ class NearbyLightFader {
             } else {
                 visibility = 1f
             }
-            entries[localId] = Entry(fade, entry.distance)
+            entry.fade = fade
+            if (fade < LIGHT_FADE_TIME) anyActiveFades = true
             val clamped = visibility.coerceIn(0f, 1f)
             if (clamped <= 0f) continue // new light, first frame: nothing uploaded.
-            shown += FadedNearbyLight(
+            out += FadedNearbyLight(
                 localId = localId,
                 position = candidate.position,
                 params = candidate.params,
@@ -252,6 +347,9 @@ class NearbyLightFader {
                 visibility = clamped,
             )
         }
-        return shown
+        hasActiveFades = anyActiveFades
+        sortedEntriesScratch.clear()
+        freshScratch.clear()
+        byIdScratch.clear()
     }
 }

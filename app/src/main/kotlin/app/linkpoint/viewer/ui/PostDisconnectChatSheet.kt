@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,8 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
@@ -57,13 +54,19 @@ import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.DisconnectNotice
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.chat.ChatIntelligenceController
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.subtleContainerTint
+import app.linkpoint.viewer.ui.components.OverflowMenuAction
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedOverflowActionMenu
 import app.linkpoint.viewer.ui.components.UiInteractionSound
+import app.linkpoint.viewer.ui.components.audioSelectable
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
-import app.linkpoint.viewer.ui.components.rememberUiAudioPerformer
 import java.util.UUID
 
 internal enum class PostDisconnectChatTab {
@@ -77,6 +80,7 @@ internal data class RetainedChannelThread(
     val title: String,
     val lastTimestampMs: Long,
     val messages: List<TranscriptMessage>,
+    val aiThreadKey: String = key,
 )
 
 internal object PostDisconnectChatLogic {
@@ -107,11 +111,18 @@ internal object PostDisconnectChatLogic {
             val peerName = sorted.lastOrNull { !it.outgoing }?.fromName?.takeIf { it.isNotBlank() }
                 ?: sorted.lastOrNull { !it.peerName.isNullOrBlank() }?.peerName
                 ?: last.fromName.ifBlank { "—" }
+            val peerId = sorted.lastOrNull { !it.outgoing }?.fromId?.takeUnless { it == Messages.NULL_UUID || it == selfId }
+                ?: if (selfId != null && threadId != Messages.NULL_UUID && sorted.any { it.sessionId == threadId }) {
+                    Messages.imSessionId(selfId, threadId)
+                } else {
+                    threadId
+                }
             threads += RetainedChannelThread(
                 key = "im_$threadId",
                 title = peerName,
                 lastTimestampMs = last.timestampMs,
                 messages = sorted.map { it.toTranscriptMessage() },
+                aiThreadKey = ChatIntelligenceController.imThreadKey(peerId.toString()),
             )
         }
 
@@ -147,6 +158,7 @@ internal object PostDisconnectChatLogic {
                 title = title,
                 lastTimestampMs = last.timestampMs,
                 messages = live.map { it.toTranscriptMessage() },
+                aiThreadKey = ChatIntelligenceController.groupThreadKey(groupId.toString()),
             )
         }.sortedByDescending { it.lastTimestampMs }
     }
@@ -233,7 +245,7 @@ internal fun PostDisconnectChatSheet(
 
             Surface(
                 shape = MaterialTheme.shapes.medium,
-                color = cs.errorContainer.copy(alpha = 0.25f),
+                color = cs.subtleContainerTint(ContainerTone.ERROR),
                 contentColor = cs.error,
                 border = BorderStroke(1.dp, cs.error.copy(alpha = 0.40f)),
                 modifier = Modifier
@@ -258,7 +270,7 @@ internal fun PostDisconnectChatSheet(
                     Text(
                         text = stringResource(
                             R.string.login_disconnect_chat_sheet_banner,
-                            notice.formattedDetail(),
+                            notice.typedReason.formatLocalized(notice.regionName),
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.error,
@@ -310,15 +322,19 @@ internal fun PostDisconnectChatSheet(
                 PostDisconnectChatTab.LOCAL -> Unit
 
                 PostDisconnectChatTab.IM -> if (imThreads.size > 1) {
-                    Row(
+                    val activeImIndex = imThreads.indexOfFirst { it.key == selectedImThreadKey }.takeIf { it >= 0 }
+                    val partitionedIm = partitionImSwitcherIndices(
+                        totalCount = imThreads.size,
+                        activeIndex = activeImIndex,
+                    )
+                    ThemedFlowActionRow(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
                             .selectableGroup()
                             .testTag("post_disconnect_chat_im_threads"),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalSpacing = 6.dp,
                     ) {
-                        for (thread in imThreads) {
+                        for (threadIndex in partitionedIm.inline) {
+                            val thread = imThreads[threadIndex]
                             ThemedHudChip(
                                 label = thread.title,
                                 icon = Icons.Filled.Person,
@@ -328,19 +344,43 @@ internal fun PostDisconnectChatSheet(
                                 modifier = Modifier.testTag("post_disconnect_chat_thread_${thread.key}"),
                             )
                         }
+                        if (partitionedIm.overflow.isNotEmpty()) {
+                            val overflowActions = partitionedIm.overflow.map { threadIndex ->
+                                val thread = imThreads[threadIndex]
+                                OverflowMenuAction(
+                                    label = thread.title,
+                                    icon = Icons.Filled.Person,
+                                    testTag = "post_disconnect_chat_thread_overflow_${thread.key}",
+                                    onClick = { selectedImThreadKey = thread.key },
+                                )
+                            }
+                            ThemedOverflowActionMenu(
+                                actions = overflowActions,
+                                contentDescription = stringResource(
+                                    R.string.login_disconnect_chat_im_threads_more_cd,
+                                    overflowActions.size,
+                                ),
+                                triggerTestTag = "post_disconnect_chat_im_threads_overflow_button",
+                                menuTestTag = "post_disconnect_chat_im_threads_overflow_menu",
+                            )
+                        }
                     }
                 }
 
                 PostDisconnectChatTab.GROUPS -> if (groupThreads.size > 1) {
-                    Row(
+                    val activeGroupIndex = groupThreads.indexOfFirst { it.key == selectedGroupThreadKey }.takeIf { it >= 0 }
+                    val partitionedGroups = partitionImSwitcherIndices(
+                        totalCount = groupThreads.size,
+                        activeIndex = activeGroupIndex,
+                    )
+                    ThemedFlowActionRow(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
                             .selectableGroup()
                             .testTag("post_disconnect_chat_group_threads"),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalSpacing = 6.dp,
                     ) {
-                        for (thread in groupThreads) {
+                        for (threadIndex in partitionedGroups.inline) {
+                            val thread = groupThreads[threadIndex]
                             ThemedHudChip(
                                 label = thread.title,
                                 icon = Icons.Filled.Groups,
@@ -350,15 +390,39 @@ internal fun PostDisconnectChatSheet(
                                 modifier = Modifier.testTag("post_disconnect_chat_thread_${thread.key}"),
                             )
                         }
+                        if (partitionedGroups.overflow.isNotEmpty()) {
+                            val overflowActions = partitionedGroups.overflow.map { threadIndex ->
+                                val thread = groupThreads[threadIndex]
+                                OverflowMenuAction(
+                                    label = thread.title,
+                                    icon = Icons.Filled.Groups,
+                                    testTag = "post_disconnect_chat_thread_overflow_${thread.key}",
+                                    onClick = { selectedGroupThreadKey = thread.key },
+                                )
+                            }
+                            ThemedOverflowActionMenu(
+                                actions = overflowActions,
+                                contentDescription = stringResource(
+                                    R.string.login_disconnect_chat_group_threads_more_cd,
+                                    overflowActions.size,
+                                ),
+                                triggerTestTag = "post_disconnect_chat_group_threads_overflow_button",
+                                menuTestTag = "post_disconnect_chat_group_threads_overflow_menu",
+                            )
+                        }
                     }
                 }
             }
 
+            val activeThreadKey: String
+            val activeThreadTitle: String
             val displayedMessages: List<TranscriptMessage>
             val emptyMessage: String
             val rowPrefix: String
             when (activeTab) {
                 PostDisconnectChatTab.LOCAL -> {
+                    activeThreadKey = ChatIntelligenceController.localThreadKey()
+                    activeThreadTitle = stringResource(R.string.login_disconnect_chat_tab_local)
                     displayedMessages = localMessages
                     emptyMessage = stringResource(R.string.login_disconnect_chat_empty_local)
                     rowPrefix = "post_disconnect_local_msg_"
@@ -367,6 +431,8 @@ internal fun PostDisconnectChatSheet(
                 PostDisconnectChatTab.IM -> {
                     val activeThread = imThreads.firstOrNull { it.key == selectedImThreadKey }
                         ?: imThreads.firstOrNull()
+                    activeThreadKey = activeThread?.aiThreadKey ?: "im"
+                    activeThreadTitle = activeThread?.title ?: stringResource(R.string.login_disconnect_chat_tab_im)
                     displayedMessages = activeThread?.messages.orEmpty()
                     emptyMessage = stringResource(R.string.login_disconnect_chat_empty_im)
                     rowPrefix = "post_disconnect_im_msg_"
@@ -375,10 +441,48 @@ internal fun PostDisconnectChatSheet(
                 PostDisconnectChatTab.GROUPS -> {
                     val activeThread = groupThreads.firstOrNull { it.key == selectedGroupThreadKey }
                         ?: groupThreads.firstOrNull()
+                    activeThreadKey = activeThread?.aiThreadKey ?: "group"
+                    activeThreadTitle = activeThread?.title ?: stringResource(R.string.login_disconnect_chat_tab_groups)
                     displayedMessages = activeThread?.messages.orEmpty()
                     emptyMessage = stringResource(R.string.login_disconnect_chat_empty_groups)
                     rowPrefix = "post_disconnect_group_msg_"
                 }
+            }
+
+            val digestEnabled by host.chatAiDigestEnabled.collectAsState()
+            val optedOutThreads by host.chatAiOptOutThreadIds.collectAsState()
+            val isThreadOptedOut = activeThreadKey in optedOutThreads
+            val digestStates by host.chatIntelligenceController.digestStates.collectAsState()
+            val retainedDigestMessages = remember(displayedMessages) {
+                displayedMessages.map { msg ->
+                    app.linkpoint.core.chat.ChatDigestMessage(
+                        id = msg.id,
+                        senderName = msg.senderHeader,
+                        text = msg.bodyText,
+                        timestampMs = msg.timestampMs,
+                        isOutgoing = msg.outgoing,
+                        isSystem = msg.isSystem,
+                    )
+                }
+            }
+            LaunchedEffect(activeThreadKey, retainedDigestMessages, digestEnabled, isThreadOptedOut) {
+                if (digestEnabled && !isThreadOptedOut && retainedDigestMessages.size >= ChatIntelligenceController.DEFAULT_RETAINED_THREAD_MIN_MESSAGES) {
+                    host.chatIntelligenceController.summarizeRetainedThread(
+                        threadKey = activeThreadKey,
+                        threadTitle = activeThreadTitle,
+                        messages = retainedDigestMessages,
+                    )
+                }
+            }
+            val retainedDigestState = digestStates[activeThreadKey]
+            if (digestEnabled && !isThreadOptedOut && retainedDigestState != null) {
+                ChatCatchUpDigestCard(
+                    state = retainedDigestState,
+                    onToggleExpanded = { host.chatIntelligenceController.toggleDigestExpanded(activeThreadKey) },
+                    onDismiss = { host.chatIntelligenceController.dismissDigest(activeThreadKey) },
+                    onOpenSlurl = null,
+                    testTagPrefix = "post_disconnect_digest_card",
+                )
             }
 
             Box(
@@ -451,7 +555,6 @@ private fun PostDisconnectTabButton(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
-    val performUiAudio = rememberUiAudioPerformer()
     val bgColor = if (selected) cs.primaryContainer.copy(alpha = 0.22f) else Color.Transparent
     val border = if (selected) BorderStroke(1.dp, cs.primary.copy(alpha = 0.45f)) else null
     val contentColor = if (selected) cs.primary else cs.onSurfaceVariant
@@ -464,15 +567,11 @@ private fun PostDisconnectTabButton(
         modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clip(MaterialTheme.shapes.small)
-            .selectable(
+            .audioSelectable(
                 selected = selected,
                 role = Role.Tab,
-                onClick = {
-                    if (!selected) {
-                        performUiAudio(UiInteractionSound.TAB_SWITCH)
-                    }
-                    onClick()
-                },
+                sound = UiInteractionSound.TAB_SWITCH,
+                onClick = onClick,
             )
             .testTag(testTag),
     ) {

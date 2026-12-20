@@ -8,9 +8,13 @@ import app.linkpoint.core.scene.FilamentPowerLoadPolicy
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.viewer.MemoryBudgetProfile
+import app.linkpoint.viewer.world.gles.GlesSurfaceScaleAction
+import app.linkpoint.viewer.world.gles.GlesSurfaceScaleState
 import app.linkpoint.viewer.world.gles.isGlesOptionalPostAllowed
 import app.linkpoint.viewer.world.gles.resolveGlesScaledSurfaceSize
 import app.linkpoint.viewer.world.gles.resolveGlesSurfaceScale
+import app.linkpoint.viewer.world.gles.resolveGlesWorldSurfaceScaleAction
+import app.linkpoint.viewer.world.gles.shouldUseGlesOffscreenScaledScene
 import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor.BudgetTier
 import org.junit.Assert.assertEquals
@@ -39,6 +43,11 @@ class DeviceTierRenderCapsTest {
             "CONSTRAINED must enable RGB565 compaction from frame zero in BALANCED",
             gov.currentSnapshot.preferCompactOpaqueRgb565,
         )
+        assertFalse(
+            "CONSTRAINED must disable predictive preloads from frame zero in BALANCED",
+            gov.currentSnapshot.predictivePreloadsAllowed,
+        )
+        assertEquals(0, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
         // Sustained healthy frames never promote CONSTRAINED to FULL.
         repeat(30) {
@@ -51,6 +60,8 @@ class DeviceTierRenderCapsTest {
             )
             assertEquals(BudgetTier.BALANCED, snap.tier)
             assertTrue(snap.preferCompactOpaqueRgb565)
+            assertFalse(snap.predictivePreloadsAllowed)
+            assertEquals(0, snap.maxPreloadUploadsPerFrame)
         }
 
         // Frame-time overload steps BALANCED -> CONSERVE.
@@ -74,6 +85,8 @@ class DeviceTierRenderCapsTest {
         }
         assertEquals(BudgetTier.BALANCED, gov.currentSnapshot.tier)
         assertTrue(gov.currentSnapshot.preferCompactOpaqueRgb565)
+        assertFalse(gov.currentSnapshot.predictivePreloadsAllowed)
+        assertEquals(0, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
         // Battery Saver and ThermalPressure.THROTTLING force immediate CONSERVE.
         val saverSnap = gov.recordFrameTimeNanos(
@@ -85,6 +98,8 @@ class DeviceTierRenderCapsTest {
 
         gov.reset()
         assertEquals(BudgetTier.BALANCED, gov.currentSnapshot.tier)
+        assertFalse(gov.currentSnapshot.predictivePreloadsAllowed)
+        assertEquals(0, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
         val thermalSnap = gov.recordFrameTimeNanos(
             frameDurationNanos = 6_000_000L,
@@ -118,6 +133,8 @@ class DeviceTierRenderCapsTest {
             )
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
             assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
+            assertTrue(gov.currentSnapshot.predictivePreloadsAllowed)
+            assertEquals(4, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
             repeat(3) {
                 val _ = gov.recordFrameTimeNanos(
@@ -132,6 +149,11 @@ class DeviceTierRenderCapsTest {
                 "$tier must keep preferCompactOpaqueRgb565 disabled in BALANCED",
                 gov.currentSnapshot.preferCompactOpaqueRgb565,
             )
+            assertTrue(
+                "$tier must keep predictivePreloadsAllowed enabled in thermally healthy BALANCED",
+                gov.currentSnapshot.predictivePreloadsAllowed,
+            )
+            assertEquals(2, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
             repeat(10) {
                 val _ = gov.recordFrameTimeNanos(
@@ -143,10 +165,86 @@ class DeviceTierRenderCapsTest {
             }
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
             assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
+            assertTrue(gov.currentSnapshot.predictivePreloadsAllowed)
+            assertEquals(4, gov.currentSnapshot.maxPreloadUploadsPerFrame)
 
             gov.reset()
             assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
             assertFalse(gov.currentSnapshot.preferCompactOpaqueRgb565)
+            assertTrue(gov.currentSnapshot.predictivePreloadsAllowed)
+            assertEquals(4, gov.currentSnapshot.maxPreloadUploadsPerFrame)
+        }
+    }
+
+    @Test
+    fun `AdaptiveFrameGovernor gates predictive preloads on ELEVATED thermal pressure and runtime CONSTRAINED reclassification`() {
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val gov = AdaptiveFrameGovernor(
+                stepDownThresholdFrames = 2,
+                stepUpThresholdFrames = 5,
+                deviceTier = tier,
+            )
+            assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+            assertTrue(gov.currentSnapshot.predictivePreloadsAllowed)
+            assertEquals(4, gov.currentSnapshot.maxPreloadUploadsPerFrame)
+
+            // ThermalPressure.ELEVATED clamps to BALANCED and disables predictive preloads immediately.
+            val elevated = gov.recordFrameTimeNanos(
+                frameDurationNanos = 8_000_000L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                thermalPressure = ThermalPressure.ELEVATED,
+            )
+            assertEquals(BudgetTier.BALANCED, elevated.tier)
+            assertFalse(
+                "$tier must disable predictivePreloadsAllowed under ThermalPressure.ELEVATED",
+                elevated.predictivePreloadsAllowed,
+            )
+            assertEquals(0, elevated.maxPreloadUploadsPerFrame)
+
+            // Returning to ThermalPressure.NONE re-enables BALANCED preloads on the next frame.
+            val cooled = gov.recordFrameTimeNanos(
+                frameDurationNanos = 8_000_000L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                thermalPressure = ThermalPressure.NONE,
+            )
+            assertEquals(BudgetTier.BALANCED, cooled.tier)
+            assertTrue(
+                "$tier must re-enable predictivePreloadsAllowed once thermal pressure returns to NONE",
+                cooled.predictivePreloadsAllowed,
+            )
+            assertEquals(2, cooled.maxPreloadUploadsPerFrame)
+
+            // reset() clears tracked thermal pressure even when called while ELEVATED.
+            val _ = gov.recordFrameTimeNanos(
+                frameDurationNanos = 8_000_000L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                thermalPressure = ThermalPressure.ELEVATED,
+            )
+            assertFalse(gov.currentSnapshot.predictivePreloadsAllowed)
+            gov.reset()
+            assertEquals(BudgetTier.FULL, gov.currentSnapshot.tier)
+            assertTrue(gov.currentSnapshot.predictivePreloadsAllowed)
+            assertEquals(4, gov.currentSnapshot.maxPreloadUploadsPerFrame)
+
+            // Runtime reclassification to CONSTRAINED clamps to BALANCED and disables predictive preloads.
+            val reclassified = gov.updateDeviceTier(DeviceTier.CONSTRAINED)
+            assertEquals(BudgetTier.BALANCED, reclassified.tier)
+            assertFalse(reclassified.predictivePreloadsAllowed)
+            assertEquals(0, reclassified.maxPreloadUploadsPerFrame)
+
+            // Thermally healthy frames after reclassification keep predictive preloads disabled.
+            val afterReclassify = gov.recordFrameTimeNanos(
+                frameDurationNanos = 6_000_000L,
+                targetFps = 60f,
+                batterySaverEnabled = false,
+                thermalPressure = ThermalPressure.NONE,
+            )
+            assertEquals(BudgetTier.BALANCED, afterReclassify.tier)
+            assertFalse(afterReclassify.predictivePreloadsAllowed)
+            assertEquals(0, afterReclassify.maxPreloadUploadsPerFrame)
         }
     }
 
@@ -267,6 +365,15 @@ class DeviceTierRenderCapsTest {
             ),
         )
 
+        assertTrue(
+            WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
+                bloomEnabled = false,
+                colorGradingActive = false,
+                dofEnabled = false,
+                taaOrSsrRequired = false,
+                filamentViewRequiresPostProcessing = false,
+            ),
+        )
         assertFalse(
             WorldRenderOptimization.resolveMainViewPostProcessingEnabled(
                 bloomEnabled = false,
@@ -274,6 +381,7 @@ class DeviceTierRenderCapsTest {
                 dofEnabled = false,
                 taaOrSsrRequired = false,
                 filamentViewRequiresPostProcessing = false,
+                linearOutputRequiresSrgbEncode = false,
             ),
         )
         assertTrue(
@@ -283,6 +391,7 @@ class DeviceTierRenderCapsTest {
                 dofEnabled = false,
                 taaOrSsrRequired = false,
                 filamentViewRequiresPostProcessing = false,
+                linearOutputRequiresSrgbEncode = false,
             ),
         )
         assertTrue(
@@ -292,6 +401,7 @@ class DeviceTierRenderCapsTest {
                 dofEnabled = false,
                 taaOrSsrRequired = true,
                 filamentViewRequiresPostProcessing = false,
+                linearOutputRequiresSrgbEncode = false,
             ),
         )
         assertTrue(
@@ -301,18 +411,21 @@ class DeviceTierRenderCapsTest {
                 dofEnabled = false,
                 taaOrSsrRequired = false,
                 filamentViewRequiresPostProcessing = true,
+                linearOutputRequiresSrgbEncode = false,
             ),
         )
     }
 
     @Test
-    fun `Materials cacheCapsFor scales four caches to 768 slots on CONSTRAINED and preserves 1536 on STANDARD and HIGH_END`() {
+    fun `Materials cacheCapsFor scales caches to 640 slots with lit-blend disabled on CONSTRAINED and preserves 1536 on STANDARD and HIGH_END`() {
         val constrained = Materials.cacheCapsFor(DeviceTier.CONSTRAINED)
         assertEquals(256, constrained.maxUnlit)
         assertEquals(256, constrained.maxLit)
         assertEquals(128, constrained.maxLitMasked)
-        assertEquals(128, constrained.maxLitBlend)
-        assertEquals(768, constrained.total)
+        // CONSTRAINED disables lit translucent blending
+        // (RenderTierPolicy.allowLitBlend = false), so its cache cap is 0.
+        assertEquals(0, constrained.maxLitBlend)
+        assertEquals(640, constrained.total)
 
         for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
             val caps = Materials.cacheCapsFor(tier)
@@ -366,6 +479,338 @@ class DeviceTierRenderCapsTest {
         val (scaledW, scaledH) = resolveGlesScaledSurfaceSize(1080, 2400, RenderTierPolicy.CONSTRAINED_DYNAMIC_RES_MAX_SCALE)
         assertEquals(864, scaledW)
         assertEquals(1920, scaledH)
+    }
+
+    @Test
+    fun `GlesWorldRenderer surface scale state scales STANDARD and HIGH_END on Battery Saver, THROTTLED, and PiP and restores native size`() {
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val state = GlesSurfaceScaleState()
+            state.onSurfaceChanged(1080, 2400)
+
+            // Normal conditions remain at native 1.0f with NO_OP.
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                ),
+            )
+            assertFalse(state.fixedSizeApplied)
+
+            // Battery Saver scales down to 0.72f on fallback ES2 / broken-FBO devices.
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                    batterySaverEnabled = true,
+                ),
+            )
+            assertTrue(state.fixedSizeApplied)
+            assertEquals(778, state.appliedFixedWidth)
+            assertEquals(1728, state.appliedFixedHeight)
+
+            // Echoed surfaceChanged from setFixedSize preserves native dimensions.
+            state.onSurfaceChanged(778, 1728)
+            assertEquals(1080, state.nativeWidth)
+            assertEquals(2400, state.nativeHeight)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                    batterySaverEnabled = true,
+                ),
+            )
+
+            // Picture-in-Picture tightens scale further to 0.65f.
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                    pictureInPictureMode = true,
+                ),
+            )
+            assertTrue(state.fixedSizeApplied)
+            assertEquals(702, state.appliedFixedWidth)
+            assertEquals(1560, state.appliedFixedHeight)
+
+            // ThermalHeadroomTier.THROTTLED scales to 0.72f even without Battery Saver or PiP.
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                    thermalTier = ThermalHeadroomTier.THROTTLED,
+                ),
+            )
+            assertTrue(state.fixedSizeApplied)
+            assertEquals(778, state.appliedFixedWidth)
+            assertEquals(1728, state.appliedFixedHeight)
+
+            // Returning to normal conditions restores native layout size once, then stays NO_OP.
+            assertEquals(
+                GlesSurfaceScaleAction.RESTORE_NATIVE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                ),
+            )
+            assertFalse(state.fixedSizeApplied)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = tier,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `GlesWorldRenderer surface scale state restores native size on tier upgrade from CONSTRAINED and when entering healthy ES3 FBO mode`() {
+        for (upgradedTier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val state = GlesSurfaceScaleState()
+            state.onSurfaceChanged(1080, 2400)
+
+            // CONSTRAINED scales down to 0.80f immediately.
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                ),
+            )
+            assertTrue(state.fixedSizeApplied)
+            assertEquals(864, state.appliedFixedWidth)
+            assertEquals(1920, state.appliedFixedHeight)
+
+            // Upgrading from CONSTRAINED under normal conditions emits RESTORE_NATIVE once.
+            assertEquals(
+                GlesSurfaceScaleAction.RESTORE_NATIVE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = upgradedTier,
+                ),
+            )
+            assertFalse(state.fixedSizeApplied)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = false,
+                    deviceTier = upgradedTier,
+                ),
+            )
+        }
+
+        // Healthy ES3 FBO STANDARD/HIGH_END devices stay NO_OP without mutating SurfaceHolder, and
+        // restore native once if fallback fixed-size scaling had been active prior to entering
+        // healthy ES3 FBO mode.
+        val es3State = GlesSurfaceScaleState()
+        es3State.onSurfaceChanged(1080, 2400)
+        assertEquals(
+            GlesSurfaceScaleAction.NO_OP,
+            resolveGlesWorldSurfaceScaleAction(
+                surfaceScaleState = es3State,
+                isHealthyEs3Fbo = true,
+                deviceTier = DeviceTier.STANDARD,
+                batterySaverEnabled = true,
+            ),
+        )
+        assertFalse(es3State.fixedSizeApplied)
+
+        assertEquals(
+            GlesSurfaceScaleAction.SET_FIXED_SIZE,
+            resolveGlesWorldSurfaceScaleAction(
+                surfaceScaleState = es3State,
+                isHealthyEs3Fbo = false,
+                deviceTier = DeviceTier.STANDARD,
+                batterySaverEnabled = true,
+            ),
+        )
+        assertTrue(es3State.fixedSizeApplied)
+
+        assertEquals(
+            GlesSurfaceScaleAction.RESTORE_NATIVE,
+            resolveGlesWorldSurfaceScaleAction(
+                surfaceScaleState = es3State,
+                isHealthyEs3Fbo = true,
+                deviceTier = DeviceTier.STANDARD,
+                batterySaverEnabled = true,
+            ),
+        )
+        assertFalse(es3State.fixedSizeApplied)
+        assertEquals(
+            GlesSurfaceScaleAction.NO_OP,
+            resolveGlesWorldSurfaceScaleAction(
+                surfaceScaleState = es3State,
+                isHealthyEs3Fbo = true,
+                deviceTier = DeviceTier.STANDARD,
+                batterySaverEnabled = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `GlesWorldRenderer routes CONSTRAINED healthy ES3 to fixed-size surface scaling and restores native on tier upgrade`() {
+        for (upgradedTier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            val state = GlesSurfaceScaleState()
+            state.onSurfaceChanged(1080, 2400)
+
+            // Normal CONSTRAINED on healthy ES3 scales surface directly to 0.80x (864x1920).
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                ),
+            )
+            assertTrue(state.fixedSizeApplied)
+            assertEquals(864, state.appliedFixedWidth)
+            assertEquals(1920, state.appliedFixedHeight)
+
+            // Echoed surfaceChanged preserves native dimensions and stays NO_OP.
+            state.onSurfaceChanged(864, 1920)
+            assertEquals(1080, state.nativeWidth)
+            assertEquals(2400, state.nativeHeight)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                ),
+            )
+
+            // Battery Saver or thermal throttle tightens CONSTRAINED ES3 surface to 0.72x (778x1728).
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                    batterySaverEnabled = true,
+                ),
+            )
+            assertEquals(778, state.appliedFixedWidth)
+            assertEquals(1728, state.appliedFixedHeight)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                    thermalTier = ThermalHeadroomTier.THROTTLED,
+                ),
+            )
+
+            // Picture-in-Picture tightens CONSTRAINED ES3 surface to 0.65x (702x1560).
+            assertEquals(
+                GlesSurfaceScaleAction.SET_FIXED_SIZE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                    pictureInPictureMode = true,
+                ),
+            )
+            assertEquals(702, state.appliedFixedWidth)
+            assertEquals(1560, state.appliedFixedHeight)
+
+            // Upgrading to STANDARD or HIGH_END on healthy ES3 restores native once and resets state.
+            assertEquals(
+                GlesSurfaceScaleAction.RESTORE_NATIVE,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = upgradedTier,
+                ),
+            )
+            assertFalse(state.fixedSizeApplied)
+            assertEquals(0, state.nativeWidth)
+            assertEquals(0, state.nativeHeight)
+            assertEquals(
+                GlesSurfaceScaleAction.NO_OP,
+                resolveGlesWorldSurfaceScaleAction(
+                    surfaceScaleState = state,
+                    isHealthyEs3Fbo = true,
+                    deviceTier = upgradedTier,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `GlesWorldRenderer bypasses offscreen scaled sceneFbo on CONSTRAINED ES3 when fixed-size surface scaling is active`() {
+        // CONSTRAINED ES3 with fixed-size surface scaling active and optional post disallowed skips sceneFbo.
+        assertFalse(
+            shouldUseGlesOffscreenScaledScene(
+                isEs3 = true,
+                fboBroken = false,
+                targetScale = RenderTierPolicy.CONSTRAINED_DYNAMIC_RES_MAX_SCALE,
+                deviceTier = DeviceTier.CONSTRAINED,
+                fixedSurfaceScaled = true,
+                allowOptionalPost = false,
+            ),
+        )
+
+        // STANDARD and HIGH_END ES3 continue to use offscreen scaled sceneFbo when targetScale < 1.0f.
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            assertTrue(
+                shouldUseGlesOffscreenScaledScene(
+                    isEs3 = true,
+                    fboBroken = false,
+                    targetScale = 0.80f,
+                    deviceTier = tier,
+                    fixedSurfaceScaled = false,
+                    allowOptionalPost = false,
+                ),
+            )
+            assertFalse(
+                shouldUseGlesOffscreenScaledScene(
+                    isEs3 = true,
+                    fboBroken = false,
+                    targetScale = 1.0f,
+                    deviceTier = tier,
+                    fixedSurfaceScaled = false,
+                    allowOptionalPost = true,
+                ),
+            )
+        }
+
+        // ES 2.0 and broken FBO contexts never use offscreen scaled sceneFbo.
+        assertFalse(
+            shouldUseGlesOffscreenScaledScene(
+                isEs3 = false,
+                fboBroken = false,
+                targetScale = 0.80f,
+                deviceTier = DeviceTier.STANDARD,
+                fixedSurfaceScaled = false,
+                allowOptionalPost = false,
+            ),
+        )
+        assertFalse(
+            shouldUseGlesOffscreenScaledScene(
+                isEs3 = true,
+                fboBroken = true,
+                targetScale = 0.80f,
+                deviceTier = DeviceTier.STANDARD,
+                fixedSurfaceScaled = false,
+                allowOptionalPost = false,
+            ),
+        )
     }
 
     @Test

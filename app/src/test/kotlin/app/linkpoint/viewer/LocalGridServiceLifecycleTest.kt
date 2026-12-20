@@ -3,9 +3,6 @@ package app.linkpoint.viewer
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.LifecycleRegistry
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.login.LoginRequest
@@ -16,7 +13,6 @@ import app.linkpoint.core.net.PacketCodec
 import app.linkpoint.core.net.PacketFlags
 import app.linkpoint.core.net.UrlConnectionHttp
 import app.linkpoint.core.sim.LocalGridServer
-import app.linkpoint.viewer.ui.bindLifecycleStartStop
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
@@ -62,7 +58,13 @@ class LocalGridServiceLifecycleTest {
         var lastNotificationText: String? = null
         val lanAddressThread = AtomicReference<String?>(null)
         val serverStartThread = AtomicReference<String?>(null)
-        val hostingLatch = CountDownLatch(1)
+        var hostingLatch = CountDownLatch(1)
+        val registeredNsdAds = mutableListOf<Triple<String, Int, String>>()
+        var unregisterNsdCount = 0
+
+        fun resetHostingLatch() {
+            hostingLatch = CountDownLatch(1)
+        }
 
         fun advanceTimeMs(deltaMs: Long) {
             currentTimeMs += deltaMs
@@ -102,6 +104,18 @@ class LocalGridServiceLifecycleTest {
         override fun updateNotification(text: String) {
             lastNotificationText = text
             hostingLatch.countDown()
+        }
+
+        override fun registerNsdAdvertisement(
+            serviceName: String,
+            port: Int,
+            regionName: String,
+        ) {
+            registeredNsdAds += Triple(serviceName, port, regionName)
+        }
+
+        override fun unregisterNsdAdvertisement() {
+            unregisterNsdCount++
         }
 
         override fun lanAddress(): String {
@@ -573,59 +587,63 @@ class LocalGridServiceLifecycleTest {
     }
 
     @Test
-    fun `bindLifecycleStartStop toggles monitor on ON_START ON_STOP and dispose`() {
-        val owner = object : LifecycleOwner {
-            val registry = LifecycleRegistry.createUnsafe(this)
-            override val lifecycle: Lifecycle = registry
+    fun `shareable hosting registers NSD advertisement and unregisters on toggle private and destroy`() {
+        val service = FakeLocalGridService(
+            workerDispatcher = workerDispatcher,
+            storageRoot = tempDir,
+            nextRequest = LocalGridService.StartRequest(enabled = true, shareable = true, accessCode = "87654321"),
+            lanAddressProvider = { "127.0.0.1" },
+        )
+
+        try {
+            val startResult = service.onStartCommand(Intent(), 0, 101)
+            assertEquals(Service.START_NOT_STICKY, startResult)
+            assertTrue("Expected shareable host to start", service.hostingLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(1, service.registeredNsdAds.size)
+            val (serviceName, port, regionName) = service.registeredNsdAds.single()
+            assertEquals(LocalGridServer.REGION_NAME, serviceName)
+            assertEquals(LocalGridServer.REGION_NAME, regionName)
+            assertTrue("Expected bound ephemeral HTTP port > 0", port > 0)
+
+            // Toggle to private (shareable = false): must unregister NSD and not re-register.
+            val unregistersBeforeToggle = service.unregisterNsdCount
+            service.resetHostingLatch()
+            service.nextRequest = LocalGridService.StartRequest(enabled = true, shareable = false, accessCode = "87654321")
+            val toggleResult = service.onStartCommand(Intent(), 0, 102)
+            assertEquals(Service.START_NOT_STICKY, toggleResult)
+            assertTrue("Expected private host to finish restarting", service.hostingLatch.await(5, TimeUnit.SECONDS))
+            assertEquals("Private mode must not register NSD", 1, service.registeredNsdAds.size)
+            assertTrue(
+                "Toggling to private must unregister previous NSD advertisement",
+                service.unregisterNsdCount > unregistersBeforeToggle,
+            )
+        } finally {
+            val unregistersBeforeDestroy = service.unregisterNsdCount
+            service.onDestroy()
+            assertTrue(
+                "onDestroy must unregister NSD advertisement",
+                service.unregisterNsdCount > unregistersBeforeDestroy,
+            )
         }
-        var startCount = 0
-        var stopCount = 0
+    }
 
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        val unbind = bindLifecycleStartStop(
-            lifecycle = owner.lifecycle,
-            onStart = { startCount++ },
-            onStop = { stopCount++ },
+    @Test
+    fun `private-only hosting never registers NSD advertisement`() {
+        val service = FakeLocalGridService(
+            workerDispatcher = workerDispatcher,
+            storageRoot = tempDir,
+            nextRequest = LocalGridService.StartRequest(enabled = true, shareable = false, accessCode = "12345678"),
+            lanAddressProvider = { "127.0.0.1" },
         )
-        assertEquals(0, startCount)
-        assertEquals(0, stopCount)
 
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        assertEquals(1, startCount)
-        assertEquals(0, stopCount)
-
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        assertEquals(1, startCount)
-        assertEquals(1, stopCount)
-
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        assertEquals(2, startCount)
-        assertEquals(1, stopCount)
-
-        unbind()
-        assertEquals(2, startCount)
-        assertEquals(2, stopCount)
-
-        // Further lifecycle events after dispose must not invoke callbacks.
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-        assertEquals(2, startCount)
-        assertEquals(2, stopCount)
-
-        // Binding when already STARTED invokes onStart exactly once.
-        var alreadyStartedCount = 0
-        var alreadyStartedStops = 0
-        val unbindStarted = bindLifecycleStartStop(
-            lifecycle = owner.lifecycle,
-            onStart = { alreadyStartedCount++ },
-            onStop = { alreadyStartedStops++ },
-        )
-        assertEquals(1, alreadyStartedCount)
-        assertEquals(0, alreadyStartedStops)
-
-        unbindStarted()
-        assertEquals(1, alreadyStartedCount)
-        assertEquals(1, alreadyStartedStops)
+        try {
+            val result = service.onStartCommand(Intent(), 0, 103)
+            assertEquals(Service.START_NOT_STICKY, result)
+            assertTrue("Expected private host to start", service.hostingLatch.await(5, TimeUnit.SECONDS))
+            assertTrue("Private host must never register mDNS service", service.registeredNsdAds.isEmpty())
+        } finally {
+            service.onDestroy()
+        }
     }
 
     private fun resolveAppFile(relativePath: String): File {

@@ -56,12 +56,18 @@ import app.linkpoint.viewer.SessionPresenceStore
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.ViewerService
 import app.linkpoint.viewer.theme.ColorContrast
+import app.linkpoint.viewer.theme.PaletteDef
+import app.linkpoint.viewer.theme.Palettes
+import app.linkpoint.viewer.theme.buildLinkpointColorScheme
+import app.linkpoint.viewer.theme.buildLinkpointExtraColors
 import app.linkpoint.viewer.tiles.handleAwayTileClick
 import app.linkpoint.viewer.tiles.handleVoiceMuteTileClick
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import androidx.glance.color.ColorProvider as DayNightColorProvider
 
 /** Quick-launch destinations exposed on the Linkpoint home-screen presence widget. */
 enum class PresenceWidgetDestination(
@@ -234,47 +240,34 @@ internal fun unreadImAccessibilityRes(unreadImBadge: String): Int = if (unreadIm
 }
 
 /**
- * Shared WCAG 2.2 AA contrast-validated color palette for [PresenceGlanceWidget].
+ * Single-mode WCAG 2.2 AA contrast-validated color palette for [PresenceGlanceWidget].
  *
- * Every foreground/background pair is routed through [ColorContrast.ensureMinContrast] at
- * [ColorContrast.WCAG_AA_TEXT] (4.5:1) so all widget labels and status pills remain legible.
+ * Derived from a canonical Linkpoint [PaletteDef] via [buildLinkpointColorScheme] and
+ * [buildLinkpointExtraColors], with every foreground/background pair routed through
+ * [ColorContrast.ensureMinContrast] at [ColorContrast.WCAG_AA_TEXT] (4.5:1).
  */
-internal object PresenceWidgetColors {
-    val surface = Color(0xFF141820)
-    val chipBackground = Color(0xFF212836)
-    val accentOnline = Color(0xFF2E7D32)
-    val accentAway = Color(0xFF9A5800)
-    val accentOffline = Color(0xFF454E5E)
-    val accentVoiceLive = Color(0xFF238650)
-    val accentVoiceMuted = Color(0xFF454E5E)
-    val toggleDisabledBackground = Color(0xFF1B212C)
-    val unreadBadgeBackground = Color(0xFFD32F2F)
-
-    private val rawTextPrimary = Color(0xFFF3F6FA)
-    private val rawTextSecondary = Color(0xFFB6C0D0)
-
-    val textOnSurface: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, surface, ColorContrast.WCAG_AA_TEXT)
-    val secondaryTextOnSurface: Color =
-        ColorContrast.ensureMinContrast(rawTextSecondary, surface, ColorContrast.WCAG_AA_TEXT)
-    val textOnChip: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, chipBackground, ColorContrast.WCAG_AA_TEXT)
-    val textOnOnlineBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, accentOnline, ColorContrast.WCAG_AA_TEXT)
-    val textOnAwayBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, accentAway, ColorContrast.WCAG_AA_TEXT)
-    val textOnOfflineBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, accentOffline, ColorContrast.WCAG_AA_TEXT)
-    val textOnVoiceLiveBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, accentVoiceLive, ColorContrast.WCAG_AA_TEXT)
-    val textOnVoiceMutedBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, accentVoiceMuted, ColorContrast.WCAG_AA_TEXT)
-    val textOnDisabledToggle: Color =
-        ColorContrast.ensureMinContrast(rawTextSecondary, toggleDisabledBackground, ColorContrast.WCAG_AA_TEXT)
-    val textOnUnreadBadge: Color =
-        ColorContrast.ensureMinContrast(rawTextPrimary, unreadBadgeBackground, ColorContrast.WCAG_AA_TEXT)
-
-    /** Every (label, foreground, background) pair rendered in [PresenceGlanceWidget]. */
+internal data class PresenceWidgetPalette(
+    val surface: Color,
+    val chipBackground: Color,
+    val accentOnline: Color,
+    val accentAway: Color,
+    val accentOffline: Color,
+    val accentVoiceLive: Color,
+    val accentVoiceMuted: Color,
+    val toggleDisabledBackground: Color,
+    val unreadBadgeBackground: Color,
+    val textOnSurface: Color,
+    val secondaryTextOnSurface: Color,
+    val textOnChip: Color,
+    val textOnOnlineBadge: Color,
+    val textOnAwayBadge: Color,
+    val textOnOfflineBadge: Color,
+    val textOnVoiceLiveBadge: Color,
+    val textOnVoiceMutedBadge: Color,
+    val textOnDisabledToggle: Color,
+    val textOnUnreadBadge: Color,
+) {
+    /** Every (label, foreground, background) pair rendered in [PresenceGlanceWidget] for this mode. */
     val contrastPairs: List<Triple<String, Color, Color>> = listOf(
         Triple("Primary text on surface", textOnSurface, surface),
         Triple("Secondary text on surface", secondaryTextOnSurface, surface),
@@ -287,6 +280,107 @@ internal object PresenceWidgetColors {
         Triple("Disabled voice toggle text on disabled toggle background", textOnDisabledToggle, toggleDisabledBackground),
         Triple("Unread IM text on unread badge background", textOnUnreadBadge, unreadBadgeBackground),
     )
+}
+
+/**
+ * Shared day/night WCAG 2.2 AA contrast-validated color tokens for [PresenceGlanceWidget].
+ *
+ * Derives day and night palettes from Linkpoint's canonical light and dark palettes and exposes
+ * adaptive [ColorProvider] tokens so the home-screen widget responds to system light/dark themes
+ * while keeping every foreground/background pair at >= 4.5:1 contrast.
+ */
+internal object PresenceWidgetColors {
+    private fun fromLinkpointPalette(palette: PaletteDef): PresenceWidgetPalette {
+        val cs = buildLinkpointColorScheme(palette)
+        val lp = buildLinkpointExtraColors(palette)
+        val surface = cs.surfaceContainerLow
+        val chipBackground = cs.surfaceContainerHigh
+        val accentOnline = lp.ok
+        val accentAway = lp.warn
+        val accentOffline = cs.surfaceVariant
+        val accentVoiceLive = cs.primary
+        val accentVoiceMuted = cs.surfaceVariant
+        val toggleDisabledBackground = cs.surfaceContainerLowest
+        val unreadBadgeBackground = cs.error
+
+        return PresenceWidgetPalette(
+            surface = surface,
+            chipBackground = chipBackground,
+            accentOnline = accentOnline,
+            accentAway = accentAway,
+            accentOffline = accentOffline,
+            accentVoiceLive = accentVoiceLive,
+            accentVoiceMuted = accentVoiceMuted,
+            toggleDisabledBackground = toggleDisabledBackground,
+            unreadBadgeBackground = unreadBadgeBackground,
+            textOnSurface = ColorContrast.ensureMinContrast(cs.onSurface, surface, ColorContrast.WCAG_AA_TEXT),
+            secondaryTextOnSurface = ColorContrast.ensureMinContrast(cs.onSurfaceVariant, surface, ColorContrast.WCAG_AA_TEXT),
+            textOnChip = ColorContrast.ensureMinContrast(cs.onSurface, chipBackground, ColorContrast.WCAG_AA_TEXT),
+            textOnOnlineBadge = ColorContrast.ensureMinContrast(lp.onOk, accentOnline, ColorContrast.WCAG_AA_TEXT),
+            textOnAwayBadge = ColorContrast.ensureMinContrast(lp.onWarn, accentAway, ColorContrast.WCAG_AA_TEXT),
+            textOnOfflineBadge = ColorContrast.ensureMinContrast(cs.onSurface, accentOffline, ColorContrast.WCAG_AA_TEXT),
+            textOnVoiceLiveBadge = ColorContrast.ensureMinContrast(cs.onPrimary, accentVoiceLive, ColorContrast.WCAG_AA_TEXT),
+            textOnVoiceMutedBadge = ColorContrast.ensureMinContrast(cs.onSurface, accentVoiceMuted, ColorContrast.WCAG_AA_TEXT),
+            textOnDisabledToggle = ColorContrast.ensureMinContrast(cs.onSurfaceVariant, toggleDisabledBackground, ColorContrast.WCAG_AA_TEXT),
+            textOnUnreadBadge = ColorContrast.ensureMinContrast(cs.onError, unreadBadgeBackground, ColorContrast.WCAG_AA_TEXT),
+        )
+    }
+
+    val day: PresenceWidgetPalette = fromLinkpointPalette(Palettes.ALL.first { it.light })
+    val night: PresenceWidgetPalette = fromLinkpointPalette(Palettes.ALL.first { !it.light })
+
+    val surface: ColorProvider = DayNightColorProvider(day = day.surface, night = night.surface)
+    val chipBackground: ColorProvider = DayNightColorProvider(day = day.chipBackground, night = night.chipBackground)
+    val accentOnline: ColorProvider = DayNightColorProvider(day = day.accentOnline, night = night.accentOnline)
+    val accentAway: ColorProvider = DayNightColorProvider(day = day.accentAway, night = night.accentAway)
+    val accentOffline: ColorProvider = DayNightColorProvider(day = day.accentOffline, night = night.accentOffline)
+    val accentVoiceLive: ColorProvider = DayNightColorProvider(day = day.accentVoiceLive, night = night.accentVoiceLive)
+    val accentVoiceMuted: ColorProvider = DayNightColorProvider(day = day.accentVoiceMuted, night = night.accentVoiceMuted)
+    val toggleDisabledBackground: ColorProvider = DayNightColorProvider(
+        day = day.toggleDisabledBackground,
+        night = night.toggleDisabledBackground,
+    )
+    val unreadBadgeBackground: ColorProvider = DayNightColorProvider(
+        day = day.unreadBadgeBackground,
+        night = night.unreadBadgeBackground,
+    )
+
+    val textOnSurface: ColorProvider = DayNightColorProvider(day = day.textOnSurface, night = night.textOnSurface)
+    val secondaryTextOnSurface: ColorProvider = DayNightColorProvider(
+        day = day.secondaryTextOnSurface,
+        night = night.secondaryTextOnSurface,
+    )
+    val textOnChip: ColorProvider = DayNightColorProvider(day = day.textOnChip, night = night.textOnChip)
+    val textOnOnlineBadge: ColorProvider = DayNightColorProvider(
+        day = day.textOnOnlineBadge,
+        night = night.textOnOnlineBadge,
+    )
+    val textOnAwayBadge: ColorProvider = DayNightColorProvider(day = day.textOnAwayBadge, night = night.textOnAwayBadge)
+    val textOnOfflineBadge: ColorProvider = DayNightColorProvider(
+        day = day.textOnOfflineBadge,
+        night = night.textOnOfflineBadge,
+    )
+    val textOnVoiceLiveBadge: ColorProvider = DayNightColorProvider(
+        day = day.textOnVoiceLiveBadge,
+        night = night.textOnVoiceLiveBadge,
+    )
+    val textOnVoiceMutedBadge: ColorProvider = DayNightColorProvider(
+        day = day.textOnVoiceMutedBadge,
+        night = night.textOnVoiceMutedBadge,
+    )
+    val textOnDisabledToggle: ColorProvider = DayNightColorProvider(
+        day = day.textOnDisabledToggle,
+        night = night.textOnDisabledToggle,
+    )
+    val textOnUnreadBadge: ColorProvider = DayNightColorProvider(
+        day = day.textOnUnreadBadge,
+        night = night.textOnUnreadBadge,
+    )
+
+    /** Every (label, foreground, background) pair rendered in [PresenceGlanceWidget] across day and night modes. */
+    val contrastPairs: List<Triple<String, Color, Color>> =
+        day.contrastPairs.map { (label, fg, bg) -> Triple("Day: $label", fg, bg) } +
+            night.contrastPairs.map { (label, fg, bg) -> Triple("Night: $label", fg, bg) }
 }
 
 /**
@@ -326,13 +420,11 @@ class PresenceGlanceWidget : GlanceAppWidget() {
     }
 }
 
-class PresenceGlanceWidgetReceiver : GlanceAppWidgetReceiver() {
+open class PresenceGlanceWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = PresenceGlanceWidget()
 }
 
-private fun resolveWidgetViewerHost(context: Context): ViewerHost? = (context.applicationContext as? LinkpointApp)?.let { app ->
-    runCatching { app.host }.getOrNull()
-}
+private fun resolveWidgetViewerHost(context: Context): ViewerHost? = (context.applicationContext as? LinkpointApp)?.hostOrNull
 
 /**
  * Pure, JVM-testable coordinator for [ToggleVoiceMuteWidgetAction].
@@ -465,7 +557,7 @@ private fun PresenceWidgetContent(
         model.isAway -> PresenceWidgetColors.accentAway to PresenceWidgetColors.textOnAwayBadge
         else -> PresenceWidgetColors.accentOnline to PresenceWidgetColors.textOnOnlineBadge
     }
-    val regionTitle = model.regionName
+    val regionTitle = model.regionName?.let { LocaleFormatters.isolateBidi(it) }
         ?: model.regionFallbackRes?.let(context::getString)
         ?: PRESENCE_UNKNOWN_PLACEHOLDER
     val statusBadge = context.getString(model.statusBadgeRes)
@@ -496,7 +588,7 @@ private fun PresenceWidgetContent(
                             Text(
                                 text = context.getString(R.string.app_name),
                                 style = TextStyle(
-                                    color = ColorProvider(PresenceWidgetColors.secondaryTextOnSurface),
+                                    color = PresenceWidgetColors.secondaryTextOnSurface,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                 ),
@@ -505,7 +597,7 @@ private fun PresenceWidgetContent(
                             Text(
                                 text = regionTitle,
                                 style = TextStyle(
-                                    color = ColorProvider(PresenceWidgetColors.textOnSurface),
+                                    color = PresenceWidgetColors.textOnSurface,
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
                                 ),
@@ -524,7 +616,7 @@ private fun PresenceWidgetContent(
                             Text(
                                 text = statusBadge,
                                 style = TextStyle(
-                                    color = ColorProvider(badgeForeground),
+                                    color = badgeForeground,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                 ),
@@ -560,14 +652,14 @@ private fun PresenceWidgetContent(
                                 Image(
                                     provider = ImageProvider(voiceIconRes),
                                     contentDescription = null,
-                                    colorFilter = ColorFilter.tint(ColorProvider(voicePillFg)),
+                                    colorFilter = ColorFilter.tint(voicePillFg),
                                     modifier = GlanceModifier.size(12.dp),
                                 )
                                 Spacer(modifier = GlanceModifier.width(4.dp))
                                 Text(
                                     text = voiceBadgeText,
                                     style = TextStyle(
-                                        color = ColorProvider(voicePillFg),
+                                        color = voicePillFg,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
                                     ),
@@ -590,7 +682,7 @@ private fun PresenceWidgetContent(
                             text = friendsSummary,
                             modifier = GlanceModifier.defaultWeight(),
                             style = TextStyle(
-                                color = ColorProvider(PresenceWidgetColors.secondaryTextOnSurface),
+                                color = PresenceWidgetColors.secondaryTextOnSurface,
                                 fontSize = 12.sp,
                             ),
                             maxLines = 2,
@@ -612,7 +704,7 @@ private fun PresenceWidgetContent(
                                 Text(
                                     text = context.getString(R.string.presence_widget_unread_im_badge, model.unreadImBadge),
                                     style = TextStyle(
-                                        color = ColorProvider(PresenceWidgetColors.textOnUnreadBadge),
+                                        color = PresenceWidgetColors.textOnUnreadBadge,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                     ),
@@ -733,8 +825,8 @@ private fun WidgetToggleChip(
     label: String,
     accessibleLabel: String,
     @DrawableRes iconRes: Int,
-    backgroundColor: Color,
-    foregroundColor: Color,
+    backgroundColor: ColorProvider,
+    foregroundColor: ColorProvider,
     modifier: GlanceModifier = GlanceModifier,
 ) {
     Box(
@@ -752,14 +844,14 @@ private fun WidgetToggleChip(
             Image(
                 provider = ImageProvider(iconRes),
                 contentDescription = null,
-                colorFilter = ColorFilter.tint(ColorProvider(foregroundColor)),
+                colorFilter = ColorFilter.tint(foregroundColor),
                 modifier = GlanceModifier.size(16.dp),
             )
             Spacer(modifier = GlanceModifier.width(6.dp))
             Text(
                 text = label,
                 style = TextStyle(
-                    color = ColorProvider(foregroundColor),
+                    color = foregroundColor,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 ),
@@ -802,7 +894,7 @@ private fun WidgetQuickLinkChip(
             text = label,
             modifier = GlanceModifier.padding(horizontal = 8.dp, vertical = 6.dp),
             style = TextStyle(
-                color = ColorProvider(PresenceWidgetColors.textOnChip),
+                color = PresenceWidgetColors.textOnChip,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
             ),

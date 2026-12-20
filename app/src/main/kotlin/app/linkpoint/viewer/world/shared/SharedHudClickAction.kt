@@ -35,10 +35,25 @@ internal fun resolveEffectiveHudClickAction(
     return obj.clickAction
 }
 
+/** Tri-state outcome for a HUD tap dispatched through [SharedHudPassCoordinator.onTap]. */
+enum class HudTapOutcome {
+    /** A HUD prim handled the tap (Shared Media, click-action callback, or LSL touch). */
+    HANDLED,
+
+    /** A HUD prim absorbed the tap silently (e.g. `ClickAction.DISABLED`, `SIT`, `ZOOM`, or RLVa `@touchhud` lock). */
+    CONSUMED_NO_OP,
+
+    /** No opaque HUD prim consumed the tap; caller may fall through to 3D world picking. */
+    MISS,
+}
+
 /** Classification of an effective [ClickAction] for worn HUD interactions. */
 internal enum class HudClickActionDisposition {
-    /** Suppress interaction: no grab/touch packet, no haptic, return false. */
-    SUPPRESS,
+    /** Consume interaction silently: no grab/touch packet, no callback, no haptic, block world fallthrough. */
+    CONSUME_NO_OP,
+
+    /** Do not consume interaction: allow pass-through to underlying HUD prims or the 3D world. */
+    PASS_THROUGH,
 
     /** Route through `onHudClickAction` without sending `ObjectGrab`/`ObjectDeGrab`. */
     ROUTE_CALLBACK,
@@ -49,10 +64,11 @@ internal enum class HudClickActionDisposition {
 
 internal fun classifyHudClickAction(effectiveClickAction: Int): HudClickActionDisposition = when (effectiveClickAction) {
     ClickAction.DISABLED,
-    ClickAction.IGNORE,
     ClickAction.SIT,
     ClickAction.ZOOM,
-    -> HudClickActionDisposition.SUPPRESS
+    -> HudClickActionDisposition.CONSUME_NO_OP
+
+    ClickAction.IGNORE -> HudClickActionDisposition.PASS_THROUGH
 
     ClickAction.PAY,
     ClickAction.BUY,

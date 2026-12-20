@@ -1,6 +1,7 @@
 package app.linkpoint.core.scene
 
 import app.linkpoint.core.image.J2kImage
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -27,9 +28,9 @@ object Sculpt {
         val rows = maxOf(2, minOf(gridLimit, h))
         val sampledPos = FloatArray(columns * rows * 3)
         for (y in 0 until rows) {
-            val imageRow = h - 1 - Math.round(y * (h - 1).toFloat() / (rows - 1))
+            val imageRow = h - 1 - (y * (h - 1).toFloat() / (rows - 1)).roundToInt()
             for (x in 0 until columns) {
-                val col = Math.round(x * (w - 1).toFloat() / (columns - 1))
+                val col = (x * (w - 1).toFloat() / (columns - 1)).roundToInt()
                 val p = (imageRow * w + col) * ch
                 fun s(k: Int) = (image.data[p + minOf(k, ch - 1)].toInt() and 0xFF) / 255f - 0.5f
                 val v = y * columns + x

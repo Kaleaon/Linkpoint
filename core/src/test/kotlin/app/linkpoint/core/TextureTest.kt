@@ -237,6 +237,31 @@ class TextureTest {
         assertFalse(FaceAppearance(FaceAppearance.BLANK_ID, floatArrayOf(1f, 1f, 1f, 1f), 1f, 1f, 0f).hasTexture)
     }
 
+    @Test fun textureEntrySerializeHandlesNaNFieldsLikeMathRound() {
+        val nanFace = FaceAppearance(
+            textureId = UUID(1, 2),
+            color = floatArrayOf(Float.NaN, 0.5f, Float.NaN, 1f),
+            repeatU = 1f,
+            repeatV = 1f,
+            glow = Float.NaN,
+            offsetU = Float.NaN,
+            offsetV = Float.NaN,
+            rotation = Float.NaN,
+        )
+        val encoded = TextureEntry(nanFace, emptyMap()).serialize()
+        val parsed = TextureEntry.parse(encoded)!!
+        val face = parsed.face(0)
+        // Math.round(Float.NaN) == 0: color encodes 255 - 0 = 255 (decodes to 0f), offsets/rotation/glow encode 0.
+        assertEquals(0f, face.color[0], 1e-6f)
+        assertEquals(0.5f, face.color[1], 1f / 255f)
+        assertEquals(0f, face.color[2], 1e-6f)
+        assertEquals(1f, face.color[3], 1e-6f)
+        assertEquals(0f, face.offsetU, 1e-6f)
+        assertEquals(0f, face.offsetV, 1e-6f)
+        assertEquals(0f, face.rotation, 1e-6f)
+        assertEquals(0f, face.glow, 1e-6f)
+    }
+
     @Test fun updateMaxDimensionClampsAndReconcilesCachesWithoutExtraHttp() = runBlocking {
         val tempDir = java.nio.file.Files.createTempDirectory("linkpoint-tex-cap-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

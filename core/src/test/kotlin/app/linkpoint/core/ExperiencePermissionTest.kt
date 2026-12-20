@@ -12,6 +12,9 @@ import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.ExperienceProtocol
 import app.linkpoint.core.net.GridPlatform
 import app.linkpoint.core.net.HttpResponse
+import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.SimObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -938,6 +941,135 @@ class ExperiencePermissionTest {
             } finally {
                 s.logout()
                 sc.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun teleportPrunesNonAttachedExperiencePermissionPromptsAndExpiresNotifications() = runBlocking {
+        FakeSim("Origin", 1000, 1001).use { origin ->
+            FakeSim("Destination", 2000, 2001).use { dest ->
+                val sc = testScope()
+                val eq = ScriptedEventQueue()
+                val http = FakeHttp { url, _ ->
+                    when {
+                        url.endsWith("/seed") -> HttpResponse(
+                            200,
+                            Llsd.toXml(mapOf("EventQueueGet" to "http://caps.test/eq")).toByteArray(Charsets.UTF_8),
+                        )
+
+                        url.endsWith("/eq") -> eq.pollResponse()
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                }
+
+                val s = createTestViewerSession(http = http, scope = sc)
+                try {
+                    s.connect(testLogin(origin.socket.localPort, origin.agent, "http://caps.test/seed"))
+                    val _ = s.capabilitiesSettled.awaitState(what = "origin capabilities settled") { it }
+
+                    val wornAttachId = UUID.fromString("60000000-0000-4000-8000-000000000001")
+                    val worldObjId = UUID.fromString("60000000-0000-4000-8000-000000000002")
+                    val expWorld = UUID.fromString("60000000-0000-4000-8000-000000000011")
+                    val expNullObj = UUID.fromString("60000000-0000-4000-8000-000000000012")
+                    val expAttached = UUID.fromString("60000000-0000-4000-8000-000000000013")
+
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 1L,
+                            fullId = origin.agent,
+                            parentId = 0L,
+                            pcode = PCode.AVATAR,
+                            attachmentPoint = 0,
+                        ),
+                    )
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 800L,
+                            fullId = wornAttachId,
+                            parentId = 1L,
+                            pcode = PCode.PRIM,
+                            attachmentPoint = AttachmentPoint.HUD_TOP_RIGHT,
+                        ),
+                    )
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 801L,
+                            fullId = worldObjId,
+                            parentId = 0L,
+                            pcode = PCode.PRIM,
+                            attachmentPoint = 0,
+                        ),
+                    )
+
+                    eq.enqueue(
+                        mapOf(
+                            "message" to "ExperiencePermissionRequest",
+                            "body" to mapOf(
+                                "experience_id" to expWorld,
+                                "object_id" to worldObjId,
+                                "object_name" to "Region Portal",
+                                "experience_name" to "World Portal Experience",
+                            ),
+                        ),
+                    )
+                    eq.enqueue(
+                        mapOf(
+                            "message" to "ExperiencePermissionRequest",
+                            "body" to mapOf(
+                                "experience_id" to expNullObj,
+                                "object_name" to "Unknown Source",
+                                "experience_name" to "Null Object Experience",
+                            ),
+                        ),
+                    )
+                    eq.enqueue(
+                        mapOf(
+                            "message" to "ExperiencePermissionRequest",
+                            "body" to mapOf(
+                                "experience_id" to expAttached,
+                                "object_id" to wornAttachId,
+                                "object_name" to "Worn Quest HUD",
+                                "experience_name" to "HUD Experience",
+                            ),
+                        ),
+                    )
+
+                    val queued = s.experiencePermissions.awaitState(what = "3 experience prompts queued") { it.size == 3 }
+                    val _ = s.notifications.awaitState(what = "3 experience notifications recorded") { it.size == 3 }
+                    val _ = s.unreadNotificationCount.awaitState(what = "3 unread experience notifications recorded") { it == 3 }
+                    val worldRef = s.experiencePermissionRefId(queued.first { it.experienceId == expWorld })
+                    val nullObjRef = s.experiencePermissionRefId(queued.first { it.experienceId == expNullObj })
+                    val attachedRef = s.experiencePermissionRefId(queued.first { it.experienceId == expAttached })
+
+                    s.enterSimulator(
+                        ip = "127.0.0.1",
+                        port = dest.socket.localPort,
+                        seedCapability = "",
+                        isRegionCrossing = false,
+                        startCapabilities = false,
+                    )
+
+                    assertEquals(listOf(expAttached), s.experiencePermissions.value.map { it.experienceId })
+                    assertEquals(1, s.unreadNotificationCount.value)
+
+                    val worldNotif = s.notifications.value.first { it.referenceId == worldRef }
+                    assertEquals(NotificationKind.EXPERIENCE_PERMISSION, worldNotif.kind)
+                    assertEquals(NotificationStatus.EXPIRED, worldNotif.status)
+                    assertEquals("Expired (left region)", worldNotif.resolutionSummary)
+
+                    val nullObjNotif = s.notifications.value.first { it.referenceId == nullObjRef }
+                    assertEquals(NotificationKind.EXPERIENCE_PERMISSION, nullObjNotif.kind)
+                    assertEquals(NotificationStatus.EXPIRED, nullObjNotif.status)
+                    assertEquals("Expired (left region)", nullObjNotif.resolutionSummary)
+
+                    val attachedNotif = s.notifications.value.first { it.referenceId == attachedRef }
+                    assertEquals(NotificationStatus.UNREAD, attachedNotif.status)
+                } finally {
+                    s.logout()
+                    sc.cancel()
+                }
             }
         }
     }

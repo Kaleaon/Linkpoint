@@ -4,10 +4,11 @@
 Inspects open non-draft pull requests against ``origin/main`` (or the configured
 base branch), classifies each PR as ``conflicting``, ``excluded``, ``waiting``,
 or ``queue-eligible``, applies/removes managed labels idempotently, maintains at
-most one bot triage comment per PR, enables GitHub auto-merge via GraphQL
-``enablePullRequestAutoMerge`` only for eligible, non-excluded, green PRs with
-no blocking reviews, and disables auto-merge via ``disablePullRequestAutoMerge``
-when an auto-merge PR regresses out of ``queue-eligible``.
+most one bot triage comment per PR, performs guarded direct merges via GraphQL
+``mergePullRequest`` (with head SHA pinning) for ``CLEAN`` ``queue-eligible``
+PRs, enables GitHub auto-merge via GraphQL ``enablePullRequestAutoMerge`` for
+eligible and eagerly-eligible pending clean PRs, and disables auto-merge via
+``disablePullRequestAutoMerge`` when an auto-merge PR regresses.
 
 Never rewrites Git history or pushes to any PR branch.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -24,6 +26,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,11 +39,21 @@ import sensitive_paths  # noqa: E402
 _sensitive_paths = sensitive_paths
 
 COMMENT_MARKER = "<!-- linkpoint-pr-audit -->"
+DEPENDABOT_REBASE_MARKER_PREFIX = "<!-- linkpoint-pr-audit-dependabot-rebase:"
+_DEPENDABOT_REBASE_MARKER_RE = re.compile(
+    r"<!--\s*linkpoint-pr-audit-dependabot-rebase:([^\s>]+)\s*-->"
+)
 
 DEFAULT_BOT_AUTHOR_LOGINS: frozenset[str] = frozenset(
     {
         "github-actions",
         "github-actions[bot]",
+    }
+)
+DEPENDABOT_AUTHOR_LOGINS: frozenset[str] = frozenset(
+    {
+        "dependabot",
+        "dependabot[bot]",
     }
 )
 
@@ -65,14 +78,18 @@ MANAGED_LABELS: dict[str, dict[str, str]] = {
 
 DEFAULT_SENSITIVE_PATHS = str(_sensitive_paths.DEFAULT_POLICY_REL_PATH)
 
+SENSITIVE_PATH_GATE_CHECK = "Sensitive Path Gate"
+
 DEFAULT_REQUIRED_CHECKS: tuple[str, ...] = (
-    "verify / Sensitive Path Gate",
+    SENSITIVE_PATH_GATE_CHECK,
     "verify / Verify Gate",
     "OpenSim Live Gate",
 )
 
 DEFAULT_MERGE_METHOD = "MERGE"
 DEFAULT_STALE_THRESHOLD = 20
+DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS = 6.0
+DEFAULT_MAX_DEPENDABOT_REBASES_PER_RUN = 2
 MAX_PAGINATION_PAGES = 20
 
 OPEN_PRS_GRAPHQL_QUERY = """
@@ -94,6 +111,9 @@ query($owner: String!, $name: String!, $baseRefName: String!, $cursor: String) {
         number
         title
         url
+        author {
+          login
+        }
         isDraft
         isCrossRepository
         mergeable
@@ -156,6 +176,7 @@ query($owner: String!, $name: String!, $baseRefName: String!, $cursor: String) {
             id
             databaseId
             body
+            createdAt
             author {
               login
             }
@@ -247,6 +268,7 @@ query($id: ID!, $cursor: String!) {
           id
           databaseId
           body
+          createdAt
           author {
             login
           }
@@ -348,6 +370,26 @@ mutation($pullRequestId: ID!) {
 }
 """
 
+MERGE_PULL_REQUEST_MUTATION = """
+mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!, $expectedHeadOid: GitObjectID!) {
+  mergePullRequest(
+    input: {
+      pullRequestId: $pullRequestId
+      mergeMethod: $mergeMethod
+      expectedHeadOid: $expectedHeadOid
+    }
+  ) {
+    pullRequest {
+      number
+      merged
+      mergeCommit {
+        oid
+      }
+    }
+  }
+}
+"""
+
 IGNORABLE_DISABLE_AUTO_MERGE_ERRORS: tuple[str, ...] = (
     "auto merge is not enabled",
     "auto-merge is not enabled",
@@ -357,12 +399,44 @@ IGNORABLE_DISABLE_AUTO_MERGE_ERRORS: tuple[str, ...] = (
     "pull request is closed",
 )
 
+SKIPPABLE_DIRECT_MERGE_ERRORS: tuple[str, ...] = (
+    "head branch was modified",
+    "head sha",
+    "expectedheadoid",
+    "expected head oid",
+    "expected head sha",
+    "does not match",
+    "sha mismatch",
+    "branch protection",
+    "protected branch",
+    "required status check",
+    "not mergeable",
+    "cannot be merged",
+    "base branch was modified",
+    "review is required",
+    "code owner",
+    "changes requested",
+    "unresolved",
+    "merge queue",
+    "repository rule",
+    "ruleset",
+    "already merged",
+    "was already merged",
+    "pull request is closed",
+)
+
+_DRIFT_LINE_COUNT_RE = re.compile(
+    r"^(- \*\*Drift behind `[^`]+`\*\*: )\d+( commit\(s\)(?: \(stale\))?)$",
+    re.MULTILINE,
+)
+
 
 @dataclass(frozen=True)
 class ExistingComment:
     database_id: int
     body: str
     author_login: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -400,6 +474,7 @@ class PullRequestSnapshot:
     latest_reviews: tuple[PullRequestReview, ...] = ()
     reviews_complete: bool = True
     check_contexts_complete: bool = True
+    author_login: str = ""
 
 
 @dataclass(frozen=True)
@@ -423,6 +498,8 @@ class AuditDecision:
     changes_requested_by: tuple[str, ...] = ()
     has_blocking_review: bool = False
     should_disable_auto_merge: bool = False
+    is_empty_diff: bool = False
+    should_direct_merge: bool = False
 
 
 @dataclass(frozen=True)
@@ -434,6 +511,10 @@ class AuditActionPlan:
     comment_body: str | None = None
     enable_auto_merge: bool = False
     disable_auto_merge: bool = False
+    direct_merge: bool = False
+    direct_merge_fallback_on_unprocessable: bool = False
+    request_dependabot_rebase: bool = False
+    dependabot_rebase_comment_body: str | None = None
 
 
 def load_ruleset_config(ruleset_path: Path) -> tuple[tuple[str, ...], str]:
@@ -759,6 +840,7 @@ def classify_pr(
         or bool(pr.conflicting_files)
     )
     is_stale = pr.behind_by is not None and pr.behind_by >= stale_threshold
+    is_empty_diff = pr.files_complete and len(pr.changed_files) == 0
 
     exclusion_reasons: list[str] = []
     effective_policy_error = policy_error
@@ -778,25 +860,34 @@ def classify_pr(
         except Exception as exc:
             effective_policy_error = str(exc) or exc.__class__.__name__
 
+    passing_checks, failing_checks, pending_checks = evaluate_required_checks(
+        required_checks,
+        pr.check_contexts,
+    )
+    gate_passing, _, _ = evaluate_required_checks(
+        (SENSITIVE_PATH_GATE_CHECK,),
+        pr.check_contexts,
+    )
+    sensitive_path_gate_passed = (
+        bool(pr.head_ref_oid.strip())
+        and pr.check_contexts_complete
+        and SENSITIVE_PATH_GATE_CHECK in gate_passing
+    )
+
     if pr.is_cross_repository:
         exclusion_reasons.append("PR originates from an external fork")
     if effective_policy_error is not None:
         exclusion_reasons.append(
             f"Failed to load sensitive-paths policy ({effective_policy_error}); failing closed for safety"
         )
-    if protected_paths:
+    if protected_paths and not sensitive_path_gate_passed:
         exclusion_reasons.append(
-            f"PR modifies protected path(s): {', '.join(protected_paths)}"
+            f"PR modifies protected path(s) awaiting passing '{SENSITIVE_PATH_GATE_CHECK}' on current head commit: {', '.join(protected_paths)}"
         )
     if not pr.files_complete:
         exclusion_reasons.append("Changed file list was truncated; failing closed for safety")
 
     is_excluded = bool(exclusion_reasons)
-
-    passing_checks, failing_checks, pending_checks = evaluate_required_checks(
-        required_checks,
-        pr.check_contexts,
-    )
 
     desired_labels: set[str] = set()
     if is_conflicting:
@@ -807,6 +898,10 @@ def classify_pr(
         desired_labels.add(LABEL_AUTO_MERGE_EXCLUDED)
 
     waiting_reasons: list[str] = []
+    if is_empty_diff:
+        waiting_reasons.append(
+            f"PR has 0 changed files relative to `{pr.base_ref_name}` (changes may already be landed; close or rebase if obsolete)"
+        )
     if mergeable != "MERGEABLE":
         waiting_reasons.append(f"GitHub mergeability is {mergeable or 'UNKNOWN'}")
     if not pr.check_contexts_complete:
@@ -855,14 +950,42 @@ def classify_pr(
     else:
         classification = "waiting"
 
+    is_eager_auto_merge_eligible = (
+        not pr.is_draft
+        and not is_conflicting
+        and not is_excluded
+        and (not protected_paths or sensitive_path_gate_passed)
+        and not is_empty_diff
+        and mergeable == "MERGEABLE"
+        and pr.check_contexts_complete
+        and pr.threads_complete
+        and pr.reviews_complete
+        and pr.unresolved_thread_count == 0
+        and not has_blocking_review
+        and not failing_checks
+        and bool(pending_checks)
+    )
+    is_auto_merge_safe = (
+        (classification == "queue-eligible" and not pr.is_draft)
+        or is_eager_auto_merge_eligible
+    )
+
+    should_direct_merge = (
+        not pr.is_draft
+        and classification == "queue-eligible"
+        and merge_state in ("CLEAN", "UNSTABLE")
+        and not pr.in_merge_queue
+        and bool(pr.head_ref_oid)
+    )
     should_enable_auto_merge = (
-        classification == "queue-eligible"
-        and merge_state != "CLEAN"
+        is_auto_merge_safe
+        and not should_direct_merge
+        and merge_state not in ("CLEAN", "UNSTABLE")
         and not pr.auto_merge_enabled
         and not pr.in_merge_queue
     )
     should_disable_auto_merge = (
-        classification != "queue-eligible"
+        not is_auto_merge_safe
         and pr.auto_merge_enabled
     )
 
@@ -886,6 +1009,8 @@ def classify_pr(
         changes_requested_by=changes_requested_by,
         has_blocking_review=has_blocking_review,
         should_disable_auto_merge=should_disable_auto_merge,
+        is_empty_diff=is_empty_diff,
+        should_direct_merge=should_direct_merge,
     )
 
 
@@ -929,24 +1054,46 @@ def render_triage_comment(decision: AuditDecision, pr: PullRequestSnapshot) -> s
         for reason in decision.exclusion_reasons:
             lines.append(f"- {reason}")
 
+    if decision.is_empty_diff:
+        lines.append("")
+        lines.append("#### Empty Diff Detected")
+        lines.append(
+            f"This PR has 0 changed files relative to `{pr.base_ref_name}` — its changes appear to have already landed. "
+            "Auto-merge will not be enabled; close this PR if it is obsolete."
+        )
+
     if decision.classification == "waiting" and decision.waiting_reasons:
         lines.append("")
         lines.append("#### Waiting Before Merge Queue")
         for reason in decision.waiting_reasons:
             lines.append(f"- {reason}")
+        if (
+            (pr.auto_merge_enabled and not decision.should_disable_auto_merge)
+            or decision.should_enable_auto_merge
+        ):
+            lines.append("")
+            lines.append(
+                "Auto-merge is enabled so GitHub will merge this PR automatically once pending required checks pass."
+            )
 
     if decision.classification == "queue-eligible":
         lines.append("")
         lines.append("#### Merge Queue Ready")
         if pr.in_merge_queue:
             lines.append("This PR is currently in the GitHub Merge Queue.")
+        elif decision.should_direct_merge:
+            merge_state_label = pr.merge_state_status.upper() or "CLEAN"
+            lines.append(
+                f"All required checks passed with zero unresolved review threads and no blocking reviews; this PR is in `{merge_state_label}` status and eligible for guarded direct merge."
+            )
         elif pr.auto_merge_enabled or decision.should_enable_auto_merge:
             lines.append(
                 "All required checks passed with zero unresolved review threads and no blocking reviews; auto-merge is enabled for Merge Queue."
             )
-        elif pr.merge_state_status.upper() == "CLEAN":
+        elif pr.merge_state_status.upper() in ("CLEAN", "UNSTABLE"):
+            merge_state_label = pr.merge_state_status.upper()
             lines.append(
-                "All required checks passed with zero unresolved review threads and no blocking reviews; this PR is already in `CLEAN` status and ready for direct merge without auto-merge enrollment."
+                f"All required checks passed with zero unresolved review threads and no blocking reviews; this PR is already in `{merge_state_label}` status and ready for direct merge."
             )
 
     return "\n".join(lines) + "\n"
@@ -983,16 +1130,95 @@ def is_allowed_bot_author(
     return cleaned in _normalize_allowed_bot_logins(allowed_bot_logins)
 
 
+def is_dependabot_author(author_login: str) -> bool:
+    """Return True when author_login matches Dependabot (`dependabot` or `dependabot[bot]`)."""
+    cleaned = str(author_login or "").strip().lower()
+    return cleaned in DEPENDABOT_AUTHOR_LOGINS
+
+
+def format_dependabot_rebase_marker(head_ref_oid: str) -> str:
+    """Build the hidden HTML marker embedding the PR head SHA for rebase idempotency."""
+    return f"{DEPENDABOT_REBASE_MARKER_PREFIX}{head_ref_oid} -->"
+
+
+def render_dependabot_rebase_comment(head_ref_oid: str) -> str:
+    """Render an idempotent `@dependabot rebase` comment tagged with the current head SHA."""
+    return f"@dependabot rebase\n\n{format_dependabot_rebase_marker(head_ref_oid)}\n"
+
+
+def _parse_iso_timestamp(value: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None if invalid."""
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def should_request_dependabot_rebase(
+    pr: PullRequestSnapshot,
+    decision: AuditDecision,
+    *,
+    allowed_bot_logins: Iterable[str] | None = None,
+    now: datetime | None = None,
+    cooldown_hours: float = DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS,
+) -> bool:
+    """Return True if a stale, failing Dependabot PR should receive `@dependabot rebase`."""
+    if pr.is_draft or not is_dependabot_author(pr.author_login):
+        return False
+    if not decision.is_stale or not decision.failing_checks:
+        return False
+    if decision.pending_checks or pr.in_merge_queue or not pr.check_contexts_complete:
+        return False
+    if not pr.head_ref_oid:
+        return False
+
+    current_time = (
+        now.astimezone(timezone.utc)
+        if now is not None and now.tzinfo is not None
+        else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc))
+    )
+    cooldown = timedelta(hours=cooldown_hours) if cooldown_hours > 0 else timedelta(0)
+
+    for comment in pr.comments:
+        if not is_allowed_bot_author(comment.author_login, allowed_bot_logins=allowed_bot_logins):
+            continue
+        match = _DEPENDABOT_REBASE_MARKER_RE.search(comment.body)
+        if not match:
+            continue
+        if match.group(1) == pr.head_ref_oid:
+            return False
+        if cooldown > timedelta(0):
+            comment_ts = _parse_iso_timestamp(comment.created_at)
+            if comment_ts is not None and (current_time - comment_ts) < cooldown:
+                return False
+
+    return True
+
+
 def _extract_http_status_code(exc: Exception) -> int | None:
     """Extract an HTTP status code from urllib HTTPError or GitHubClient RuntimeError."""
     if isinstance(exc, urllib.error.HTTPError):
         return int(exc.code)
     message = str(exc)
     lowered = message.lower()
-    for code in (403, 404):
+    for code in (403, 404, 422):
         if f"({code})" in message or f"http {code}" in lowered:
             return code
     return None
+
+
+def _normalize_triage_comment_for_churn_check(body: str) -> str:
+    """Normalize only the numeric behind_by count so drift-only updates are suppressed."""
+    normalized = body.replace("\r\n", "\n").strip()
+    return _DRIFT_LINE_COUNT_RE.sub(r"\1<N>\2", normalized)
 
 
 def plan_actions(
@@ -1000,8 +1226,11 @@ def plan_actions(
     decision: AuditDecision,
     *,
     allowed_bot_logins: Iterable[str] | None = None,
+    allow_dependabot_rebase: bool = True,
+    now: datetime | None = None,
+    rebase_cooldown_hours: float = DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS,
 ) -> AuditActionPlan:
-    """Compute idempotent label, comment, and auto-merge mutations for a PR."""
+    """Compute idempotent label, comment, auto-merge, direct-merge, and Dependabot rebase mutations."""
     current_labels = set(pr.labels)
     managed_names = set(MANAGED_LABELS.keys())
 
@@ -1020,6 +1249,7 @@ def plan_actions(
         decision.is_conflicting
         or decision.is_stale
         or decision.is_excluded
+        or decision.is_empty_diff
         or decision.has_blocking_review
         or decision.should_disable_auto_merge
     )
@@ -1031,13 +1261,28 @@ def plan_actions(
     if existing_bot_comments:
         target_comment = existing_bot_comments[-1]
         rendered = render_triage_comment(decision, pr)
-        if target_comment.body.strip() != rendered.strip():
+        if _normalize_triage_comment_for_churn_check(
+            target_comment.body
+        ) != _normalize_triage_comment_for_churn_check(rendered):
             comment_action = "update"
             comment_id = target_comment.database_id
             comment_body = rendered
     elif needs_triage_comment:
         comment_action = "create"
         comment_body = render_triage_comment(decision, pr)
+
+    request_dependabot_rebase = allow_dependabot_rebase and should_request_dependabot_rebase(
+        pr,
+        decision,
+        allowed_bot_logins=allowed_bot_logins,
+        now=now,
+        cooldown_hours=rebase_cooldown_hours,
+    )
+    dependabot_rebase_comment_body = (
+        render_dependabot_rebase_comment(pr.head_ref_oid)
+        if request_dependabot_rebase
+        else None
+    )
 
     return AuditActionPlan(
         labels_to_add=labels_to_add,
@@ -1047,6 +1292,16 @@ def plan_actions(
         comment_body=comment_body,
         enable_auto_merge=decision.should_enable_auto_merge,
         disable_auto_merge=decision.should_disable_auto_merge,
+        direct_merge=decision.should_direct_merge,
+        direct_merge_fallback_on_unprocessable=(
+            decision.should_enable_auto_merge
+            and not pr.is_draft
+            and decision.classification == "queue-eligible"
+            and not pr.in_merge_queue
+            and bool(pr.head_ref_oid)
+        ),
+        request_dependabot_rebase=request_dependabot_rebase,
+        dependabot_rebase_comment_body=dependabot_rebase_comment_body,
     )
 
 
@@ -1161,8 +1416,8 @@ class GitHubClient:
             if not commits_nodes:
                 return nodes, False
             commit = commits_nodes[-1].get("commit") or {}
-            page_oid = str(commit.get("oid") or "")
-            if expected_commit_oid and page_oid and page_oid != expected_commit_oid:
+            page_oid = str(commit.get("oid") or "").strip()
+            if expected_commit_oid and page_oid != expected_commit_oid:
                 return nodes, False
             rollup = commit.get("statusCheckRollup") or {}
             conn = rollup.get("contexts") or {}
@@ -1225,21 +1480,25 @@ class GitHubClient:
                     pr_id, PR_COMMENTS_PAGE_QUERY, "comments", node.get("comments") or {}
                 )
 
-                head_oid = str(node.get("headRefOid") or "")
+                head_oid = str(node.get("headRefOid") or "").strip()
                 commits_nodes = (node.get("commits") or {}).get("nodes") or []
                 latest_commit = (
                     (commits_nodes[-1].get("commit") or {})
-                    if commits_nodes
+                    if commits_nodes and isinstance(commits_nodes[-1], dict)
                     else {}
                 )
-                latest_commit_oid = str(latest_commit.get("oid") or head_oid)
-                rollup = latest_commit.get("statusCheckRollup") or {}
-                check_context_nodes, check_contexts_complete = self._paginate_check_contexts(
-                    pr_id,
-                    rollup.get("contexts") or {},
-                    expected_commit_oid=latest_commit_oid,
-                )
-                check_contexts = tuple(check_context_nodes)
+                latest_commit_oid = str(latest_commit.get("oid") or "").strip()
+                if not head_oid or not latest_commit_oid or latest_commit_oid != head_oid:
+                    check_contexts = ()
+                    check_contexts_complete = False
+                else:
+                    rollup = latest_commit.get("statusCheckRollup") or {}
+                    check_context_nodes, check_contexts_complete = self._paginate_check_contexts(
+                        pr_id,
+                        rollup.get("contexts") or {},
+                        expected_commit_oid=head_oid,
+                    )
+                    check_contexts = tuple(check_context_nodes)
 
                 unresolved_count = sum(
                     1 for t in thread_nodes if isinstance(t, dict) and not bool(t.get("isResolved"))
@@ -1257,6 +1516,7 @@ class GitHubClient:
                         database_id=int(c["databaseId"]),
                         body=str(c.get("body") or ""),
                         author_login=str((c.get("author") or {}).get("login") or ""),
+                        created_at=str(c.get("createdAt") or ""),
                     )
                     for c in comment_nodes
                     if isinstance(c, dict) and c.get("databaseId") is not None
@@ -1302,6 +1562,7 @@ class GitHubClient:
                         latest_reviews=latest_reviews,
                         reviews_complete=reviews_complete,
                         check_contexts_complete=check_contexts_complete,
+                        author_login=str((node.get("author") or {}).get("login") or ""),
                     )
                 )
 
@@ -1387,6 +1648,109 @@ class GitHubClient:
             if not any(msg in lowered for msg in IGNORABLE_DISABLE_AUTO_MERGE_ERRORS):
                 raise
 
+    def merge_pull_request(
+        self,
+        pull_request_id: str,
+        merge_method: str,
+        expected_head_oid: str,
+    ) -> None:
+        self.graphql(
+            MERGE_PULL_REQUEST_MUTATION,
+            {
+                "pullRequestId": pull_request_id,
+                "mergeMethod": merge_method,
+                "expectedHeadOid": expected_head_oid,
+            },
+        )
+
+
+def _is_expected_direct_merge_rejection(exc: Exception) -> bool:
+    """Return True if a direct merge failure is an expected race or branch-protection rejection."""
+    if isinstance(exc, GitHubGraphQLError) and exc.error_types == frozenset({"UNPROCESSABLE"}):
+        return True
+    lowered = str(exc).lower()
+    return any(pattern in lowered for pattern in SKIPPABLE_DIRECT_MERGE_ERRORS)
+
+
+def _describe_direct_merge_rejection(exc: Exception) -> str:
+    """Return a concise category label for a gracefully skipped direct merge error."""
+    lowered = str(exc).lower()
+    if any(
+        token in lowered
+        for token in (
+            "head branch was modified",
+            "head sha",
+            "expectedheadoid",
+            "expected head oid",
+            "expected head sha",
+            "does not match",
+            "sha mismatch",
+        )
+    ):
+        return "head SHA mismatch"
+    if any(
+        token in lowered
+        for token in ("already merged", "was already merged", "pull request is closed")
+    ):
+        return "already merged"
+    if any(
+        token in lowered
+        for token in (
+            "branch protection",
+            "protected branch",
+            "required status check",
+            "not mergeable",
+            "cannot be merged",
+            "base branch was modified",
+            "review is required",
+            "code owner",
+            "changes requested",
+            "unresolved",
+            "merge queue",
+            "repository rule",
+            "ruleset",
+        )
+    ):
+        return "branch protection rejection"
+    if isinstance(exc, GitHubGraphQLError) and exc.error_types == frozenset({"UNPROCESSABLE"}):
+        return "GraphQL UNPROCESSABLE"
+    return "merge rejected"
+
+
+def _execute_direct_merge(
+    client: Any,
+    pr: PullRequestSnapshot,
+    merge_method: str,
+    executed: list[str],
+    prefix: str,
+    *,
+    dry_run: bool = False,
+    fallback: bool = False,
+) -> None:
+    """Execute a guarded direct merge pinned to pr.head_ref_oid with expected-rejection handling."""
+    head_short = pr.head_ref_oid[:12]
+    if dry_run:
+        executed.append(f"{prefix}direct merge ({merge_method}, head={head_short})")
+        return
+    try:
+        client.merge_pull_request(pr.node_id, merge_method, pr.head_ref_oid)
+    except RuntimeError as exc:
+        if _is_expected_direct_merge_rejection(exc):
+            reason = _describe_direct_merge_rejection(exc)
+            merge_kind = "fallback direct merge" if fallback else "direct merge"
+            print(
+                f"[audit_open_prs] warning: skipping {merge_kind} for PR #{pr.number} "
+                f"({reason}): {exc}",
+                file=sys.stderr,
+            )
+            executed.append(
+                f"{prefix}skip direct merge ({merge_method}): {reason}"
+            )
+        else:
+            raise
+    else:
+        executed.append(f"{prefix}direct merge ({merge_method}, head={head_short})")
+
 
 def apply_actions(
     client: Any,
@@ -1439,6 +1803,33 @@ def apply_actions(
         else:
             executed.append(f"{prefix}update triage comment #{plan.comment_id}")
 
+    if plan.request_dependabot_rebase and plan.dependabot_rebase_comment_body is not None:
+        head_short = pr.head_ref_oid[:12]
+        if not dry_run:
+            try:
+                client.create_comment(pr.number, plan.dependabot_rebase_comment_body)
+            except (RuntimeError, urllib.error.HTTPError) as exc:
+                status_code = _extract_http_status_code(exc)
+                if status_code in (403, 422):
+                    print(
+                        f"[audit_open_prs] warning: failed to post Dependabot rebase comment "
+                        f"on PR #{pr.number} (HTTP {status_code}): {exc}",
+                        file=sys.stderr,
+                    )
+                    executed.append(
+                        f"warning: failed to post Dependabot rebase comment (HTTP {status_code})"
+                    )
+                else:
+                    raise
+            else:
+                executed.append(
+                    f"{prefix}post @dependabot rebase comment (head={head_short})"
+                )
+        else:
+            executed.append(
+                f"{prefix}post @dependabot rebase comment (head={head_short})"
+            )
+
     if plan.disable_auto_merge:
         if not dry_run:
             client.disable_auto_merge(pr.node_id)
@@ -1450,20 +1841,49 @@ def apply_actions(
                 client.enable_auto_merge(pr.node_id, merge_method)
             except GitHubGraphQLError as exc:
                 if exc.error_types == frozenset({"UNPROCESSABLE"}):
-                    print(
-                        f"[audit_open_prs] warning: skipping auto-merge for PR #{pr.number} "
-                        f"(GraphQL UNPROCESSABLE): {exc}",
-                        file=sys.stderr,
-                    )
-                    executed.append(
-                        f"{prefix}skip auto-merge ({merge_method}): GraphQL UNPROCESSABLE"
-                    )
+                    if plan.direct_merge_fallback_on_unprocessable and pr.head_ref_oid:
+                        head_short = pr.head_ref_oid[:12]
+                        print(
+                            f"[audit_open_prs] warning: auto-merge rejected for PR #{pr.number} "
+                            f"(GraphQL UNPROCESSABLE); falling back to guarded direct merge "
+                            f"(head={head_short}): {exc}",
+                            file=sys.stderr,
+                        )
+                        _execute_direct_merge(
+                            client=client,
+                            pr=pr,
+                            merge_method=merge_method,
+                            executed=executed,
+                            prefix=prefix,
+                            dry_run=False,
+                            fallback=True,
+                        )
+                    else:
+                        print(
+                            f"[audit_open_prs] warning: skipping auto-merge for PR #{pr.number} "
+                            f"(GraphQL UNPROCESSABLE): {exc}",
+                            file=sys.stderr,
+                        )
+                        executed.append(
+                            f"{prefix}skip auto-merge ({merge_method}): GraphQL UNPROCESSABLE"
+                        )
                 else:
                     raise
             else:
                 executed.append(f"{prefix}enable auto-merge ({merge_method})")
         else:
             executed.append(f"{prefix}enable auto-merge ({merge_method})")
+
+    if plan.direct_merge:
+        _execute_direct_merge(
+            client=client,
+            pr=pr,
+            merge_method=merge_method,
+            executed=executed,
+            prefix=prefix,
+            dry_run=dry_run,
+            fallback=False,
+        )
 
     return executed
 
@@ -1480,6 +1900,9 @@ def audit_pull_requests(
     policy_path: str | Path | None = None,
     sensitive_paths: str | Path | None = None,
     allowed_bot_logins: Iterable[str] | None = None,
+    max_dependabot_rebases: int = DEFAULT_MAX_DEPENDABOT_REBASES_PER_RUN,
+    dependabot_rebase_cooldown_hours: float = DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Audit a sequence of open non-draft PRs deterministically."""
     resolved_policy = sensitive_policy
@@ -1502,6 +1925,7 @@ def audit_pull_requests(
             policy_error = str(exc) or exc.__class__.__name__
 
     results: list[dict[str, Any]] = []
+    rebases_triggered = 0
     for pr in sorted(pull_requests, key=lambda item: item.number):
         enriched = pr
         if (
@@ -1532,6 +1956,12 @@ def audit_pull_requests(
             enriched,
             decision,
             allowed_bot_logins=allowed_bot_logins,
+            allow_dependabot_rebase=(
+                max_dependabot_rebases > 0
+                and rebases_triggered < max_dependabot_rebases
+            ),
+            now=now,
+            rebase_cooldown_hours=dependabot_rebase_cooldown_hours,
         )
         error_message: str | None = None
         try:
@@ -1552,7 +1982,29 @@ def audit_pull_requests(
         auto_merge_skipped = any(
             action.startswith("skip auto-merge") for action in actions
         )
-        if auto_merge_skipped:
+        direct_merge_skipped = any(
+            action.startswith("skip direct merge") for action in actions
+        )
+        direct_merge_executed = any(
+            action.startswith("direct merge (") or action.startswith("[dry-run] direct merge (")
+            for action in actions
+        )
+        dependabot_rebase_failed = any(
+            action.startswith("warning: failed to post Dependabot rebase comment")
+            for action in actions
+        )
+        dependabot_rebase_applied = (
+            plan.request_dependabot_rebase
+            and not dependabot_rebase_failed
+            and error_message is None
+        )
+        if dependabot_rebase_applied:
+            rebases_triggered += 1
+        if direct_merge_skipped:
+            auto_merge_action = "skip-merge"
+        elif plan.direct_merge or direct_merge_executed:
+            auto_merge_action = "direct-merge"
+        elif auto_merge_skipped:
             auto_merge_action = "skip"
         elif plan.enable_auto_merge:
             auto_merge_action = "enable"
@@ -1577,8 +2029,20 @@ def audit_pull_requests(
                 "changes_requested_by": list(decision.changes_requested_by),
                 "waiting_reasons": list(decision.waiting_reasons),
                 "auto_merge_action": auto_merge_action,
-                "enable_auto_merge": plan.enable_auto_merge and not auto_merge_skipped,
+                "enable_auto_merge": (
+                    plan.enable_auto_merge
+                    and not auto_merge_skipped
+                    and not direct_merge_executed
+                    and not direct_merge_skipped
+                    and error_message is None
+                ),
                 "disable_auto_merge": plan.disable_auto_merge,
+                "direct_merge": (
+                    (plan.direct_merge or direct_merge_executed)
+                    and not direct_merge_skipped
+                    and error_message is None
+                ),
+                "dependabot_rebase": dependabot_rebase_applied,
                 "actions": actions,
                 "error": error_message,
             }
@@ -1621,7 +2085,7 @@ def format_step_summary(results: Sequence[dict[str, Any]], dry_run: bool) -> str
         auto_merge_raw = item.get("auto_merge_action", "none")
         auto_merge = (
             f"`{auto_merge_raw}`"
-            if auto_merge_raw in ("enable", "disable", "skip")
+            if auto_merge_raw in ("enable", "disable", "skip", "direct-merge", "skip-merge")
             else "—"
         )
         labels = ", ".join(f"`{lbl}`" for lbl in item["desired_labels"]) or "—"
@@ -1664,6 +2128,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_STALE_THRESHOLD,
         help=f"Commits behind base branch before applying {LABEL_STALE_BRANCH} (default: {DEFAULT_STALE_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--max-dependabot-rebases",
+        type=int,
+        default=DEFAULT_MAX_DEPENDABOT_REBASES_PER_RUN,
+        help=(
+            "Maximum number of stale failing Dependabot PRs to request '@dependabot rebase' "
+            f"for per audit run (default: {DEFAULT_MAX_DEPENDABOT_REBASES_PER_RUN}; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--dependabot-rebase-cooldown-hours",
+        type=float,
+        default=DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS,
+        help=(
+            "Minimum hours between '@dependabot rebase' comments on the same PR "
+            f"(default: {DEFAULT_DEPENDABOT_REBASE_COOLDOWN_HOURS:g})."
+        ),
     )
     parser.add_argument(
         "--pr-number",
@@ -1742,6 +2224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=args.repo_root,
         sensitive_policy=sensitive_policy,
         allowed_bot_logins=allowed_bot_logins,
+        max_dependabot_rebases=args.max_dependabot_rebases,
+        dependabot_rebase_cooldown_hours=args.dependabot_rebase_cooldown_hours,
     )
 
     if args.json:

@@ -8,7 +8,7 @@ import app.linkpoint.core.net.Caps
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.readBoundedBytes
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -58,7 +58,7 @@ class LoginResponseCapTest {
     }
 
     @Test
-    fun loginWithOverOneMiBInventorySkeletonSucceeds() = runBlocking {
+    fun loginWithOverOneMiBInventorySkeletonSucceeds() = runTest {
         val folderCount = 6_000
         val skeleton = buildString {
             for (i in 1..folderCount) {
@@ -98,7 +98,7 @@ class LoginResponseCapTest {
     }
 
     @Test
-    fun seedFetchWithOverOneMiBBodySucceeds() = runBlocking {
+    fun seedFetchWithOverOneMiBBodySucceeds() = runTest {
         val xml = Llsd.toXml(
             mapOf(
                 "GetTexture" to "https://asset-cdn.example.org/textures",

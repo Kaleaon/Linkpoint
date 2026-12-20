@@ -24,6 +24,7 @@ class CategoryBeaconCollector(
 ) {
     private val cachedBeacons = ArrayList<CategoryBeacon>()
     private val posScratch = FloatArray(3)
+    private val candidatesScratch = ArrayList<SimObject>(256)
     private var hasCache = false
     private var lastScene: SceneStore? = null
     private var lastStructuralVersion: Long = Long.MIN_VALUE
@@ -48,6 +49,7 @@ class CategoryBeaconCollector(
     /** Clears the cached beacon list and invalidates all dirty-tracking state. */
     fun clear() {
         cachedBeacons.clear()
+        candidatesScratch.clear()
         hasCache = false
         lastScene = null
         lastStructuralVersion = Long.MIN_VALUE
@@ -150,6 +152,7 @@ class CategoryBeaconCollector(
             frustumCuller = frustumCuller,
             columnHeightMeters = columnHeightMeters,
             columnHalfWidthMeters = columnHalfWidthMeters,
+            candidatesScratch = candidatesScratch,
         )
 
         hasCache = true

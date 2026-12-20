@@ -1,9 +1,16 @@
 package app.linkpoint.viewer.voice
 
+import android.app.NotificationManager
+import android.media.AudioManager
 import android.speech.SpeechRecognizer
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.audio.AppAudioFocusCoordinator
+import app.linkpoint.viewer.audio.MediaFocusState
+import app.linkpoint.viewer.audio.SystemAudioPolicyGate
+import app.linkpoint.viewer.ui.UiText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -133,7 +140,7 @@ class ChatVoiceDictationControllerTest {
         val err = controller.state.value as DictationState.Error
         assertEquals(SpeechRecognizer.ERROR_NO_MATCH, err.errorCode)
         assertTrue(err.recoverable)
-        assertTrue(err.message.isNotBlank())
+        assertEquals(UiText.StringResource(R.string.world_world_chat_bar_dictate_error_no_match), err.message)
 
         // Can start listening again directly from Error state
         controller.startListening()
@@ -797,5 +804,240 @@ class ChatVoiceDictationControllerTest {
         val result = controller.state.value as DictationState.Result
         assertEquals("Hello from fallback", result.finalText)
         assertFalse("Spatial voice mic must be restored once fallback completes", voiceMic.muted)
+    }
+
+    @Test
+    fun onListeningStateChangedNotifiesImmediatelyOnStartAndResetsOnResultErrorCancelAndRelease() {
+        val client = FakeSpeechRecognizerClient()
+        val listeningTransitions = mutableListOf<Boolean>()
+        val controller = ChatVoiceDictationController(
+            clientFactory = { client },
+            onListeningStateChanged = { listeningTransitions += it },
+        )
+
+        controller.startListening()
+        assertEquals(listOf(true), listeningTransitions)
+
+        client.activeCallback?.onResults("done")
+        assertEquals(listOf(true, false), listeningTransitions)
+
+        controller.startListening()
+        client.activeCallback?.onError(SpeechRecognizer.ERROR_NO_MATCH)
+        assertEquals(listOf(true, false, true, false), listeningTransitions)
+
+        controller.startListening()
+        controller.cancel()
+        assertEquals(listOf(true, false, true, false, true, false), listeningTransitions)
+
+        controller.startListening()
+        controller.release()
+        assertEquals(listOf(true, false, true, false, true, false, true, false), listeningTransitions)
+    }
+
+    private class FakeAudioBridge :
+        AppAudioFocusCoordinator.FocusBridge,
+        SystemAudioPolicyGate.PolicyBridge {
+        var currentAudioMode: Int = AudioManager.MODE_NORMAL
+        var nextDictationFocusResult: Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        var dictationRequestCount: Int = 0
+        var dictationAbandonCount: Int = 0
+        val activeDictationTokens = LinkedHashMap<Long, (Int) -> Unit>()
+
+        override fun getAudioMode(): Int = currentAudioMode
+        override fun getRingerMode(): Int = AudioManager.RINGER_MODE_NORMAL
+        override fun getCurrentInterruptionFilter(): Int = NotificationManager.INTERRUPTION_FILTER_ALL
+        override fun isSoundEffectsEnabled(): Boolean = true
+
+        override fun requestVoiceFocus(
+            token: Long,
+            onFocusChange: (Int) -> Unit,
+        ): Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+
+        override fun abandonVoiceFocus(token: Long) = Unit
+
+        override fun requestDictationFocus(
+            token: Long,
+            onFocusChange: (Int) -> Unit,
+        ): Int {
+            dictationRequestCount++
+            if (nextDictationFocusResult == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                val _ = activeDictationTokens.put(token, onFocusChange)
+            }
+            return nextDictationFocusResult
+        }
+
+        override fun abandonDictationFocus(token: Long) {
+            if (activeDictationTokens.remove(token) != null) {
+                dictationAbandonCount++
+            }
+        }
+
+        override fun requestMediaFocus(
+            token: Long,
+            onFocusChange: (Int) -> Unit,
+        ): Int = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+
+        override fun abandonMediaFocus(token: Long) = Unit
+
+        fun dispatchDictationFocusChange(change: Int) {
+            activeDictationTokens.values.lastOrNull()?.invoke(change)
+        }
+    }
+
+    @Test
+    fun startListeningRejectsActiveOsCallWithoutMutingVoiceOrRequestingFocus() {
+        val bridge = FakeAudioBridge().apply { currentAudioMode = AudioManager.MODE_IN_CALL }
+        val focusCoordinator = AppAudioFocusCoordinator(bridge)
+        val policyGate = SystemAudioPolicyGate(bridge)
+        val client = FakeSpeechRecognizerClient()
+        val voiceMic = FakeVoiceMicCoordinator(sessionActive = true, muted = false)
+        val controller = ChatVoiceDictationController(
+            clientFactory = { client },
+            voiceMicCoordinator = voiceMic,
+            audioFocusCoordinator = focusCoordinator,
+            systemAudioPolicyGate = policyGate,
+        )
+
+        controller.startListening()
+
+        val err = controller.state.value as DictationState.Error
+        assertTrue(err.recoverable)
+        assertEquals(UiText.DynamicString(ChatVoiceDictationController.CALL_ACTIVE_ERROR_MESSAGE), err.message)
+        assertEquals(0, client.startCalls)
+        assertEquals(0, bridge.dictationRequestCount)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertFalse("Spatial voice mic must not be left muted", voiceMic.muted)
+        assertTrue(voiceMic.muteCalls.isEmpty())
+    }
+
+    @Test
+    fun startListeningRejectsDeniedDictationFocusWithoutMutingVoiceOrStartingClient() {
+        val bridge = FakeAudioBridge().apply {
+            nextDictationFocusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+        val focusCoordinator = AppAudioFocusCoordinator(bridge)
+        val policyGate = SystemAudioPolicyGate(bridge)
+        val client = FakeSpeechRecognizerClient()
+        val voiceMic = FakeVoiceMicCoordinator(sessionActive = true, muted = false)
+        val controller = ChatVoiceDictationController(
+            clientFactory = { client },
+            voiceMicCoordinator = voiceMic,
+            audioFocusCoordinator = focusCoordinator,
+            systemAudioPolicyGate = policyGate,
+        )
+
+        controller.startListening()
+
+        val err = controller.state.value as DictationState.Error
+        assertTrue(err.recoverable)
+        assertEquals(UiText.DynamicString(ChatVoiceDictationController.FOCUS_DENIED_ERROR_MESSAGE), err.message)
+        assertEquals(0, client.startCalls)
+        assertEquals(1, bridge.dictationRequestCount)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertFalse("Spatial voice mic must not be left muted", voiceMic.muted)
+        assertTrue(voiceMic.muteCalls.isEmpty())
+    }
+
+    @Test
+    fun dictationAbandonsFocusOnEveryExitPathAndRestoresParcelMedia() {
+        val bridge = FakeAudioBridge()
+        val focusCoordinator = AppAudioFocusCoordinator(bridge)
+        val policyGate = SystemAudioPolicyGate(bridge)
+        val client = FakeSpeechRecognizerClient()
+        val owner = StubLifecycleOwner()
+        val controller = ChatVoiceDictationController(
+            clientFactory = { client },
+            audioFocusCoordinator = focusCoordinator,
+            systemAudioPolicyGate = policyGate,
+        )
+
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.setMediaPlaybackWanted(true))
+
+        // 1. onResults
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.PAUSED, focusCoordinator.mediaFocusState.value)
+        client.activeCallback?.onResults("hello")
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+
+        // 2. onError
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        client.activeCallback?.onError(SpeechRecognizer.ERROR_NO_MATCH)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+
+        // 3. cancel
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        controller.cancel()
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+
+        // 4. onStop
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        controller.onStop(owner)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+
+        // 5. onDestroy / release
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        controller.onDestroy(owner)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+
+        // 6. startListening runtime failure
+        client.throwOnStart = true
+        controller.startListening()
+        assertTrue(controller.state.value is DictationState.Error)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.mediaFocusState.value)
+        assertEquals(6, bridge.dictationRequestCount)
+        assertEquals(6, bridge.dictationAbandonCount)
+    }
+
+    @Test
+    fun dictationCancelsRecognitionAndRestoresVoiceMicOnPreemptionAndExternalFocusLoss() {
+        val bridge = FakeAudioBridge()
+        val focusCoordinator = AppAudioFocusCoordinator(bridge)
+        val policyGate = SystemAudioPolicyGate(bridge)
+        val client = FakeSpeechRecognizerClient()
+        val voiceMic = FakeVoiceMicCoordinator(sessionActive = true, muted = false)
+        val controller = ChatVoiceDictationController(
+            clientFactory = { client },
+            voiceMicCoordinator = voiceMic,
+            audioFocusCoordinator = focusCoordinator,
+            systemAudioPolicyGate = policyGate,
+        )
+
+        // Higher-priority ringtone preempts dictation -> cancels recognition and restores voice mic.
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        assertTrue(voiceMic.muted)
+        val ringtoneOwner = Any()
+        assertEquals(
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED,
+            focusCoordinator.requestRingtoneFocus(ringtoneOwner) {},
+        )
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(DictationState.Idle, controller.state.value)
+        assertEquals(1, client.cancelCalls)
+        assertFalse("Spatial voice mic must be restored on preemption", voiceMic.muted)
+        focusCoordinator.abandonRingtoneFocus(ringtoneOwner)
+
+        // External permanent AUDIOFOCUS_LOSS cancels recognition and keeps parcel media paused.
+        assertEquals(MediaFocusState.GAINED, focusCoordinator.setMediaPlaybackWanted(true))
+        controller.startListening()
+        assertTrue(focusCoordinator.isDictationFocusActive)
+        assertTrue(voiceMic.muted)
+        bridge.dispatchDictationFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(focusCoordinator.isDictationFocusActive)
+        assertEquals(DictationState.Idle, controller.state.value)
+        assertEquals(2, client.cancelCalls)
+        assertFalse("Spatial voice mic must be restored on external focus loss", voiceMic.muted)
+        assertEquals(MediaFocusState.PAUSED, focusCoordinator.mediaFocusState.value)
     }
 }

@@ -6,6 +6,7 @@ import app.linkpoint.core.scene.AssetBlacklistStore
 import app.linkpoint.core.scene.AttachmentPoint
 import app.linkpoint.core.scene.AvatarTextureSlots
 import app.linkpoint.core.scene.FrustumCuller
+import app.linkpoint.core.scene.GriefGuardCoordinator
 import app.linkpoint.core.scene.ParticleEmitter
 import app.linkpoint.core.scene.ParticleParams
 import app.linkpoint.core.scene.ParticleSprite
@@ -82,6 +83,7 @@ class SharedParticleStepCoordinator(
         ) -> Pair<Vec3, Quat>? = { _, _, _, _, _ -> null },
         outGroups: MutableMap<Pair<UUID, Boolean>, ArrayList<ParticleSprite>> = HashMap(),
         onSpritesEmitted: ((textureId: UUID, distSq: Float) -> Unit)? = null,
+        griefGuard: GriefGuardCoordinator? = null,
     ): ParticleStepResult {
         outGroups.clear()
         seen.clear()
@@ -99,6 +101,7 @@ class SharedParticleStepCoordinator(
                 if (AvatarTextureSlots.isInvisibleTexture(p.textureId)) continue
                 if (blacklistedTexIds.isNotEmpty() && p.textureId in blacklistedTexIds) continue
                 if (derenderedIds.isNotEmpty() && AssetBlacklistStore.isObjectDerendered(o, scene, derenderedIds, selfUuid)) continue
+                if (griefGuard != null && o.fullId != selfUuid && griefGuard.isQuarantined(o.fullId)) continue
 
                 val attachRoot = if (!o.isAvatar) scene.attachmentRoot(o) else null
                 if (attachRoot != null && AttachmentPoint.isHud(attachRoot.attachmentPoint)) continue
@@ -139,6 +142,7 @@ class SharedParticleStepCoordinator(
                         ownerJellyDolled = ownerJellyDolled,
                         distSq = d2,
                         maxDistanceMeters = maxParticleDist,
+                        attachmentPoint = attachRoot?.attachmentPoint ?: 0,
                     )
                 ) {
                     continue
@@ -172,6 +176,22 @@ class SharedParticleStepCoordinator(
                 if (totalBudgeted >= maxParticles) continue
                 val sprites = cached.emitter.sprites()
                 if (sprites.isEmpty()) continue
+
+                if (griefGuard != null && !isSelfAtt && o.fullId != selfUuid) {
+                    val incident = griefGuard.recordParticleEmission(
+                        objectId = o.fullId,
+                        ownerId = ownerAvatar?.fullId ?: o.ownerId,
+                        spriteCount = sprites.size,
+                        maxParticles = maxParticles,
+                        objectName = o.text?.lineSequence()?.firstOrNull()?.trim(),
+                        position = wt.first,
+                        isSelfAttachment = false,
+                    )
+                    if (incident != null) {
+                        val _ = seen.remove(o.localId)
+                        continue
+                    }
+                }
 
                 val remaining = maxParticles - totalBudgeted
                 val batch = outGroups.getOrPut(p.textureId to p.emissive) {

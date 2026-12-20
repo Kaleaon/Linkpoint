@@ -7,20 +7,29 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.net.AutoReconnectState
+import app.linkpoint.viewer.audio.ParcelAudioState
+import app.linkpoint.viewer.audio.StreamStatus
+import app.linkpoint.viewer.data.Prefs
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
+import java.time.Duration
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -59,11 +68,16 @@ class ViewerServiceLifecycleTest {
         var syncWifiLockCount = 0
         var hostLogoutCount = 0
         var onHostLogout: (() -> Unit)? = null
+        val hostTimeoutCallbacks = mutableListOf<Pair<Int, Boolean>>()
+        var onHostTimeout: ((Int, Boolean) -> Unit)? = null
         var releaseLocksCount = 0
         var releaseMediaSessionCount = 0
         var cancelMediaNotificationCount = 0
         var mediaPlayPauseCount = 0
         var mediaStopCount = 0
+        var spokenReadoutSkipCount = 0
+        var spokenReadoutToggleMuteCount = 0
+        var fakeSpokenReadoutMuted = false
         var offlinePresenceCount = 0
         var scheduledFallbackDelayMs: Long? = null
         var scheduledFallbackAction: Runnable? = null
@@ -116,6 +130,15 @@ class ViewerServiceLifecycleTest {
             onHostLogout?.invoke()
         }
 
+        override fun invokeHostForegroundServiceTimeout(
+            timedOutFgsTypes: Int,
+            serviceStopped: Boolean,
+        ) {
+            hostTimeoutCallbacks += timedOutFgsTypes to serviceStopped
+            events += "hostTimeout:$timedOutFgsTypes:$serviceStopped"
+            onHostTimeout?.invoke(timedOutFgsTypes, serviceStopped)
+        }
+
         override fun releaseLocks() {
             releaseLocksCount++
             events += "releaseLocks"
@@ -139,6 +162,18 @@ class ViewerServiceLifecycleTest {
         override fun invokeMediaStop() {
             mediaStopCount++
             events += "mediaStop"
+        }
+
+        override fun invokeSpokenReadoutSkip() {
+            spokenReadoutSkipCount++
+            events += "spokenReadoutSkip"
+        }
+
+        override fun invokeSpokenReadoutToggleMute(): Boolean {
+            spokenReadoutToggleMuteCount++
+            fakeSpokenReadoutMuted = !fakeSpokenReadoutMuted
+            events += "spokenReadoutToggleMute:$fakeSpokenReadoutMuted"
+            return fakeSpokenReadoutMuted
         }
 
         override fun publishOfflinePresence() {
@@ -456,15 +491,147 @@ class ViewerServiceLifecycleTest {
         assertFalse("Timed-out microphone flag should be cleared", service.lastVoiceActive)
         assertTrue("Non-timed-out media flag should remain active", service.lastMediaActive)
         assertEquals(
+            listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE to false),
+            service.hostTimeoutCallbacks,
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            service.timedOutFgsTypes,
+        )
+        assertEquals(
             ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
             service.currentFgsType,
         )
         assertTrue(ViewerService.isRunning)
+
+        // Subsequent background sync attempts with voiceActive = true must not overwrite cleared flag or re-promote microphone.
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = true,
+            mediaActive = true,
+            nowPlaying = "Parcel Stream",
+            foregroundEligible = false,
+            voiceConnecting = true,
+            voiceCallLabel = "Spatial Voice",
+        )
+        assertFalse("Background updateVoiceAndMediaInInstance must ignore timed-out voiceActive", service.lastVoiceActive)
+        assertFalse("Background updateVoiceAndMediaInInstance must ignore timed-out voiceConnecting", service.lastVoiceConnecting)
+        assertEquals(null, service.lastVoiceCallLabel)
+        assertTrue("Non-timed-out mediaActive must remain active", service.lastMediaActive)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            service.currentFgsType,
+        )
+
+        val updated = ViewerService.updateNotification(
+            context = service,
+            voiceActive = true,
+            voiceConnecting = true,
+            voiceCallLabel = "Spatial Voice",
+            mediaActive = true,
+        )
+        assertTrue(updated)
+        assertFalse("Background updateNotification must not re-enable timed-out voiceActive", service.lastVoiceActive)
+        assertFalse("Background updateNotification must not re-enable timed-out voiceConnecting", service.lastVoiceConnecting)
+        assertTrue("Non-timed-out mediaActive must stay true", service.lastMediaActive)
+
+        // Returning to foreground clears timed-out types and allows microphone promotion again.
+        ViewerService.clearTimedOutTypes()
+        assertEquals(0, service.timedOutFgsTypes)
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = true,
+            mediaActive = true,
+            nowPlaying = "Parcel Stream",
+            foregroundEligible = true,
+        )
+        assertTrue("Foreground return must allow voiceActive to re-enable", service.lastVoiceActive)
+        assertEquals(expectedInitial, service.currentFgsType)
+    }
+
+    @Test
+    fun `onTimeout for mediaPlayback invokes host callback, cancels media notification, releases MediaSession, and blocks background media sync`() {
+        val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM, fakeHasMicPerm = true)
+        val startIntent = FakeIntent(
+            booleans = mapOf(
+                ViewerService.EXTRA_ACTIVE_SESSION to true,
+                ViewerService.EXTRA_VOICE_ACTIVE to true,
+                ViewerService.EXTRA_MEDIA_ACTIVE to true,
+                ViewerService.EXTRA_FOREGROUND_ELIGIBLE to true,
+            ),
+            strings = mapOf(
+                ViewerService.EXTRA_STATUS to "Connected",
+                ViewerService.EXTRA_NOW_PLAYING to "SomaFM Groove Salad",
+            ),
+        )
+        service.onStartCommand(startIntent, 0, 16)
+        assertTrue(service.lastMediaActive)
+        assertEquals("SomaFM Groove Salad", service.lastNowPlaying)
+
+        service.onTimeout(16, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+
+        assertTrue("Media timeout must not stop remoteMessaging session", service.stopSelfStartIds.isEmpty())
+        assertFalse("Timed-out media flag must be cleared", service.lastMediaActive)
+        assertEquals(null, service.lastNowPlaying)
+        assertTrue("Non-timed-out voice flag must remain active", service.lastVoiceActive)
+        assertEquals(1, service.cancelMediaNotificationCount)
+        assertEquals(1, service.releaseMediaSessionCount)
+        assertEquals(
+            listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK to false),
+            service.hostTimeoutCallbacks,
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            service.currentFgsType,
+        )
+        assertTrue(ViewerService.isRunning)
+
+        // Subsequent background sync attempts with mediaActive = true must be ignored while backgrounded.
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = true,
+            mediaActive = true,
+            nowPlaying = "SomaFM Groove Salad",
+            foregroundEligible = false,
+        )
+        assertFalse("Background updateVoiceAndMediaInInstance must ignore timed-out mediaActive", service.lastMediaActive)
+        assertEquals(null, service.lastNowPlaying)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            service.currentFgsType,
+        )
+
+        val updated = ViewerService.updateNotification(
+            context = service,
+            mediaActive = true,
+            nowPlaying = "SomaFM Groove Salad",
+        )
+        assertTrue(updated)
+        assertFalse("Background updateNotification must ignore timed-out mediaActive", service.lastMediaActive)
+        assertEquals(null, service.lastNowPlaying)
+
+        // Returning to foreground with foregroundEligible = true clears timed-out types.
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = true,
+            mediaActive = true,
+            nowPlaying = "SomaFM Groove Salad",
+            foregroundEligible = true,
+        )
+        assertEquals(0, service.timedOutFgsTypes)
+        assertTrue("Foreground return must allow mediaActive to re-enable", service.lastMediaActive)
+        assertEquals("SomaFM Groove Salad", service.lastNowPlaying)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            service.currentFgsType,
+        )
     }
 
     @Test
     fun `onTimeout stops service cleanly when baseType times out, fgsType is 0, or re-promotion fails`() {
-        // Case 1: baseType (remoteMessaging) times out -> must stop foreground and stopSelf.
+        // Case 1: baseType (remoteMessaging) times out -> must notify host before stopping foreground and stopSelf.
         val baseTimeoutService = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
         baseTimeoutService.onStartCommand(
             FakeIntent(
@@ -479,13 +646,27 @@ class ViewerServiceLifecycleTest {
             50,
         )
         baseTimeoutService.onTimeout(50, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+        assertEquals(
+            listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING to true),
+            baseTimeoutService.hostTimeoutCallbacks,
+        )
+        assertEquals(
+            "Host full-stop timeout callback must run before stopForeground and stopSelf",
+            listOf(
+                "hostTimeout:${ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING}:true",
+                "stopForeground:${Service.STOP_FOREGROUND_REMOVE}",
+                "stopSelf:50",
+            ),
+            baseTimeoutService.events.takeLast(3),
+        )
         assertEquals(listOf(Service.STOP_FOREGROUND_REMOVE), baseTimeoutService.stopForegroundFlags)
         assertEquals(listOf(50), baseTimeoutService.stopSelfStartIds)
         assertEquals(0, baseTimeoutService.currentFgsType)
         assertFalse(ViewerService.isRunning)
 
-        // Case 2: fgsType == 0 (all-types timeout) -> must stop foreground and stopSelf.
+        // Case 2: fgsType == 0 (all-types timeout) -> must notify host and stop foreground + stopSelf even if callback throws.
         val zeroTimeoutService = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
+        zeroTimeoutService.onHostTimeout = { _, _ -> error("Simulated host callback failure") }
         zeroTimeoutService.onStartCommand(
             FakeIntent(
                 booleans = mapOf(
@@ -498,11 +679,12 @@ class ViewerServiceLifecycleTest {
             51,
         )
         zeroTimeoutService.onTimeout(51, 0)
+        assertEquals(listOf(0 to true), zeroTimeoutService.hostTimeoutCallbacks)
         assertEquals(listOf(Service.STOP_FOREGROUND_REMOVE), zeroTimeoutService.stopForegroundFlags)
         assertEquals(listOf(51), zeroTimeoutService.stopSelfStartIds)
         assertFalse(ViewerService.isRunning)
 
-        // Case 3: non-base type times out but applyForegroundNotification returns false -> must stop.
+        // Case 3: non-base type times out but applyForegroundNotification returns false -> must notify host once with serviceStopped = true and stop.
         val failedPromotionService = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM)
         failedPromotionService.onStartCommand(
             FakeIntent(
@@ -518,6 +700,10 @@ class ViewerServiceLifecycleTest {
         )
         failedPromotionService.startForegroundThrower = { IllegalStateException("FGS update denied") }
         failedPromotionService.onTimeout(52, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        assertEquals(
+            listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE to true),
+            failedPromotionService.hostTimeoutCallbacks,
+        )
         assertEquals(listOf(Service.STOP_FOREGROUND_REMOVE), failedPromotionService.stopForegroundFlags)
         assertEquals(listOf(52), failedPromotionService.stopSelfStartIds)
         assertFalse(ViewerService.isRunning)
@@ -924,14 +1110,54 @@ class ViewerServiceLifecycleTest {
 
     @Test
     fun `shouldStartLocalGridForegroundService gates foreground start vs background reconnect`() {
-        assertTrue(shouldStartLocalGridForegroundService(appInForeground = true, serviceRunning = false))
-        assertTrue(shouldStartLocalGridForegroundService(appInForeground = true, serviceRunning = true))
-        assertTrue(shouldStartLocalGridForegroundService(appInForeground = false, serviceRunning = true))
-        assertFalse(shouldStartLocalGridForegroundService(appInForeground = false, serviceRunning = false))
+        for (sdkInt in listOf(Build.VERSION_CODES.S, Build.VERSION_CODES.VANILLA_ICE_CREAM)) {
+            assertTrue(
+                shouldStartLocalGridForegroundService(
+                    appInForeground = true,
+                    serviceRunning = false,
+                    sdkInt = sdkInt,
+                ),
+            )
+            assertTrue(
+                shouldStartLocalGridForegroundService(
+                    appInForeground = true,
+                    serviceRunning = true,
+                    sdkInt = sdkInt,
+                ),
+            )
+            assertTrue(
+                shouldStartLocalGridForegroundService(
+                    appInForeground = false,
+                    serviceRunning = true,
+                    sdkInt = sdkInt,
+                ),
+            )
+            assertFalse(
+                shouldStartLocalGridForegroundService(
+                    appInForeground = false,
+                    serviceRunning = false,
+                    sdkInt = sdkInt,
+                ),
+            )
+        }
+        assertTrue(
+            shouldStartLocalGridForegroundService(
+                appInForeground = false,
+                serviceRunning = false,
+                sdkInt = Build.VERSION_CODES.Q,
+            ),
+        )
+        assertTrue(
+            shouldStartLocalGridForegroundService(
+                appInForeground = false,
+                serviceRunning = false,
+                sdkInt = Build.VERSION_CODES.R,
+            ),
+        )
     }
 
     @Test
-    fun `startLocalGridForegroundService skips background start when stopped and preserves localGridEnabled`() {
+    fun `startLocalGridForegroundService skips background start when stopped on Android 12+ and preserves localGridEnabled`() {
         var enabledPref = true
         var shareableSetCount = 0
         var startServiceCount = 0
@@ -946,12 +1172,40 @@ class ViewerServiceLifecycleTest {
             setLocalGridShareable = { shareableSetCount++ },
             updateStatus = { statuses += it },
             startForegroundService = { startServiceCount++ },
+            sdkInt = Build.VERSION_CODES.S,
         )
 
         assertTrue("Background denial must keep localGridEnabled intact", enabledPref)
         assertEquals(0, shareableSetCount)
         assertEquals(0, startServiceCount)
         assertEquals(listOf(LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE)), statuses)
+    }
+
+    @Test
+    fun `startLocalGridForegroundService allows background start when stopped on Android 10 and 11`() {
+        for (sdkInt in listOf(Build.VERSION_CODES.Q, Build.VERSION_CODES.R)) {
+            var enabledPref = false
+            var shareableSetCount = 0
+            var startServiceCount = 0
+            val statuses = mutableListOf<LocalGridStatus>()
+
+            startLocalGridForegroundService(
+                appInForeground = false,
+                serviceRunning = false,
+                currentStatus = LocalGridStatus.Stopped,
+                currentLocalGridEnabled = enabledPref,
+                setLocalGridEnabled = { enabledPref = it },
+                setLocalGridShareable = { shareableSetCount++ },
+                updateStatus = { statuses += it },
+                startForegroundService = { startServiceCount++ },
+                sdkInt = sdkInt,
+            )
+
+            assertTrue("API $sdkInt background start should enable localGridEnabled", enabledPref)
+            assertEquals("API $sdkInt should persist shareable setting", 1, shareableSetCount)
+            assertEquals("API $sdkInt should invoke startForegroundService", 1, startServiceCount)
+            assertEquals(listOf(LocalGridStatus.Starting), statuses)
+        }
     }
 
     @Test
@@ -970,6 +1224,7 @@ class ViewerServiceLifecycleTest {
             setLocalGridShareable = {},
             updateStatus = { statuses += it },
             startForegroundService = { startServiceCount++ },
+            sdkInt = Build.VERSION_CODES.S,
         )
 
         assertTrue(enabledPref)
@@ -985,6 +1240,7 @@ class ViewerServiceLifecycleTest {
             setLocalGridShareable = {},
             updateStatus = { statuses += it },
             startForegroundService = { throw SecurityException("denied") },
+            sdkInt = Build.VERSION_CODES.S,
         )
 
         assertFalse("Non-background start failure should clear localGridEnabled", enabledPref)
@@ -1885,6 +2141,144 @@ class ViewerServiceLifecycleTest {
         )
     }
 
+    @Test
+    fun `spoken readout skip and mute actions dispatch when active and refresh notification`() {
+        val service = FakeViewerService(fakeHasLiveHost = true)
+        ViewerService.isRunning = true
+        ViewerService.activeInstance = service
+        service.lastSpokenReadoutActive = true
+        service.lastSpokenReadoutMuted = false
+
+        assertEquals(
+            Service.START_NOT_STICKY,
+            service.onStartCommand(FakeIntent(fakeAction = ViewerService.ACTION_SPOKEN_READOUT_SKIP), 0, 10),
+        )
+        assertEquals(1, service.spokenReadoutSkipCount)
+
+        assertEquals(
+            Service.START_NOT_STICKY,
+            service.onStartCommand(FakeIntent(fakeAction = ViewerService.ACTION_SPOKEN_READOUT_TOGGLE_MUTE), 0, 11),
+        )
+        assertEquals(1, service.spokenReadoutToggleMuteCount)
+        assertTrue(service.lastSpokenReadoutMuted)
+        assertEquals(1, service.inPlaceNotifications.size)
+    }
+
+    @Test
+    fun `background pause and stream reconnect retain MEDIA_PLAYBACK via mediaContinuityActive while stop or mute demotes`() {
+        val service = FakeViewerService(fakeSdkInt = Build.VERSION_CODES.VANILLA_ICE_CREAM, fakeHasMicPerm = true)
+        val startIntent = FakeIntent(
+            booleans = mapOf(
+                ViewerService.EXTRA_ACTIVE_SESSION to true,
+                ViewerService.EXTRA_MEDIA_ACTIVE to true,
+                ViewerService.EXTRA_FOREGROUND_ELIGIBLE to true,
+            ),
+            strings = mapOf(
+                ViewerService.EXTRA_STATUS to "Connected",
+                ViewerService.EXTRA_NOW_PLAYING to "SomaFM Groove Salad",
+            ),
+        )
+        val _ = service.onStartCommand(startIntent, 0, 90)
+        val expectedWithMedia = ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        assertEquals(expectedWithMedia, service.currentFgsType)
+
+        // Transient background pause (e.g., audio focus loss or lock-screen pause):
+        // isAnyStreamActive is false, but mediaContinuityActive remains true.
+        val pausedState = ParcelAudioState(
+            music = StreamStatus.PAUSED,
+            mediaContinuityActive = true,
+        )
+        assertFalse(pausedState.isAnyStreamActive)
+        val mediaActiveDuringPause = resolveForegroundServiceMediaActive(
+            mediaActive = pausedState.isAnyStreamActive,
+            mediaContinuityActive = pausedState.mediaContinuityActive,
+        )
+        assertTrue(mediaActiveDuringPause)
+
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = false,
+            mediaActive = mediaActiveDuringPause,
+            nowPlaying = "SomaFM Groove Salad",
+            foregroundEligible = false,
+        )
+        assertEquals(
+            "Transient background pause must retain FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK",
+            expectedWithMedia,
+            service.currentFgsType,
+        )
+        assertEquals(listOf(expectedWithMedia), service.startedForegroundTypes)
+
+        // Background stream reconnect / transient ERROR while ConnectionState.RECONNECTING:
+        // continuity remains active, so MEDIA_PLAYBACK is still retained.
+        val reconnectingErrorState = ParcelAudioState(
+            music = StreamStatus.ERROR,
+            mediaContinuityActive = true,
+        )
+        assertFalse(reconnectingErrorState.isAnyStreamActive)
+        val mediaActiveDuringReconnect = resolveForegroundServiceMediaActive(
+            mediaActive = reconnectingErrorState.isAnyStreamActive,
+            mediaContinuityActive = reconnectingErrorState.mediaContinuityActive,
+        )
+        assertTrue(mediaActiveDuringReconnect)
+
+        val reconnectSynced = reconcileForegroundServiceOnForegroundReturn(
+            connectionState = ConnectionState.RECONNECTING,
+            serviceRunning = ViewerService.isRunning,
+            onStartService = null,
+            onSync = { statusText ->
+                assertTrue(
+                    ViewerService.syncMediaAndVoice(
+                        context = service,
+                        statusText = statusText,
+                        voiceActive = false,
+                        mediaActive = mediaActiveDuringReconnect,
+                        nowPlaying = "SomaFM Groove Salad",
+                        foregroundEligible = false,
+                    ),
+                )
+            },
+        )
+        assertTrue(reconnectSynced)
+        assertEquals(
+            "RECONNECTING handover must retain FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK",
+            expectedWithMedia,
+            service.currentFgsType,
+        )
+        assertEquals(listOf(expectedWithMedia), service.startedForegroundTypes)
+
+        // Explicit stop, master mute, metered pause, or full disconnect clears mediaContinuityActive
+        // and demotes FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK promptly while backgrounded.
+        val stoppedOrMutedState = ParcelAudioState(
+            music = StreamStatus.IDLE,
+            mediaContinuityActive = false,
+        )
+        val mediaActiveAfterStop = resolveForegroundServiceMediaActive(
+            mediaActive = stoppedOrMutedState.isAnyStreamActive,
+            mediaContinuityActive = stoppedOrMutedState.mediaContinuityActive,
+        )
+        assertFalse(mediaActiveAfterStop)
+
+        service.updateVoiceAndMediaInInstance(
+            statusText = "Connected",
+            voiceActive = false,
+            mediaActive = mediaActiveAfterStop,
+            nowPlaying = null,
+            foregroundEligible = false,
+        )
+        assertEquals(
+            "Explicit stop/mute must demote FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK to remoteMessaging",
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+            service.currentFgsType,
+        )
+        assertEquals(0, service.currentFgsType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        assertEquals(
+            listOf(expectedWithMedia, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING),
+            service.startedForegroundTypes,
+        )
+    }
+
     private fun resolveAppFile(relativePath: String): File {
         val direct = File(relativePath)
         if (direct.exists()) return direct
@@ -1959,5 +2353,122 @@ class ViewerServiceDisconnectingNotificationRobolectricTest {
             listOf(LocalGridStatus.Starting, LocalGridStatus.Failed(LOCAL_GRID_BACKGROUND_START_MESSAGE)),
             statusesWhenDisabled,
         )
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = TestLinkpointApp::class)
+class ViewerServiceColdStartHostResolutionRobolectricTest {
+
+    private lateinit var app: TestLinkpointApp
+
+    @Before
+    fun setUp() {
+        ViewerService.isRunning = false
+        ViewerService.activeInstance = null
+        app = ApplicationProvider.getApplicationContext()
+        Prefs(app).keepWifiOn = false
+    }
+
+    @After
+    fun tearDown() {
+        ViewerService.isRunning = false
+        ViewerService.activeInstance = null
+    }
+
+    @Test
+    fun `cold ACTION_DISCONNECT leaves hostOrNull null, stops immediately without fallback timer, and skips lock allocation`() {
+        assertNull(app.hostOrNull)
+        val controller = Robolectric.buildService(ViewerService::class.java).create()
+        try {
+            val service = controller.get()
+            assertFalse(service.hasLiveHost())
+            assertNull(service.fallbackLockManager)
+
+            val result = service.onStartCommand(Intent(ViewerService.ACTION_DISCONNECT), 0, 101)
+
+            assertEquals(Service.START_NOT_STICKY, result)
+            assertNull("Cold ACTION_DISCONNECT must not initialize ViewerHost", app.hostOrNull)
+            assertFalse("Cold ACTION_DISCONNECT must not keep ViewerService running", ViewerService.isRunning)
+            assertTrue("Cold ACTION_DISCONNECT must call stopSelf immediately", shadowOf(service).isStoppedBySelf)
+            assertEquals(
+                "Cold ACTION_DISCONNECT must not schedule the 5-second fallback timer",
+                Duration.ZERO,
+                shadowOf(Looper.getMainLooper()).nextScheduledTaskTime,
+            )
+            assertNull("Cold ACTION_DISCONNECT releaseLocks() must not allocate fallbackLockManager", service.fallbackLockManager)
+        } finally {
+            val _ = controller.destroy()
+        }
+        assertNull("onDestroy() must not initialize ViewerHost", app.hostOrNull)
+    }
+
+    @Test
+    fun `cold media, spoken readout, and master mute actions keep hostOrNull null and stop immediately`() {
+        val actions = listOf(
+            ViewerService.ACTION_MEDIA_PLAY_PAUSE,
+            ViewerService.ACTION_MEDIA_STOP,
+            ViewerService.ACTION_SPOKEN_READOUT_SKIP,
+            ViewerService.ACTION_SPOKEN_READOUT_TOGGLE_MUTE,
+            ViewerService.ACTION_TOGGLE_MASTER_MUTE,
+        )
+
+        actions.forEachIndexed { index, action ->
+            assertNull("Host must remain null before $action", app.hostOrNull)
+            val controller = Robolectric.buildService(ViewerService::class.java).create()
+            try {
+                val service = controller.get()
+                val result = service.onStartCommand(Intent(action), 0, 200 + index)
+
+                assertEquals("Unexpected start result for $action", Service.START_NOT_STICKY, result)
+                assertNull("Cold $action must not initialize ViewerHost", app.hostOrNull)
+                assertFalse("Cold $action must leave ViewerService stopped", ViewerService.isRunning)
+                assertTrue("Cold $action must call stopSelf immediately", shadowOf(service).isStoppedBySelf)
+            } finally {
+                val _ = controller.destroy()
+            }
+            assertNull("onDestroy() after $action must not initialize ViewerHost", app.hostOrNull)
+        }
+    }
+
+    @Test
+    fun `cold onDestroy leaves hostOrNull null and does not allocate fallbackLockManager`() {
+        assertNull(app.hostOrNull)
+        val controller = Robolectric.buildService(ViewerService::class.java).create()
+        val service = controller.get()
+        assertNull(service.fallbackLockManager)
+
+        service.releaseLocks()
+        assertNull("releaseLocks() must not lazily allocate fallbackLockManager", service.fallbackLockManager)
+        assertNull(app.hostOrNull)
+
+        val _ = controller.destroy()
+        assertNull("onDestroy() must keep hostOrNull null", app.hostOrNull)
+        assertNull("onDestroy() must not allocate fallbackLockManager", service.fallbackLockManager)
+    }
+
+    @Test
+    fun `warm ViewerHost is resolved by hasLiveHost, LocalBinder, and ACTION_DISCONNECT`() {
+        val warmHost = app.host
+        val controller = Robolectric.buildService(ViewerService::class.java).create()
+        try {
+            val service = controller.get()
+            val binder = service.onBind(null) as ViewerService.LocalBinder
+
+            assertTrue("Warm ViewerHost must make hasLiveHost() return true", service.hasLiveHost())
+            assertSame("LocalBinder must resolve the initialized ViewerHost", warmHost, binder.resolveViewerHost())
+            assertEquals(warmHost.effectiveConnectionState(), service.resolveHostEffectiveConnectionState())
+
+            val result = service.onStartCommand(Intent(ViewerService.ACTION_DISCONNECT), 0, 301)
+
+            assertEquals(Service.START_NOT_STICKY, result)
+            assertFalse("Warm ACTION_DISCONNECT must wait for async logout or fallback timer", shadowOf(service).isStoppedBySelf)
+            assertTrue(
+                "Warm ACTION_DISCONNECT must schedule the disconnect fallback timer",
+                shadowOf(Looper.getMainLooper()).nextScheduledTaskTime > Duration.ZERO,
+            )
+        } finally {
+            val _ = controller.destroy()
+        }
     }
 }

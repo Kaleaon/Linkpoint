@@ -49,8 +49,9 @@ object AlphaResolver {
     /**
      * Whether a non-HUD face should be completely hidden (discarded) rather than drawn:
      * - HUDs are never hidden here (handled by the HUD blend path).
-     * - Built-in invisible textures (`IMG_INVISIBLE` / `TEXTURE_TRANSPARENT`) always hide.
-     * - Explicit glTF PBR `AlphaMode.OPAQUE` never hides on alpha/texture transparency.
+     * - Explicit glTF PBR `AlphaMode.OPAQUE` never hides on invisible textures, face alpha, or
+     *   texture transparency.
+     * - Built-in invisible textures (`IMG_INVISIBLE` / `TEXTURE_TRANSPARENT`) hide non-opaque faces.
      * - `faceAlpha <= 0.01f` hides.
      * - Legacy `NONE` / `EMISSIVE` ignore the diffuse texture alpha channel (so `textureFullyTransparent`
      *   does not hide them).
@@ -66,8 +67,8 @@ object AlphaResolver {
         legacyAlphaMode: LegacyAlphaMode? = null,
     ): Boolean {
         if (hud) return false
-        if (isInvisibleTexture) return true
         if (pbrAlphaMode == AlphaMode.OPAQUE) return false
+        if (isInvisibleTexture) return true
         if (faceAlpha <= HIDE_ALPHA_EPSILON) return true
         if (pbrAlphaMode == null && (legacyAlphaMode == LegacyAlphaMode.NONE || legacyAlphaMode == LegacyAlphaMode.EMISSIVE)) {
             return false
@@ -89,7 +90,7 @@ object AlphaResolver {
         legacyAlphaCutoff: Float = 0f,
     ): ResolvedFaceAlpha {
         if (hud) {
-            if (isInvisibleTexture) {
+            if (isInvisibleTexture && pbrAlphaMode != AlphaMode.OPAQUE) {
                 return ResolvedFaceAlpha(ResolvedAlphaKind.BLEND)
             }
             if (pbrAlphaMode != null) {
@@ -97,6 +98,24 @@ object AlphaResolver {
                     AlphaMode.OPAQUE -> ResolvedFaceAlpha(ResolvedAlphaKind.OPAQUE)
                     AlphaMode.MASK -> ResolvedFaceAlpha(ResolvedAlphaKind.MASK, alphaCutoff = pbrAlphaCutoff.coerceIn(0f, 1f))
                     AlphaMode.BLEND -> ResolvedFaceAlpha(ResolvedAlphaKind.BLEND)
+                }
+            }
+            if (legacyAlphaMode != null) {
+                return when (legacyAlphaMode) {
+                    LegacyAlphaMode.NONE, LegacyAlphaMode.EMISSIVE ->
+                        if (faceAlpha < OPAQUE_ALPHA_THRESHOLD) {
+                            ResolvedFaceAlpha(ResolvedAlphaKind.BLEND)
+                        } else {
+                            ResolvedFaceAlpha(ResolvedAlphaKind.OPAQUE)
+                        }
+
+                    LegacyAlphaMode.MASK ->
+                        ResolvedFaceAlpha(ResolvedAlphaKind.MASK, alphaCutoff = legacyAlphaCutoff.coerceIn(0f, 1f))
+
+                    LegacyAlphaMode.BLEND -> {
+                        val blend = faceAlpha < OPAQUE_ALPHA_THRESHOLD || textureHasAlpha
+                        ResolvedFaceAlpha(if (blend) ResolvedAlphaKind.BLEND else ResolvedAlphaKind.OPAQUE)
+                    }
                 }
             }
             val blend = faceAlpha < OPAQUE_ALPHA_THRESHOLD || textureHasAlpha

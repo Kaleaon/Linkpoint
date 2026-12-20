@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.viewer.MemoryBudgetProfile
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Centralized Media3 [ExoPlayer] factory owned by `ViewerHost`.
@@ -47,14 +48,21 @@ class MediaPlayerFactory internal constructor(
         val loadControl = buildLoadControl(budget)
         val trackSelector = buildTrackSelector(context, budget)
 
+        val effectiveAudioAttributes =
+            audioAttributes ?: if (role == MediaPlayerRole.VIDEO_OVERLAY) DEFAULT_VIDEO_OVERLAY_AUDIO_ATTRIBUTES else null
+        val effectiveHandleAudioFocus =
+            if (role == MediaPlayerRole.VIDEO_OVERLAY) false else handleAudioFocus
+        val effectiveHandleAudioBecomingNoisy =
+            handleAudioBecomingNoisy || role == MediaPlayerRole.VIDEO_OVERLAY
+
         val builder = ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .setTrackSelector(trackSelector)
-        if (audioAttributes != null) {
-            val _ = builder.setAudioAttributes(audioAttributes, handleAudioFocus)
+        if (effectiveAudioAttributes != null) {
+            val _ = builder.setAudioAttributes(effectiveAudioAttributes, effectiveHandleAudioFocus)
         }
-        if (handleAudioBecomingNoisy) {
+        if (effectiveHandleAudioBecomingNoisy) {
             val _ = builder.setHandleAudioBecomingNoisy(true)
         }
         configureBuilder(builder)
@@ -73,6 +81,26 @@ class MediaPlayerFactory internal constructor(
 
     fun unregister(player: ExoPlayer) {
         registry.unregisterPlayer(player)
+    }
+
+    /**
+     * Atomically unregisters [player] if it is still active in [ActiveExoPlayerRegistry].
+     * Returns `true` when the caller should stop/clear/release [player], or `false` if it was
+     * already released and unregistered by a cache-reset teardown.
+     */
+    fun unregisterIfActive(player: ExoPlayer): Boolean = registry.consumeRegisteredPlayer(player)
+
+    /**
+     * Unregisters and releases [player] idempotently on the Android main thread.
+     * Safe to invoke from Compose `DisposableEffect` even if [ActiveExoPlayerRegistry.releaseVideoOverlaysForCacheReset]
+     * has already stopped, cleared, and released the same player during a cache reset.
+     */
+    fun releasePlayer(player: ExoPlayer) {
+        if (unregisterIfActive(player)) {
+            val _ = runCatching { player.stop() }
+            val _ = runCatching { player.clearMediaItems() }
+            val _ = runCatching { player.release() }
+        }
     }
 
     internal fun buildLoadControl(budget: MediaPlayerBudget): DefaultLoadControl = DefaultLoadControl.Builder()
@@ -95,6 +123,11 @@ class MediaPlayerFactory internal constructor(
     }
 
     internal companion object {
+        val DEFAULT_VIDEO_OVERLAY_AUDIO_ATTRIBUTES: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         fun applyBudgetParameters(
             trackSelector: DefaultTrackSelector,
             budget: MediaPlayerBudget,
@@ -141,31 +174,49 @@ class MediaPlayerFactory internal constructor(
         override val role: MediaPlayerRole,
         override val isPrimaryAudio: Boolean,
     ) : ManagedExoPlayer {
+        private val released = AtomicBoolean(false)
+
         override val isAlive: Boolean
-            get() = playerRef.get() != null
+            get() = !released.get() && playerRef.get() != null
 
         override val isPlaying: Boolean
             get() {
+                if (released.get()) return false
                 val p = playerRef.get() ?: return false
                 return p.isPlaying || p.playWhenReady
             }
 
         override fun applyVideoTrackCaps(caps: VideoTrackCaps) {
+            if (released.get()) return
             val selector = trackSelectorRef.get() ?: return
             applyVideoTrackCaps(selector, caps)
         }
 
         override fun pauseAndClearBuffers() {
+            if (released.get()) return
             val p = playerRef.get() ?: return
             p.pause()
             p.stop()
         }
 
         override fun stopPlayback() {
+            if (released.get()) return
             val p = playerRef.get() ?: return
             p.stop()
         }
 
-        override fun matchesPlayer(player: Any): Boolean = playerRef.get() === player
+        override fun releaseForCacheReset() {
+            if (!released.compareAndSet(false, true)) return
+            val p = playerRef.get()
+            playerRef.clear()
+            trackSelectorRef.clear()
+            if (p != null) {
+                val _ = runCatching { p.stop() }
+                val _ = runCatching { p.clearMediaItems() }
+                val _ = runCatching { p.release() }
+            }
+        }
+
+        override fun matchesPlayer(player: Any): Boolean = !released.get() && playerRef.get() === player
     }
 }

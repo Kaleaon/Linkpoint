@@ -1,6 +1,6 @@
 package app.linkpoint.viewer.ui
 
-import androidx.compose.foundation.horizontalScroll
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,11 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Public
@@ -38,8 +35,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,17 +58,19 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
-import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.ThemedToolPanelCollapseButton
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-private enum class EepTab(val label: String) { SKY("Sky"), WATER("Water"), DAY_CYCLE("Day Cycle") }
+private enum class EepTab(val label: String, @param:StringRes val labelRes: Int) { SKY("Sky", labelRes = R.string.enum_eep_tab_sky), WATER("Water", labelRes = R.string.enum_eep_tab_water), DAY_CYCLE("Day Cycle", labelRes = R.string.enum_eep_tab_day_cycle) }
 
 private enum class GridApplyScope { PARCEL, REGION }
 
@@ -288,6 +289,7 @@ fun EepEditorDialog(
     var saveTargetIndex by remember { mutableIntStateOf(0) } // 0 = Day Cycle, 1 = Sky, 2 = Water
     var pendingGridApply by remember { mutableStateOf<GridApplyScope?>(null) }
     var showMyEnvironments by remember { mutableStateOf(false) }
+    val eepContext = LocalContext.current
     var draft by remember { mutableStateOf(EepDraftState.fromEnvironment(host.session.environment.value)) }
 
     suspend fun loadSettingsItemIntoEditor(item: InventoryItem) {
@@ -297,7 +299,7 @@ fun EepEditorDialog(
         try {
             val applied = host.applyInventorySettingsLocally(item)
             if (applied == null) {
-                errorText = "Environment changes are restricted by RLVa"
+                errorText = eepContext.getString(R.string.social_info_notice_env_restricted_rlva)
             } else {
                 draft = EepDraftState.fromParsedSettings(applied, host.session.environment.value)
                 assetName = item.name.ifBlank { applied.name }.take(63)
@@ -311,12 +313,12 @@ fun EepEditorDialog(
                     is ParsedEnvironmentSettings.WaterSettings -> EepTab.WATER
                     is ParsedEnvironmentSettings.DayCycleSettings -> EepTab.DAY_CYCLE
                 }
-                statusText = "Loaded \"${item.name}\" from Inventory"
+                statusText = eepContext.getString(R.string.world_eep_status_loaded, item.name)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            errorText = e.message ?: "Could not load Settings asset"
+            errorText = e.message ?: eepContext.getString(R.string.world_eep_error_load_settings)
         } finally {
             working = false
         }
@@ -379,15 +381,15 @@ fun EepEditorDialog(
                     dayCycleOverride = cycle,
                 )
                 statusText = if (applyScope == GridApplyScope.PARCEL) {
-                    "Applied EEP to parcel"
+                    eepContext.getString(R.string.world_eep_status_applied_parcel)
                 } else {
-                    "Applied EEP to region"
+                    eepContext.getString(R.string.world_eep_status_applied_region)
                 }
             } catch (e: Exception) {
                 errorText = e.message ?: if (applyScope == GridApplyScope.PARCEL) {
-                    "Parcel EEP update denied"
+                    eepContext.getString(R.string.world_eep_error_parcel_denied)
                 } else {
-                    "Region EEP update requires estate manager"
+                    eepContext.getString(R.string.world_eep_error_region_estate_manager)
                 }
             } finally {
                 working = false
@@ -395,8 +397,9 @@ fun EepEditorDialog(
         }
     }
 
-    val subtitle = parcel?.name?.takeIf { it.isNotBlank() }?.let { "Parcel: $it" }
-        ?: "Local / Region Environment"
+    val subtitle = parcel?.name?.takeIf { it.isNotBlank() }?.let {
+        stringResource(R.string.world_eep_subtitle_parcel, it)
+    } ?: stringResource(R.string.world_eep_subtitle_local_region)
 
     ThemedToolPanel(
         title = stringResource(R.string.world_eep_editor_eep_environment_studio),
@@ -406,38 +409,24 @@ fun EepEditorDialog(
         closeTestTag = "eep_close_button",
         showBody = !collapsed,
         headerActions = {
-            ThemedIconButton(
-                onClick = toggleCollapsed,
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .testTag("eep_peek_toggle"),
-            ) {
-                Icon(
-                    imageVector = if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = stringResource(
-                        if (collapsed) {
-                            R.string.world_eep_editor_peek_expand
-                        } else {
-                            R.string.world_eep_editor_peek_collapse
-                        },
-                    ),
-                )
-            }
+            ThemedToolPanelCollapseButton(
+                collapsed = collapsed,
+                onToggle = toggleCollapsed,
+                testTag = "eep_peek_toggle",
+                expandContentDescription = stringResource(R.string.world_eep_editor_peek_expand),
+                collapseContentDescription = stringResource(R.string.world_eep_editor_peek_collapse),
+            )
         },
         scrollableBody = true,
         embeddedInSheet = embeddedInSheet,
         modifier = modifier.testTag("eep_editor_dialog"),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ThemedFlowActionRow(
+            modifier = Modifier.selectableGroup(),
         ) {
             EepTab.entries.forEach { tab ->
                 ThemedHudChip(
-                    label = tab.label,
+                    label = stringResource(tab.labelRes),
                     icon = when (tab) {
                         EepTab.SKY -> Icons.Filled.WbSunny
                         EepTab.WATER -> Icons.Filled.Water
@@ -463,102 +452,102 @@ fun EepEditorDialog(
         ) {
             when (activeTab) {
                 EepTab.SKY -> {
-                    ThemedSectionTitle("Sun & Moon Geometry")
-                    EepSliderRow("Sun Azimuth", draft.sunAzimuth, 0f..360f, "${draft.sunAzimuth.roundToInt()}°", "eep_sun_az") {
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_sun_moon_geometry))
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sun_azimuth), draft.sunAzimuth, 0f..360f, "${draft.sunAzimuth.roundToInt()}°", "eep_sun_az") {
                         updateDraftAndPreview { d -> d.copy(sunAzimuth = it) }
                     }
-                    EepSliderRow("Sun Elevation", draft.sunElevation, -45f..88f, "${draft.sunElevation.roundToInt()}°", "eep_sun_el") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sun_elevation), draft.sunElevation, -45f..88f, "${draft.sunElevation.roundToInt()}°", "eep_sun_el") {
                         updateDraftAndPreview { d -> d.copy(sunElevation = it) }
                     }
-                    EepSliderRow("Moon Brightness", draft.moonBrightness, 0f..2f, fmt2(draft.moonBrightness), "eep_moon_bright") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_moon_brightness), draft.moonBrightness, 0f..2f, fmt2(draft.moonBrightness), "eep_moon_bright") {
                         updateDraftAndPreview { d -> d.copy(moonBrightness = it) }
                     }
-                    EepSliderRow("Star Brightness", draft.starBrightness, 0f..500f, "${draft.starBrightness.roundToInt()}", "eep_star_bright") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_star_brightness), draft.starBrightness, 0f..500f, "${draft.starBrightness.roundToInt()}", "eep_star_bright") {
                         updateDraftAndPreview { d -> d.copy(starBrightness = it) }
                     }
 
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                    ThemedSectionTitle("Sunlight & Horizon Colors")
-                    EepSliderRow("Sunlight Red", draft.sunlightR, 0f..1.5f, fmt2(draft.sunlightR), "eep_sun_r") {
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_sunlight_horizon))
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sunlight_red), draft.sunlightR, 0f..1.5f, fmt2(draft.sunlightR), "eep_sun_r") {
                         updateDraftAndPreview { d -> d.copy(sunlightR = it) }
                     }
-                    EepSliderRow("Sunlight Green", draft.sunlightG, 0f..1.5f, fmt2(draft.sunlightG), "eep_sun_g") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sunlight_green), draft.sunlightG, 0f..1.5f, fmt2(draft.sunlightG), "eep_sun_g") {
                         updateDraftAndPreview { d -> d.copy(sunlightG = it) }
                     }
-                    EepSliderRow("Sunlight Blue", draft.sunlightB, 0f..1.5f, fmt2(draft.sunlightB), "eep_sun_b") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sunlight_blue), draft.sunlightB, 0f..1.5f, fmt2(draft.sunlightB), "eep_sun_b") {
                         updateDraftAndPreview { d -> d.copy(sunlightB = it) }
                     }
-                    EepSliderRow("Ambient Light", draft.ambientLevel, 0f..1f, fmt2(draft.ambientLevel), "eep_ambient") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_ambient_light), draft.ambientLevel, 0f..1f, fmt2(draft.ambientLevel), "eep_ambient") {
                         updateDraftAndPreview { d -> d.copy(ambientLevel = it) }
                     }
-                    EepSliderRow("Horizon Red", draft.blueHorizonR, 0f..1.2f, fmt2(draft.blueHorizonR), "eep_hor_r") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_horizon_red), draft.blueHorizonR, 0f..1.2f, fmt2(draft.blueHorizonR), "eep_hor_r") {
                         updateDraftAndPreview { d -> d.copy(blueHorizonR = it) }
                     }
-                    EepSliderRow("Horizon Green", draft.blueHorizonG, 0f..1.2f, fmt2(draft.blueHorizonG), "eep_hor_g") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_horizon_green), draft.blueHorizonG, 0f..1.2f, fmt2(draft.blueHorizonG), "eep_hor_g") {
                         updateDraftAndPreview { d -> d.copy(blueHorizonG = it) }
                     }
-                    EepSliderRow("Horizon Blue", draft.blueHorizonB, 0f..1.2f, fmt2(draft.blueHorizonB), "eep_hor_b") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_horizon_blue), draft.blueHorizonB, 0f..1.2f, fmt2(draft.blueHorizonB), "eep_hor_b") {
                         updateDraftAndPreview { d -> d.copy(blueHorizonB = it) }
                     }
 
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                    ThemedSectionTitle("Atmosphere, Clouds & IBL")
-                    EepSliderRow("Haze Horizon", draft.hazeHorizon, 0f..2f, fmt2(draft.hazeHorizon), "eep_haze_hor") {
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_atmosphere_clouds_ibl))
+                    EepSliderRow(stringResource(R.string.world_eep_slider_haze_horizon), draft.hazeHorizon, 0f..2f, fmt2(draft.hazeHorizon), "eep_haze_hor") {
                         updateDraftAndPreview { d -> d.copy(hazeHorizon = it) }
                     }
-                    EepSliderRow("Haze Density", draft.hazeDensity, 0f..3f, fmt2(draft.hazeDensity), "eep_haze_den") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_haze_density), draft.hazeDensity, 0f..3f, fmt2(draft.hazeDensity), "eep_haze_den") {
                         updateDraftAndPreview { d -> d.copy(hazeDensity = it) }
                     }
-                    EepSliderRow("Cloud Coverage", draft.cloudShadow, 0f..1f, fmt2(draft.cloudShadow), "eep_cloud_cov") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_cloud_coverage), draft.cloudShadow, 0f..1f, fmt2(draft.cloudShadow), "eep_cloud_cov") {
                         updateDraftAndPreview { d -> d.copy(cloudShadow = it) }
                     }
-                    EepSliderRow("Cloud Scale", draft.cloudScale, 0.1f..3f, fmt2(draft.cloudScale), "eep_cloud_scale") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_cloud_scale), draft.cloudScale, 0.1f..3f, fmt2(draft.cloudScale), "eep_cloud_scale") {
                         updateDraftAndPreview { d -> d.copy(cloudScale = it) }
                     }
-                    EepSliderRow("Sky Gamma", draft.gamma, 0.4f..3f, fmt2(draft.gamma), "eep_gamma") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_sky_gamma), draft.gamma, 0.4f..3f, fmt2(draft.gamma), "eep_gamma") {
                         updateDraftAndPreview { d -> d.copy(gamma = it) }
                     }
-                    EepSliderRow("Probe Ambiance", draft.probeAmbiance, 0f..2f, fmt2(draft.probeAmbiance), "eep_probe_amb") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_probe_ambiance), draft.probeAmbiance, 0f..2f, fmt2(draft.probeAmbiance), "eep_probe_amb") {
                         updateDraftAndPreview { d -> d.copy(probeAmbiance = it) }
                     }
                 }
 
                 EepTab.WATER -> {
-                    ThemedSectionTitle("Water Absorption & Fog")
-                    EepSliderRow("Water Fog Red", draft.fogR, 0f..1f, fmt2(draft.fogR), "eep_water_r") {
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_water_absorption_fog))
+                    EepSliderRow(stringResource(R.string.world_eep_slider_water_fog_red), draft.fogR, 0f..1f, fmt2(draft.fogR), "eep_water_r") {
                         updateDraftAndPreview { d -> d.copy(fogR = it) }
                     }
-                    EepSliderRow("Water Fog Green", draft.fogG, 0f..1f, fmt2(draft.fogG), "eep_water_g") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_water_fog_green), draft.fogG, 0f..1f, fmt2(draft.fogG), "eep_water_g") {
                         updateDraftAndPreview { d -> d.copy(fogG = it) }
                     }
-                    EepSliderRow("Water Fog Blue", draft.fogB, 0f..1f, fmt2(draft.fogB), "eep_water_b") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_water_fog_blue), draft.fogB, 0f..1f, fmt2(draft.fogB), "eep_water_b") {
                         updateDraftAndPreview { d -> d.copy(fogB = it) }
                     }
-                    EepSliderRow("Fog Density", draft.waterFogDensity, 0f..10f, fmt2(draft.waterFogDensity), "eep_water_den") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_fog_density), draft.waterFogDensity, 0f..10f, fmt2(draft.waterFogDensity), "eep_water_den") {
                         updateDraftAndPreview { d -> d.copy(waterFogDensity = it) }
                     }
-                    EepSliderRow("Underwater Fog Mod", draft.underwaterFogMod, 0.05f..2f, fmt2(draft.underwaterFogMod), "eep_underwater_mod") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_underwater_fog_mod), draft.underwaterFogMod, 0.05f..2f, fmt2(draft.underwaterFogMod), "eep_underwater_mod") {
                         updateDraftAndPreview { d -> d.copy(underwaterFogMod = it) }
                     }
 
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                    ThemedSectionTitle("Surface Reflections & Waves")
-                    EepSliderRow("Fresnel Scale", draft.fresnelScale, 0f..1f, fmt2(draft.fresnelScale), "eep_fresnel_scale") {
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_surface_reflections))
+                    EepSliderRow(stringResource(R.string.world_eep_slider_fresnel_scale), draft.fresnelScale, 0f..1f, fmt2(draft.fresnelScale), "eep_fresnel_scale") {
                         updateDraftAndPreview { d -> d.copy(fresnelScale = it) }
                     }
-                    EepSliderRow("Fresnel Offset", draft.fresnelOffset, 0f..1f, fmt2(draft.fresnelOffset), "eep_fresnel_off") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_fresnel_offset), draft.fresnelOffset, 0f..1f, fmt2(draft.fresnelOffset), "eep_fresnel_off") {
                         updateDraftAndPreview { d -> d.copy(fresnelOffset = it) }
                     }
-                    EepSliderRow("Blur Multiplier", draft.blurMultiplier, 0f..0.25f, fmt2(draft.blurMultiplier), "eep_blur_mult") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_blur_multiplier), draft.blurMultiplier, 0f..0.25f, fmt2(draft.blurMultiplier), "eep_blur_mult") {
                         updateDraftAndPreview { d -> d.copy(blurMultiplier = it) }
                     }
-                    EepSliderRow("Wave Speed", draft.waveSpeed, -3f..3f, fmt2(draft.waveSpeed), "eep_wave_speed") {
+                    EepSliderRow(stringResource(R.string.world_eep_slider_wave_speed), draft.waveSpeed, -3f..3f, fmt2(draft.waveSpeed), "eep_wave_speed") {
                         updateDraftAndPreview { d -> d.copy(waveSpeed = it) }
                     }
                 }
 
                 EepTab.DAY_CYCLE -> {
-                    ThemedSectionTitle("Day Cycle Mode & Scrubber")
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_day_cycle_scrubber))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ThemedChip(
                             selected = !draft.useFourPhaseCycle,
@@ -574,7 +563,7 @@ fun EepEditorDialog(
                         )
                     }
                     EepSliderRow(
-                        label = "Time of Day Scrub",
+                        label = stringResource(R.string.world_eep_slider_time_of_day_scrub),
                         value = draft.timeOfDayFraction,
                         range = 0f..1f,
                         display = formatCycleHour(draft.timeOfDayFraction),
@@ -585,10 +574,10 @@ fun EepEditorDialog(
                         }
                     }
                     EepSliderRow(
-                        label = "Day Length",
+                        label = stringResource(R.string.world_eep_slider_day_length),
                         value = draft.dayLengthHours,
                         range = 1f..24f,
-                        display = "${draft.dayLengthHours.roundToInt()} hrs",
+                        display = stringResource(R.string.world_eep_slider_day_length_hours, draft.dayLengthHours.roundToInt()),
                         tag = "eep_day_length",
                     ) {
                         val next = draft.copy(dayLengthHours = it)
@@ -599,7 +588,7 @@ fun EepEditorDialog(
                     }
 
                     HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                    ThemedSectionTitle("Save Settings Asset to Inventory")
+                    ThemedSectionTitle(stringResource(R.string.world_eep_section_save_settings_asset))
                     ThemedTextField(
                         value = assetName,
                         onValueChange = { assetName = it.take(63) },
@@ -655,11 +644,11 @@ fun EepEditorDialog(
                                     }
                                     val xml = EnvironmentSerializer.toSettingsAssetXml(map)
                                     val result = host.session.saveSettingsAsset(assetName.ifBlank { "Linkpoint EEP" }, xml)
-                                    statusText = "Saved Settings asset to Inventory (${result.assetId})"
+                                    statusText = eepContext.getString(R.string.world_eep_status_saved, result.assetId.toString())
                                 } catch (e: kotlinx.coroutines.CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
-                                    errorText = e.message ?: "Could not save Settings asset"
+                                    errorText = e.message ?: eepContext.getString(R.string.world_eep_error_save_settings)
                                 } finally {
                                     working = false
                                 }
@@ -677,16 +666,28 @@ fun EepEditorDialog(
 
             if (working) {
                 LinkpointLoadingState(
-                    label = "Syncing EEP environment with grid…",
+                    label = stringResource(R.string.world_eep_editor_syncing_loading),
                     layout = LinkpointLoadingLayout.Inline,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 )
             }
-            errorText?.let {
-                Text(it, color = cs.error, style = MaterialTheme.typography.bodySmall)
+            errorText?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                ThemedInlineStatusText(
+                    text = it,
+                    color = cs.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("eep_editor_error"),
+                )
             }
-            statusText?.let {
-                Text(it, color = cs.primary, style = MaterialTheme.typography.bodySmall)
+            statusText?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                ThemedInlineStatusText(
+                    text = it,
+                    color = cs.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                    liveRegionMode = LiveRegionMode.Polite,
+                    modifier = Modifier.testTag("eep_editor_status"),
+                )
             }
         }
 
@@ -734,7 +735,7 @@ fun EepEditorDialog(
                 onClick = {
                     host.useSharedEnvironment()
                     draft = EepDraftState.fromEnvironment(host.session.environment.value)
-                    statusText = "Reverted to region/parcel sky"
+                    statusText = eepContext.getString(R.string.world_eep_status_reverted)
                     errorText = null
                 },
                 enabled = !working,
@@ -763,8 +764,11 @@ fun EepEditorDialog(
     val confirmScope = pendingGridApply
     if (confirmScope != null) {
         val targetName = when (confirmScope) {
-            GridApplyScope.PARCEL -> parcel?.name?.takeIf { it.isNotBlank() } ?: "Current Parcel"
-            GridApplyScope.REGION -> region?.name?.takeIf { it.isNotBlank() } ?: "Current Region"
+            GridApplyScope.PARCEL -> parcel?.name?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.world_current_parcel_fallback)
+
+            GridApplyScope.REGION -> region?.name?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.world_current_region_fallback)
         }
         ThemedDialog(
             title = stringResource(

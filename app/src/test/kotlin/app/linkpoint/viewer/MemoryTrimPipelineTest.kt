@@ -5,48 +5,33 @@ import android.os.Handler
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.DeviceTier
-import app.linkpoint.core.diagnostics.DiagnosticPickHit
-import app.linkpoint.core.diagnostics.RenderDebugFilter
-import app.linkpoint.core.diagnostics.SceneDiagnosticsSnapshot
-import app.linkpoint.core.env.AuroraRenderSettings
-import app.linkpoint.core.env.WeatherFrame
-import app.linkpoint.core.env.WeatherSettings
+import app.linkpoint.core.chat.BoundedTranslationCache
+import app.linkpoint.core.chat.TranslationResult
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.image.TextureEviction
 import app.linkpoint.core.image.TextureFetcher
 import app.linkpoint.core.image.TexturePixelFormat
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
-import app.linkpoint.core.scene.AssetBlacklistSnapshot
-import app.linkpoint.core.scene.AvatarComplexityReport
-import app.linkpoint.core.scene.AvatarPoseState
-import app.linkpoint.core.scene.AvatarRenderOverride
-import app.linkpoint.core.scene.CameraPose
-import app.linkpoint.core.scene.CameraRig
-import app.linkpoint.core.scene.CinematicLookSettings
-import app.linkpoint.core.scene.PickHit
-import app.linkpoint.core.scene.Vec3
-import app.linkpoint.core.scene.WorldBeacon
+import app.linkpoint.core.scene.VideoPolicyBlockReason
+import app.linkpoint.viewer.chat.ChatTranslationController
+import app.linkpoint.viewer.chat.MlKitChatTranslationEngine
 import app.linkpoint.viewer.data.Prefs
-import app.linkpoint.viewer.world.AntiAliasingMode
+import app.linkpoint.viewer.world.CapturedSnapshot
 import app.linkpoint.viewer.world.DeferredTextureDestroyQueue
-import app.linkpoint.viewer.world.FrameRateCap
+import app.linkpoint.viewer.world.FakeWorldRenderEngine
 import app.linkpoint.viewer.world.GraphicsPreset
-import app.linkpoint.viewer.world.HudLayoutTransform
-import app.linkpoint.viewer.world.HudOption
 import app.linkpoint.viewer.world.PendingTrimSignal
-import app.linkpoint.viewer.world.RenderEngineBackend
 import app.linkpoint.viewer.world.RenderThreadTrimDispatcher
-import app.linkpoint.viewer.world.SsaoQuality
 import app.linkpoint.viewer.world.TerrainPbrLayerState
 import app.linkpoint.viewer.world.TerrainPbrSliceCache
-import app.linkpoint.viewer.world.VSyncMode
-import app.linkpoint.viewer.world.WorldRenderEngine
-import app.linkpoint.viewer.world.WorldStats
-import app.linkpoint.viewer.world.WorldSurfaceView
+import app.linkpoint.viewer.world.VideoRecordingState
+import app.linkpoint.viewer.world.VideoStopReason
+import app.linkpoint.viewer.world.disarmArmedReplayOnDeviceTierChange
+import app.linkpoint.viewer.world.disarmArmedReplayOnMemoryTrim
+import app.linkpoint.viewer.world.handleVideoRecorderLifecycleStop
 import app.linkpoint.viewer.world.releaseTerrainPbrArrays
 import app.linkpoint.viewer.world.runAggressiveOffscreenPassTeardown
-import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
 import app.linkpoint.viewer.world.shared.SharedRenderResourcePool
 import app.linkpoint.viewer.world.shared.SharedTextureCacheCoordinator
 import app.linkpoint.viewer.world.shared.SharedTextureEntry
@@ -56,8 +41,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -187,6 +170,68 @@ class MemoryTrimPipelineTest {
         } finally {
             host.unregisterActiveRenderEngine(recorder)
         }
+    }
+
+    @Test
+    fun viewerHostTrimMemoryClearsLastCapturedSnapshotAcrossAllTiers() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val dummySnapshot = CapturedSnapshot(
+            jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()),
+            thumbnailDataUri = "",
+            width = 1280,
+            height = 720,
+            sourceLabel = "Live 3D Viewport",
+        )
+        try {
+            for (tier in MemoryTrimTier.entries) {
+                host.lastCapturedSnapshot.value = dummySnapshot
+                assertNotNull("Precondition: snapshot should be cached before $tier trim", host.lastCapturedSnapshot.value)
+                host.trimMemory(tier)
+                assertNull(
+                    "ViewerHost.trimMemory($tier) must clear lastCapturedSnapshot",
+                    host.lastCapturedSnapshot.value,
+                )
+            }
+        } finally {
+            host.lastCapturedSnapshot.value = null
+        }
+    }
+
+    @Test
+    fun viewerHostTrimMemoryNormalAndAggressiveEmptyBoundedTranslationCache() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val host = app.host
+        val engineField = ChatTranslationController::class.java.getDeclaredField("engine").apply {
+            isAccessible = true
+        }
+        val engine = engineField.get(host.chatTranslationController) as MlKitChatTranslationEngine
+        val cacheField = MlKitChatTranslationEngine::class.java.getDeclaredField("cache").apply {
+            isAccessible = true
+        }
+        val cache = cacheField.get(engine) as BoundedTranslationCache
+
+        cache.put(
+            text = "Hola",
+            targetLanguage = "en",
+            sourceLanguageHint = "es",
+            result = TranslationResult.Translated("Hello", "es", "en"),
+        )
+        assertEquals(1, cache.size())
+
+        host.trimMemory(MemoryTrimTier.NORMAL)
+        assertEquals("NORMAL trim must empty BoundedTranslationCache", 0, cache.size())
+
+        cache.put(
+            text = "Bonjour",
+            targetLanguage = "en",
+            sourceLanguageHint = "fr",
+            result = TranslationResult.Translated("Hello", "fr", "en"),
+        )
+        assertEquals(1, cache.size())
+
+        host.trimMemory(MemoryTrimTier.AGGRESSIVE)
+        assertEquals("AGGRESSIVE trim must empty BoundedTranslationCache", 0, cache.size())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -373,7 +418,7 @@ class MemoryTrimPipelineTest {
     @Test
     fun normalAndAggressiveTrimsReleaseTerrainCachesPbrArraysAndOffscreenTargetsAcrossForegroundAndStoppedPaths() {
         val sliceCache = TerrainPbrSliceCache(dim = 256, maxEntries = 4, dispatcher = Dispatchers.Unconfined)
-        val pbrState = TerrainPbrLayerState(arrayOfNulls<String>(4))
+        val pbrState = TerrainPbrLayerState()
         val destroyed = mutableListOf<String>()
         val deferredQueue = DeferredTextureDestroyQueue<String>(
             frameDelay = 2,
@@ -381,8 +426,10 @@ class MemoryTrimPipelineTest {
             destroy = { destroyed += it },
         )
         var sliceUploadBufferAllocated = true
+        var detailArray: String? = "terrain_detail_array"
         var normalArray: String? = "terrain_normal_array"
         var mrArray: String? = "terrain_mr_array"
+        var emissiveArray: String? = "terrain_emissive_array"
         var refractionReleased = false
         var planarMirrorReleased = false
         var localProbeReleased = false
@@ -392,8 +439,10 @@ class MemoryTrimPipelineTest {
         try {
             assertNull(sliceCache.requestOrGet(sliceId) { sample })
             assertEquals(1, sliceCache.readyCount)
+            pbrState.detailApplied[0] = true
             pbrState.normalApplied[0] = true
             pbrState.mrApplied[0] = true
+            pbrState.emissiveApplied[0] = true
 
             val pendingTrim = PendingTrimSignal()
             var started = true
@@ -403,18 +452,28 @@ class MemoryTrimPipelineTest {
                 sliceCache.trim()
                 sliceUploadBufferAllocated = false
                 if (tier.isAggressive) {
+                    val oldDetail = detailArray
                     val oldNormal = normalArray
                     val oldMr = mrArray
+                    val oldEmissive = emissiveArray
+                    detailArray = null
                     normalArray = null
                     mrArray = null
+                    emissiveArray = null
                     releaseTerrainPbrArrays(
                         state = pbrState,
+                        detailArray = oldDetail,
                         normalArray = oldNormal,
                         mrArray = oldMr,
+                        emissiveArray = oldEmissive,
+                        rebindDetailDefault = {},
                         rebindNormalDefault = {},
                         rebindMrDefault = {},
+                        rebindEmissiveDefault = {},
+                        resetDetailUse = {},
                         resetNormalUse = {},
                         resetMrUse = {},
+                        resetEmissiveUse = {},
                         retireTexture = { val _ = deferredQueue.enqueue(it) },
                     )
                     runAggressiveOffscreenPassTeardown(
@@ -447,9 +506,13 @@ class MemoryTrimPipelineTest {
             drainTrim(fromStoppedHandler = false)
             assertEquals(0, sliceCache.readyCount)
             assertFalse(sliceUploadBufferAllocated)
+            assertNotNull(detailArray)
             assertNotNull(normalArray)
             assertNotNull(mrArray)
+            assertNotNull(emissiveArray)
+            assertTrue(pbrState.detailApplied[0])
             assertTrue(pbrState.normalApplied[0])
+            assertTrue(pbrState.emissiveApplied[0])
             assertFalse(refractionReleased)
             assertFalse(planarMirrorReleased)
             assertFalse(localProbeReleased)
@@ -472,18 +535,24 @@ class MemoryTrimPipelineTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
 
             assertEquals(0, sliceCache.readyCount)
+            assertNull(detailArray)
             assertNull(normalArray)
             assertNull(mrArray)
+            assertNull(emissiveArray)
+            assertFalse(pbrState.detailApplied[0])
             assertFalse(pbrState.normalApplied[0])
             assertFalse(pbrState.mrApplied[0])
+            assertFalse(pbrState.emissiveApplied[0])
             assertTrue(refractionReleased)
             assertTrue(planarMirrorReleased)
             assertTrue(localProbeReleased)
             assertEquals(0, deferredQueue.pendingCount)
             assertEquals(
                 listOf(
+                    "terrain_detail_array",
                     "terrain_normal_array",
                     "terrain_mr_array",
+                    "terrain_emissive_array",
                     "refraction_color",
                     "planar_mirror_color",
                     "local_probe_staging",
@@ -493,6 +562,162 @@ class MemoryTrimPipelineTest {
         } finally {
             sliceCache.clear()
         }
+    }
+
+    @Test
+    fun memoryTrimDisarmsArmedReplayOnlyOnAggressiveTierAndPreservesManualRecording() {
+        val disarmedReasons = mutableListOf<VideoStopReason>()
+
+        // MODERATE and NORMAL trims must keep ARMED_REPLAY intact.
+        disarmArmedReplayOnMemoryTrim(
+            tier = MemoryTrimTier.MODERATE,
+            currentState = VideoRecordingState.ARMED_REPLAY,
+            disarmReplay = { disarmedReasons += it },
+        )
+        disarmArmedReplayOnMemoryTrim(
+            tier = MemoryTrimTier.NORMAL,
+            currentState = VideoRecordingState.ARMED_REPLAY,
+            disarmReplay = { disarmedReasons += it },
+        )
+        assertTrue(
+            "MODERATE and NORMAL trims must not disarm ARMED_REPLAY",
+            disarmedReasons.isEmpty(),
+        )
+
+        // AGGRESSIVE trim must not interrupt manual RECORDING, STARTING, STOPPING, IDLE, ERROR, or null.
+        for (nonReplayState in listOf(
+            VideoRecordingState.RECORDING,
+            VideoRecordingState.STARTING,
+            VideoRecordingState.STOPPING,
+            VideoRecordingState.IDLE,
+            VideoRecordingState.ERROR,
+            null,
+        )) {
+            disarmArmedReplayOnMemoryTrim(
+                tier = MemoryTrimTier.AGGRESSIVE,
+                currentState = nonReplayState,
+                disarmReplay = { disarmedReasons += it },
+            )
+        }
+        assertTrue(
+            "AGGRESSIVE trim replay disarm must ignore non-ARMED_REPLAY states",
+            disarmedReasons.isEmpty(),
+        )
+
+        // AGGRESSIVE trim disarms ARMED_REPLAY with POWER_OR_THERMAL_POLICY.
+        disarmArmedReplayOnMemoryTrim(
+            tier = MemoryTrimTier.AGGRESSIVE,
+            currentState = VideoRecordingState.ARMED_REPLAY,
+            disarmReplay = { disarmedReasons += it },
+        )
+        assertEquals(listOf(VideoStopReason.POWER_OR_THERMAL_POLICY), disarmedReasons)
+    }
+
+    @Test
+    fun deviceTierDowngradeToConstrainedRecordsBlockReasonAndDisarmsArmedReplayOnly() {
+        val events = mutableListOf<String>()
+
+        // Non-constrained tiers must not disarm ARMED_REPLAY.
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            disarmArmedReplayOnDeviceTierChange(
+                nextTier = tier,
+                currentState = VideoRecordingState.ARMED_REPLAY,
+                recordBlockReason = { events += "block:$it" },
+                disarmReplay = { events += "disarm:$it" },
+            )
+        }
+        assertTrue("STANDARD and HIGH_END tiers must not disarm ARMED_REPLAY", events.isEmpty())
+
+        // Downgrade to CONSTRAINED must not interrupt active RECORDING, STARTING, or other non-replay states.
+        for (nonReplayState in listOf(
+            VideoRecordingState.RECORDING,
+            VideoRecordingState.STARTING,
+            VideoRecordingState.STOPPING,
+            VideoRecordingState.IDLE,
+            VideoRecordingState.ERROR,
+            null,
+        )) {
+            disarmArmedReplayOnDeviceTierChange(
+                nextTier = DeviceTier.CONSTRAINED,
+                currentState = nonReplayState,
+                recordBlockReason = { events += "block:$it" },
+                disarmReplay = { events += "disarm:$it" },
+            )
+        }
+        assertTrue(
+            "CONSTRAINED tier downgrade must not interfere with non-ARMED_REPLAY states",
+            events.isEmpty(),
+        )
+
+        // Downgrade to CONSTRAINED while ARMED_REPLAY records CONSTRAINED_DEVICE before disarming.
+        disarmArmedReplayOnDeviceTierChange(
+            nextTier = DeviceTier.CONSTRAINED,
+            currentState = VideoRecordingState.ARMED_REPLAY,
+            recordBlockReason = { events += "block:$it" },
+            disarmReplay = { events += "disarm:$it" },
+        )
+        assertEquals(
+            listOf(
+                "block:${VideoPolicyBlockReason.CONSTRAINED_DEVICE}",
+                "disarm:${VideoStopReason.POWER_OR_THERMAL_POLICY}",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun lifecycleStopRoutesArmedReplayToDisarmWhilePreservingRecordingAndFaultHandling() {
+        val stoppedReasons = mutableListOf<VideoStopReason>()
+        val disarmedReasons = mutableListOf<VideoStopReason>()
+        var faultCleanups = 0
+
+        handleVideoRecorderLifecycleStop(
+            currentState = VideoRecordingState.ARMED_REPLAY,
+            stopRecording = { stoppedReasons += it },
+            disarmReplay = { disarmedReasons += it },
+            cleanupPendingFault = { faultCleanups++ },
+        )
+        assertEquals(listOf(VideoStopReason.BACKGROUNDED), disarmedReasons)
+        assertTrue(stoppedReasons.isEmpty())
+        assertEquals(0, faultCleanups)
+
+        handleVideoRecorderLifecycleStop(
+            currentState = VideoRecordingState.RECORDING,
+            stopRecording = { stoppedReasons += it },
+            disarmReplay = { disarmedReasons += it },
+            cleanupPendingFault = { faultCleanups++ },
+        )
+        handleVideoRecorderLifecycleStop(
+            currentState = VideoRecordingState.STARTING,
+            stopRecording = { stoppedReasons += it },
+            disarmReplay = { disarmedReasons += it },
+            cleanupPendingFault = { faultCleanups++ },
+        )
+        assertEquals(
+            listOf(VideoStopReason.BACKGROUNDED, VideoStopReason.BACKGROUNDED),
+            stoppedReasons,
+        )
+        assertEquals(1, disarmedReasons.size)
+
+        handleVideoRecorderLifecycleStop(
+            currentState = VideoRecordingState.ERROR,
+            stopRecording = { stoppedReasons += it },
+            disarmReplay = { disarmedReasons += it },
+            cleanupPendingFault = { faultCleanups++ },
+        )
+        assertEquals(1, faultCleanups)
+
+        for (noopState in listOf(VideoRecordingState.IDLE, VideoRecordingState.STOPPING, null)) {
+            handleVideoRecorderLifecycleStop(
+                currentState = noopState,
+                stopRecording = { stoppedReasons += it },
+                disarmReplay = { disarmedReasons += it },
+                cleanupPendingFault = { faultCleanups++ },
+            )
+        }
+        assertEquals(2, stoppedReasons.size)
+        assertEquals(1, disarmedReasons.size)
+        assertEquals(1, faultCleanups)
     }
 
     private fun readAppSource(relPath: String): String {
@@ -520,116 +745,24 @@ class MemoryTrimPipelineTest {
         ): HttpResponse = HttpResponse(404, ByteArray(0))
     }
 
-    private class TierRecordingRenderEngine : WorldRenderEngine {
+    private class TierRecordingRenderEngine : FakeWorldRenderEngine() {
         val tiers = CopyOnWriteArrayList<MemoryTrimTier>()
         val gpuInvalidations = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
 
-        override val backend: RenderEngineBackend = RenderEngineBackend.FILAMENT
-        override val cameraRig = CameraRig()
-        override var yaw: Float = 0f
-        override var pitch: Float = 0f
-        override var distance: Float = 5f
-        override var fovDegrees: Float = 60f
-        override var dynamicSkyIbl: Boolean = true
-        override var shadowDetail: Int = 1
-        override var shadowResolutionScale: Float = 1f
-        override var glowOn: Boolean = true
-        override var antiAliasingMode: AntiAliasingMode = AntiAliasingMode.DEFAULT
-        override var ssaoQuality: SsaoQuality = SsaoQuality.DEFAULT
-        override var ssrEnabled: Boolean = false
-        override var bounceLightLevel: Int = 0
-        override var adaptiveExposureEnabled: Boolean = false
-        override var gpuSkinningEnabled: Boolean = true
-        override var stereoPreviewEnabled: Boolean = false
-        override var stereoHeadTrackingPaused: Boolean = false
-        override var drawDistanceMeters: Float = 128f
-        override var maxDrawnObjects: Int = 500
-        override var lodFactor: Float = 1f
-        override var dynamicResolutionEnabled: Boolean = true
-        override var batterySaverEnabled: Boolean = false
-        override var pictureInPictureMode: Boolean = false
-        override var vsyncMode: VSyncMode = VSyncMode.DEFAULT
-        override var frameRateCap: FrameRateCap = FrameRateCap.DEFAULT
-        override var hapticsEnabled: Boolean = true
-        override var predictiveTexturePreloadingEnabled: Boolean = true
-        override var backgroundWarmupEnabled: Boolean = true
-        override var auroraSettings: AuroraRenderSettings = AuroraRenderSettings.DEFAULT
-        override var weatherSettings: WeatherSettings = WeatherSettings.DEFAULT
-        override var cinematicLook: CinematicLookSettings = CinematicLookSettings.DEFAULT
-        override var avatarPoseState: AvatarPoseState = AvatarPoseState.INACTIVE
-        override val latestWeatherFrame: WeatherFrame = WeatherFrame.CLEAR
-        override var activeBeacon: WorldBeacon? = null
-        override var cubemapPoseOverride: CameraPose? = null
-        override var onCameraPoseUpdated: ((eye: Vec3, center: Vec3) -> Unit)? = null
-        override var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)? = null
-        override var onWorldPick: ((PickHit) -> Unit)? = null
-        override var onHudMediaPick: ((PickHit) -> Unit)? = null
-        override var onHudClickAction: ((PickHit, Int) -> Unit)? = null
-        override var diagnosticPickMode: Boolean = false
-        override var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)? = null
-        override var renderDebugFilter: RenderDebugFilter = RenderDebugFilter()
-        override var showHoverTextLabels: Boolean = true
-        override var showAvatarNameplateLabels: Boolean = true
-        override var allowAvatarNameplateLabels: Boolean = true
-        override val projectedWorldLabels: StateFlow<List<ProjectedWorldLabel>> = MutableStateFlow(emptyList())
-        override val stats: WorldStats = WorldStats()
-        override val wornHuds: List<HudOption> = emptyList()
-        override val visibleHudIds: List<Long> = emptyList()
-        override val displayedHudId: Long? = null
-        override var hudEditLayoutMode: Boolean = false
-        override val hudScaleFactor: Float = 1f
-        override val hudOffsetX: Float = 0f
-        override val hudOffsetY: Float = 0f
-
-        override fun setVramBudgetMb(mb: Int) = Unit
-        override fun setAvatarComplexitySettings(maxArc: Int, overrides: Map<UUID, AvatarRenderOverride>) = Unit
-        override fun setAssetBlacklist(snapshot: AssetBlacklistSnapshot) = Unit
-        override fun avatarComplexityOf(avatarId: UUID): AvatarComplexityReport? = null
-        override fun resetAvatarSkeleton(ownAvatarId: UUID?) = Unit
-        override fun updateRenderDebugFilter(transform: (RenderDebugFilter) -> RenderDebugFilter) = Unit
-        override fun resetRenderDebugFilter(preserveMouselookPref: Boolean) = Unit
-        override fun selectHud(id: Long?) = Unit
-        override fun setHudVisible(id: Long, visible: Boolean) = Unit
-        override fun toggleHudVisibility(id: Long) = Unit
-        override fun showAllHuds() = Unit
-        override fun hideAllHuds() = Unit
-        override fun startEditingHud(id: Long) = Unit
-        override fun hudTransformFor(id: Long): HudLayoutTransform = HudLayoutTransform()
-        override fun hudLayoutSnapshots(): Map<Long, HudLayoutTransform> = emptyMap()
-        override fun adjustHudScale(delta: Float) = Unit
-        override fun nudgeHudOffset(deltaX: Float, deltaY: Float) = Unit
-        override fun nudgeCameraPitch(deltaRadians: Float) = Unit
-        override fun activateFocusedHudPrim(): Boolean = false
-        override fun resetHudLayout() = Unit
-        override fun restoreHudLayout(
-            displayedHudId: Long?,
-            scaleFactor: Float,
-            offsetX: Float,
-            offsetY: Float,
-            visibleHudIds: List<Long>,
-            layouts: Map<Long, HudLayoutTransform>,
-            knownWornHudIds: List<Long>,
-        ) = Unit
-        override fun currentEyePosition(): Vec3 = Vec3.ZERO
-        override fun pickCenter(): PickHit? = null
-        override fun pickDiagnosticCenter(): Boolean = false
-        override fun captureSceneDiagnostics(
-            includeMeshIntegrityCheck: Boolean,
-            includeAllRegionObjects: Boolean,
-        ): SceneDiagnosticsSnapshot = throw UnsupportedOperationException()
-
-        override fun attach(sv: WorldSurfaceView) = Unit
-        override fun start() = Unit
-        override fun stop() = Unit
         override fun trimMemory(aggressive: Boolean) {
             tiers += if (aggressive) MemoryTrimTier.AGGRESSIVE else MemoryTrimTier.NORMAL
         }
+
         override fun trimMemory(tier: MemoryTrimTier) {
             tiers += tier
         }
-        override fun invalidateGpuCaches(flushTextures: Boolean, flushGeometry: Boolean) {
+
+        override fun invalidateGpuCaches(
+            flushTextures: Boolean,
+            flushGeometry: Boolean,
+            flushMedia: Boolean,
+        ) {
             gpuInvalidations += flushTextures to flushGeometry
         }
-        override fun destroy() = Unit
     }
 }

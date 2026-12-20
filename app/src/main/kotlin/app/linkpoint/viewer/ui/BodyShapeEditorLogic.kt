@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui
 
 import androidx.annotation.StringRes
 import app.linkpoint.core.model.WearableType
+import app.linkpoint.core.scene.LLWearable
 import app.linkpoint.core.scene.ShapeSliderSpec
 import app.linkpoint.core.scene.VisualParams
 import app.linkpoint.viewer.R
@@ -84,6 +85,17 @@ object BodyShapeEditorLogic {
         }
     }
 
+    /**
+     * Resolve the normalized `0f..1f` slider value for [spec] from [activeWearable], falling back
+     * to [VisualParams.readSlider] on [params] when [activeWearable] is null or omits
+     * [ShapeSliderSpec.wearableParamId].
+     */
+    fun resolveSliderNormalized(
+        activeWearable: LLWearable?,
+        params: ByteArray,
+        spec: ShapeSliderSpec,
+    ): Float = activeWearable?.readSliderNormalizedOrNull(spec) ?: VisualParams.readSlider(params, spec)
+
     /** True when the Appearance editor's in-place Save button should be enabled (blocks on load failure). */
     internal fun canSaveWearableInPlace(
         loadState: WearableLoadState?,
@@ -110,6 +122,46 @@ object BodyShapeEditorLogic {
         !saving &&
         !syncActive
 
+    /** True when the Appearance editor's Save As Copy / Save as New Shape button should be enabled. */
+    internal fun canSaveWearableAsCopy(
+        isConnected: Boolean,
+        selectedSlot: WearableType,
+        hasActiveWearable: Boolean,
+        loading: Boolean,
+        saving: Boolean,
+        syncActive: Boolean,
+    ): Boolean = isConnected &&
+        !loading &&
+        !saving &&
+        !syncActive &&
+        (selectedSlot == WearableType.SHAPE || hasActiveWearable)
+
+    /** True when the Save As Copy confirmation dialog's confirm button should be enabled. */
+    internal fun canConfirmWearableCopySave(
+        isConnected: Boolean,
+        hasActiveWearable: Boolean,
+        saving: Boolean,
+        syncActive: Boolean,
+    ): Boolean = isConnected &&
+        hasActiveWearable &&
+        !saving &&
+        !syncActive
+
+    /** True when the Appearance editor's texture Pick button and texture dialog apply/clear actions should be enabled. */
+    internal fun canEditWearableTextures(
+        hasActiveWearable: Boolean,
+        saving: Boolean,
+        syncActive: Boolean,
+    ): Boolean = hasActiveWearable &&
+        !saving &&
+        !syncActive
+
+    /** True when Body Shape Studio's parameter sliders should be enabled. */
+    internal fun canEditBodyShapeSliders(
+        hydrated: Boolean,
+        isSyncInProgress: Boolean,
+    ): Boolean = hydrated && !isSyncInProgress
+
     /**
      * True when [AppearanceEditorTab]'s fetch effect can skip reloading [slot]/[itemId] because
      * the slot already has a loaded, active dirty draft. A dirty slot whose previous load was
@@ -130,6 +182,22 @@ object BodyShapeEditorLogic {
         R.string.settings_outfits_appearance_showing_male_sliders
     } else {
         R.string.settings_outfits_appearance_showing_female_sliders
+    }
+
+    /**
+     * Optional localized summary note for a wearable slider, or `null` when no extra note applies.
+     *
+     * Classic-morph-only shape sliders persist in `LLWearable` assets and 249-byte wire params,
+     * but do not deform the local joint-skinned preview mesh.
+     */
+    @StringRes
+    fun sliderSummaryRes(spec: ShapeSliderSpec): Int? = if (
+        spec.wearableType == WearableType.SHAPE &&
+        !spec.hasLocalVisualEffect
+    ) {
+        R.string.settings_outfits_appearance_classic_morph_no_preview
+    } else {
+        null
     }
 
     /** True when any editable slider byte differs between [current] and [savedBaseline]. */
@@ -179,17 +247,17 @@ object BodyShapeEditorLogic {
     /** Resolve the localized `@StringRes` label for a [VisualParams.SLIDER_CATEGORIES] entry. */
     @StringRes
     fun categoryLabelRes(category: String): Int = when (category) {
-        "Body" -> R.string.settings_outfits_appearance_shape_cat_body
-        "Torso" -> R.string.settings_outfits_appearance_shape_cat_torso
-        "Legs" -> R.string.settings_outfits_appearance_shape_cat_legs
-        "Arms" -> R.string.settings_outfits_appearance_shape_cat_arms
-        "Head" -> R.string.settings_outfits_appearance_shape_cat_head
-        "Eyes" -> R.string.settings_outfits_appearance_shape_cat_eyes
-        "Ears" -> R.string.settings_outfits_appearance_shape_cat_ears
-        "Nose" -> R.string.settings_outfits_appearance_shape_cat_nose
-        "Mouth" -> R.string.settings_outfits_appearance_shape_cat_mouth
-        "Chin" -> R.string.settings_outfits_appearance_shape_cat_chin
-        "Extremities" -> R.string.settings_outfits_appearance_shape_cat_extremities
-        else -> R.string.settings_outfits_appearance_shape_cat_body
+        "Body" -> R.string.settings_outfits_appearance_shape_category_body
+        "Torso" -> R.string.settings_outfits_appearance_shape_category_torso
+        "Legs" -> R.string.settings_outfits_appearance_shape_category_legs
+        "Arms" -> R.string.settings_outfits_appearance_shape_category_arms
+        "Head" -> R.string.settings_outfits_appearance_shape_category_head
+        "Eyes" -> R.string.settings_outfits_appearance_shape_category_eyes
+        "Ears" -> R.string.settings_outfits_appearance_shape_category_ears
+        "Nose" -> R.string.settings_outfits_appearance_shape_category_nose
+        "Mouth" -> R.string.settings_outfits_appearance_shape_category_mouth
+        "Chin" -> R.string.settings_outfits_appearance_shape_category_chin
+        "Extremities" -> R.string.settings_outfits_appearance_shape_category_extremities
+        else -> R.string.settings_outfits_appearance_shape_category_body
     }
 }

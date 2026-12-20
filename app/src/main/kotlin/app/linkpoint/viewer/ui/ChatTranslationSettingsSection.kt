@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -35,14 +36,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.chat.ChatTranslationLanguage
 import app.linkpoint.core.chat.LanguagePackDownloadState
 import app.linkpoint.core.chat.SupportedTranslationLanguages
+import app.linkpoint.core.util.LocaleCollation
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.theme.LocalLinkpoint
@@ -57,6 +62,53 @@ import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import java.util.Locale
+
+internal fun filterAndSortTranslationLanguages(
+    query: String,
+    locale: Locale = Locale.getDefault(),
+): List<ChatTranslationLanguage> {
+    val q = query.trim().lowercase(locale)
+    val matching = if (q.isEmpty()) {
+        SupportedTranslationLanguages.all
+    } else {
+        SupportedTranslationLanguages.all.filter { lang ->
+            lang.localizedDisplayName(locale).lowercase(locale).contains(q) ||
+                lang.code.lowercase(locale).contains(q)
+        }
+    }
+    val collator = LocaleCollation.stringComparator(locale)
+    return matching.sortedWith(
+        Comparator { a, b ->
+            val cmp = collator.compare(a.localizedDisplayName(locale), b.localizedDisplayName(locale))
+            if (cmp != 0) cmp else a.code.compareTo(b.code)
+        },
+    )
+}
+
+internal fun filterAndSortOfflineLanguagePacks(
+    query: String,
+    downloadedModels: Set<String>,
+    locale: Locale = Locale.getDefault(),
+): List<ChatTranslationLanguage> {
+    val q = query.trim().lowercase(locale)
+    val matching = if (q.isEmpty()) {
+        SupportedTranslationLanguages.all
+    } else {
+        SupportedTranslationLanguages.all.filter { lang ->
+            lang.localizedDisplayName(locale).lowercase(locale).contains(q) ||
+                lang.code.lowercase(locale).contains(q)
+        }
+    }
+    val collator = LocaleCollation.stringComparator(locale)
+    return matching.sortedWith(
+        compareByDescending<ChatTranslationLanguage> { it.code in downloadedModels }
+            .thenComparator { a, b ->
+                val cmp = collator.compare(a.localizedDisplayName(locale), b.localizedDisplayName(locale))
+                if (cmp != 0) cmp else a.code.compareTo(b.code)
+            },
+    )
+}
 
 /**
  * Settings panel for on-device ML Kit chat translation preferences and offline language pack
@@ -139,7 +191,7 @@ internal fun ChatTranslationSettingsPanel(
         )
 
         if (downloadedModels.isNotEmpty()) {
-            ThemedCard(modifier = Modifier.fillMaxWidth()) {
+            ThemedCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp)) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -221,16 +273,10 @@ internal fun TranslationTargetLanguageSheet(
     title: String? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val activeLocale = LocalConfiguration.current.locales.get(0) ?: Locale.getDefault()
     var query by remember { mutableStateOf("") }
-    val filtered = remember(query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) {
-            SupportedTranslationLanguages.all
-        } else {
-            SupportedTranslationLanguages.all.filter {
-                it.displayName.lowercase().contains(q) || it.code.lowercase().contains(q)
-            }
-        }
+    val filtered = remember(query, activeLocale) {
+        filterAndSortTranslationLanguages(query = query, locale = activeLocale)
     }
     ThemedBottomSheet(
         onDismissRequest = onDismiss,
@@ -252,7 +298,8 @@ internal fun TranslationTargetLanguageSheet(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp),
+                .heightIn(max = 360.dp)
+                .selectableGroup(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             items(filtered, key = { it.code }) { lang ->
@@ -260,6 +307,8 @@ internal fun TranslationTargetLanguageSheet(
                 ThemedButton(
                     onClick = { onSelect(lang.code) },
                     variant = if (isSelected) ThemedButtonVariant.TONAL else ThemedButtonVariant.TEXT,
+                    selected = isSelected,
+                    semanticsRole = Role.RadioButton,
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)
@@ -271,14 +320,14 @@ internal fun TranslationTargetLanguageSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = lang.displayName,
+                            text = lang.localizedDisplayName(activeLocale),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = lang.code.uppercase(),
+                            text = lang.code.uppercase(activeLocale),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -300,19 +349,13 @@ private fun OfflineLanguagePacksSheet(
 ) {
     val cs = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val activeLocale = LocalConfiguration.current.locales.get(0) ?: Locale.getDefault()
     var query by remember { mutableStateOf("") }
-    val orderedLanguages = remember(query, downloadedModels) {
-        val q = query.trim().lowercase()
-        val matching = if (q.isEmpty()) {
-            SupportedTranslationLanguages.all
-        } else {
-            SupportedTranslationLanguages.all.filter {
-                it.displayName.lowercase().contains(q) || it.code.lowercase().contains(q)
-            }
-        }
-        matching.sortedWith(
-            compareByDescending<app.linkpoint.core.chat.ChatTranslationLanguage> { it.code in downloadedModels }
-                .thenBy { it.displayName },
+    val orderedLanguages = remember(query, downloadedModels, activeLocale) {
+        filterAndSortOfflineLanguagePacks(
+            query = query,
+            downloadedModels = downloadedModels,
+            locale = activeLocale,
         )
     }
 
@@ -355,7 +398,7 @@ private fun OfflineLanguagePacksSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${lang.displayName} (${lang.code.uppercase()})",
+                                text = "${lang.localizedDisplayName(activeLocale)} (${lang.code.uppercase(activeLocale)})",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isDownloaded) FontWeight.SemiBold else FontWeight.Normal,
                                 color = cs.onSurface,

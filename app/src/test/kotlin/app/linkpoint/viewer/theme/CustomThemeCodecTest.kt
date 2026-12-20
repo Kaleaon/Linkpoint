@@ -23,7 +23,7 @@ class CustomThemeCodecTest {
             setOf("onerr", "onok", "onwarn", "muted"),
             CustomThemeCodec.OPTIONAL_THEME_TOKENS,
         )
-        assertEquals(25, CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.size)
+        assertEquals(34, CustomThemeCodec.CUSTOM_THEME_CONTRAST_PAIRS.size)
         assertEquals(11, CustomThemeCodec.EDITABLE_THEME_TOKENS.count { !it.optional })
         assertEquals(4, CustomThemeCodec.EDITABLE_THEME_TOKENS.count { it.optional })
         assertTrue(CustomThemeCodec.EDITABLE_THEME_TOKENS.all { it.labelRes != 0 })
@@ -179,6 +179,13 @@ class CustomThemeCodecTest {
         assertFalse(encoded.contains('/'))
         assertFalse(encoded.contains('='))
         assertEquals(theme.colors, CustomThemeCodec.decodeSharedTheme(encoded)?.colors)
+
+        val padded = when (encoded.length % 4) {
+            2 -> "$encoded=="
+            3 -> "$encoded="
+            else -> encoded
+        }
+        assertEquals(theme.colors, CustomThemeCodec.decodeSharedTheme(padded)?.colors)
 
         val shareLink = CustomThemeCodec.encodeShareLink(theme)
         assertTrue(shareLink.startsWith(CustomThemeCodec.SHARE_LINK_PREFIX))
@@ -428,6 +435,141 @@ class CustomThemeCodecTest {
     }
 
     @Test
+    fun retroOsCustomThemePreservesLightPolarityMonotonicContainersAndEffects() {
+        val retroOs = Palettes.byKey("retro_os")
+        assertTrue(retroOs.light)
+        assertNotNull(retroOs.effects)
+
+        val customizedColors = CustomThemeCodec.fallbackColorsForPalette(retroOs).toMutableMap().apply {
+            put("pri", "#0014A8")
+        }
+        val merged = CustomThemeCodec.mergeWithPalette(
+            retroOs,
+            CustomTheme(
+                version = 1,
+                active = true,
+                name = "Retro OS Custom",
+                colors = customizedColors,
+            ),
+        )
+        assertTrue(merged.light)
+        assertEquals(retroOs.effects, merged.effects)
+
+        val derived = CustomThemeCodec.deriveCustomSurfaceTokens(customizedColors)
+        val lowest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceContainerLowest"))),
+        )
+        val low = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceContainerLow"))),
+        )
+        val defaultContainer = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceContainer"))),
+        )
+        val high = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceContainerHigh"))),
+        )
+        val highest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceContainerHighest"))),
+        )
+        val bright = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceBright"))),
+        )
+        val dim = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(derived.getValue("surfaceDim"))),
+        )
+        assertTrue(lowest >= low)
+        assertTrue(low >= defaultContainer)
+        assertTrue(defaultContainer >= high)
+        assertTrue(high >= highest)
+        assertTrue(bright >= dim)
+
+        // Switching bg to dark and ink to light flips polarity to dark with monotonic dark containers.
+        val invertedColors = customizedColors.toMutableMap().apply {
+            put("bg", "#0B1120")
+            put("surf", "#111827")
+            put("surf2", "#1F2937")
+            put("ink", "#F8FAFC")
+            put("ink2", "#CBD5E1")
+        }
+        val invertedMerged = CustomThemeCodec.mergeWithPalette(
+            retroOs,
+            CustomTheme(
+                version = 1,
+                active = true,
+                name = "Retro OS Inverted",
+                colors = invertedColors,
+            ),
+        )
+        assertFalse(invertedMerged.light)
+        assertEquals(retroOs.effects, invertedMerged.effects)
+
+        val invertedDerived = CustomThemeCodec.deriveCustomSurfaceTokens(invertedColors)
+        val invLowest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceContainerLowest"))),
+        )
+        val invLow = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceContainerLow"))),
+        )
+        val invDefault = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceContainer"))),
+        )
+        val invHigh = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceContainerHigh"))),
+        )
+        val invHighest = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceContainerHighest"))),
+        )
+        val invBright = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceBright"))),
+        )
+        val invDim = ColorContrast.relativeLuminance(
+            requireNotNull(CustomThemeCodec.parseHexToColor(invertedDerived.getValue("surfaceDim"))),
+        )
+        assertTrue(invLowest <= invLow)
+        assertTrue(invLow <= invDefault)
+        assertTrue(invDefault <= invHigh)
+        assertTrue(invHigh <= invHighest)
+        assertTrue(invDim <= invBright)
+    }
+
+    @Test
+    fun mergeWithPalettePreservesPolarityAndEffectsAcrossAllCanonicalPalettes() {
+        for (palette in Palettes.ALL) {
+            val custom = CustomThemeCodec.themeFromPalette(palette, active = true)
+            val merged = CustomThemeCodec.mergeWithPalette(palette, custom)
+            assertEquals("Polarity mismatch for ${palette.key}", palette.light, merged.light)
+            assertEquals("Effects mismatch for ${palette.key}", palette.effects, merged.effects)
+        }
+    }
+
+    @Test
+    fun auditCustomThemeContrastFlagsLowContrastStatusTokensOnDarkSurfaces() {
+        val lowContrastDarkStatus = DARK_CUSTOM_COLORS.toMutableMap().apply {
+            put("ok", "#166534")
+            put("onok", "#FFFFFF")
+            put("warn", "#92400E")
+            put("onwarn", "#FFFFFF")
+            put("err", "#991B1B")
+            put("onerr", "#FFFFFF")
+        }
+        val warnings = CustomThemeCodec.auditCustomThemeContrast(lowContrastDarkStatus)
+        val labels = warnings.map { it.labelRes }.toSet()
+        val expectedStatusWarnings = setOf(
+            R.string.theme_studio_contrast_ok_bg,
+            R.string.theme_studio_contrast_ok_surf,
+            R.string.theme_studio_contrast_ok_surf2,
+            R.string.theme_studio_contrast_warn_bg,
+            R.string.theme_studio_contrast_warn_surf,
+            R.string.theme_studio_contrast_warn_surf2,
+            R.string.theme_studio_contrast_err_bg,
+            R.string.theme_studio_contrast_err_surf,
+            R.string.theme_studio_contrast_err_surf2,
+        )
+        assertEquals(expectedStatusWarnings, labels)
+        assertTrue(warnings.all { it.ratio < CustomThemeCodec.CONTRAST_AA_MIN })
+    }
+
+    @Test
     fun auditCustomThemeContrastFlagsDerivedContainerAndPrimaryContainerFailures() {
         val darkBase = Palettes.byKey("ink")
         val darkFallback = CustomThemeCodec.fallbackColorsForPalette(darkBase)
@@ -485,12 +627,12 @@ class CustomThemeCodecTest {
             "pri" to "#38BDF8",
             "sec" to "#34D399",
             "sec2" to "#FBBF24",
-            "ok" to "#166534",
-            "onok" to "#FFFFFF",
-            "warn" to "#92400E",
-            "onwarn" to "#FFFFFF",
-            "err" to "#991B1B",
-            "onerr" to "#FFFFFF",
+            "ok" to "#4ADE80",
+            "onok" to "#052E16",
+            "warn" to "#FBBF24",
+            "onwarn" to "#451A03",
+            "err" to "#FCA5A5",
+            "onerr" to "#450A0A",
         )
     }
 

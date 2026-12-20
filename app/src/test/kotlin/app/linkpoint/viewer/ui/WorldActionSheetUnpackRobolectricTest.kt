@@ -37,7 +37,7 @@ import java.util.UUID
  * resolves and passes the linkset root prim (`worldActionRoot`) rather than a tapped child prim.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class WorldActionSheetUnpackRobolectricTest {
 
     @get:Rule
@@ -149,6 +149,11 @@ class WorldActionSheetUnpackRobolectricTest {
             }
         }
 
+        val buildAccordion = composeRule.onNodeWithTag("world_action_accordion_build_inventory")
+        val _ = buildAccordion.performScrollTo().assertIsDisplayed()
+        val _ = buildAccordion.performClick()
+        composeRule.waitForIdle()
+
         val unpackChip = composeRule.onNodeWithTag("world_action_unpack")
         val _ = unpackChip.performScrollTo().assertIsDisplayed()
         val _ = unpackChip.performClick()
@@ -208,6 +213,11 @@ class WorldActionSheetUnpackRobolectricTest {
                 )
             }
         }
+
+        val buildAccordion = composeRule.onNodeWithTag("world_action_accordion_build_inventory")
+        val _ = buildAccordion.performScrollTo().assertIsDisplayed()
+        val _ = buildAccordion.performClick()
+        composeRule.waitForIdle()
 
         val unpackChip = composeRule.onNodeWithTag("world_action_unpack")
         val _ = unpackChip.performScrollTo().assertIsDisplayed()

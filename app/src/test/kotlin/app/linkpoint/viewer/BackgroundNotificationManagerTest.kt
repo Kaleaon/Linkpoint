@@ -3,10 +3,12 @@ package app.linkpoint.viewer
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.os.Build
+import app.linkpoint.core.ReconnectRestoreWatermark
 import app.linkpoint.core.ViewerSession
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
 import app.linkpoint.core.model.ConferenceChatEntry
+import app.linkpoint.core.model.ExperiencePermissionPrompt
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.model.GroupNotice
 import app.linkpoint.core.model.NotificationCategory
@@ -87,10 +89,14 @@ class BackgroundNotificationManagerTest {
         notifyLocalChat: MutableStateFlow<Boolean> = MutableStateFlow(false),
         notifyInventoryOffers: MutableStateFlow<Boolean> = MutableStateFlow(true),
         notifyWorldAlerts: MutableStateFlow<Boolean> = MutableStateFlow(true),
+        chatFlow: MutableStateFlow<List<ChatEntry>>? = null,
         groupChatFlow: MutableStateFlow<Map<UUID, List<GroupChatEntry>>>? = null,
+        conferenceChatFlow: MutableStateFlow<Map<UUID, List<ConferenceChatEntry>>>? = null,
         groupNoticesFlow: MutableStateFlow<List<GroupNotice>>? = null,
+        reconnectRestoreWatermarkFlow: MutableStateFlow<ReconnectRestoreWatermark>? = null,
         offersFlow: MutableStateFlow<List<PendingOffer>>? = null,
         scriptTeleportRequestsFlow: MutableSharedFlow<ScriptTeleportRequestEvent>? = null,
+        experiencePermissionsFlow: MutableStateFlow<List<ExperiencePermissionPrompt>>? = null,
         clock: () -> Long = { 1_700_000_000_000L },
         alertCooldownMs: Long = BackgroundNotificationManager.DEFAULT_ALERT_COOLDOWN_MS,
         keywordMatcherProvider: () -> KeywordAlertMatcher? = { null },
@@ -112,13 +118,17 @@ class BackgroundNotificationManagerTest {
             clock = clock,
             groupChatFlow = groupChatFlow ?: session.groupChat,
             groupNoticesFlow = groupNoticesFlow ?: session.groupNotices,
+            conferenceChatFlow = conferenceChatFlow ?: session.conferenceChat,
             notifyInventoryOffers = notifyInventoryOffers,
             offersFlow = offersFlow ?: session.offers,
             scriptTeleportRequestsFlow = scriptTeleportRequestsFlow ?: session.scriptTeleportRequests,
+            experiencePermissionsFlow = experiencePermissionsFlow ?: session.experiencePermissions,
             alertCooldownMs = alertCooldownMs,
             keywordMatcherProvider = keywordMatcherProvider,
             mutedIdsProvider = mutedIdsProvider ?: { session.mutedIds.value },
             isGroupMuted = isGroupMuted,
+            chatFlow = chatFlow ?: session.chat,
+            reconnectRestoreWatermarkFlow = reconnectRestoreWatermarkFlow ?: session.reconnectRestoreWatermark,
         )
         return Triple(manager, poster, session)
     }
@@ -1612,17 +1622,22 @@ class BackgroundNotificationManagerTest {
             ConversationBubblePolicy.shortcutIdFor(BackgroundNotificationChannel.KEYWORD_ALERTS, groupDeepLink),
         )
 
-        // Non-replyable keyword alerts (local chat, object IM, conference chat, or missing targetId) must return null.
+        // Conference chat shortcut IDs match pre- and post-escalation and use conv_conf_ prefix.
+        val confDeepLink = NotificationDeepLink(NotificationDestination.CONFERENCE_CHAT, conferenceId, "Ad-hoc")
+        assertEquals(
+            ConversationBubblePolicy.shortcutIdFor(BackgroundNotificationChannel.PRIVATE_IM, confDeepLink),
+            ConversationBubblePolicy.shortcutIdFor(BackgroundNotificationChannel.KEYWORD_ALERTS, confDeepLink),
+        )
+        assertEquals(
+            "conv_conf_$conferenceId",
+            ConversationBubblePolicy.shortcutIdFor(BackgroundNotificationChannel.KEYWORD_ALERTS, confDeepLink),
+        )
+
+        // Non-replyable keyword alerts (local chat or missing targetId) must return null.
         assertNull(
             ConversationBubblePolicy.shortcutIdFor(
                 BackgroundNotificationChannel.KEYWORD_ALERTS,
                 NotificationDeepLink(NotificationDestination.LOCAL_CHAT, peerId, "Local"),
-            ),
-        )
-        assertNull(
-            ConversationBubblePolicy.shortcutIdFor(
-                BackgroundNotificationChannel.KEYWORD_ALERTS,
-                NotificationDeepLink(NotificationDestination.CONFERENCE_CHAT, conferenceId, "Ad-hoc"),
             ),
         )
         assertNull(
@@ -1700,7 +1715,27 @@ class BackgroundNotificationManagerTest {
         assertEquals(ConversationBubblePolicy.DEFAULT_DESIRED_HEIGHT_DP, groupSpec.desiredHeightDp)
 
         assertNull(ConversationBubblePolicy.resolve(localKeywordSnapshot, bubblesEnabled = true, sdkInt = Build.VERSION_CODES.S))
-        assertNull(ConversationBubblePolicy.resolve(conferenceKeywordSnapshot, bubblesEnabled = true, sdkInt = Build.VERSION_CODES.S))
+        assertNull(ConversationBubblePolicy.resolve(conferenceKeywordSnapshot, bubblesEnabled = false, sdkInt = Build.VERSION_CODES.S))
+        assertNull(ConversationBubblePolicy.resolve(conferenceKeywordSnapshot, bubblesEnabled = true, sdkInt = Build.VERSION_CODES.Q))
+        val confSpec = ConversationBubblePolicy.resolve(conferenceKeywordSnapshot, bubblesEnabled = true, sdkInt = Build.VERSION_CODES.S)
+        assertNotNull(confSpec)
+        assertEquals("conv_conf_$conferenceId", confSpec!!.shortcutId)
+        assertTrue("Conference chat bubble must have isGroup = true", confSpec.isGroup)
+        assertEquals(ConversationBubblePolicy.DEFAULT_DESIRED_HEIGHT_DP, confSpec.desiredHeightDp)
+
+        val confReplyTarget = DirectReplyTarget.ConferenceChat(conferenceId, "Conference")
+        val confReplySpec = ConversationBubblePolicy.resolveForDirectReply(
+            target = confReplyTarget,
+            bubblesEnabled = true,
+            sdkInt = Build.VERSION_CODES.R,
+        )
+        assertNotNull(confReplySpec)
+        assertEquals("conv_conf_$conferenceId", confReplySpec!!.shortcutId)
+        assertTrue("DirectReply conference bubble must have isGroup = true", confReplySpec.isGroup)
+        assertEquals(
+            BackgroundNotificationManager.conferenceChatKey(conferenceId),
+            BackgroundNotificationManager.conversationKeyFor(confDeepLink),
+        )
     }
 
     @Test
@@ -2728,7 +2763,7 @@ class BackgroundNotificationManagerTest {
     }
 
     @Test
-    fun `silenced group suppresses background notifications including keyword alerts while preserving notices and unmuted groups`() {
+    fun `silenced group suppresses background notifications including keyword alerts and group notices while preserving unmuted groups`() {
         val silencedGroup = UUID.randomUUID()
         val activeGroup = UUID.randomUUID()
         var mutedGroups = setOf(silencedGroup)
@@ -2756,7 +2791,7 @@ class BackgroundNotificationManagerTest {
         assertTrue("Silenced group must not post any background notification", poster.postedConversations.isEmpty())
         assertNull(poster.latestSummary)
 
-        // Group notices remain controlled by server-side acceptNotices and are not muted by group chat mute.
+        // Group notices for a muted group must also be suppressed without mutating store or summary.
         manager.onIncomingGroupNotice(
             GroupNotice(
                 id = UUID.randomUUID(),
@@ -2768,7 +2803,10 @@ class BackgroundNotificationManagerTest {
                 timestampMs = 1_500L,
             ),
         )
-        assertEquals(1, poster.postedConversations.size)
+        val groupKey = BackgroundNotificationManager.groupChatKey(silencedGroup)
+        assertTrue("Muted group notice must not post any background notification", poster.postedConversations.isEmpty())
+        assertNull("Muted group notice must not update notification summary", poster.latestSummary)
+        assertNull("Muted group notice must not mutate unread conversation store", manager.store.snapshotFor(groupKey))
 
         // Active (unmuted) group continues to post normally.
         manager.onIncomingGroupMessage(
@@ -2776,19 +2814,70 @@ class BackgroundNotificationManagerTest {
             groupName = "Friends Guild",
             entry = GroupChatEntry(2L, activeGroup, UUID.randomUUID(), "Bob", "Ready for the event?", false, 2_000L),
         )
-        assertEquals(2, poster.postedConversations.size)
+        assertEquals(1, poster.postedConversations.size)
 
-        // Unmuting restores notifications for subsequent messages.
+        // Unmuting restores notifications for subsequent messages and notices.
         mutedGroups = emptySet()
         manager.onIncomingGroupMessage(
             groupId = silencedGroup,
             groupName = "Noisy Store",
             entry = GroupChatEntry(3L, silencedGroup, UUID.randomUUID(), "Carol", "Now unmuted", false, 3_000L),
         )
-        val groupKey = BackgroundNotificationManager.groupChatKey(silencedGroup)
         val snapshot = manager.store.snapshotFor(groupKey)
         assertNotNull(snapshot)
         assertTrue(snapshot!!.messages.any { it.text == "Now unmuted" })
+    }
+
+    @Test
+    fun `observeExperiencePermissions seeds initial prompts, posts WORLD_ALERTS for new prompts, and clears on dismissal`() {
+        val existingExpId = UUID.randomUUID()
+        val liveExpId = UUID.randomUUID()
+        val existingPrompt = ExperiencePermissionPrompt(
+            experienceId = existingExpId,
+            experienceName = "Already Active Experience",
+            description = "Existing prompt should be seeded without alerting",
+            receivedAt = 1_000L,
+        )
+        val experiencePermissions = MutableStateFlow(listOf(existingPrompt))
+        val (manager, poster, _) = createTestFixture(
+            appInForeground = MutableStateFlow(false),
+            notifyWorldAlerts = MutableStateFlow(true),
+            experiencePermissionsFlow = experiencePermissions,
+        )
+
+        manager.start()
+
+        // Initial state replay must be seeded without posting a notification.
+        assertNull(poster.postedConversations[NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID])
+
+        // A newly arriving ExperiencePermissionPrompt posts a WORLD_ALERTS notification.
+        val livePrompt = ExperiencePermissionPrompt(
+            experienceId = liveExpId,
+            experienceName = "Caledon Railway",
+            description = "Allow automatic teleports across stations",
+            receivedAt = 2_000L,
+        )
+        experiencePermissions.value = listOf(existingPrompt, livePrompt)
+
+        val card = poster.postedConversations[NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID]
+        assertNotNull("Expected WORLD_ALERTS notification for new experience permission prompt", card)
+        assertEquals(BackgroundNotificationChannel.WORLD_ALERTS, card!!.deliveryChannel)
+        assertEquals(1, card.totalUnreadCount)
+        assertEquals(
+            BackgroundNotificationManager.formatExperiencePermissionLine(livePrompt),
+            card.latestLine,
+        )
+
+        // Removing the prompt clears the active alert key and cancels the WORLD_ALERTS notification.
+        experiencePermissions.value = listOf(existingPrompt)
+        assertNull(poster.postedConversations[NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID])
+        assertTrue(NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID in poster.cancelledIds)
+
+        // Receiving the same experienceId again later re-alerts because the resolved key was cleared.
+        experiencePermissions.value = listOf(existingPrompt, livePrompt.copy(receivedAt = 3_000L))
+        val reAlerted = poster.postedConversations[NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID]
+        assertNotNull("Expected re-alert after prior experience permission prompt was resolved", reAlerted)
+        assertEquals(1, reAlerted!!.totalUnreadCount)
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -2954,5 +3043,284 @@ class BackgroundNotificationManagerTest {
         val remainingCard = poster.postedConversations[NotificationIdAllocator.WORLD_ALERTS_NOTIFICATION_ID]
         assertNotNull(remainingCard)
         assertEquals(1, remainingCard!!.totalUnreadCount)
+    }
+
+    @Test
+    fun `reconnect restore watermark suppresses duplicate notifications and still alerts on post-reconnect traffic`() {
+        val chatFlow = MutableStateFlow<List<ChatEntry>>(emptyList())
+        val groupChatFlow = MutableStateFlow<Map<UUID, List<GroupChatEntry>>>(emptyMap())
+        val conferenceChatFlow = MutableStateFlow<Map<UUID, List<ConferenceChatEntry>>>(emptyMap())
+        val groupNoticesFlow = MutableStateFlow<List<GroupNotice>>(emptyList())
+        val watermarkFlow = MutableStateFlow(ReconnectRestoreWatermark.EMPTY)
+        val (manager, poster, _) = createTestFixture(
+            chatFlow = chatFlow,
+            groupChatFlow = groupChatFlow,
+            conferenceChatFlow = conferenceChatFlow,
+            groupNoticesFlow = groupNoticesFlow,
+            reconnectRestoreWatermarkFlow = watermarkFlow,
+        )
+        manager.start()
+
+        val peerId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+        val confId = UUID.randomUUID()
+        val restoredNoticeId = UUID.randomUUID()
+        val freshNoticeId = UUID.randomUUID()
+
+        val initialIm = ChatEntry(
+            id = 10L,
+            kind = ChatKind.IM,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Pre-disconnect IM",
+            sessionId = peerId,
+            timestampMs = 1_000L,
+        )
+        val initialGroupMsg = GroupChatEntry(
+            id = 20L,
+            groupId = groupId,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Pre-disconnect group msg",
+            timestampMs = 1_100L,
+        )
+        val initialConfMsg = ConferenceChatEntry(
+            id = 30L,
+            sessionId = confId,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Pre-disconnect conference msg",
+            timestampMs = 1_200L,
+        )
+        val initialNotice = GroupNotice(
+            id = restoredNoticeId,
+            groupId = groupId,
+            groupName = "Builders",
+            senderName = "Alice",
+            subject = "Pre-disconnect notice",
+            body = "Notice body",
+            timestampMs = 1_300L,
+        )
+
+        // 1. Live pre-disconnect traffic notifies normally.
+        chatFlow.value = listOf(initialIm)
+        groupChatFlow.value = mapOf(groupId to listOf(initialGroupMsg))
+        conferenceChatFlow.value = mapOf(confId to listOf(initialConfMsg))
+        groupNoticesFlow.value = listOf(initialNotice)
+        assertEquals(4, poster.conversationPostHistory.size)
+
+        // 2. Transient disconnect teardown clears flows and watermark.
+        poster.conversationPostHistory.clear()
+        watermarkFlow.value = ReconnectRestoreWatermark.EMPTY
+        chatFlow.value = emptyList()
+        groupChatFlow.value = emptyMap()
+        conferenceChatFlow.value = emptyMap()
+        groupNoticesFlow.value = emptyList()
+
+        // 3. Reconnect publishes watermark BEFORE re-emitting restored flows -> zero duplicate notifications.
+        watermarkFlow.value = ReconnectRestoreWatermark(
+            maxChatId = initialIm.id,
+            maxGroupChatIds = mapOf(groupId to initialGroupMsg.id),
+            maxConferenceChatIds = mapOf(confId to initialConfMsg.id),
+            restoredNoticeIds = setOf(restoredNoticeId),
+        )
+        chatFlow.value = listOf(initialIm)
+        groupChatFlow.value = mapOf(groupId to listOf(initialGroupMsg))
+        conferenceChatFlow.value = mapOf(confId to listOf(initialConfMsg))
+        groupNoticesFlow.value = listOf(initialNotice)
+        assertTrue(
+            "Restored reconnect snapshot entries must not trigger duplicate notifications",
+            poster.conversationPostHistory.isEmpty(),
+        )
+
+        // 4. Subsequent post-reconnect messages with higher monotonic IDs and new notice IDs alert normally.
+        val postReconnectIm = ChatEntry(
+            id = 11L,
+            kind = ChatKind.IM,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Post-reconnect IM",
+            sessionId = peerId,
+            timestampMs = 2_000L,
+        )
+        val postReconnectGroupMsg = GroupChatEntry(
+            id = 21L,
+            groupId = groupId,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Post-reconnect group msg",
+            timestampMs = 2_100L,
+        )
+        val postReconnectConfMsg = ConferenceChatEntry(
+            id = 31L,
+            sessionId = confId,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Post-reconnect conference msg",
+            timestampMs = 2_200L,
+        )
+        val postReconnectNotice = GroupNotice(
+            id = freshNoticeId,
+            groupId = groupId,
+            groupName = "Builders",
+            senderName = "Alice",
+            subject = "Post-reconnect notice",
+            body = "New notice body",
+            timestampMs = 2_300L,
+        )
+
+        chatFlow.value = listOf(initialIm, postReconnectIm)
+        groupChatFlow.value = mapOf(groupId to listOf(initialGroupMsg, postReconnectGroupMsg))
+        conferenceChatFlow.value = mapOf(confId to listOf(initialConfMsg, postReconnectConfMsg))
+        groupNoticesFlow.value = listOf(postReconnectNotice, initialNotice)
+
+        assertEquals(4, poster.conversationPostHistory.size)
+        val imCard = poster.postedConversations.values.first { it.baseChannel == BackgroundNotificationChannel.PRIVATE_IM }
+        assertEquals(listOf("Pre-disconnect IM", "Post-reconnect IM"), imCard.inboxLines)
+        val groupCard = poster.postedConversations.values.first {
+            it.deepLink.destination == NotificationDestination.GROUP_CHAT && it.deepLink.targetId == groupId
+        }
+        assertEquals(
+            listOf(
+                "Alice: Pre-disconnect group msg",
+                "Alice: [Notice] Pre-disconnect notice — Notice body",
+                "Alice: Post-reconnect group msg",
+                "Alice: [Notice] Post-reconnect notice — New notice body",
+            ),
+            groupCard.inboxLines,
+        )
+        val confCard = poster.postedConversations.values.first {
+            it.deepLink.destination == NotificationDestination.CONFERENCE_CHAT && it.deepLink.targetId == confId
+        }
+        assertEquals(
+            listOf("Alice: Pre-disconnect conference msg", "Alice: Post-reconnect conference msg"),
+            confCard.inboxLines,
+        )
+    }
+
+    @Test
+    fun `conflated reconnect emission containing restored and new entries alerts only for new entries`() {
+        val chatFlow = MutableStateFlow<List<ChatEntry>>(emptyList())
+        val groupNoticesFlow = MutableStateFlow<List<GroupNotice>>(emptyList())
+        val watermarkFlow = MutableStateFlow(ReconnectRestoreWatermark.EMPTY)
+        val (manager, poster, _) = createTestFixture(
+            chatFlow = chatFlow,
+            groupNoticesFlow = groupNoticesFlow,
+            reconnectRestoreWatermarkFlow = watermarkFlow,
+        )
+        manager.start()
+
+        val peerId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+        val restoredNoticeId = UUID.randomUUID()
+        val freshNoticeId = UUID.randomUUID()
+
+        val restoredIm = ChatEntry(
+            id = 50L,
+            kind = ChatKind.IM,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Restored IM",
+            sessionId = peerId,
+            timestampMs = 1_000L,
+        )
+        val freshIm = ChatEntry(
+            id = 51L,
+            kind = ChatKind.IM,
+            fromId = peerId,
+            fromName = "Alice",
+            text = "Fresh IM after reconnect",
+            sessionId = peerId,
+            timestampMs = 2_000L,
+        )
+        val restoredNotice = GroupNotice(
+            id = restoredNoticeId,
+            groupId = groupId,
+            groupName = "Builders",
+            senderName = "Alice",
+            subject = "Restored Notice",
+            body = "Old",
+            timestampMs = 1_000L,
+        )
+        val freshNotice = GroupNotice(
+            id = freshNoticeId,
+            groupId = groupId,
+            groupName = "Builders",
+            senderName = "Alice",
+            subject = "Fresh Notice",
+            body = "New",
+            timestampMs = 2_000L,
+        )
+
+        // Simulate reconnect where StateFlow conflated restored + fresh entries into a single emission.
+        watermarkFlow.value = ReconnectRestoreWatermark(
+            maxChatId = restoredIm.id,
+            restoredNoticeIds = setOf(restoredNoticeId),
+        )
+        chatFlow.value = listOf(restoredIm, freshIm)
+        groupNoticesFlow.value = listOf(freshNotice, restoredNotice)
+
+        assertEquals(2, poster.conversationPostHistory.size)
+        val imCard = poster.postedConversations.values.first { it.baseChannel == BackgroundNotificationChannel.PRIVATE_IM }
+        assertEquals(listOf("Fresh IM after reconnect"), imCard.inboxLines)
+        val noticeCard = poster.postedConversations.values.first { it.baseChannel == BackgroundNotificationChannel.GROUP_CHAT }
+        assertEquals(1, noticeCard.totalUnreadCount)
+        assertEquals(listOf("Alice: [Notice] Fresh Notice — New"), noticeCard.inboxLines)
+    }
+
+    @Test
+    fun `incoming conference message stores raw text with senderName and suppresses alerts while open in bubble`() {
+        val (manager, poster, _) = createTestFixture()
+        val confId = UUID.randomUUID()
+        val aliceId = UUID.randomUUID()
+        val bobId = UUID.randomUUID()
+        val confKey = BackgroundNotificationManager.conferenceChatKey(confId)
+        val bubbleToken = Any()
+
+        manager.onIncomingConferenceMessage(
+            sessionId = confId,
+            title = "Design Sync",
+            entry = ConferenceChatEntry(
+                id = 1L,
+                sessionId = confId,
+                fromId = aliceId,
+                fromName = "Alice",
+                text = "Ready to review?",
+                outgoing = false,
+                timestampMs = 1_000L,
+            ),
+        )
+        val initial = poster.postedConversations.values.first { it.conversationKey == confKey }
+        assertTrue("Conference notification must allow direct replies", initial.allowReply)
+        assertFalse(initial.suppressBubbleNotification)
+        assertEquals(1, initial.totalUnreadCount)
+        assertEquals(listOf("Alice: Ready to review?"), initial.inboxLines)
+        assertEquals("Ready to review?", initial.messages.single().text)
+        assertEquals("Alice", initial.messages.single().senderName)
+        assertFalse(poster.conversationPostRecords.last().onlyAlertOnce)
+
+        // Open the conference in a floating chat bubble; subsequent incoming messages must be silent & suppressed.
+        manager.registerOpenBubbleConversation(bubbleToken, confKey)
+        manager.onIncomingConferenceMessage(
+            sessionId = confId,
+            title = "Design Sync",
+            entry = ConferenceChatEntry(
+                id = 2L,
+                sessionId = confId,
+                fromId = bobId,
+                fromName = "Bob",
+                text = "Joining now",
+                outgoing = false,
+                timestampMs = 2_000L,
+            ),
+        )
+        val whileOpen = poster.postedConversations.values.first { it.conversationKey == confKey }
+        assertTrue("Open conference bubble must suppress shade alert", whileOpen.suppressBubbleNotification)
+        assertEquals(0, whileOpen.totalUnreadCount)
+        assertEquals("Joining now", whileOpen.messages.last().text)
+        assertEquals("Bob", whileOpen.messages.last().senderName)
+        assertTrue(poster.conversationPostRecords.last().onlyAlertOnce)
+
+        manager.unregisterOpenBubbleConversation(bubbleToken)
     }
 }

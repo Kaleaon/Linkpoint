@@ -24,12 +24,16 @@ import app.linkpoint.core.scene.TextureEntry
 import app.linkpoint.core.scene.Vec3
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -43,7 +47,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 class BackgroundPowerProfileTest {
@@ -194,7 +197,7 @@ class BackgroundPowerProfileTest {
         FakeSim("RootDefaultPowerSim", 1000, 1001).use { root ->
             FakeSim("ChildDefaultPowerSim", 1001, 1001).use { child ->
                 val caps = ScriptedCaps()
-                val fakeMono = AtomicLong(5_000L)
+                val fakeMono = FakeMonotonicClock(5_000L)
                 val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val createdCircuits = ConcurrentHashMap<Int, app.linkpoint.core.net.Circuit>()
                 val session = ViewerSession(
@@ -212,6 +215,7 @@ class BackgroundPowerProfileTest {
                     },
                     monotonicClock = fakeMono::get,
                     backgroundPauseDelayMs = 10_000L,
+                    backgroundPauseDelay = fakeMono::awaitDelay,
                     endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
                     logoutTimeoutMs = DEFAULT_TEST_LOGOUT_TIMEOUT_MS,
                 )
@@ -245,7 +249,8 @@ class BackgroundPowerProfileTest {
 
                     // Transition to background pause -> default intervals adapt to BACKGROUND_PAUSED (25s).
                     session.setForeground(false)
-                    fakeMono.addAndGet(10_000L)
+                    fakeMono.awaitWaiter()
+                    fakeMono.advanceBy(10_000L)
                     val _ = session.powerProfile.awaitState(what = "background power profile") { it.isBackgroundPaused }
 
                     assertEquals(BackgroundPowerProfile.BACKGROUND_IDLE_AGENT_UPDATE_INTERVAL_MS, session.idleAgentUpdateIntervalMs())
@@ -273,13 +278,14 @@ class BackgroundPowerProfileTest {
         FakeSim("RootPausedOnlySim", 1000, 1001).use { root ->
             FakeSim("ChildPausedOnlySim", 1001, 1001).use { child ->
                 val caps = ScriptedCaps()
-                val fakeMono = AtomicLong(5_000L)
+                val fakeMono = FakeMonotonicClock(5_000L)
                 val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val session = ViewerSession(
                     http = caps.http(),
                     scope = sc,
                     monotonicClock = fakeMono::get,
                     backgroundPauseDelayMs = 10_000L,
+                    backgroundPauseDelay = fakeMono::awaitDelay,
                     foregroundIdleUpdateIntervalMs = 80L,
                     backgroundIdleUpdateIntervalMs = 80L,
                     endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -308,7 +314,8 @@ class BackgroundPowerProfileTest {
                     // Enter background pause and wait for the one-shot pause transition AgentUpdate on child.
                     child.agentUpdates.clear()
                     session.setForeground(false)
-                    fakeMono.addAndGet(10_000L)
+                    fakeMono.awaitWaiter()
+                    fakeMono.advanceBy(10_000L)
                     val _ = session.agentPaused.awaitState(what = "agentPaused true") { it }
                     val _ = child.awaitState(what = "initial paused child Far clamp") { sim ->
                         sim.agentUpdates
@@ -342,13 +349,14 @@ class BackgroundPowerProfileTest {
         FakeSim("RootPowerSim", 1000, 1001).use { root ->
             FakeSim("ChildPowerSim", 1001, 1001).use { child ->
                 val caps = ScriptedCaps()
-                val fakeMono = AtomicLong(5_000L)
+                val fakeMono = FakeMonotonicClock(5_000L)
                 val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 val session = ViewerSession(
                     http = caps.http(),
                     scope = sc,
                     monotonicClock = fakeMono::get,
                     backgroundPauseDelayMs = 10_000L,
+                    backgroundPauseDelay = fakeMono::awaitDelay,
                     foregroundIdleUpdateIntervalMs = 1_000L,
                     backgroundIdleUpdateIntervalMs = 2_000L,
                     endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
@@ -387,7 +395,8 @@ class BackgroundPowerProfileTest {
 
                     // Background past debounce delay -> AgentPause + BACKGROUND_THROTTLE + clamped Far on root and child.
                     session.setForeground(false)
-                    fakeMono.addAndGet(10_000L)
+                    fakeMono.awaitWaiter()
+                    fakeMono.advanceBy(10_000L)
                     val _ = session.powerProfile.awaitState(what = "background power profile") { it.isBackgroundPaused }
                     assertEquals(BackgroundPowerProfile.BACKGROUND_PAUSED, session.powerProfile.value)
                     assertEquals(
@@ -535,10 +544,15 @@ class BackgroundPowerProfileTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun avatarPrefetcherSuspendsWhileDisabledAndRunsSingleCatchUpPassOnResumeIfSceneChanged(): Unit = runBlocking {
         val tempDir = Files.createTempDirectory("prefetch-power-test").toFile()
-        val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        // Virtual-time dispatcher for the prefetcher loop (injected via the engine's
+        // ioDispatcher): its only timer is the poll interval, so advancing virtual time
+        // proves the paused loop issues zero wakeups with no wall-clock sleep or polling.
+        val scheduler = TestCoroutineScheduler()
+        val sc = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler))
         try {
             val manager = AssetCacheManager(
                 initialRootDir = tempDir,
@@ -549,7 +563,7 @@ class BackgroundPowerProfileTest {
                 cacheManager = manager,
                 scope = sc,
                 sweepIntervalMs = 60_000L,
-                ioDispatcher = Dispatchers.Default,
+                ioDispatcher = StandardTestDispatcher(scheduler),
             )
             val scene = SceneStore()
             val avatarId = UUID.randomUUID()
@@ -597,16 +611,13 @@ class BackgroundPowerProfileTest {
                 enabled = enabled,
             )
 
-            // Wait for initial foreground prefetch pass.
-            val startDeadline = System.currentTimeMillis() + 2_000L
-            while (textureRequests.get() < 1 && System.currentTimeMillis() < startDeadline) {
-                delay(15L)
-            }
+            // Initial foreground prefetch pass runs with no virtual-time advance.
+            scheduler.runCurrent()
             assertEquals("initial foreground pass should prefetch tex1", 1, textureRequests.get())
 
             // Disable prefetcher -> zero polls and zero requests while paused.
             enabled.value = false
-            delay(60L)
+            scheduler.runCurrent()
             val pollsWhenPaused = scenePolls.get()
             val requestsWhenPaused = textureRequests.get()
 
@@ -630,16 +641,14 @@ class BackgroundPowerProfileTest {
                 ),
             )
 
-            delay(180L) // 6x pollIntervalMs: must remain completely suspended with zero wakeups.
+            scheduler.advanceTimeBy(180L) // 6x pollIntervalMs of virtual time.
+            scheduler.runCurrent()
             assertEquals("paused prefetcher must issue zero polling wakeups", pollsWhenPaused, scenePolls.get())
             assertEquals("paused prefetcher must issue zero prefetch requests", requestsWhenPaused, textureRequests.get())
 
             // Resume -> runs a single catch-up pass immediately (warming tex1 + tex2 once).
             enabled.value = true
-            val resumeDeadline = System.currentTimeMillis() + 2_000L
-            while (textureRequests.get() <= requestsWhenPaused && System.currentTimeMillis() < resumeDeadline) {
-                delay(15L)
-            }
+            scheduler.runCurrent()
             assertEquals(
                 "resuming after structuralVersion change should run a single catch-up pass (2 distinct textures)",
                 requestsWhenPaused + 2,
@@ -649,9 +658,11 @@ class BackgroundPowerProfileTest {
             // Pause and resume WITHOUT changing structuralVersion -> zero extra prefetch requests.
             val requestsAfterCatchUp = textureRequests.get()
             enabled.value = false
-            delay(50L)
+            scheduler.runCurrent()
             enabled.value = true
-            delay(120L)
+            scheduler.runCurrent()
+            scheduler.advanceTimeBy(120L)
+            scheduler.runCurrent()
             assertEquals(
                 "resuming without structuralVersion change must not run a redundant prefetch pass",
                 requestsAfterCatchUp,

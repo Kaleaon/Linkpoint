@@ -12,7 +12,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -20,7 +22,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 class InventoryCrawlPerformanceTest {
@@ -129,13 +130,13 @@ class InventoryCrawlPerformanceTest {
             .filter { it.parentId != null }
             .groupBy { it.parentId!! }
 
-        val visitedOrder = CopyOnWriteArrayList<UUID>()
+        val visitedOrder = MutableStateFlow<List<UUID>>(emptyList())
 
         FakeSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
                 val session = buildConnectedSession(sim, scope, rootId, skeleton) { requestedIds ->
-                    visitedOrder.addAll(requestedIds)
+                    visitedOrder.update { it + requestedIds }
                     val folderRecords = requestedIds.map { fid ->
                         val baseCategories = initialChildrenByParent[fid].orEmpty().map { child ->
                             mapOf(
@@ -187,12 +188,23 @@ class InventoryCrawlPerformanceTest {
                 // Batch size 1, concurrency 1 so exact single-folder visit order is deterministic.
                 session.startInventoryCrawl(batchSize = 1, maxConcurrentBatches = 1, batchDelayMs = 0L)
 
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (
-                    (session.inventoryCrawlProgress.value.isCrawling || visitedOrder.size < 10) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    delay(10)
+                // Await the two StateFlows the poll read: visited>=10 cannot hold
+                // before the crawl fetches, and isCrawling=false after that is
+                // only published when the crawl job finishes, so the exact-order
+                // assertion below sees final state. Same 5_000ms guard, labelled
+                // with the last progress/visited on timeout.
+                try {
+                    val _ = combine(session.inventoryCrawlProgress, visitedOrder) { progress, visited ->
+                        progress to visited
+                    }.awaitFirst(timeoutMs = 5_000L, what = "priority-order crawl to finish") { (progress, visited) ->
+                        !progress.isCrawling && visited.size >= 10
+                    }
+                } catch (e: AssertionError) {
+                    throw AssertionError(
+                        "priority-order crawl did not finish " +
+                            "(progress=${session.inventoryCrawlProgress.value}, visited=${visitedOrder.value})",
+                        e,
+                    )
                 }
 
                 // Expected exact priority order:
@@ -216,7 +228,7 @@ class InventoryCrawlPerformanceTest {
                         trashId,
                         trashChildDiscoveredId,
                     ),
-                    visitedOrder.toList(),
+                    visitedOrder.value,
                 )
 
                 val inv = session.inventory.value
@@ -370,12 +382,25 @@ class InventoryCrawlPerformanceTest {
                 val baselineEmissions = inventoryEmissions.get()
 
                 session.startInventoryCrawl(batchSize = 8, maxConcurrentBatches = 2, batchDelayMs = 0L)
-                val deadline = System.currentTimeMillis() + 20_000L
-                while (
-                    (session.inventoryCrawlProgress.value.isCrawling || session.inventory.value.loaded.size < folderCount) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    delay(5)
+                // Await the progress+inventory StateFlows the poll read:
+                // loaded==folderCount cannot hold before the crawl merges, and
+                // isCrawling=false after that is terminal, so the emission/post
+                // counts below are final. Same 20_000ms guard, labelled with the
+                // last progress/loaded/posts on timeout.
+                try {
+                    val _ = combine(session.inventoryCrawlProgress, session.inventory) { progress, inventory ->
+                        progress to inventory
+                    }.awaitFirst(timeoutMs = 20_000L, what = "5000-folder crawl to finish") { (progress, inventory) ->
+                        !progress.isCrawling && inventory.loaded.size >= folderCount
+                    }
+                } catch (e: AssertionError) {
+                    throw AssertionError(
+                        "5000-folder crawl did not finish " +
+                            "(progress=${session.inventoryCrawlProgress.value}, " +
+                            "loaded=${session.inventory.value.loaded.size}/$folderCount, " +
+                            "posts=${batchPostCount.get()})",
+                        e,
+                    )
                 }
                 collectorJob.cancel()
 

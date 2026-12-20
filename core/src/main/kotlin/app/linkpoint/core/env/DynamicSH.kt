@@ -3,6 +3,7 @@ package app.linkpoint.core.env
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -308,6 +309,111 @@ object DynamicSH {
         return sh
     }
 
+    /** Upper radiance clamp when projecting captured HDR local probe texels into 3-band SH. */
+    const val MAX_LOCAL_PROBE_RADIANCE = 64.0
+
+    /**
+     * Projects 6 cubemap faces (`+X, -X, +Y, -Y, +Z, -Z`) of size [faceSize] x [faceSize]
+     * containing linear RGB or RGBA texels ([stride] = 4 for RGBA, 3 for RGB) into Filament's
+     * pre-scaled 3-band diffuse irradiance SH (`FloatArray(27)`).
+     *
+     * Uses exact per-texel differential solid-angle weighting normalized to `4 * PI`, the same
+     * OpenGL/Filament face direction mapping as [DynamicCubemap.faceDirectionInto], clamped-cosine
+     * band convolution (`pi, 2*pi/3, pi/4`), and `PRE_SCALE_A / pi` pre-scaling. Non-finite or
+     * negative radiance channels are clamped to `0.0`, and extreme HDR spikes are clamped to
+     * [MAX_LOCAL_PROBE_RADIANCE] for numerical stability.
+     *
+     * Returns `null` if [faceSize] <= 0, [stride] < 3, or [facesLinear] does not supply 6 faces
+     * with at least `faceSize * faceSize * stride` floats each.
+     */
+    fun projectCubemapMip(
+        faceSize: Int,
+        facesLinear: Array<FloatArray>,
+        stride: Int = 4,
+    ): FloatArray? {
+        if (faceSize <= 0 || stride < 3 || facesLinear.size < DynamicCubemap.FACE_COUNT) return null
+        val requiredLength = faceSize * faceSize * stride
+        for (face in 0 until DynamicCubemap.FACE_COUNT) {
+            if (facesLinear[face].size < requiredLength) return null
+        }
+
+        val acc = Array(9) { DoubleArray(3) }
+        val dir = DoubleArray(3)
+        val yBasis = DoubleArray(9)
+        val invSize = 1.0 / faceSize
+        val texelArea = 4.0 * invSize * invSize
+        var totalSolidAngle = 0.0
+
+        for (face in 0 until DynamicCubemap.FACE_COUNT) {
+            val pixels = facesLinear[face]
+            for (y in 0 until faceSize) {
+                val v = (y + 0.5) * invSize
+                val tc = 2.0 * v - 1.0
+                for (x in 0 until faceSize) {
+                    val u = (x + 0.5) * invSize
+                    val sc = 2.0 * u - 1.0
+                    val distSq = 1.0 + sc * sc + tc * tc
+                    val dOmega = texelArea / (distSq * sqrt(distSq))
+                    totalSolidAngle += dOmega
+
+                    DynamicCubemap.faceDirectionInto(face, u, v, dir)
+                    basis(dir[0], dir[1], dir[2], yBasis)
+
+                    val base = (y * faceSize + x) * stride
+                    val r = sanitizeLocalProbeChannel(pixels[base])
+                    val g = sanitizeLocalProbeChannel(pixels[base + 1])
+                    val b = sanitizeLocalProbeChannel(pixels[base + 2])
+                    for (lm in 0 until 9) {
+                        val w = dOmega * yBasis[lm]
+                        acc[lm][0] += w * r
+                        acc[lm][1] += w * g
+                        acc[lm][2] += w * b
+                    }
+                }
+            }
+        }
+
+        if (totalSolidAngle <= 0.0) return null
+        val norm = (4.0 * PI) / totalSolidAngle
+        val sh = FloatArray(SH_COEFFS)
+        for (lm in 0 until 9) {
+            val scale = norm * BAND_FACTOR[BAND_OF[lm]] * (PRE_SCALE_A[lm] / PI)
+            sh[lm * 3] = (acc[lm][0] * scale).toFloat()
+            sh[lm * 3 + 1] = (acc[lm][1] * scale).toFloat()
+            sh[lm * 3 + 2] = (acc[lm][2] * scale).toFloat()
+        }
+        return sh
+    }
+
+    /**
+     * Convenience overload of [projectCubemapMip] for linear `RGBA8` (`UBYTE`) cubemap mip
+     * readbacks (used when `LocalProbeCapturePass` falls back to `RGBA8` offscreen targets with
+     * post-processing disabled).
+     */
+    fun projectCubemapMipRgba8(
+        faceSize: Int,
+        facesRgbaBytes: Array<ByteArray>,
+    ): FloatArray? {
+        if (faceSize <= 0 || facesRgbaBytes.size < DynamicCubemap.FACE_COUNT) return null
+        val requiredBytes = faceSize * faceSize * 4
+        for (face in 0 until DynamicCubemap.FACE_COUNT) {
+            if (facesRgbaBytes[face].size < requiredBytes) return null
+        }
+        val floatFaces = Array(DynamicCubemap.FACE_COUNT) { face ->
+            val src = facesRgbaBytes[face]
+            FloatArray(requiredBytes) { idx ->
+                (src[idx].toInt() and 0xFF) * (1f / 255f)
+            }
+        }
+        return projectCubemapMip(faceSize = faceSize, facesLinear = floatFaces, stride = 4)
+    }
+
+    private fun sanitizeLocalProbeChannel(value: Float): Double {
+        if (!value.isFinite() || value <= 0f) return 0.0
+        val d = value.toDouble()
+        return if (d > MAX_LOCAL_PROBE_RADIANCE) MAX_LOCAL_PROBE_RADIANCE else d
+    }
+
     /**
      * Derives the pre-scaled irradiance SH for one resolved frame: the sky's gradient +
      * sun/moon glows, projected, convolved and pre-scaled. Directions come from [state];
@@ -445,7 +551,11 @@ object DynamicSH {
         return fp
     }
 
-    private fun quantize(value: Float, step: Float): Long = if (step <= 0f) 0L else Math.round(value / step).toLong()
+    private fun quantize(value: Float, step: Float): Long {
+        if (step <= 0f) return 0L
+        val scaled = value / step
+        return if (scaled.isNaN()) 0L else scaled.roundToInt().toLong()
+    }
 
     /**
      * Irradiance in one direction from pre-scaled SH coefficients, evaluated directly with

@@ -45,6 +45,9 @@ import app.linkpoint.core.login.LoginClient
 import app.linkpoint.viewer.AppVersion
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.ui.components.ResponsiveLazyColumn
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedIconButton
@@ -237,11 +240,10 @@ fun HelpAndGridStatusScreen(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 780.dp)
-                .testTag("help_grid_status_screen"),
+        ResponsiveLazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            listModifier = Modifier.testTag("help_grid_status_screen"),
+            maxWidth = 780.dp,
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -364,9 +366,10 @@ fun HelpAndGridStatusScreen(
                     }
 
                     copiedNotice?.let { notice ->
+                        val noticeColors = cs.opaqueContainerColors(ContainerTone.PRIMARY)
                         Surface(
                             shape = MaterialTheme.shapes.small,
-                            color = cs.primaryContainer.copy(alpha = 0.45f),
+                            color = noticeColors.container,
                             border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.4f)),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -376,7 +379,7 @@ fun HelpAndGridStatusScreen(
                             Text(
                                 text = notice,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = cs.onPrimaryContainer,
+                                color = noticeColors.content,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
                         }

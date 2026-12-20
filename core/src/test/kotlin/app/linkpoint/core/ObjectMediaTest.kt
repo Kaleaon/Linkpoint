@@ -1,24 +1,36 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.llsd.asLlsdList
+import app.linkpoint.core.llsd.asLlsdMap
 import app.linkpoint.core.mock.ObjectPackets
 import app.linkpoint.core.mock.ObjectSpec
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Msg
 import app.linkpoint.core.scene.MediaEntry
 import app.linkpoint.core.scene.MediaVersion
 import app.linkpoint.core.scene.ObjectChange
 import app.linkpoint.core.scene.ObjectDecoder
 import app.linkpoint.core.scene.ObjectMedia
+import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.Vec3
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 
 class ObjectMediaTest {
     private val updateId = UUID.fromString("11111111-2222-3333-4444-555555555555")
@@ -257,11 +269,203 @@ class ObjectMediaTest {
         assertTrue(store.drainKilledFullIds().isEmpty())
     }
 
-    private fun objectUpdatePacket(spec: ObjectSpec) = app.linkpoint.core.net.Received(Msg.ObjectUpdate, ObjectPackets.full(spec))
+    @Test fun serializeEntryAndUpdatePayloadRoundTripAllFifteenFields() {
+        val objectId = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        val fullEntry = MediaEntry(
+            homeUrl = "https://shop.example.org/catalog",
+            currentUrl = "https://shop.example.org/catalog?page=2",
+            autoLoop = true,
+            autoPlay = true,
+            autoScale = true,
+            autoZoom = true,
+            controls = ObjectMedia.CONTROLS_MINI,
+            widthPx = 1280,
+            heightPx = 720,
+            altImageEnable = true,
+            firstClickInteract = true,
+            whitelistEnable = true,
+            whitelist = listOf("https://shop.example.org/*", "https://cdn.example.org/*"),
+            permsInteract = ObjectMediaPlayback.PERM_OWNER or ObjectMediaPlayback.PERM_GROUP,
+            permsControl = ObjectMediaPlayback.PERM_OWNER,
+        )
+        val serializedMap = ObjectMedia.serializeEntry(fullEntry)
+        assertEquals(15, serializedMap.size)
+        assertEquals(fullEntry, ObjectMedia.parseEntry(serializedMap))
 
-    // The session-level fetch (ViewerSession.fetchObjectMedia) is not unit-tested
-    // here: it needs a live cap HTTP endpoint, which the sandbox cannot provide
-    // (the MockGrid socket block). Its pure pieces — version comparison, response
-    // parsing, id stability — are pinned above, and the live leg is owed against
-    // the local OpenSim MoapModule.
+        val payload = ObjectMedia.updatePayload(objectId, listOf(fullEntry, null, MediaEntry(homeUrl = "https://example.org/f2")))
+        val xml = Llsd.toXml(payload)
+        val parsed = Llsd.parseXml(xml).asLlsdMap()
+        assertNotNull(parsed)
+        assertEquals("UPDATE", parsed!!["verb"])
+        assertEquals(objectId, parsed["object_id"])
+        val rawData = parsed["object_media_data"].asLlsdList()
+        assertNotNull(rawData)
+        assertEquals(3, rawData!!.size)
+        assertNull(rawData[1])
+
+        val (roundTripped, _) = ObjectMedia.parseResponse(parsed)
+        assertEquals(3, roundTripped.size)
+        assertEquals(fullEntry, roundTripped[0])
+        assertNull(roundTripped[1])
+        assertEquals(MediaEntry(homeUrl = "https://example.org/f2"), roundTripped[2])
+    }
+
+    @Test fun viewerSessionUpdateObjectMediaSetsHasMediaPostsUpdatePreservesUntouchedFacesAndRemovesMedia() = runBlocking {
+        val objId = UUID.randomUUID()
+        val localId = 5L
+        val mediaCapUrl = "http://127.0.0.1:9199/cap/ObjectMedia"
+        val seedCapUrl = "http://127.0.0.1:9199/cap/seed"
+        val postedPayloads = CopyOnWriteArrayList<Map<String, Any?>>()
+        var versionCounter = 1
+        var latestMediaData: Any? = null
+        val fakeHttp = FakeHttp { url, body ->
+            when (url) {
+                seedCapUrl -> HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("ObjectMedia" to mediaCapUrl)).toByteArray(Charsets.UTF_8),
+                )
+
+                mediaCapUrl -> {
+                    val reqMap = Llsd.parseXml(body).asLlsdMap().orEmpty()
+                    if (reqMap["verb"] == "UPDATE") {
+                        val _ = postedPayloads.add(reqMap)
+                        latestMediaData = reqMap["object_media_data"]
+                        val nextVersion = "x-mv:${(++versionCounter).toString().padStart(10, '0')}/$updateId"
+                        HttpResponse(
+                            200,
+                            Llsd.toXml(
+                                mapOf(
+                                    "object_media_data" to latestMediaData,
+                                    "media_version" to nextVersion,
+                                ),
+                            ).toByteArray(Charsets.UTF_8),
+                        )
+                    } else {
+                        HttpResponse(404, ByteArray(0))
+                    }
+                }
+
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        FakeSim().use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = createTestViewerSession(fakeHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(loginResult(sim, seedCap = seedCapUrl))
+                val _ = session.scene.awaitObject(localId)
+                val existingFace1 = MediaEntry(
+                    homeUrl = "https://existing.example.org/face1",
+                    currentUrl = "https://existing.example.org/face1",
+                    widthPx = 512,
+                    heightPx = 512,
+                )
+                session.scene.updateObjectLocal(localId) {
+                    it.copy(fullId = objId)
+                }
+                session.scene.applyObjectMedia(objId, listOf(null, existingFace1), version1)
+
+                session.capabilities.awaitStateValue(what = "ObjectMedia capability") { caps ->
+                    caps["ObjectMedia"]
+                }
+
+                val newFace0 = MediaEntry(
+                    homeUrl = "https://shop.example.org/catalog",
+                    currentUrl = "https://shop.example.org/catalog",
+                    autoPlay = true,
+                    autoScale = true,
+                    widthPx = 1024,
+                    heightPx = 512,
+                    firstClickInteract = true,
+                    permsInteract = ObjectMediaPlayback.PERM_OWNER,
+                    permsControl = ObjectMediaPlayback.PERM_OWNER,
+                )
+                val applyResult = session.updateObjectMedia(localId, listOf(0), newFace0)
+                assertTrue(applyResult.isSuccess)
+                assertEquals(1, postedPayloads.size)
+                assertEquals("UPDATE", postedPayloads[0]["verb"])
+                assertEquals(objId, postedPayloads[0]["object_id"])
+
+                val updatedObj = session.scene.get(localId)!!
+                assertTrue(updatedObj.textures!!.face(0).hasMedia)
+                assertFalse(updatedObj.textures.face(1).hasMedia)
+                assertEquals(newFace0, updatedObj.mediaEntries[0])
+                assertEquals(existingFace1, updatedObj.mediaEntries[1])
+                assertNotNull(session.mediaImplFor(objId, 0))
+
+                // Out-of-range pixel size (> 2048) is rejected before sending
+                val invalidSizeResult = session.updateObjectMedia(
+                    localId,
+                    listOf(0),
+                    newFace0.copy(widthPx = ObjectMediaPlayback.MAX_TEXTURE_SIZE + 1),
+                )
+                assertTrue(invalidSizeResult.isFailure)
+                assertEquals(1, postedPayloads.size)
+
+                // Remove media from face 0 while preserving face 1
+                val removeResult = session.updateObjectMedia(localId, listOf(0), null)
+                assertTrue(removeResult.isSuccess)
+                assertEquals(2, postedPayloads.size)
+                val removeRawData = postedPayloads[1]["object_media_data"].asLlsdList()!!
+                assertNull(removeRawData[0])
+                assertNotNull(removeRawData[1])
+
+                val afterRemove = session.scene.get(localId)!!
+                assertFalse(afterRemove.textures!!.face(0).hasMedia)
+                assertNull(afterRemove.mediaEntries[0])
+                assertEquals(existingFace1, afterRemove.mediaEntries[1])
+                assertNull(session.mediaImplFor(objId, 0))
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    @Test fun viewerSessionUpdateObjectMediaRejectsMissingCapAndOutOfRangeSize() = runBlocking {
+        val objId = UUID.randomUUID()
+        val localId = 5L
+        val fakeHttp = FakeHttp { _, _ -> HttpResponse(404, ByteArray(0)) }
+        FakeSim().use { sim ->
+            val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val session = createTestViewerSession(fakeHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+            try {
+                session.connect(loginResult(sim, seedCap = ""))
+                val _ = session.scene.awaitObject(localId)
+                session.scene.updateObjectLocal(localId) { it.copy(fullId = objId) }
+
+                val missingCapResult = session.updateObjectMedia(
+                    localId,
+                    listOf(0),
+                    MediaEntry(homeUrl = "https://example.org", widthPx = 1024, heightPx = 512),
+                )
+                assertTrue(missingCapResult.isFailure)
+            } finally {
+                session.logout()
+                sc.cancel()
+            }
+        }
+    }
+
+    private fun loginResult(sim: FakeSim, seedCap: String = "") = app.linkpoint.core.login.LoginResult(
+        agentId = sim.agent.toString(),
+        sessionId = UUID.randomUUID().toString(),
+        secureSessionId = "",
+        circuitCode = 99,
+        simIp = "127.0.0.1",
+        simPort = sim.socket.localPort,
+        seedCapability = seedCap,
+        firstName = "Builder",
+        lastName = "One",
+        regionX = 256000,
+        regionY = 256256,
+        message = "",
+        buddies = emptyList(),
+        inventoryRootId = null,
+        mfaHash = null,
+        raw = emptyMap(),
+    )
+
+    private fun objectUpdatePacket(spec: ObjectSpec) = app.linkpoint.core.net.Received(Msg.ObjectUpdate, ObjectPackets.full(spec))
 }

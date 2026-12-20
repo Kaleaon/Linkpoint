@@ -75,7 +75,7 @@ object LpLayoutPackDescriptors {
             navChromeName = "BOTTOM_DOCK",
             navModel = LpNavModel.TABS,
             densityProfile = LpDensityProfile.COMFORTABLE,
-            spacingUnitDp = 12,
+            spacingUnitDp = 14,
             gapDp = 12,
         ),
         LpLayoutPackDescriptor(
@@ -124,7 +124,7 @@ object LpLayoutPackDescriptors {
             navChromeName = "ORBITAL_HUD",
             navModel = LpNavModel.TABS,
             densityProfile = LpDensityProfile.STANDARD,
-            spacingUnitDp = 10,
+            spacingUnitDp = 12,
             gapDp = 10,
         ),
         LpLayoutPackDescriptor(
@@ -132,7 +132,7 @@ object LpLayoutPackDescriptors {
             navChromeName = "COMPACT_DOCK",
             navModel = LpNavModel.RAIL,
             densityProfile = LpDensityProfile.COMPACT,
-            spacingUnitDp = 8,
+            spacingUnitDp = 10,
             gapDp = 8,
         ),
         LpLayoutPackDescriptor(
@@ -196,7 +196,7 @@ object LpLayoutPackDescriptors {
             navChromeName = "PSP_XMB",
             navModel = LpNavModel.TILES,
             densityProfile = LpDensityProfile.STANDARD,
-            spacingUnitDp = 10,
+            spacingUnitDp = 12,
             gapDp = 10,
         ),
         LpLayoutPackDescriptor(
@@ -204,7 +204,7 @@ object LpLayoutPackDescriptors {
             navChromeName = "MAC_AQUA",
             navModel = LpNavModel.TABS,
             densityProfile = LpDensityProfile.STANDARD,
-            spacingUnitDp = 10,
+            spacingUnitDp = 12,
             gapDp = 10,
         ),
         LpLayoutPackDescriptor(
@@ -262,6 +262,8 @@ object LpLayoutPackDescriptors {
         "modern-glass" to "liquid_glass",
         "windows-phone-metro" to "metro",
         "ink-terminal-modern" to "terminal",
+        "psp-xmb" to "psp_xmb",
+        "mac-aqua" to "mac_aqua",
     )
 
     /**

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -89,6 +90,11 @@ class VoiceChannelSession(
     private val powerProfile: StateFlow<BackgroundPowerProfile> = MutableStateFlow(BackgroundPowerProfile.FOREGROUND),
     /** Monotonic clock in milliseconds for spatial throttle deadlines. */
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
+    /**
+     * Invoked synchronously inside ICE failure teardown before [state] transitions to [VoiceSessionState.FAILED],
+     * allowing the controller to park offline recovery or schedule retries without racing state observers.
+     */
+    private val onIceFailed: () -> Unit = {},
 ) {
     private val scope: CoroutineScope =
         CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
@@ -132,8 +138,17 @@ class VoiceChannelSession(
 
     private val _audioFocusSuspended = MutableStateFlow(false)
 
-    /** True while platform audio focus has suspended local microphone capture. */
+    /** True while platform audio focus has suspended local microphone capture and remote voice audio. */
     val audioFocusSuspended: StateFlow<Boolean> = _audioFocusSuspended
+
+    private val audioFocusVersion = AtomicLong(0L)
+    private val _audioFocusSuspendedVersioned = MutableStateFlow(0L to false)
+    internal val audioFocusSuspendedVersioned: StateFlow<Pair<Long, Boolean>> = _audioFocusSuspendedVersioned
+
+    private fun updateAudioFocusSuspended(suspended: Boolean) {
+        _audioFocusSuspended.value = suspended
+        _audioFocusSuspendedVersioned.value = audioFocusVersion.incrementAndGet() to suspended
+    }
 
     @Volatile
     var isPrimary: Boolean = true
@@ -194,8 +209,11 @@ class VoiceChannelSession(
     private val pendingSpatial: AtomicReference<SpatialUpdate?> = AtomicReference(null)
     private var lastSentSpatial: SpatialUpdate? = null
     private val spatialWake = Channel<Unit>(Channel.CONFLATED)
-    private val _spatialTickerWakeCount = AtomicLong(0L)
-    internal val spatialTickerWakeCount: Long get() = _spatialTickerWakeCount.get()
+    private val _spatialTickerWakeCount = MutableStateFlow(0L)
+    internal val spatialTickerWakeCount: Long get() = _spatialTickerWakeCount.value
+
+    /** [spatialTickerWakeCount] as a flow, so tests await the emission instead of polling it. */
+    internal val spatialTickerWakeCountFlow: StateFlow<Long> = _spatialTickerWakeCount.asStateFlow()
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -217,7 +235,11 @@ class VoiceChannelSession(
         _state.value = VoiceSessionState.CONNECTING
         try {
             val provisionUrl = caps()["ProvisionVoiceAccountRequest"]
-                ?: throw VoiceException("ProvisionVoiceAccountRequest cap not granted", VoiceFailureKind.PERMANENT)
+                ?: throw VoiceException(
+                    message = "ProvisionVoiceAccountRequest cap not granted",
+                    kind = VoiceFailureKind.PERMANENT,
+                    failure = VoiceFailure.MissingCapability("ProvisionVoiceAccountRequest"),
+                )
             val channelFields = LinkedHashMap<String, Any?>()
             isSpatial = spec is VoiceChannelSpec.Local
 
@@ -301,6 +323,10 @@ class VoiceChannelSession(
                     message = provisionResult.reason,
                     kind = if (provisionResult.retryable) VoiceFailureKind.TRANSIENT else VoiceFailureKind.PERMANENT,
                     httpStatus = provisionResult.httpCode,
+                    failure = VoiceFailure.SignalingError(
+                        httpCode = provisionResult.httpCode,
+                        detail = provisionResult.reason,
+                    ),
                 )
             }
             viewerSession = answer.viewerSession
@@ -405,7 +431,7 @@ class VoiceChannelSession(
         _hasMicrophoneCapture.value = false
         _listenOnly.value = false
         _moderatorMuted.value = false
-        _audioFocusSuspended.value = false
+        updateAudioFocusSuspended(false)
     }
 
     // ------------------------------------------------------------------
@@ -421,6 +447,21 @@ class VoiceChannelSession(
         }
         microphoneEnabled = enabled
         currentPeer?.setMicrophoneEnabled(enabled)
+    }
+
+    /**
+     * Re-acquire platform audio focus and unmute remote speaker playback without
+     * changing local microphone mute, listen-only, or moderator-mute state.
+     *
+     * @return `true` if audio focus is active (or was successfully reacquired), `false` if
+     *   the session is not connected or the platform denied the focus request.
+     */
+    fun resumeAudioFocus(): Boolean {
+        val currentPeer = peer ?: return false
+        if (_state.value != VoiceSessionState.CONNECTED) return false
+        val resumed = currentPeer.resumeAudioFocus()
+        updateAudioFocusSuspended(!resumed)
+        return resumed
     }
 
     /**
@@ -458,24 +499,53 @@ class VoiceChannelSession(
     // over SLData as "m" frames.
     // ------------------------------------------------------------------
 
+    /** Mute one participant's voice (moderator action) with typed failure details. */
+    suspend fun moderateMuteResult(agentId: UUID): VoiceActionResult = moderateResult(VoiceModeration.Operand.MUTE, agentId)
+
+    /** Unmute one participant's voice (moderator action) with typed failure details. */
+    suspend fun moderateUnmuteResult(agentId: UUID): VoiceActionResult = moderateResult(VoiceModeration.Operand.UNMUTE, agentId)
+
+    /** Mute everyone's voice (sticky on the server — late joiners arrive muted) with typed failure details. */
+    suspend fun moderateMuteAllResult(): VoiceActionResult = moderateResult(VoiceModeration.Operand.MUTE_ALL, null)
+
+    /** Unmute everyone's voice with typed failure details. */
+    suspend fun moderateUnmuteAllResult(): VoiceActionResult = moderateResult(VoiceModeration.Operand.UNMUTE_ALL, null)
+
     /** Mute one participant's voice (moderator action). */
-    suspend fun moderateMute(agentId: UUID): Boolean = moderate(VoiceModeration.Operand.MUTE, agentId)
+    suspend fun moderateMute(agentId: UUID): Boolean = moderateMuteResult(agentId).isSuccess
 
     /** Unmute one participant's voice (moderator action). */
-    suspend fun moderateUnmute(agentId: UUID): Boolean = moderate(VoiceModeration.Operand.UNMUTE, agentId)
+    suspend fun moderateUnmute(agentId: UUID): Boolean = moderateUnmuteResult(agentId).isSuccess
 
     /** Mute everyone's voice (sticky on the server — late joiners arrive muted). */
-    suspend fun moderateMuteAll(): Boolean = moderate(VoiceModeration.Operand.MUTE_ALL, null)
+    suspend fun moderateMuteAll(): Boolean = moderateMuteAllResult().isSuccess
 
     /** Unmute everyone's voice. */
-    suspend fun moderateUnmuteAll(): Boolean = moderate(VoiceModeration.Operand.UNMUTE_ALL, null)
+    suspend fun moderateUnmuteAll(): Boolean = moderateUnmuteAllResult().isSuccess
 
-    private suspend fun moderate(operand: VoiceModeration.Operand, agentId: UUID?): Boolean {
-        val cap = caps()["SpatialVoiceModerationRequest"] ?: return false
+    private suspend fun moderateResult(operand: VoiceModeration.Operand, agentId: UUID?): VoiceActionResult {
+        val cap = caps()["SpatialVoiceModerationRequest"]
+            ?: return VoiceActionResult.Failure(
+                VoiceFailure.MissingCapability("SpatialVoiceModerationRequest"),
+            )
         return try {
-            signaling.moderate(cap, operand, agentId).successful
+            val reply = signaling.moderate(cap, operand, agentId)
+            if (reply.successful) {
+                VoiceActionResult.Success
+            } else {
+                VoiceActionResult.Failure(
+                    VoiceFailure.SignalingError(
+                        httpCode = reply.httpCode,
+                        detail = "SpatialVoiceModerationRequest failed (HTTP ${reply.httpCode})",
+                    ),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            false
+            VoiceActionResult.Failure(
+                VoiceFailure.SignalingError(detail = e.message?.takeIf { it.isNotBlank() }),
+            )
         }
     }
 
@@ -554,7 +624,7 @@ class VoiceChannelSession(
                 }
                 val latest = pendingSpatial.get() ?: continue
                 if (latest == lastSentSpatial) continue
-                _spatialTickerWakeCount.incrementAndGet()
+                _spatialTickerWakeCount.update { it + 1L }
                 if (sendData(SlData.spatialFrame(latest.sp, latest.sh, latest.lp, latest.lh))) {
                     lastSentSpatial = latest
                     lastSentAtMs = monotonicClock()
@@ -752,6 +822,7 @@ class VoiceChannelSession(
         val callerJob = coroutineContext[Job]
         withContext(NonCancellable) {
             cancelIceDisconnectGraceTimer()
+            onIceFailed()
             _events.tryEmit(VoiceEvent.IceConnectionFailed)
             fail(reason)
             cancelSessionCoroutines(callerJob)
@@ -798,7 +869,7 @@ class VoiceChannelSession(
         }
 
         override fun onAudioFocusSuspendedChanged(suspended: Boolean) {
-            _audioFocusSuspended.value = suspended
+            updateAudioFocusSuspended(suspended)
         }
     }
 

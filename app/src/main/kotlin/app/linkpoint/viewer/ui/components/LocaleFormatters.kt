@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.ui.components
 
+import app.linkpoint.core.util.LocaleCollation
+import app.linkpoint.viewer.locale.AppLanguages
 import java.text.DecimalFormatSymbols
 import java.text.NumberFormat
 import java.time.Instant
@@ -7,6 +9,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Stateless, locale-aware formatting helpers for user-facing Compose UI text.
@@ -112,12 +115,85 @@ object LocaleFormatters {
         locale: Locale = Locale.getDefault(),
     ): Float? = normalizeDecimalString(raw, locale)?.toFloatOrNull()?.takeIf(Float::isFinite)
 
-    /** Format a Linden Dollar amount with locale-aware grouping separators (default `"L$ %s"`). */
+    /**
+     * Format a Linden Dollar amount with locale-aware grouping separators (default `"L$ %s"`).
+     * Wraps the formatted currency token in LRI/PDI when [locale] is RTL so `L$` and digits stay
+     * visually atomic, while leaving LTR outputs unchanged.
+     */
     fun formatLinden(
         amount: Int,
         template: String = "L$ %s",
         locale: Locale = Locale.getDefault(),
-    ): String = applyTemplate(formatInteger(amount, locale), template, locale)
+    ): String = isolateLtr(applyTemplate(formatInteger(amount, locale), template, locale), locale)
+
+    /**
+     * Format the unknown/unavailable Linden Dollar fallback (`"L$ —"`), wrapped in LRI/PDI when
+     * [locale] is RTL so the currency prefix and em-dash stay visually atomic while leaving LTR
+     * outputs unchanged.
+     */
+    fun lindenFallback(locale: Locale = Locale.getDefault()): String = isolateLtr(LINDEN_FALLBACK, locale)
+
+    /**
+     * Return a locale-aware directional flow arrow: `"←"` in RTL locales (matching `values-ar`
+     * string catalogs) and `"→"` in LTR locales.
+     */
+    fun directionalArrow(locale: Locale = Locale.getDefault()): String = if (isRtlLocale(locale)) RTL_ARROW else LTR_ARROW
+
+    /**
+     * Format a signed Linden Dollar amount as an atomic LTR currency token (isolated with LRI/PDI
+     * when [locale] is RTL). Negative values render with a leading `-` before `L$` (e.g.,
+     * `-L$ 250` or `-L$250`), while non-negative values render with `+L$` when
+     * [alwaysShowPositiveSign] is `true` or plain `L$` otherwise.
+     */
+    fun formatSignedLinden(
+        amount: Int,
+        alwaysShowPositiveSign: Boolean = false,
+        spaceAfterSymbol: Boolean = true,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val separator = if (spaceAfterSymbol) " " else ""
+        val magnitude = formatInteger(abs(amount.toLong()), locale)
+        val formatted = when {
+            amount < 0 -> "-L$$separator$magnitude"
+            alwaysShowPositiveSign -> "+L$$separator$magnitude"
+            else -> "L$$separator$magnitude"
+        }
+        return isolateLtr(formatted, locale)
+    }
+
+    /** Returns `true` when [locale] uses a Right-to-Left script (e.g. Arabic, Hebrew, Persian). */
+    fun isRtlLocale(locale: Locale = Locale.getDefault()): Boolean = AppLanguages.isRtl(AppLanguages.SYSTEM_DEFAULT_TAG, systemLocale = locale)
+
+    /**
+     * Wrap an inherently Left-to-Right token (such as an `L$` currency value, signed number,
+     * timestamp, or URL) in Unicode LRI/PDI (`U+2066`..`U+2069`) when [locale] is RTL.
+     *
+     * Returns [text] unchanged for LTR locales, empty strings, or strings already wrapped in an
+     * outer LRI/PDI isolate.
+     */
+    fun isolateLtr(
+        text: String,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        if (text.isEmpty() || !isRtlLocale(locale) || hasOuterIsolate(text, LRI)) return text
+        return "$LRI$text$PDI"
+    }
+
+    /**
+     * Wrap a dynamic identifier (such as an avatar, group, object, parcel, or region name) in
+     * Unicode FSI/PDI (`U+2068`..`U+2069`) when [locale] is RTL so its own script direction is
+     * inferred independently without scrambling surrounding prose.
+     *
+     * Returns [text] unchanged for LTR locales, empty strings, or strings already wrapped in an
+     * outer directional isolate (`LRI`, `RLI`, or `FSI` matched with `PDI`).
+     */
+    fun isolateBidi(
+        text: String,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        if (text.isEmpty() || !isRtlLocale(locale) || hasOuterIsolate(text)) return text
+        return "$FSI$text$PDI"
+    }
 
     /** Format a byte count into B / KB / MB using [locale] and optional localized unit templates. */
     fun formatByteSize(
@@ -277,6 +353,48 @@ object LocaleFormatters {
         locale: Locale = Locale.getDefault(),
     ): Float? = parseDecimal(input, locale)?.toFloat()?.takeIf { it.isFinite() }
 
+    /**
+     * Compare two non-null strings using [locale] collation at [java.text.Collator.SECONDARY]
+     * strength (case-insensitive, accent-aware). Resolves [Locale.getDefault] at call time.
+     */
+    fun compareStrings(
+        a: String,
+        b: String,
+        locale: Locale = Locale.getDefault(),
+        descending: Boolean = false,
+    ): Int = LocaleCollation.compare(a, b, locale = locale, descending = descending)
+
+    /**
+     * Compare two nullable strings using [locale] collation at [java.text.Collator.SECONDARY]
+     * strength, trimming whitespace and always placing `null` or blank values last (regardless of
+     * [descending]). Resolves [Locale.getDefault] at call time.
+     */
+    fun compareNullableStringsBlankLast(
+        a: String?,
+        b: String?,
+        locale: Locale = Locale.getDefault(),
+        descending: Boolean = false,
+    ): Int = LocaleCollation.compareNullableBlankLast(a, b, locale = locale, descending = descending)
+
+    /**
+     * Return a single-sort-pass [Comparator] for non-null strings using [locale] collation at
+     * [java.text.Collator.SECONDARY] strength. Resolves [Locale.getDefault] at call time.
+     */
+    fun stringComparator(
+        locale: Locale = Locale.getDefault(),
+        descending: Boolean = false,
+    ): Comparator<String> = LocaleCollation.stringComparator(locale = locale, descending = descending)
+
+    /**
+     * Return a single-sort-pass [Comparator] for nullable strings using [locale] collation at
+     * [java.text.Collator.SECONDARY] strength, trimming whitespace and always placing `null` or
+     * blank values last (regardless of [descending]). Resolves [Locale.getDefault] at call time.
+     */
+    fun nullableBlankLastComparator(
+        locale: Locale = Locale.getDefault(),
+        descending: Boolean = false,
+    ): Comparator<String?> = LocaleCollation.nullableBlankLastComparator(locale = locale, descending = descending)
+
     private fun normalizeDecimalString(
         raw: String,
         locale: Locale,
@@ -323,6 +441,36 @@ object LocaleFormatters {
         return normalized.toString()
     }
 
+    private fun hasOuterIsolate(
+        text: String,
+        openingMark: Char? = null,
+    ): Boolean {
+        if (text.length < 2 || text.last() != PDI) return false
+        val first = text.first()
+        if (openingMark != null) {
+            if (first != openingMark) return false
+        } else if (first != LRI && first != RLI && first != FSI) {
+            return false
+        }
+        var depth = 0
+        for (i in 0 until text.lastIndex) {
+            when (text[i]) {
+                LRI, RLI, FSI -> depth++
+
+                PDI -> {
+                    depth--
+                    if (depth <= 0) return false
+                }
+            }
+        }
+        return depth == 1
+    }
+
+    internal const val LRI: Char = '\u2066'
+    internal const val RLI: Char = '\u2067'
+    internal const val FSI: Char = '\u2068'
+    internal const val PDI: Char = '\u2069'
+
     internal fun isDirectionalMark(ch: Char): Boolean = ch == '\u061C' ||
         ch == '\u200E' ||
         ch == '\u200F' ||
@@ -332,6 +480,9 @@ object LocaleFormatters {
 
     private const val ARABIC_DECIMAL_SEPARATOR: Char = '\u066B'
     private const val UNICODE_MINUS: Char = '\u2212'
+    private const val LINDEN_FALLBACK: String = "L$ —"
+    private const val LTR_ARROW: String = "\u2192"
+    private const val RTL_ARROW: String = "\u2190"
 
     private fun applyTemplate(
         formattedValue: String,

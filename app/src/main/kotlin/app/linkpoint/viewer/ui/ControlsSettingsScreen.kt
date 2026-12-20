@@ -4,8 +4,8 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewParent
 import android.view.Window
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Gamepad
@@ -62,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import app.linkpoint.core.diagnostics.MouselookSelfVisibility
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.data.DoubleTapLandAction
@@ -73,11 +73,14 @@ import app.linkpoint.viewer.input.KeyChord
 import app.linkpoint.viewer.input.WorldAction
 import app.linkpoint.viewer.ui.components.LinkpointSnackbarHost
 import app.linkpoint.viewer.ui.components.LocalSnackbarHostState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.ResponsiveLazyColumn
 import app.linkpoint.viewer.ui.components.SkinSlider
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
@@ -91,11 +94,12 @@ import kotlin.math.roundToInt
 
 private enum class ControlsSectionFilter(
     val label: String,
+    @param:StringRes val labelRes: Int,
 ) {
-    ALL("All"),
-    CONTROLLER("Visual Controller"),
-    TUNING("Sensitivity & Axes"),
-    BINDINGS("Action List"),
+    ALL("All", labelRes = R.string.enum_controls_section_filter_all),
+    CONTROLLER("Visual Controller", labelRes = R.string.enum_controls_section_filter_controller),
+    TUNING("Sensitivity & Axes", labelRes = R.string.enum_controls_section_filter_tuning),
+    BINDINGS("Action List", labelRes = R.string.enum_controls_section_filter_bindings),
 }
 
 private sealed class CaptureTarget {
@@ -125,6 +129,8 @@ fun ControlsSettingsScreen(host: ViewerHost) {
     val doubleTapLandAction by host.doubleTapLandAction.collectAsState()
     val gamepads by host.worldInput.connectedGamepads.collectAsState()
     val gamepadLive by host.worldInput.gamepadLive.collectAsState()
+    val mouselookSelfVisibility by host.mouselookSelfVisibility.collectAsState()
+    val disableCameraConstraints by host.disableCameraConstraints.collectAsState()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val hostSnack = LocalSnackbarHostState.current
@@ -213,29 +219,21 @@ fun ControlsSettingsScreen(host: ViewerHost) {
     val showBindings = sectionFilter == ControlsSectionFilter.ALL || sectionFilter == ControlsSectionFilter.BINDINGS
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(
-            modifier =
-            Modifier
-                .fillMaxSize()
-                .widthIn(max = 760.dp),
+        ResponsiveLazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            maxWidth = 760.dp,
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "controls_section_filter") {
-                Row(
-                    modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                ThemedFlowActionRow(
+                    modifier = Modifier.selectableGroup(),
                 ) {
                     for (tab in ControlsSectionFilter.entries) {
                         ThemedChip(
                             selected = sectionFilter == tab,
                             onClick = { sectionFilter = tab },
-                            label = { Text(tab.label) },
+                            label = { Text(stringResource(tab.labelRes)) },
                             modifier =
                             Modifier
                                 .defaultMinSize(minHeight = 48.dp)
@@ -247,12 +245,15 @@ fun ControlsSettingsScreen(host: ViewerHost) {
 
             item(key = "controls_device_status") {
                 ThemedToolPanel(
-                    title = "Hardware Input",
+                    title = stringResource(R.string.settings_controls_hardware_input_title),
                     subtitle =
                     if (gamepads.isEmpty()) {
-                        "Keyboard ready · No physical game controller connected"
+                        stringResource(R.string.settings_controls_hardware_input_no_gamepad)
                     } else {
-                        "Connected: ${gamepads.joinToString(", ")}"
+                        stringResource(
+                            R.string.settings_controls_hardware_input_connected,
+                            gamepads.joinToString(", "),
+                        )
                     },
                     headerActions = {
                         ThemedIconButton(
@@ -262,10 +263,11 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("controls_refresh_gamepads"),
                         ) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Scan for controllers")
+                            Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.settings_controls_scan_controllers_cd))
                         }
                     },
                 ) {
+                    val onOffState = stringResource(R.string.world_always_run_state_on) to stringResource(R.string.world_always_run_state_off)
                     ThemedSwitchRow(
                         title = stringResource(R.string.settings_controls_settings_hardware_keyboard_sl_standard),
                         summary = stringResource(R.string.settings_controls_settings_wasd_arrows_move_shift_a),
@@ -275,9 +277,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             Icon(Icons.Filled.Keyboard, contentDescription = null, tint = cs.primary)
                         },
                         modifier = Modifier
-                            .semantics(mergeDescendants = true) {
-                                stateDescription = if (config.keyboardEnabled) "On" else "Off"
-                            }
+                            .semantics(mergeDescendants = true) { stateDescription = if (config.keyboardEnabled) onOffState.first else onOffState.second }
                             .testTag("controls_keyboard_toggle"),
                     )
 
@@ -294,9 +294,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             Icon(Icons.Filled.Gamepad, contentDescription = null, tint = cs.secondary)
                         },
                         modifier = Modifier
-                            .semantics(mergeDescendants = true) {
-                                stateDescription = if (config.gamepadEnabled) "On" else "Off"
-                            }
+                            .semantics(mergeDescendants = true) { stateDescription = if (config.gamepadEnabled) onOffState.first else onOffState.second }
                             .testTag("controls_gamepad_toggle"),
                     )
                 }
@@ -307,20 +305,17 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                     title = stringResource(R.string.world_quick_prefs_double_tap_land_section),
                     subtitle = stringResource(R.string.world_quick_prefs_double_tap_land_summary),
                 ) {
-                    Row(
+                    ThemedFlowActionRow(
                         modifier =
                         Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
                             .selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         for (action in DoubleTapLandAction.entries) {
                             ThemedChip(
                                 selected = doubleTapLandAction == action,
                                 onClick = { host.setDoubleTapLandAction(action) },
-                                label = { Text(action.label) },
+                                label = { Text(stringResource(action.labelRes)) },
                                 modifier =
                                 Modifier
                                     .defaultMinSize(minHeight = 48.dp)
@@ -360,7 +355,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
 
             if (showTuning) {
                 item(key = "controls_tuning") {
-                    ThemedToolPanel(title = "Sensitivity & Axes") {
+                    ThemedToolPanel(title = stringResource(R.string.settings_controls_sensitivity_axes_title)) {
                         val deadzonePct = (config.stickDeadzone * 100f).roundToInt()
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
@@ -369,7 +364,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                                 modifier = Modifier.clearAndSetSemantics {},
                             )
                             ThemedLabeledSlider(
-                                label = "Stick Deadzone",
+                                label = stringResource(R.string.settings_controls_stick_deadzone),
                                 value = config.stickDeadzone,
                                 onValueChange = { host.updateInputConfig(config.copy(stickDeadzone = it)) },
                                 valueRange = 0.04f..0.40f,
@@ -379,7 +374,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             )
                         }
 
-                        val sensitivityFormatted = "${"%.2f".format(config.lookSensitivity)}×"
+                        val sensitivityFormatted = stringResource(R.string.settings_controls_unit_multiplier, LocaleFormatters.formatDecimal(config.lookSensitivity, decimals = 2))
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 stringResource(
@@ -390,7 +385,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                                 modifier = Modifier.clearAndSetSemantics {},
                             )
                             ThemedLabeledSlider(
-                                label = "Camera Look Sensitivity",
+                                label = stringResource(R.string.settings_controls_camera_look_sensitivity),
                                 value = config.lookSensitivity,
                                 onValueChange = { host.updateInputConfig(config.copy(lookSensitivity = it)) },
                                 valueRange = 0.25f..2.5f,
@@ -400,7 +395,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             )
                         }
 
-                        val turnSpeedFormatted = "${"%.1f".format(config.turnSpeedRadPerSec)} rad/s"
+                        val turnSpeedFormatted = stringResource(R.string.settings_controls_unit_rad_per_sec, LocaleFormatters.formatDecimal(config.turnSpeedRadPerSec, decimals = 1))
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 stringResource(
@@ -411,7 +406,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                                 modifier = Modifier.clearAndSetSemantics {},
                             )
                             ThemedLabeledSlider(
-                                label = "Keyboard Turn Speed",
+                                label = stringResource(R.string.settings_controls_keyboard_turn_speed),
                                 value = config.turnSpeedRadPerSec,
                                 onValueChange = { host.updateInputConfig(config.copy(turnSpeedRadPerSec = it)) },
                                 valueRange = 0.8f..4.0f,
@@ -421,14 +416,13 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             )
                         }
 
+                        val onOffState = stringResource(R.string.world_always_run_state_on) to stringResource(R.string.world_always_run_state_off)
                         ThemedSwitchRow(
                             title = stringResource(R.string.settings_controls_settings_invert_look_y_pitch),
                             checked = config.invertLookY,
                             onCheckedChange = { host.updateInputConfig(config.copy(invertLookY = it)) },
                             modifier = Modifier
-                                .semantics(mergeDescendants = true) {
-                                    stateDescription = if (config.invertLookY) "On" else "Off"
-                                }
+                                .semantics(mergeDescendants = true) { stateDescription = if (config.invertLookY) onOffState.first else onOffState.second }
                                 .testTag("controls_invert_y_toggle"),
                         )
 
@@ -437,10 +431,26 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                             checked = config.invertLookX,
                             onCheckedChange = { host.updateInputConfig(config.copy(invertLookX = it)) },
                             modifier = Modifier
-                                .semantics(mergeDescendants = true) {
-                                    stateDescription = if (config.invertLookX) "On" else "Off"
-                                }
+                                .semantics(mergeDescendants = true) { stateDescription = if (config.invertLookX) onOffState.first else onOffState.second }
                                 .testTag("controls_invert_x_toggle"),
+                        )
+
+                        ThemedSwitchRow(
+                            title = stringResource(R.string.world_quick_prefs_disable_camera_constraints_title),
+                            summary = stringResource(R.string.world_quick_prefs_disable_camera_constraints_summary),
+                            checked = disableCameraConstraints,
+                            onCheckedChange = host::setDisableCameraConstraints,
+                            modifier = Modifier
+                                .semantics(mergeDescendants = true) { stateDescription = if (disableCameraConstraints) onOffState.first else onOffState.second }
+                                .testTag("controls_disable_camera_constraints_toggle"),
+                        )
+
+                        HorizontalDivider(color = cs.outlineVariant)
+
+                        MouselookVisibilitySelector(
+                            selected = mouselookSelfVisibility,
+                            onSelect = host::setMouselookSelfVisibility,
+                            testTagPrefix = "controls_mouselook_visibility",
                         )
                     }
                 }
@@ -485,7 +495,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
 
                 for (cat in ActionCategory.entries) {
                     item(key = "cat_${cat.name}") {
-                        ThemedSectionTitle(cat.label, modifier = Modifier.padding(top = 6.dp))
+                        ThemedSectionTitle(stringResource(cat.labelRes), modifier = Modifier.padding(top = 6.dp))
                     }
                     val actionsInCat = WorldAction.entries.filter { it.category == cat }
                     items(actionsInCat, key = { it.name }) { action ->
@@ -546,11 +556,11 @@ fun ControlsSettingsScreen(host: ViewerHost) {
             when (activeCapture) {
                 is CaptureTarget.KeyboardSlot -> {
                     val slotLabel = if (activeCapture.slot == 0) "Primary" else "Alt"
-                    "${activeCapture.action.label} ($slotLabel Key)"
+                    "${stringResource(activeCapture.action.labelRes)} ($slotLabel Key)"
                 }
 
                 is CaptureTarget.GamepadSlot -> {
-                    "${activeCapture.action.label} (Controller Button)"
+                    "${stringResource(activeCapture.action.labelRes)} (Controller Button)"
                 }
             }
         val prompt =
@@ -723,7 +733,7 @@ fun ControlsSettingsScreen(host: ViewerHost) {
                 stringResource(
                     R.string.settings_controls_settings_is_already_assigned_to_reassign,
                     inputDesc,
-                    activeConflict.conflictingAction.label,
+                    stringResource(activeConflict.conflictingAction.labelRes),
                 ),
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -742,12 +752,14 @@ private fun BindingRow(
     onEditGamepad: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val primaryVisibleLabel = primaryKey?.displayLabel() ?: "Unbound"
-    val secondaryVisibleLabel = secondaryKey?.displayLabel() ?: "+ Alt"
-    val gamepadVisibleLabel = if (gamepadCode != 0) KeyChord.gamepadButtonLabel(gamepadCode) else "Pad —"
-    val primaryState = if (primaryKey != null) "Bound" else "Unbound"
-    val secondaryState = if (secondaryKey != null) "Bound" else "Unbound"
-    val gamepadState = if (gamepadCode != 0) "Bound" else "Unbound"
+    val unboundLabel = stringResource(R.string.settings_controls_binding_unbound)
+    val boundLabel = stringResource(R.string.settings_controls_binding_bound)
+    val primaryVisibleLabel = primaryKey?.displayLabel() ?: unboundLabel
+    val secondaryVisibleLabel = secondaryKey?.displayLabel() ?: stringResource(R.string.settings_controls_binding_add_alt)
+    val gamepadVisibleLabel = if (gamepadCode != 0) KeyChord.gamepadButtonLabel(gamepadCode) else stringResource(R.string.settings_controls_binding_pad_none)
+    val primaryState = if (primaryKey != null) boundLabel else unboundLabel
+    val secondaryState = if (secondaryKey != null) boundLabel else unboundLabel
+    val gamepadState = if (gamepadCode != 0) boundLabel else unboundLabel
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -759,14 +771,18 @@ private fun BindingRow(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val actionText = stringResource(action.labelRes)
             Text(
-                text = action.label,
+                text = actionText,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.clearAndSetSemantics {},
             )
+            val primaryKeyCd = stringResource(R.string.settings_controls_primary_key_cd, primaryVisibleLabel, actionText)
+            val alternateKeyCd = stringResource(R.string.settings_controls_alternate_key_cd, secondaryVisibleLabel, actionText)
+            val gamepadButtonCd = stringResource(R.string.settings_controls_gamepad_button_cd, gamepadVisibleLabel, actionText)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -778,38 +794,42 @@ private fun BindingRow(
                     icon = Icons.Filled.Keyboard,
                     active = primaryKey != null,
                     stateDescription = primaryState,
-                    modifier =
-                    Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .clearAndSetSemantics {
-                            contentDescription = "$primaryVisibleLabel, ${action.label} Primary Key"
-                            stateDescription = primaryState
-                            role = Role.Button
-                            onClick(label = "Rebind ${action.label} Primary Key") {
-                                onEditPrimary()
-                                true
-                            }
-                        }.testTag("bind_key_primary_${action.name.lowercase()}"),
+                    modifier = run {
+                        val rebindPrimaryLabel = stringResource(R.string.settings_controls_rebind_primary_action, actionText)
+                        Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clearAndSetSemantics {
+                                contentDescription = primaryKeyCd
+                                stateDescription = primaryState
+                                role = Role.Button
+                                onClick(label = rebindPrimaryLabel) {
+                                    onEditPrimary()
+                                    true
+                                }
+                            }.testTag("bind_key_primary_${action.name.lowercase()}")
+                    },
                 )
                 ThemedHudChip(
                     label = secondaryVisibleLabel,
                     onClick = onEditSecondary,
                     active = secondaryKey != null,
                     stateDescription = secondaryState,
-                    modifier =
-                    Modifier
-                        .weight(0.85f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .clearAndSetSemantics {
-                            contentDescription = "$secondaryVisibleLabel, ${action.label} Alternate Key"
-                            stateDescription = secondaryState
-                            role = Role.Button
-                            onClick(label = "Rebind ${action.label} Alternate Key") {
-                                onEditSecondary()
-                                true
-                            }
-                        }.testTag("bind_key_secondary_${action.name.lowercase()}"),
+                    modifier = run {
+                        val rebindAlternateLabel = stringResource(R.string.settings_controls_rebind_alternate_action, actionText)
+                        Modifier
+                            .weight(0.85f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clearAndSetSemantics {
+                                contentDescription = alternateKeyCd
+                                stateDescription = secondaryState
+                                role = Role.Button
+                                onClick(label = rebindAlternateLabel) {
+                                    onEditSecondary()
+                                    true
+                                }
+                            }.testTag("bind_key_secondary_${action.name.lowercase()}")
+                    },
                 )
                 ThemedHudChip(
                     label = gamepadVisibleLabel,
@@ -818,19 +838,73 @@ private fun BindingRow(
                     active = gamepadCode != 0,
                     stateDescription = gamepadState,
                     accent = cs.secondary,
-                    modifier =
-                    Modifier
-                        .weight(0.95f)
+                    modifier = run {
+                        val rebindControllerLabel = stringResource(R.string.settings_controls_rebind_controller_action, actionText)
+                        Modifier
+                            .weight(0.95f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clearAndSetSemantics {
+                                contentDescription = gamepadButtonCd
+                                stateDescription = gamepadState
+                                role = Role.Button
+                                onClick(label = rebindControllerLabel) {
+                                    onEditGamepad()
+                                    true
+                                }
+                            }.testTag("bind_gamepad_${action.name.lowercase()}")
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun MouselookVisibilitySelector(
+    selected: MouselookSelfVisibility,
+    onSelect: (MouselookSelfVisibility) -> Unit,
+    testTagPrefix: String,
+) {
+    val cs = MaterialTheme.colorScheme
+    val summaryRes = when (selected) {
+        MouselookSelfVisibility.HIDE_ALL -> R.string.settings_mouselook_self_visibility_summary_hide_all
+        MouselookSelfVisibility.HIDE_HEAD_ONLY -> R.string.settings_mouselook_self_visibility_summary_hide_head_only
+        MouselookSelfVisibility.SHOW_ALL -> R.string.settings_mouselook_self_visibility_summary_show_all
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTagPrefix),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.settings_mouselook_self_visibility_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = cs.onSurface,
+        )
+        Text(
+            text = stringResource(summaryRes),
+            style = MaterialTheme.typography.bodySmall,
+            color = cs.onSurfaceVariant,
+        )
+        ThemedFlowActionRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup(),
+        ) {
+            for (mode in MouselookSelfVisibility.entries) {
+                val labelRes = when (mode) {
+                    MouselookSelfVisibility.HIDE_ALL -> R.string.settings_mouselook_self_visibility_hide_all
+                    MouselookSelfVisibility.HIDE_HEAD_ONLY -> R.string.settings_mouselook_self_visibility_hide_head_only
+                    MouselookSelfVisibility.SHOW_ALL -> R.string.settings_mouselook_self_visibility_show_all
+                }
+                ThemedChip(
+                    selected = selected == mode,
+                    onClick = { onSelect(mode) },
+                    label = { Text(stringResource(labelRes)) },
+                    modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
-                        .clearAndSetSemantics {
-                            contentDescription = "$gamepadVisibleLabel, ${action.label} Controller Button"
-                            stateDescription = gamepadState
-                            role = Role.Button
-                            onClick(label = "Rebind ${action.label} Controller Button") {
-                                onEditGamepad()
-                                true
-                            }
-                        }.testTag("bind_gamepad_${action.name.lowercase()}"),
+                        .testTag("${testTagPrefix}_${mode.storageKey}"),
                 )
             }
         }

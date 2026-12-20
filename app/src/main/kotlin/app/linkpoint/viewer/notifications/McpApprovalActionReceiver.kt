@@ -18,9 +18,7 @@ class McpApprovalActionReceiver : BroadcastReceiver() {
         val dispatcher = McpApprovalActionDispatcher(
             policyControllerProvider = {
                 McpRuntime.policyController
-                    ?: (context.applicationContext as? LinkpointApp)?.let { app ->
-                        runCatching { app.host.mcpPolicy }.getOrNull()
-                    }
+                    ?: (context.applicationContext as? LinkpointApp)?.hostOrNull?.mcpPolicy
             },
         )
         val providedSessionEpoch = if (intent.hasExtra(McpApprovalNotificationActions.EXTRA_SESSION_EPOCH)) {

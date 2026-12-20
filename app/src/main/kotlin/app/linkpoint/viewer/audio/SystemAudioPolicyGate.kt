@@ -285,9 +285,9 @@ class SystemAudioPolicyGate internal constructor(
             refreshExecutor: Executor = Dispatchers.IO.asExecutor(),
             sdkInt: Int = Build.VERSION.SDK_INT,
         ) : this(
-            audioManager = runCatching { appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull(),
+            audioManager = runCatching { appContext.getSystemService(AudioManager::class.java) }.getOrNull(),
             notificationManager = runCatching {
-                appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                appContext.getSystemService(NotificationManager::class.java)
             }.getOrNull(),
             appContext = appContext,
             clockMs = clockMs,

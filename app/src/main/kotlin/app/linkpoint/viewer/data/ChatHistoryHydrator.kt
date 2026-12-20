@@ -1,11 +1,13 @@
 package app.linkpoint.viewer.data
 
+import app.linkpoint.core.chat.ChatHistoryDeduplicator
 import app.linkpoint.core.model.ChatEntry
 import app.linkpoint.core.model.ChatKind
 import app.linkpoint.core.model.Friend
 import app.linkpoint.core.model.GroupChatEntry
 import app.linkpoint.core.model.GroupInfo
 import app.linkpoint.core.net.Messages
+import app.linkpoint.core.net.ServerDmMessage
 import java.util.UUID
 
 /** Bounded historical transcripts ready to hydrate into [app.linkpoint.core.ViewerSession]. */
@@ -36,8 +38,11 @@ object ChatHistoryHydrator {
         selfId: UUID,
         knownNames: Map<UUID, String> = emptyMap(),
         friends: List<Friend> = emptyList(),
+        serverDmByPeer: Map<UUID, List<ServerDmMessage>> = emptyMap(),
+        liveEntries: List<ChatEntry> = emptyList(),
     ): HydratedChatHistory {
-        val chatEntries = ArrayList<ChatEntry>()
+        val nonImChatEntries = ArrayList<ChatEntry>()
+        val localImEntries = ArrayList<ChatEntry>()
         val groupEntries = LinkedHashMap<UUID, List<GroupChatEntry>>()
         val usedIds = HashSet<Long>()
 
@@ -47,7 +52,7 @@ object ChatHistoryHydrator {
                 channelKey == ChatLogStore.CHANNEL_LOCAL -> {
                     records.forEachIndexed { index, record ->
                         val id = nextDeterministicNegativeId(channelKey, index, record, usedIds)
-                        chatEntries.add(
+                        nonImChatEntries.add(
                             ChatEntry(
                                 id = id,
                                 kind = ChatKind.LOCAL,
@@ -76,7 +81,7 @@ object ChatHistoryHydrator {
                     )
                     records.forEachIndexed { index, record ->
                         val id = nextDeterministicNegativeId(channelKey, index, record, usedIds)
-                        chatEntries.add(
+                        localImEntries.add(
                             ChatEntry(
                                 id = id,
                                 kind = ChatKind.IM,
@@ -119,6 +124,53 @@ object ChatHistoryHydrator {
             }
         }
 
+        val serverImEntries = ArrayList<ChatEntry>()
+        for ((peerId, serverMessages) in serverDmByPeer) {
+            if (peerId == Messages.NULL_UUID || peerId == selfId || serverMessages.isEmpty()) continue
+            val sessionUuid = Messages.imSessionId(selfId, peerId)
+            if (sessionUuid == Messages.NULL_UUID) continue
+            val resolvedPeerName = resolveServerPeerName(
+                peerId = peerId,
+                selfId = selfId,
+                messages = serverMessages,
+                knownNames = knownNames,
+                friends = friends,
+            )
+            for (msg in serverMessages) {
+                val outgoing = msg.fromId == selfId
+                val id = nextServerDeterministicNegativeId(msg.msgId, usedIds)
+                serverImEntries.add(
+                    ChatEntry(
+                        id = id,
+                        kind = ChatKind.IM,
+                        fromId = peerId,
+                        fromName = msg.fromName.ifBlank { resolvedPeerName ?: "Resident" },
+                        text = msg.message,
+                        chatType = 1,
+                        sessionId = sessionUuid,
+                        outgoing = outgoing,
+                        timestampMs = msg.timestampMs,
+                        peerName = resolvedPeerName,
+                        isHistorical = true,
+                        serverMessageId = msg.msgId,
+                    ),
+                )
+            }
+        }
+
+        // Merge server DMs (primary: authoritative UTC timestamps + serverMessageId) with local IMs.
+        val mergedImEntries = ChatHistoryDeduplicator.mergeImSources(
+            primary = serverImEntries,
+            secondary = localImEntries,
+        )
+        val dedupedImEntries = ChatHistoryDeduplicator.filterHistoricalDuplicatesAgainstLive(
+            historical = mergedImEntries,
+            live = liveEntries,
+        )
+
+        val chatEntries = ArrayList<ChatEntry>(nonImChatEntries.size + dedupedImEntries.size)
+        chatEntries.addAll(nonImChatEntries)
+        chatEntries.addAll(dedupedImEntries)
         chatEntries.sortBy { it.timestampMs }
         return HydratedChatHistory(
             chatEntries = chatEntries,
@@ -202,6 +254,37 @@ object ChatHistoryHydrator {
             candidate = if (candidate <= Long.MIN_VALUE + 1L) -1L else candidate - 1L
         }
         return candidate
+    }
+
+    private fun nextServerDeterministicNegativeId(
+        msgId: String,
+        usedIds: MutableSet<Long>,
+    ): Long {
+        var hash = -3750763034362895579L
+        val key = "server_dm|$msgId"
+        for (ch in key) {
+            hash = hash xor ch.code.toLong()
+            hash *= 1099511628211L
+        }
+        val positive = (hash and Long.MAX_VALUE).let { if (it == 0L) 1L else it }
+        var candidate = -positive
+        while (!usedIds.add(candidate)) {
+            candidate = if (candidate <= Long.MIN_VALUE + 1L) -1L else candidate - 1L
+        }
+        return candidate
+    }
+
+    private fun resolveServerPeerName(
+        peerId: UUID,
+        selfId: UUID,
+        messages: List<ServerDmMessage>,
+        knownNames: Map<UUID, String>,
+        friends: List<Friend>,
+    ): String? {
+        knownNames[peerId]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        friends.firstOrNull { it.id == peerId }?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        messages.lastOrNull { it.fromId != selfId }?.fromName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        return null
     }
 
     private fun resolveImPeerName(

@@ -3,6 +3,7 @@ package app.linkpoint.core
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.scene.AvatarComplexity
 import app.linkpoint.core.scene.GLOW_DEFAULT
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.core.scene.SHADOW_DETAIL_DEFAULT
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -167,6 +168,77 @@ class DeviceTierTest {
     }
 
     @Test
+    fun `budget Mali and Adreno GPUs classify 6 GiB and 8 GiB profiles as CONSTRAINED without affecting stronger GPUs`() {
+        val budgetRenderers = listOf(
+            "Mali-T720 MP2",
+            "Mali-G31",
+            "Mali-G51",
+            "Mali-G52 MC2",
+            "Adreno (TM) 308",
+            "Adreno 308",
+            "Adreno (TM) 610",
+            "Adreno 610",
+        )
+        val ramSizesGib = listOf(6L, 8L)
+        for (ramGib in ramSizesGib) {
+            for (renderer in budgetRenderers) {
+                val profile = DeviceHardwareProfile(
+                    totalRamBytes = ramGib * DeviceTierThresholds.BYTES_PER_GIB,
+                    memoryClassMb = 256,
+                    maxHeapBytes = 512L * DeviceTierThresholds.BYTES_PER_MIB,
+                    glesMajor = 3,
+                    glesMinor = 2,
+                    vulkanSupported = true,
+                    vulkanMajor = 1,
+                    vulkanMinor = 1,
+                    gpuRenderer = renderer,
+                )
+                assertTrue("Expected weak GPU match for $renderer", isWeakOrSoftwareGpuRenderer(renderer))
+                assertEquals(
+                    "Expected CONSTRAINED for $renderer with $ramGib GiB RAM",
+                    DeviceTier.CONSTRAINED,
+                    classifyDeviceTier(profile),
+                )
+            }
+        }
+
+        val capableRenderers = listOf(
+            "Adreno (TM) 618",
+            "Adreno (TM) 619",
+            "Adreno 619",
+            "Adreno (TM) 650",
+            "Mali-G57 MC2",
+            "Mali-G68 MC4",
+            "Mali-G76",
+        )
+        for (renderer in capableRenderers) {
+            assertFalse("Expected capable GPU not to match weak list: $renderer", isWeakOrSoftwareGpuRenderer(renderer))
+            val sixGibProfile = DeviceHardwareProfile(
+                totalRamBytes = 6L * DeviceTierThresholds.BYTES_PER_GIB,
+                memoryClassMb = 256,
+                maxHeapBytes = 512L * DeviceTierThresholds.BYTES_PER_MIB,
+                glesMajor = 3,
+                glesMinor = 2,
+                vulkanSupported = true,
+                vulkanMajor = 1,
+                vulkanMinor = 1,
+                gpuRenderer = renderer,
+            )
+            assertEquals(
+                "Expected STANDARD for $renderer with 6 GiB RAM",
+                DeviceTier.STANDARD,
+                classifyDeviceTier(sixGibProfile),
+            )
+            val eightGibProfile = sixGibProfile.copy(totalRamBytes = 8L * DeviceTierThresholds.BYTES_PER_GIB)
+            assertEquals(
+                "Expected HIGH_END for $renderer with 8 GiB RAM",
+                DeviceTier.HIGH_END,
+                classifyDeviceTier(eightGibProfile),
+            )
+        }
+    }
+
+    @Test
     fun `unsupported Vulkan classifies non-high-end hardware as CONSTRAINED while preserving high-end`() {
         val midRangeNoVulkan = DeviceHardwareProfile(
             totalRamBytes = 6L * DeviceTierThresholds.BYTES_PER_GIB,
@@ -266,6 +338,7 @@ class DeviceTierTest {
         assertFalse(constrained.keepWorldSceneInBackground)
         assertFalse(constrained.auroraGodRaysEnabled)
         assertFalse(constrained.auroraSkyEnabled)
+        assertFalse(constrained.pbrMaterialsEnabled)
         assertFalse(constrained.crtEffectsEnabled)
         assertFalse(constrained.glassEffectsEnabled)
         assertEquals(512, constrained.cacheTotalLimitMb)
@@ -325,6 +398,7 @@ class DeviceTierTest {
             assertTrue(defaults.keepWorldSceneInBackground)
             assertTrue(defaults.auroraGodRaysEnabled)
             assertTrue(defaults.auroraSkyEnabled)
+            assertTrue(defaults.pbrMaterialsEnabled)
             assertTrue(defaults.crtEffectsEnabled)
             assertTrue(defaults.glassEffectsEnabled)
             assertEquals(AssetCacheManager.DEFAULT_TOTAL_CACHE_MB, defaults.cacheTotalLimitMb)
@@ -398,6 +472,20 @@ class DeviceTierTest {
         )
         assertTrue(DeviceTierDefaults.CONSTRAINED.minFreeDiskForModelDownloadMb > DeviceTierDefaults.STANDARD.minFreeDiskForModelDownloadMb)
         assertTrue(DeviceTierDefaults.STANDARD.minFreeDiskForModelDownloadMb > DeviceTierDefaults.HIGH_END.minFreeDiskForModelDownloadMb)
+
+        assertFalse(DeviceTierDefaults.CONSTRAINED.systemSearchIndexingEnabled)
+        assertTrue(DeviceTierDefaults.STANDARD.systemSearchIndexingEnabled)
+        assertTrue(DeviceTierDefaults.HIGH_END.systemSearchIndexingEnabled)
+        assertEquals(DeviceTierDefaults.CONSTRAINED_APPSEARCH_MAX_LANDMARKS, DeviceTierDefaults.CONSTRAINED.appSearchMaxLandmarks)
+        assertEquals(DeviceTierDefaults.STANDARD_APPSEARCH_MAX_LANDMARKS, DeviceTierDefaults.STANDARD.appSearchMaxLandmarks)
+        assertEquals(DeviceTierDefaults.HIGH_END_APPSEARCH_MAX_LANDMARKS, DeviceTierDefaults.HIGH_END.appSearchMaxLandmarks)
+        assertTrue(DeviceTierDefaults.CONSTRAINED.appSearchMaxLandmarks < DeviceTierDefaults.STANDARD.appSearchMaxLandmarks)
+        assertTrue(DeviceTierDefaults.STANDARD.appSearchMaxLandmarks < DeviceTierDefaults.HIGH_END.appSearchMaxLandmarks)
+        assertEquals(DeviceTierDefaults.CONSTRAINED_APPSEARCH_MAX_FRIENDS, DeviceTierDefaults.CONSTRAINED.appSearchMaxFriends)
+        assertEquals(DeviceTierDefaults.STANDARD_APPSEARCH_MAX_FRIENDS, DeviceTierDefaults.STANDARD.appSearchMaxFriends)
+        assertEquals(DeviceTierDefaults.HIGH_END_APPSEARCH_MAX_FRIENDS, DeviceTierDefaults.HIGH_END.appSearchMaxFriends)
+        assertTrue(DeviceTierDefaults.CONSTRAINED.appSearchMaxFriends < DeviceTierDefaults.STANDARD.appSearchMaxFriends)
+        assertTrue(DeviceTierDefaults.STANDARD.appSearchMaxFriends < DeviceTierDefaults.HIGH_END.appSearchMaxFriends)
     }
 
     @Test
@@ -435,6 +523,37 @@ class DeviceTierTest {
     }
 
     @Test
+    fun `RenderTierPolicy caps PBR terrain arrays and slice cache on CONSTRAINED and preserves STANDARD and HIGH_END`() {
+        val constrained = RenderTierPolicy.forTier(DeviceTier.CONSTRAINED)
+        val standard = RenderTierPolicy.forTier(DeviceTier.STANDARD)
+        val highEnd = RenderTierPolicy.forTier(DeviceTier.HIGH_END)
+
+        assertEquals(256, constrained.terrainPbrArrayDimension)
+        assertEquals(4, constrained.maxTerrainPbrSliceCacheEntries)
+        assertEquals(
+            RenderTierPolicy.CONSTRAINED_TERRAIN_PBR_ARRAY_DIMENSION,
+            constrained.terrainPbrArrayDimension,
+        )
+        assertEquals(
+            RenderTierPolicy.CONSTRAINED_MAX_TERRAIN_PBR_SLICE_CACHE_ENTRIES,
+            constrained.maxTerrainPbrSliceCacheEntries,
+        )
+
+        for (policy in listOf(standard, highEnd)) {
+            assertEquals(512, policy.terrainPbrArrayDimension)
+            assertEquals(8, policy.maxTerrainPbrSliceCacheEntries)
+            assertEquals(
+                RenderTierPolicy.STANDARD_TERRAIN_PBR_ARRAY_DIMENSION,
+                policy.terrainPbrArrayDimension,
+            )
+            assertEquals(
+                RenderTierPolicy.STANDARD_MAX_TERRAIN_PBR_SLICE_CACHE_ENTRIES,
+                policy.maxTerrainPbrSliceCacheEntries,
+            )
+        }
+    }
+
+    @Test
     fun `DeviceTierDefaults defines tier-aware group roster and initial name lookup caps`() {
         val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
         val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
@@ -451,5 +570,167 @@ class DeviceTierTest {
         assertEquals(50, constrained.groupRosterInitialNameLookupCap)
         assertEquals(50, standard.groupRosterInitialNameLookupCap)
         assertEquals(50, highEnd.groupRosterInitialNameLookupCap)
+    }
+
+    @Test
+    fun `DeviceTierDefaults defines tighter app-private disk caps on CONSTRAINED and preserves STANDARD and HIGH_END`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        assertEquals(DeviceTierDefaults.CONSTRAINED_BUG_REPORTS_MAX_BYTES, constrained.bugReportsMaxBytes)
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_INBOUND_SHARE_BATCH_MAX_BYTES,
+            constrained.inboundShareBatchMaxBytes,
+        )
+        assertEquals(40L * 1024L * 1024L, constrained.inboundShareBatchMaxBytes)
+        assertEquals(DeviceTierDefaults.CONSTRAINED_FILAMAT_CACHE_MAX_BYTES, constrained.filamatCacheMaxBytes)
+        assertEquals(DeviceTierDefaults.CONSTRAINED_OUTFIT_LOOKBOOK_MAX_BYTES, constrained.outfitLookbookMaxBytes)
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_OUTFIT_LOOKBOOK_MAX_FILES_PER_ACCOUNT,
+            constrained.outfitLookbookMaxFilesPerAccount,
+        )
+        assertEquals(DeviceTierDefaults.CONSTRAINED_CHAT_LOG_GLOBAL_MAX_BYTES, constrained.chatLogGlobalMaxBytes)
+
+        for (defaults in listOf(standard, highEnd)) {
+            assertEquals(DeviceTierDefaults.DEFAULT_BUG_REPORTS_MAX_BYTES, defaults.bugReportsMaxBytes)
+            assertEquals(
+                DeviceTierDefaults.DEFAULT_INBOUND_SHARE_BATCH_MAX_BYTES,
+                defaults.inboundShareBatchMaxBytes,
+            )
+            assertEquals(100L * 1024L * 1024L, defaults.inboundShareBatchMaxBytes)
+            assertEquals(DeviceTierDefaults.DEFAULT_FILAMAT_CACHE_MAX_BYTES, defaults.filamatCacheMaxBytes)
+            assertEquals(DeviceTierDefaults.DEFAULT_OUTFIT_LOOKBOOK_MAX_BYTES, defaults.outfitLookbookMaxBytes)
+            assertEquals(
+                DeviceTierDefaults.DEFAULT_OUTFIT_LOOKBOOK_MAX_FILES_PER_ACCOUNT,
+                defaults.outfitLookbookMaxFilesPerAccount,
+            )
+            assertEquals(DeviceTierDefaults.DEFAULT_CHAT_LOG_GLOBAL_MAX_BYTES, defaults.chatLogGlobalMaxBytes)
+            assertTrue(defaults.bugReportsMaxBytes > constrained.bugReportsMaxBytes)
+            assertTrue(defaults.inboundShareBatchMaxBytes > constrained.inboundShareBatchMaxBytes)
+            assertTrue(defaults.filamatCacheMaxBytes > constrained.filamatCacheMaxBytes)
+            assertTrue(defaults.outfitLookbookMaxBytes > constrained.outfitLookbookMaxBytes)
+            assertTrue(defaults.outfitLookbookMaxFilesPerAccount > constrained.outfitLookbookMaxFilesPerAccount)
+            assertTrue(defaults.chatLogGlobalMaxBytes > constrained.chatLogGlobalMaxBytes)
+        }
+    }
+
+    @Test
+    fun `DeviceTierDefaults defines tier-scaled caps for live rosters, land accounting, and auxiliary session maps`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        val caps = listOf(
+            Triple(constrained.groupSessionRosterGroupsCap, standard.groupSessionRosterGroupsCap, highEnd.groupSessionRosterGroupsCap),
+            Triple(
+                constrained.groupSessionRosterMaxParticipantsPerGroup,
+                standard.groupSessionRosterMaxParticipantsPerGroup,
+                highEnd.groupSessionRosterMaxParticipantsPerGroup,
+            ),
+            Triple(
+                constrained.groupLandAccountingCacheGroupsCap,
+                standard.groupLandAccountingCacheGroupsCap,
+                highEnd.groupLandAccountingCacheGroupsCap,
+            ),
+            Triple(constrained.avatarGroupsCacheCap, standard.avatarGroupsCacheCap, highEnd.avatarGroupsCacheCap),
+            Triple(constrained.experienceSummaryCacheCap, standard.experienceSummaryCacheCap, highEnd.experienceSummaryCacheCap),
+            Triple(constrained.groupProfilesCacheCap, standard.groupProfilesCacheCap, highEnd.groupProfilesCacheCap),
+            Triple(constrained.groupTitlesCacheCap, standard.groupTitlesCacheCap, highEnd.groupTitlesCacheCap),
+            Triple(
+                constrained.groupNoticeSummariesCacheCap,
+                standard.groupNoticeSummariesCacheCap,
+                highEnd.groupNoticeSummariesCacheCap,
+            ),
+            Triple(constrained.scriptRunningStatesCacheCap, standard.scriptRunningStatesCacheCap, highEnd.scriptRunningStatesCacheCap),
+        )
+
+        for ((c, s, h) in caps) {
+            assertTrue("CONSTRAINED cap must be positive", c > 0)
+            assertTrue("Expected CONSTRAINED ($c) < STANDARD ($s)", c < s)
+            assertTrue("Expected STANDARD ($s) < HIGH_END ($h)", s < h)
+        }
+    }
+
+    @Test
+    fun `DeviceTierDefaults defines tier-aware server DM prefetch and retention caps`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_SERVER_DM_INITIAL_PREFETCH_THREADS,
+            constrained.serverDmInitialPrefetchThreads,
+        )
+        assertEquals(DeviceTierDefaults.CONSTRAINED_SERVER_DM_PAGE_LIMIT, constrained.serverDmPageLimit)
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_SERVER_DM_MAX_RETAINED_PEERS,
+            constrained.serverDmMaxRetainedPeers,
+        )
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_SERVER_DM_MAX_MESSAGES_PER_PEER,
+            constrained.serverDmMaxMessagesPerPeer,
+        )
+        assertEquals(
+            DeviceTierDefaults.CONSTRAINED_SERVER_DM_MAX_TOTAL_MESSAGES,
+            constrained.serverDmMaxTotalMessages,
+        )
+
+        assertTrue(constrained.serverDmInitialPrefetchThreads < standard.serverDmInitialPrefetchThreads)
+        assertTrue(constrained.serverDmPageLimit < standard.serverDmPageLimit)
+        assertTrue(constrained.serverDmMaxRetainedPeers < standard.serverDmMaxRetainedPeers)
+        assertTrue(constrained.serverDmMaxMessagesPerPeer < standard.serverDmMaxMessagesPerPeer)
+        assertTrue(constrained.serverDmMaxTotalMessages < standard.serverDmMaxTotalMessages)
+
+        assertTrue(standard.serverDmInitialPrefetchThreads <= highEnd.serverDmInitialPrefetchThreads)
+        assertTrue(standard.serverDmPageLimit <= highEnd.serverDmPageLimit)
+        assertTrue(standard.serverDmMaxRetainedPeers < highEnd.serverDmMaxRetainedPeers)
+        assertTrue(standard.serverDmMaxMessagesPerPeer < highEnd.serverDmMaxMessagesPerPeer)
+        assertTrue(standard.serverDmMaxTotalMessages < highEnd.serverDmMaxTotalMessages)
+
+        for (defaults in listOf(constrained, standard, highEnd)) {
+            assertTrue(defaults.serverDmInitialPrefetchThreads <= defaults.serverDmMaxRetainedPeers)
+            assertTrue(defaults.serverDmPageLimit <= defaults.serverDmMaxMessagesPerPeer)
+        }
+    }
+
+    @Test
+    fun `DeviceTierDefaults defines tier-scaled live translator, translation cache, and message state caps`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        assertEquals(2, constrained.maxLiveTranslators)
+        assertEquals(4, standard.maxLiveTranslators)
+        assertEquals(6, highEnd.maxLiveTranslators)
+
+        assertEquals(64, constrained.translationCacheMaxEntries)
+        assertEquals(128, standard.translationCacheMaxEntries)
+        assertEquals(256, highEnd.translationCacheMaxEntries)
+
+        assertEquals(300, constrained.maxTranslationMessageStates)
+        assertEquals(1_000, standard.maxTranslationMessageStates)
+        assertEquals(1_000, highEnd.maxTranslationMessageStates)
+        assertEquals(constrained.maxChatEntries, constrained.maxTranslationMessageStates)
+        assertEquals(standard.maxChatEntries, standard.maxTranslationMessageStates)
+        assertEquals(highEnd.maxChatEntries, highEnd.maxTranslationMessageStates)
+    }
+
+    @Test
+    fun `DeviceTierDefaults gates native ML Kit chat AI off on CONSTRAINED and scales tracked-thread caps`() {
+        val constrained = DeviceTierDefaults.forTier(DeviceTier.CONSTRAINED)
+        val standard = DeviceTierDefaults.forTier(DeviceTier.STANDARD)
+        val highEnd = DeviceTierDefaults.forTier(DeviceTier.HIGH_END)
+
+        assertFalse(constrained.chatAiNativeMlKitEnabled)
+        assertTrue(standard.chatAiNativeMlKitEnabled)
+        assertTrue(highEnd.chatAiNativeMlKitEnabled)
+
+        assertEquals(DeviceTierDefaults.CONSTRAINED_CHAT_AI_MAX_TRACKED_THREADS, constrained.chatAiMaxTrackedThreads)
+        assertEquals(DeviceTierDefaults.STANDARD_CHAT_AI_MAX_TRACKED_THREADS, standard.chatAiMaxTrackedThreads)
+        assertEquals(DeviceTierDefaults.HIGH_END_CHAT_AI_MAX_TRACKED_THREADS, highEnd.chatAiMaxTrackedThreads)
+        assertTrue(constrained.chatAiMaxTrackedThreads > 0)
+        assertTrue(constrained.chatAiMaxTrackedThreads < standard.chatAiMaxTrackedThreads)
+        assertTrue(standard.chatAiMaxTrackedThreads < highEnd.chatAiMaxTrackedThreads)
     }
 }

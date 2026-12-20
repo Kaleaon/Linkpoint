@@ -23,7 +23,7 @@ material {
     depthWrite : false,
     depthCulling : true,
     vertexDomain : world,
-    variantFilter : [ shadowReceiver, skinning, fog, vsm, ssr, stereo ],
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
     variables : [
         starScreenPos
     ],
@@ -32,6 +32,7 @@ material {
         { type : float,  name : uStarTime },
         { type : float,  name : uStarAngle },
         { type : float,  name : uBlendFactor },
+        { type : float,  name : uUseTexture, default : 1.0 },
         { type : sampler2d, name : uBloom },
         { type : sampler2d, name : uBloomNext }
     ],
@@ -81,7 +82,9 @@ fragment {
         vec4 colA = texture(materialParams_uBloom, getUV0());
         vec4 colB = texture(materialParams_uBloomNext, getUV0());
         vec4 col = mix(colA, colB, materialParams.uBlendFactor);
-        col.rgb = srgbToLinear(col.rgb);
+        if (materialParams.uUseTexture > 1.5) {
+            col.rgb = srgbToLinear(col.rgb);
+        }
         col.rgb *= srgbToLinear(getColor().rgb);
         // starsF.glsl:57-60 — the alpha ramp and the twinkle. custom_alpha is
         // star_brightness / 500, set by the renderer (renderStarsDeferred:230);

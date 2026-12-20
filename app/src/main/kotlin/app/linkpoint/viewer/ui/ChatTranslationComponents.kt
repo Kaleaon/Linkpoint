@@ -1,6 +1,5 @@
 package app.linkpoint.viewer.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -49,6 +48,7 @@ import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.audioClickable
 import kotlinx.coroutines.delay
 
 /**
@@ -133,7 +133,7 @@ internal fun InlineTranslationFooter(
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)
-                        .clickable(
+                        .audioClickable(
                             role = Role.Button,
                             onClickLabel = toggleLabel,
                             onClick = onToggleOriginal,
@@ -206,6 +206,7 @@ internal data class OutgoingTranslationPreviewState(
     val isLoading: Boolean = false,
     val isExcluded: Boolean = false,
     val errorMessage: String? = null,
+    val sourceText: String = "",
 )
 
 /**
@@ -222,8 +223,12 @@ internal fun rememberOutgoingTranslationPreview(
 ): OutgoingTranslationPreviewState {
     val activeGestures by host.session.activeGestures.collectAsState()
     val chatBarCommandLineEnabled by host.chatBarCommandLineEnabled.collectAsState()
+    val chatAutoReplaceEnabled by host.chatAutoReplaceEnabled.collectAsState()
+    val chatAutoReplaceLists by host.chatAutoReplaceLists.collectAsState()
     val sessionEpoch by host.chatTranslationController.sessionEpoch.collectAsState()
     var previewState by remember { mutableStateOf(OutgoingTranslationPreviewState()) }
+
+    val packRequiredMessage = stringResource(R.string.social_chat_translation_pack_required)
 
     LaunchedEffect(
         enabled,
@@ -232,6 +237,8 @@ internal fun rememberOutgoingTranslationPreview(
         isLocalChat,
         activeGestures,
         chatBarCommandLineEnabled,
+        chatAutoReplaceEnabled,
+        chatAutoReplaceLists,
         sessionEpoch,
     ) {
         if (!enabled) {
@@ -243,16 +250,27 @@ internal fun rememberOutgoingTranslationPreview(
             previewState = OutgoingTranslationPreviewState()
             return@LaunchedEffect
         }
+        val expandedText = if (chatAutoReplaceEnabled && chatAutoReplaceLists.isNotEmpty()) {
+            app.linkpoint.core.chat.ChatAutoReplaceEngine.expandFinalWordOnSend(
+                text = trimmed,
+                lists = chatAutoReplaceLists,
+                isLocalChat = isLocalChat,
+                commandLineEnabled = chatBarCommandLineEnabled,
+                isViewerCommandInput = { raw -> isViewerChatBarCommandInput(raw, chatBarCommandLineEnabled) },
+            )
+        } else {
+            trimmed
+        }
         val rlvaRestricted = isLocalChat && !host.session.rlva.canSendChat(0)
-        val matchesGesture = isLocalChat && GestureEngine.matchChatTrigger(trimmed, activeGestures) != null
+        val matchesGesture = isLocalChat && GestureEngine.matchChatTrigger(expandedText, activeGestures) != null
         val isChatBarCommand = isLocalChat && isViewerChatBarCommandInput(
-            raw = trimmed,
+            raw = expandedText,
             commandLineEnabled = chatBarCommandLineEnabled,
         )
         if (
             isChatBarCommand ||
             TranslationExclusionPolicy.shouldExclude(
-                text = trimmed,
+                text = expandedText,
                 isSystemMessage = false,
                 isRlvaRestricted = rlvaRestricted,
                 matchesGestureTrigger = matchesGesture,
@@ -266,14 +284,17 @@ internal fun rememberOutgoingTranslationPreview(
         delay(220L)
         when (
             val result = host.chatTranslationController.translateOutgoing(
-                text = trimmed,
+                text = expandedText,
                 replyTargetLanguage = replyLanguageCode,
                 isRlvaRestricted = rlvaRestricted,
                 matchesGestureTrigger = matchesGesture,
             )
         ) {
             is TranslationResult.Translated -> {
-                previewState = OutgoingTranslationPreviewState(translatedText = result.translatedText)
+                previewState = OutgoingTranslationPreviewState(
+                    translatedText = result.translatedText,
+                    sourceText = expandedText,
+                )
             }
 
             is TranslationResult.Skipped -> {
@@ -284,7 +305,7 @@ internal fun rememberOutgoingTranslationPreview(
 
             is TranslationResult.ModelDownloadRequired -> {
                 previewState = OutgoingTranslationPreviewState(
-                    errorMessage = "Language pack required",
+                    errorMessage = packRequiredMessage,
                 )
             }
 

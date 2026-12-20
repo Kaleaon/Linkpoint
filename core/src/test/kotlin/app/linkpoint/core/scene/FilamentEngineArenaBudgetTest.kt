@@ -72,6 +72,23 @@ class FilamentEngineArenaBudgetTest {
         assertTrue(planet.perRenderPassArenaSizeMB >= planet.perFrameCommandsSizeMB)
         assertTrue(planet.commandBufferSizeMB >= FilamentEngineArenaBudget.MIN_COMMAND_BUFFER_MB)
         assertTrue(planet.perFrameCommandsSizeMB >= FilamentEngineArenaBudget.MIN_PER_FRAME_COMMANDS_MB)
+        val dressingRoom = FilamentEngineArenaBudget.resolve(
+            deviceTier = DeviceTier.CONSTRAINED,
+            workload = FilamentEngineWorkload.DRESSING_ROOM,
+        )
+        assertFalse(dressingRoom.useFilamentDefaults)
+        assertEquals(FilamentEngineArenaBudget.CONSTRAINED_DRESSING_ROOM, dressingRoom)
+        assertTrue(
+            "Constrained DRESSING_ROOM arena (${dressingRoom.estimatedTotalArenaMB} MiB) must be <= 25% of default ($defaultTotal MiB)",
+            dressingRoom.estimatedTotalArenaMB * 4L <= defaultTotal,
+        )
+        assertTrue(
+            "Constrained DRESSING_ROOM arena (${dressingRoom.estimatedTotalArenaMB} MiB) must be strictly smaller than WORLD (${world.estimatedTotalArenaMB} MiB)",
+            dressingRoom.estimatedTotalArenaMB < world.estimatedTotalArenaMB,
+        )
+        assertTrue(dressingRoom.perRenderPassArenaSizeMB >= dressingRoom.perFrameCommandsSizeMB)
+        assertTrue(dressingRoom.commandBufferSizeMB >= FilamentEngineArenaBudget.MIN_COMMAND_BUFFER_MB)
+        assertTrue(dressingRoom.perFrameCommandsSizeMB >= FilamentEngineArenaBudget.MIN_PER_FRAME_COMMANDS_MB)
     }
 
     @Test
@@ -102,6 +119,16 @@ class FilamentEngineArenaBudgetTest {
             )
             assertEquals(FilamentEngineArenaBudget.CONSTRAINED_PLANET, planet)
             assertTrue(planet.estimatedTotalArenaMB < world.estimatedTotalArenaMB)
+
+            val dressingRoom = FilamentEngineArenaBudget.resolve(
+                deviceTier = DeviceTier.STANDARD,
+                workload = FilamentEngineWorkload.DRESSING_ROOM,
+                isLowRamDevice = lowRam,
+                totalDeviceRamBytes = totalRam,
+                maxHeapBytes = maxHeap,
+            )
+            assertEquals(FilamentEngineArenaBudget.CONSTRAINED_DRESSING_ROOM, dressingRoom)
+            assertTrue(dressingRoom.estimatedTotalArenaMB < world.estimatedTotalArenaMB)
         }
     }
 }

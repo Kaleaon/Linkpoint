@@ -30,7 +30,7 @@ import org.robolectric.annotation.Config
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class GroupRosterModerationComposeRobolectricTest {
 
     @get:Rule
@@ -200,7 +200,11 @@ class GroupRosterModerationComposeRobolectricTest {
         composeRule.onNodeWithTag("group_roster_mute_voice_$selfId").assertDoesNotExist()
         composeRule.onNodeWithTag("group_roster_more_$selfId").assertDoesNotExist()
 
-        // Touch target >= 48dp on inline moderator mute toggles
+        // Touch target >= 48dp on inline moderator mute toggles (scroll rows back into composition)
+        val _ = composeRule.onNodeWithTag("group_roster_list")
+            .performScrollToNode(hasTestTag("group_roster_row_$voiceMutedId"))
+        val _ = composeRule.onNodeWithTag("group_roster_list")
+            .performScrollToNode(hasTestTag("group_roster_row_$textMutedId"))
         val _ = composeRule.onNodeWithTag("group_roster_mute_text_$textMutedId")
             .assertWidthIsAtLeast(48.dp)
             .assertHeightIsAtLeast(48.dp)
@@ -213,6 +217,8 @@ class GroupRosterModerationComposeRobolectricTest {
         assertEquals(listOf(Triple(textMutedId, false, false)), muteCalls)
 
         // Tapping voice mute mutes Kira (was textMuted=false, voiceMuted=false)
+        val _ = composeRule.onNodeWithTag("group_roster_list")
+            .performScrollToNode(hasTestTag("group_roster_row_$modId"))
         val _ = composeRule.onNodeWithTag("group_roster_mute_voice_$modId").performClick()
         assertEquals(Triple(modId, false, true), muteCalls.last())
 

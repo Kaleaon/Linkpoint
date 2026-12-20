@@ -29,6 +29,9 @@ internal class WornAttachmentTracker {
         }
     }
 
+    /** Return any recorded fallback attachment point ID (`1..55`) for [itemId], or null. */
+    fun fallbackPointId(itemId: UUID): Int? = fallbackPointIds[itemId]
+
     /** Remove any fallback entry for [itemId] after a successful detach. */
     fun removeFallback(itemId: UUID) {
         fallbackPointIds.remove(itemId)
@@ -164,11 +167,14 @@ internal class WornAttachmentTracker {
             return if (id != null) canonicalById[id] ?: cleaned else cleaned
         }
 
-        /** True if [rawName] matches a known attachment point name or alias (e.g. `"chest"`, `"top right"`). */
-        fun isKnownPointName(rawName: String): Boolean {
+        /** Resolve a caller-supplied attachment point name or alias to its numeric ID (`1..55`), or null if unknown. */
+        fun pointIdForName(rawName: String): Int? {
             val cleaned = rawName.trim().lowercase().replace(WHITESPACE_REGEX, " ")
-            return cleaned.isNotEmpty() && cleaned in idByLabel
+            return if (cleaned.isEmpty()) null else idByLabel[cleaned]
         }
+
+        /** True if [rawName] matches a known attachment point name or alias (e.g. `"chest"`, `"top right"`). */
+        fun isKnownPointName(rawName: String): Boolean = pointIdForName(rawName) != null
 
         /**
          * All normalized RLVa point names to check against `RlvaEngine.canDetach` so both

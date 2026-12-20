@@ -1,22 +1,32 @@
 package app.linkpoint.viewer.ui
 
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.AvatarGroupEntry
+import app.linkpoint.core.model.AvatarPickDetail
 import app.linkpoint.core.model.AvatarPickSummary
 import app.linkpoint.core.model.AvatarProfile
 import app.linkpoint.core.model.GroupProfile
@@ -43,7 +53,7 @@ import org.robolectric.shadows.ShadowLooper
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ProfileAsyncLoadStateComposeRobolectricTest {
 
     @get:Rule
@@ -432,5 +442,310 @@ class ProfileAsyncLoadStateComposeRobolectricTest {
         composeRule.waitForIdle()
 
         assertTrue("Group fetch coroutine should be cancelled on dismiss", groupCancelled)
+    }
+
+    @Test
+    fun profileScreenHeroBannerPortraitStatusAndHelperFormatting() {
+        assertEquals("secondlife:///app/agent/$testAvatarId/about", buildAgentProfileUri(testAvatarId))
+        assertEquals("@aria.linden", formatResidentHandle("Aria Linden"))
+        assertEquals("—", formatResidentHandle("   "))
+        assertEquals(
+            "@aria.linden · Online · Mainland Sandbox",
+            buildProfileStatusLine("@aria.linden", "Online", "Mainland Sandbox"),
+        )
+        assertEquals(
+            "@aria.linden · Offline",
+            buildProfileStatusLine("@aria.linden", "Offline", null),
+        )
+
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.subViews.select(ScreenSubViewRegistry.SCREEN_PROFILE, "2nd_life")
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ProfileScreen(
+                    host = app.host,
+                    selfIdOverride = testAvatarId,
+                    loadProfile = {
+                        sampleProfile().copy(
+                            flags = ProfileFlagBits.ONLINE or ProfileFlagBits.ALLOW_PUBLISH,
+                        )
+                    },
+                    loadPicks = { emptyList() },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("profile_hero_banner")
+            .assertIsDisplayed()
+            .assertHeightIsEqualTo(158.dp)
+        val _ = composeRule.onNodeWithTag("profile_hero_portrait")
+            .assertIsDisplayed()
+            .assertWidthIsEqualTo(76.dp)
+            .assertHeightIsEqualTo(76.dp)
+        val _ = composeRule.onNodeWithTag("profile_display_name")
+            .assertIsDisplayed()
+            .assertTextContains(app.host.activeAccountLabel())
+        val _ = composeRule.onNodeWithTag("profile_status_line")
+            .assertIsDisplayed()
+            .assertTextContains(app.getString(R.string.presence_status_online), substring = true)
+    }
+
+    @Test
+    fun profileScreenOverflowMenuCopiesShareUriAndResidentNameWithFeedback() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.subViews.select(ScreenSubViewRegistry.SCREEN_PROFILE, "2nd_life")
+        val copiedEntries = mutableListOf<Pair<String, String>>()
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ProfileScreen(
+                    host = app.host,
+                    selfIdOverride = testAvatarId,
+                    loadProfile = { sampleProfile() },
+                    loadPicks = { emptyList() },
+                    onCopyToClipboard = { _, label, text ->
+                        copiedEntries += label to text
+                        true
+                    },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val overflowBtn = composeRule.onNodeWithTag("profile_overflow_btn")
+        val _ = overflowBtn
+            .assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("profile_menu_share")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, copiedEntries.size)
+        assertEquals("secondlife:///app/agent/$testAvatarId/about", copiedEntries[0].second)
+        val _ = composeRule.onNodeWithTag("profile_feedback_banner")
+            .assertIsDisplayed()
+            .assertTextContains(app.getString(R.string.social_profile_copied_uri))
+
+        val _ = overflowBtn.performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("profile_menu_copy_name")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(2, copiedEntries.size)
+        assertEquals(app.host.activeAccountLabel(), copiedEntries[1].second)
+        val _ = composeRule.onNodeWithTag("profile_feedback_banner")
+            .assertIsDisplayed()
+            .assertTextContains(app.getString(R.string.social_profile_copied_name))
+    }
+
+    @Test
+    fun profileScreenLongBioScrollsCleanlyAndValidatesUrlsAndPartnerLink() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.subViews.select(ScreenSubViewRegistry.SCREEN_PROFILE, "2nd_life")
+        val partnerId = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val openedUris = mutableListOf<Uri>()
+        var openedPartner: Pair<UUID, String>? = null
+        val longBio = buildString {
+            repeat(18) { idx ->
+                append("Paragraph ${idx + 1}: Building virtual spaces across mainland regions and exploring sandboxes.\n")
+            }
+            append("BIO_TAIL_SENTINEL")
+        }
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ProfileScreen(
+                    host = app.host,
+                    selfIdOverride = testAvatarId,
+                    loadProfile = {
+                        sampleProfile().copy(
+                            about = longBio,
+                            partnerId = partnerId,
+                            profileUrl = "https://example.org/aria",
+                            flags = ProfileFlagBits.ALLOW_PUBLISH,
+                        )
+                    },
+                    loadPicks = { emptyList() },
+                    onOpenPartnerProfile = { id, name -> openedPartner = id to name },
+                    onOpenExternalUri = { _, uri ->
+                        openedUris += uri
+                        true
+                    },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("profile_card_2nd_life").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("profile_bio_text")
+            .assertTextContains("BIO_TAIL_SENTINEL", substring = true)
+
+        val _ = composeRule.onNodeWithTag("profile_scroll_container")
+            .performScrollToNode(hasTestTag("profile_web_link"))
+        val _ = composeRule.onNodeWithTag("profile_web_link")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(listOf(Uri.parse("https://example.org/aria")), openedUris)
+
+        val _ = composeRule.onNodeWithTag("profile_scroll_container")
+            .performScrollToNode(hasTestTag("profile_card_rezzed"))
+        val _ = composeRule.onNodeWithTag("profile_card_rezzed").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("profile_search_status")
+            .assertIsDisplayed()
+            .assertTextContains(app.getString(R.string.social_profile_listed_in_search))
+        val _ = composeRule.onNodeWithTag("profile_partner_btn")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(partnerId, openedPartner?.first)
+    }
+
+    @Test
+    fun profileScreenBlocksUnsafeProfileUrlScheme() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.subViews.select(ScreenSubViewRegistry.SCREEN_PROFILE, "2nd_life")
+        var openedAnyUri = false
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ProfileScreen(
+                    host = app.host,
+                    selfIdOverride = testAvatarId,
+                    loadProfile = {
+                        sampleProfile().copy(profileUrl = "javascript:alert(1)")
+                    },
+                    loadPicks = { emptyList() },
+                    onOpenExternalUri = { _, _ ->
+                        openedAnyUri = true
+                        true
+                    },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("profile_web_link").assertDoesNotExist()
+        val _ = composeRule.onNodeWithTag("profile_web_unsafe_text").assertIsDisplayed()
+        assertTrue("Unsafe URL scheme must never open external intent", !openedAnyUri)
+    }
+
+    @Test
+    fun profileScreenPicksHidesRawUuidLoadsDetailsAndTeleports() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        app.host.subViews.select(ScreenSubViewRegistry.SCREEN_PROFILE, "picks")
+        val snapshotId = UUID.fromString("77777777-6666-5555-4444-333333333333")
+        val detailGate = CompletableDeferred<AvatarPickDetail?>()
+        var detailAttempts = 0
+        var teleportedTarget: Triple<String, Float, Float>? = null
+        var teleportedZ: Float? = null
+
+        val sampleDetail = AvatarPickDetail(
+            pickId = testPickId,
+            creatorId = testAvatarId,
+            topPick = false,
+            parcelId = UUID.fromString("33333333-4444-5555-6666-777777777777"),
+            name = "Sunset Beach",
+            description = "Quiet coastal overlook with live music.",
+            snapshotId = snapshotId,
+            userName = "Aria Linden",
+            originalName = "Sunset Beach",
+            simName = "Coral Bay",
+            posGlobalX = 256128.0,
+            posGlobalY = 256064.0,
+            posGlobalZ = 24.0,
+            sortOrder = 0,
+            enabled = true,
+        )
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ProfileScreen(
+                    host = app.host,
+                    selfIdOverride = testAvatarId,
+                    loadProfile = { sampleProfile() },
+                    loadPicks = { listOf(AvatarPickSummary(testPickId, "Sunset Beach")) },
+                    loadPickDetail = { _, _ ->
+                        detailAttempts++
+                        if (detailAttempts == 1) {
+                            null
+                        } else {
+                            detailGate.await()
+                        }
+                    },
+                    onTeleportToPick = { sim, x, y, z ->
+                        teleportedTarget = Triple(sim, x, y)
+                        teleportedZ = z
+                    },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText(testPickId.toString()).assertDoesNotExist()
+        val pickRow = composeRule.onNodeWithTag("profile_pick_item_$testPickId")
+        val _ = pickRow
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
+            .performClick()
+        composeRule.waitForIdle()
+        val _ = pickRow
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded"))
+
+        assertEquals(1, detailAttempts)
+        val _ = composeRule.onNodeWithTag("profile_pick_detail_error").assertIsDisplayed()
+        val retryDetailBtn = composeRule.onNodeWithTag("profile_pick_detail_retry")
+        val _ = retryDetailBtn
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+
+        composeRule.mainClock.autoAdvance = false
+        val _ = retryDetailBtn.performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            Snapshot.sendApplyNotifications()
+            composeRule.mainClock.advanceTimeByFrame()
+            ShadowLooper.idleMainLooper()
+            detailAttempts == 2
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        val _ = composeRule.onNodeWithTag("profile_pick_detail_loading").assertIsDisplayed()
+
+        val _ = detailGate.complete(sampleDetail)
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("profile_scroll_container")
+            .performScrollToNode(hasTestTag("profile_pick_teleport_btn"))
+        val _ = composeRule.onNodeWithTag("profile_pick_snapshot").assertIsDisplayed()
+        val _ = composeRule.onNodeWithText("Quiet coastal overlook with live music.").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("profile_pick_location")
+            .assertIsDisplayed()
+            .assertTextContains("Coral Bay (128, 64, 24)")
+
+        val _ = composeRule.onNodeWithTag("profile_pick_teleport_btn")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(Triple("Coral Bay", 128f, 64f), teleportedTarget)
+        assertEquals(24f, teleportedZ)
     }
 }

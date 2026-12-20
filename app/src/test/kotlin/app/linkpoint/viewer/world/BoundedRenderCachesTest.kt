@@ -1,24 +1,5 @@
 package app.linkpoint.viewer.world
 
-import app.linkpoint.core.diagnostics.DiagnosticPickHit
-import app.linkpoint.core.diagnostics.RenderDebugFilter
-import app.linkpoint.core.diagnostics.SceneDiagnosticsSnapshot
-import app.linkpoint.core.env.AuroraRenderSettings
-import app.linkpoint.core.env.WeatherFrame
-import app.linkpoint.core.env.WeatherSettings
-import app.linkpoint.core.scene.AssetBlacklistSnapshot
-import app.linkpoint.core.scene.AvatarComplexityReport
-import app.linkpoint.core.scene.AvatarPoseState
-import app.linkpoint.core.scene.AvatarRenderOverride
-import app.linkpoint.core.scene.CameraPose
-import app.linkpoint.core.scene.CameraRig
-import app.linkpoint.core.scene.CinematicLookSettings
-import app.linkpoint.core.scene.PickHit
-import app.linkpoint.core.scene.Vec3
-import app.linkpoint.core.scene.WorldBeacon
-import app.linkpoint.viewer.world.shared.ProjectedWorldLabel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -28,7 +9,6 @@ import org.junit.Test
 import java.io.File
 import java.util.Collections
 import java.util.IdentityHashMap
-import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -71,113 +51,29 @@ class BoundedRenderCachesTest {
         val useFlagParam: String?,
     )
 
-    private class RecordingRenderEngine(override val backend: RenderEngineBackend = RenderEngineBackend.FILAMENT) : WorldRenderEngine {
+    private class RecordingRenderEngine(
+        backend: RenderEngineBackend = RenderEngineBackend.FILAMENT,
+    ) : FakeWorldRenderEngine(backend) {
         val trimCalls = CopyOnWriteArrayList<Boolean>()
-        val flushCalls = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+        val flushCalls = CopyOnWriteArrayList<PendingGpuCacheFlushSignal.Request>()
 
-        override val cameraRig = CameraRig()
-        override var yaw: Float = 0f
-        override var pitch: Float = 0f
-        override var distance: Float = 5f
-        override var fovDegrees: Float = 60f
-        override var dynamicSkyIbl: Boolean = true
-        override var shadowDetail: Int = 1
-        override var shadowResolutionScale: Float = 1f
-        override var glowOn: Boolean = true
-        override var antiAliasingMode: AntiAliasingMode = AntiAliasingMode.DEFAULT
-        override var ssaoQuality: SsaoQuality = SsaoQuality.DEFAULT
-        override var ssrEnabled: Boolean = false
-        override var bounceLightLevel: Int = 0
-        override var adaptiveExposureEnabled: Boolean = false
-        override var gpuSkinningEnabled: Boolean = true
-        override var stereoPreviewEnabled: Boolean = false
-        override var stereoHeadTrackingPaused: Boolean = false
-        override var drawDistanceMeters: Float = 128f
-        override var maxDrawnObjects: Int = 500
-        override var lodFactor: Float = 1f
-        override var dynamicResolutionEnabled: Boolean = true
-        override var batterySaverEnabled: Boolean = false
-        override var pictureInPictureMode: Boolean = false
-        override var vsyncMode: VSyncMode = VSyncMode.DEFAULT
-        override var frameRateCap: FrameRateCap = FrameRateCap.DEFAULT
-        override var hapticsEnabled: Boolean = true
-        override var predictiveTexturePreloadingEnabled: Boolean = true
-        override var backgroundWarmupEnabled: Boolean = true
-        override var auroraSettings: AuroraRenderSettings = AuroraRenderSettings.DEFAULT
-        override var weatherSettings: WeatherSettings = WeatherSettings.DEFAULT
-        override var cinematicLook: CinematicLookSettings = CinematicLookSettings.DEFAULT
-        override var avatarPoseState: AvatarPoseState = AvatarPoseState.INACTIVE
-        override val latestWeatherFrame: WeatherFrame = WeatherFrame.CLEAR
-        override var activeBeacon: WorldBeacon? = null
-        override var cubemapPoseOverride: CameraPose? = null
-        override var onCameraPoseUpdated: ((eye: Vec3, center: Vec3) -> Unit)? = null
-        override var onSpatialPoseUpdated: ((eye: Vec3, center: Vec3, avatarPos: Vec3) -> Unit)? = null
-        override var onWorldPick: ((PickHit) -> Unit)? = null
-        override var onHudMediaPick: ((PickHit) -> Unit)? = null
-        override var onHudClickAction: ((PickHit, Int) -> Unit)? = null
-        override var diagnosticPickMode: Boolean = false
-        override var onDiagnosticPick: ((List<DiagnosticPickHit>) -> Unit)? = null
-        override var renderDebugFilter: RenderDebugFilter = RenderDebugFilter()
-        override var showHoverTextLabels: Boolean = true
-        override var showAvatarNameplateLabels: Boolean = true
-        override var allowAvatarNameplateLabels: Boolean = true
-        override val projectedWorldLabels: StateFlow<List<ProjectedWorldLabel>> = MutableStateFlow(emptyList())
-        override val stats: WorldStats = WorldStats()
-        override val wornHuds: List<HudOption> = emptyList()
-        override val visibleHudIds: List<Long> = emptyList()
-        override val displayedHudId: Long? = null
-        override var hudEditLayoutMode: Boolean = false
-        override val hudScaleFactor: Float = 1f
-        override val hudOffsetX: Float = 0f
-        override val hudOffsetY: Float = 0f
-
-        override fun setVramBudgetMb(mb: Int) = Unit
-        override fun setAvatarComplexitySettings(maxArc: Int, overrides: Map<UUID, AvatarRenderOverride>) = Unit
-        override fun setAssetBlacklist(snapshot: AssetBlacklistSnapshot) = Unit
-        override fun avatarComplexityOf(avatarId: UUID): AvatarComplexityReport? = null
-        override fun resetAvatarSkeleton(ownAvatarId: UUID?) = Unit
-        override fun updateRenderDebugFilter(transform: (RenderDebugFilter) -> RenderDebugFilter) = Unit
-        override fun resetRenderDebugFilter(preserveMouselookPref: Boolean) = Unit
-        override fun selectHud(id: Long?) = Unit
-        override fun setHudVisible(id: Long, visible: Boolean) = Unit
-        override fun toggleHudVisibility(id: Long) = Unit
-        override fun showAllHuds() = Unit
-        override fun hideAllHuds() = Unit
-        override fun startEditingHud(id: Long) = Unit
-        override fun hudTransformFor(id: Long): HudLayoutTransform = HudLayoutTransform()
-        override fun hudLayoutSnapshots(): Map<Long, HudLayoutTransform> = emptyMap()
-        override fun adjustHudScale(delta: Float) = Unit
-        override fun nudgeHudOffset(deltaX: Float, deltaY: Float) = Unit
-        override fun nudgeCameraPitch(deltaRadians: Float) = Unit
-        override fun activateFocusedHudPrim(): Boolean = false
-        override fun resetHudLayout() = Unit
-        override fun restoreHudLayout(
-            displayedHudId: Long?,
-            scaleFactor: Float,
-            offsetX: Float,
-            offsetY: Float,
-            visibleHudIds: List<Long>,
-            layouts: Map<Long, HudLayoutTransform>,
-            knownWornHudIds: List<Long>,
-        ) = Unit
-        override fun currentEyePosition(): Vec3 = Vec3.ZERO
-        override fun pickCenter(): PickHit? = null
-        override fun pickDiagnosticCenter(): Boolean = false
-        override fun captureSceneDiagnostics(
-            includeMeshIntegrityCheck: Boolean,
-            includeAllRegionObjects: Boolean,
-        ): SceneDiagnosticsSnapshot = throw UnsupportedOperationException()
-
-        override fun attach(sv: WorldSurfaceView) = Unit
-        override fun start() = Unit
-        override fun stop() = Unit
         override fun trimMemory(aggressive: Boolean) {
             trimCalls.add(aggressive)
         }
-        override fun invalidateGpuCaches(flushTextures: Boolean, flushGeometry: Boolean) {
-            flushCalls.add(flushTextures to flushGeometry)
+
+        override fun invalidateGpuCaches(
+            flushTextures: Boolean,
+            flushGeometry: Boolean,
+            flushMedia: Boolean,
+        ) {
+            flushCalls.add(
+                PendingGpuCacheFlushSignal.Request(
+                    flushTextures = flushTextures,
+                    flushGeometry = flushGeometry,
+                    flushMedia = flushMedia,
+                ),
+            )
         }
-        override fun destroy() = Unit
     }
 
     private fun readAppSource(relPath: String): String {
@@ -461,7 +357,7 @@ class BoundedRenderCachesTest {
         assertNull(signal.consume())
 
         // No-op request must leave signal idle.
-        signal.request(flushTextures = false, flushGeometry = false)
+        signal.request(flushTextures = false, flushGeometry = false, flushMedia = false)
         assertFalse(signal.isPending)
         assertNull(signal.consume())
 
@@ -470,16 +366,41 @@ class BoundedRenderCachesTest {
         signal.request(flushTextures = false, flushGeometry = true)
         assertTrue(signal.isPending)
         val coalesced = signal.consume()
-        assertEquals(PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = true), coalesced)
+        assertEquals(
+            PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = true, flushMedia = false),
+            coalesced,
+        )
         assertFalse(signal.isPending)
         assertNull(signal.consume())
 
+        // Back-to-back clears involving FLUSH_MEDIA must OR-coalesce with texture and geometry bits.
+        signal.request(flushTextures = true, flushGeometry = false, flushMedia = true)
+        signal.request(flushTextures = false, flushGeometry = true, flushMedia = false)
+        assertTrue(signal.isPending)
+        assertEquals(
+            PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = true, flushMedia = true),
+            signal.consume(),
+        )
+        assertFalse(signal.isPending)
+
+        // Media-only flush must activate the signal without setting texture or geometry bits.
+        signal.request(flushTextures = false, flushGeometry = false, flushMedia = true)
+        assertTrue(signal.isPending)
+        assertEquals(
+            PendingGpuCacheFlushSignal.Request(flushTextures = false, flushGeometry = false, flushMedia = true),
+            signal.consume(),
+        )
+        assertFalse(signal.isPending)
+
         // Single-flag requests stay scoped.
         signal.request(flushTextures = true, flushGeometry = false)
-        assertEquals(PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false), signal.consume())
+        assertEquals(
+            PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = false),
+            signal.consume(),
+        )
 
         // Context loss clear drops pending work.
-        signal.request(flushTextures = true, flushGeometry = true)
+        signal.request(flushTextures = true, flushGeometry = true, flushMedia = true)
         assertTrue(signal.isPending)
         signal.clear()
         assertFalse(signal.isPending)
@@ -495,15 +416,28 @@ class BoundedRenderCachesTest {
         val glesEngine = RecordingRenderEngine(RenderEngineBackend.OPENGL_ES)
 
         registry.register(filamentEngine)
-        assertFalse(registry.dispatchInvalidateGpuCaches(flushTextures = false, flushGeometry = false))
+        assertFalse(registry.dispatchInvalidateGpuCaches(flushTextures = false, flushGeometry = false, flushMedia = false))
         assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = false))
         assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = false, flushGeometry = true))
-        assertEquals(listOf(true to false, false to true), filamentEngine.flushCalls)
+        assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = false, flushGeometry = false, flushMedia = true))
+        assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = false, flushMedia = true))
+        assertEquals(
+            listOf(
+                PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = false),
+                PendingGpuCacheFlushSignal.Request(flushTextures = false, flushGeometry = true, flushMedia = false),
+                PendingGpuCacheFlushSignal.Request(flushTextures = false, flushGeometry = false, flushMedia = true),
+                PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = true),
+            ),
+            filamentEngine.flushCalls,
+        )
 
         registry.register(glesEngine)
         registry.unregister(filamentEngine)
-        assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = true))
-        assertEquals(listOf(true to true), glesEngine.flushCalls)
+        assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = true, flushMedia = true))
+        assertEquals(
+            listOf(PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = true, flushMedia = true)),
+            glesEngine.flushCalls,
+        )
 
         registry.unregister(glesEngine)
         assertFalse(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = true))
@@ -515,7 +449,7 @@ class BoundedRenderCachesTest {
         signal.request(flushTextures = true, flushGeometry = false)
         signal.request(flushTextures = true, flushGeometry = false)
         assertEquals(
-            PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false),
+            PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = false),
             signal.consume(),
         )
         assertFalse(signal.isPending)
@@ -526,13 +460,62 @@ class BoundedRenderCachesTest {
 
         registry.register(filamentEngine)
         assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = false))
-        assertEquals(listOf(true to false), filamentEngine.flushCalls)
+        assertEquals(
+            listOf(PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = false)),
+            filamentEngine.flushCalls,
+        )
 
         registry.register(glesEngine)
         registry.unregister(filamentEngine)
         assertTrue(registry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = false))
-        assertEquals(listOf(true to false), glesEngine.flushCalls)
+        assertEquals(
+            listOf(PendingGpuCacheFlushSignal.Request(flushTextures = true, flushGeometry = false, flushMedia = false)),
+            glesEngine.flushCalls,
+        )
         assertEquals(1, filamentEngine.flushCalls.size)
+    }
+
+    @Test
+    fun `geometry flush clearing HUD slots before collectActiveFaces evicts HUD mesh and sculpt faces immediately`() {
+        val meshCache = BoundedGpuGeometryCache<String, FakeGpuFace>(
+            maxEntries = 10,
+            maxEstimatedBytes = 10_000L,
+            estimateFaceBytes = { it.bytes },
+        )
+        val sculptCache = BoundedGpuGeometryCache<String, FakeGpuFace>(
+            maxEntries = 10,
+            maxEstimatedBytes = 10_000L,
+            estimateFaceBytes = { it.bytes },
+        )
+        val worldMeshFace = FakeGpuFace("world-mesh", 1024L)
+        val hudMeshFace = FakeGpuFace("hud-mesh", 1024L)
+        val hudSculptFace = FakeGpuFace("hud-sculpt", 1024L)
+
+        meshCache["world"] = listOf(worldMeshFace)
+        meshCache["hud"] = listOf(hudMeshFace)
+        sculptCache["hud-sculpt"] = listOf(hudSculptFace)
+
+        val hudActiveFaces = identitySetOf(hudMeshFace, hudSculptFace)
+
+        meshCache.evictAll()
+        sculptCache.evictAll()
+
+        // Without clearing HUD slots first, active HUD faces shield HUD geometry from sweepPending.
+        assertEquals(1, meshCache.sweepPending(hudActiveFaces) { it.destroy() })
+        assertEquals(0, sculptCache.sweepPending(hudActiveFaces) { it.destroy() })
+        assertEquals(1, worldMeshFace.destroyCount)
+        assertEquals(0, hudMeshFace.destroyCount)
+        assertEquals(0, hudSculptFace.destroyCount)
+
+        // Once HUD slots are cleared (clearAllSlots / clearMembers) before collecting active faces,
+        // both HUD mesh and HUD sculpt faces are immediately destroyed.
+        hudActiveFaces.clear()
+        assertEquals(1, meshCache.sweepPending(hudActiveFaces) { it.destroy() })
+        assertEquals(1, sculptCache.sweepPending(hudActiveFaces) { it.destroy() })
+        assertEquals(1, hudMeshFace.destroyCount)
+        assertEquals(1, hudSculptFace.destroyCount)
+        assertEquals(0, meshCache.pendingRetirementCount)
+        assertEquals(0, sculptCache.pendingRetirementCount)
     }
 
     // ---- 4. Before-and-after 5,000-entry multi-region benchmark --------------------------------
@@ -687,12 +670,12 @@ class BoundedRenderCachesTest {
         assertTrue("ViewerHost registers active render engine", host.contains("fun registerActiveRenderEngine(engine: WorldRenderEngine)"))
         assertTrue("ViewerHost forwards trimMemory to active engine", host.contains("activeRenderEngineRegistry.dispatchTrimMemory(tier)"))
         assertTrue(
-            "ViewerHost flushes live GPU textures and geometry on full cache clears and grid switches",
-            host.contains("activeRenderEngineRegistry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = true)"),
+            "ViewerHost flushes live GPU textures, geometry, and media on full cache clears and grid switches",
+            host.contains("flushTextures = true,\n            flushGeometry = true,\n            flushMedia = true,"),
         )
         assertTrue(
-            "ViewerHost flushes live GPU textures on TEXTURES bucket clear",
-            host.contains("activeRenderEngineRegistry.dispatchInvalidateGpuCaches(flushTextures = true, flushGeometry = false)"),
+            "ViewerHost flushes live GPU textures and media on TEXTURES bucket clear",
+            Regex("""flushTextures = true,\s+flushGeometry = false,\s+flushMedia = true,""").containsMatchIn(host),
         )
         assertTrue(
             "ViewerHost flushes live GPU geometry on MESHES_ASSETS bucket clear",
@@ -702,18 +685,26 @@ class BoundedRenderCachesTest {
             "WorldRenderer uses PendingGpuCacheFlushSignal and drains it on the render thread",
             worldRenderer.contains("private val pendingGpuCacheFlush = PendingGpuCacheFlushSignal()") &&
                 worldRenderer.contains("drainPendingGpuCacheFlush()") &&
-                worldRenderer.contains("gpuTextures.flushCachedTextures()"),
+                worldRenderer.contains("gpuTextures.flushCachedTextures()") &&
+                "gpuTextures.clearMediaTextures()" in worldRenderer,
         )
         assertTrue(
             "GlesWorldRenderer uses PendingGpuCacheFlushSignal, drains it on the GL thread, and clears on context loss",
             glesRenderer.contains("private val pendingGpuCacheFlush = PendingGpuCacheFlushSignal()") &&
                 glesRenderer.contains("drainPendingGpuCacheFlush()") &&
                 glesRenderer.contains("textures?.flushCachedTextures()") &&
+                "textures?.clearMediaTextures()" in glesRenderer &&
                 glesRenderer.contains("pendingGpuCacheFlush.clear()"),
         )
         assertTrue("WorldRenderer uses RenderThreadTrimDispatcher", worldRenderer.contains("RenderThreadTrimDispatcher("))
         assertTrue("WorldRenderer trims gpuTextures on drain", worldRenderer.contains("gpuTextures.trimMemory(tier"))
-        assertTrue("WorldRenderer flushes Filament engine on stopped trim", worldRenderer.contains("engine.flushAndWait()"))
+        assertTrue(
+            "WorldRenderer bounds Filament flushes on stopped trim and teardown, has no zero-argument flushAndWait(), and gates textureDestroyer.flushAll() on flush success",
+            "engine.flushAndWait(" in worldRenderer &&
+                "engine.flushAndWait()" !in worldRenderer &&
+                "flushStoppedTrimTexturesBounded(" in worldRenderer &&
+                "textureDestroyer.flushAll()" in worldRenderer,
+        )
         assertTrue("WorldRenderer cancels pending trim callbacks on destroy", worldRenderer.contains("trimDispatcher.cancel()"))
         assertTrue("GlesWorldRenderer uses RenderThreadTrimDispatcher", glesRenderer.contains("RenderThreadTrimDispatcher("))
         assertTrue("GlesWorldRenderer trims GLES textures on drain", glesRenderer.contains("textures?.trimMemory(tier"))
@@ -721,5 +712,93 @@ class BoundedRenderCachesTest {
         assertTrue("GlesWorldRenderer cancels pending trim callbacks on destroy", glesRenderer.contains("trimDispatcher.cancel()"))
         assertTrue("WorldScreen registers renderer with host", worldScreen.contains("host.registerActiveRenderEngine(renderer)"))
         assertTrue("WorldScreen unregisters renderer on dispose", worldScreen.contains("host.unregisterActiveRenderEngine(renderer)"))
+    }
+
+    @Test
+    fun `world renderer main thread flush timeouts stay well below Android ANR window`() {
+        assertTrue(
+            "Stopped-trim flush timeout should be within 500 ms..1.2 s",
+            WORLD_STOPPED_TRIM_FLUSH_TIMEOUT_NS in 500_000_000L..1_200_000_000L,
+        )
+        assertEquals(
+            "Destroy flush timeout should match SwapChainLifecycleCoordinator surface destroy budget",
+            SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS,
+            WORLD_DESTROY_FLUSH_TIMEOUT_NS,
+        )
+        assertTrue(
+            "Destroy flush timeout must stay well below Android's 5 s input ANR threshold",
+            WORLD_DESTROY_FLUSH_TIMEOUT_NS < 5_000_000_000L,
+        )
+    }
+
+    @Test
+    fun `flushStoppedTrimTexturesBounded flushes deferred textures only when bounded flush succeeds`() {
+        val destroyedTextures = mutableListOf<String>()
+        val queue = DeferredTextureDestroyQueue<String>(
+            frameDelay = 3,
+            isAlive = { true },
+            destroy = { destroyedTextures += it },
+        )
+        val _ = queue.enqueue("tex-1")
+        val _ = queue.enqueue("tex-2")
+
+        var observedTimeoutNs = -1L
+        var loggedTimeoutNs = -1L
+        val timedOutResult = flushStoppedTrimTexturesBounded(
+            timeoutNanos = WORLD_STOPPED_TRIM_FLUSH_TIMEOUT_NS,
+            flushAndWait = { timeoutNs ->
+                observedTimeoutNs = timeoutNs
+                false
+            },
+            flushAllTextures = { val _ = queue.flushAll() },
+            onTimeout = { loggedTimeoutNs = it },
+        )
+
+        assertFalse("Timed-out stopped-trim flush should return false", timedOutResult)
+        assertEquals(WORLD_STOPPED_TRIM_FLUSH_TIMEOUT_NS, observedTimeoutNs)
+        assertEquals(WORLD_STOPPED_TRIM_FLUSH_TIMEOUT_NS, loggedTimeoutNs)
+        assertEquals("Retired textures must stay queued when stopped-trim flush times out", 2, queue.pendingCount)
+        assertTrue("No texture may be destroyed when stopped-trim flush times out", destroyedTextures.isEmpty())
+
+        var successTimeoutLogged = false
+        val successResult = flushStoppedTrimTexturesBounded(
+            timeoutNanos = WORLD_STOPPED_TRIM_FLUSH_TIMEOUT_NS,
+            flushAndWait = { true },
+            flushAllTextures = { val _ = queue.flushAll() },
+            onTimeout = { successTimeoutLogged = true },
+        )
+
+        assertTrue("Successful stopped-trim flush should return true", successResult)
+        assertFalse("Successful flush should not log a timeout warning", successTimeoutLogged)
+        assertEquals("Deferred texture queue should drain once bounded flush succeeds", 0, queue.pendingCount)
+        assertEquals(listOf("tex-1", "tex-2"), destroyedTextures)
+    }
+
+    @Test
+    fun `flushFilamentEngineBounded logs timeout on destroy without preventing teardown`() {
+        var observedTimeoutNs = -1L
+        var loggedTimeoutNs = -1L
+        val flushed = flushFilamentEngineBounded(
+            timeoutNanos = WORLD_DESTROY_FLUSH_TIMEOUT_NS,
+            flushAndWait = { timeoutNs ->
+                observedTimeoutNs = timeoutNs
+                false
+            },
+            onTimeout = { loggedTimeoutNs = it },
+        )
+
+        assertFalse(flushed)
+        assertEquals(WORLD_DESTROY_FLUSH_TIMEOUT_NS, observedTimeoutNs)
+        assertEquals(WORLD_DESTROY_FLUSH_TIMEOUT_NS, loggedTimeoutNs)
+
+        var loggedOnSuccess = false
+        assertTrue(
+            flushFilamentEngineBounded(
+                timeoutNanos = WORLD_DESTROY_FLUSH_TIMEOUT_NS,
+                flushAndWait = { true },
+                onTimeout = { loggedOnSuccess = true },
+            ),
+        )
+        assertFalse(loggedOnSuccess)
     }
 }

@@ -21,7 +21,21 @@ enum class TextureUsage(
 
     /** Tangent-space normal map: renormalized mip vectors, routed to RG8 (opaque) or RGBA8 (alpha). */
     TANGENT_NORMAL(cacheTag = "norm", wireId = 2),
+
+    /** Tangent-space normal map derived from diffuse luminance (`BUMP_BRIGHTNESS`): 128px max top-down normal mip chain. */
+    LUMINANCE_BUMP_BRIGHTNESS(cacheTag = "lumb", wireId = 3),
+
+    /** Tangent-space normal map derived from inverted diffuse luminance (`BUMP_DARKNESS`): 128px max top-down normal mip chain. */
+    LUMINANCE_BUMP_DARKNESS(cacheTag = "lumd", wireId = 4),
     ;
+
+    /** True when this role derives a tangent-space normal map from diffuse luminance. */
+    val isLuminanceBump: Boolean
+        get() = this == LUMINANCE_BUMP_BRIGHTNESS || this == LUMINANCE_BUMP_DARKNESS
+
+    /** True when this role represents a tangent-space normal map (authored or luminance-derived). */
+    val isTangentNormalMap: Boolean
+        get() = this == TANGENT_NORMAL || isLuminanceBump
 
     companion object {
         fun fromWireId(wireId: Byte): TextureUsage? = entries.firstOrNull { it.wireId == wireId }
@@ -154,7 +168,7 @@ object CompressedTextureCacheCodec {
 
     fun isCacheableMipChain(data: TextureData): Boolean = data.pixelFormat.isCompressed ||
         data.pixelFormat == TexturePixelFormat.RG8 ||
-        (data.usage == TextureUsage.TANGENT_NORMAL && data.isTopDown)
+        (data.usage.isTangentNormalMap && data.isTopDown)
 
     fun encode(data: TextureData): ByteArray? {
         if (!isCacheableMipChain(data) || data.levels.isEmpty()) return null
@@ -195,7 +209,7 @@ object CompressedTextureCacheCodec {
         val usage = TextureUsage.fromWireId(usageWireId) ?: return null
         val validFormatForCache = format.isCompressed ||
             format == TexturePixelFormat.RG8 ||
-            (format == TexturePixelFormat.RGBA8 && usage == TextureUsage.TANGENT_NORMAL)
+            (format == TexturePixelFormat.RGBA8 && usage.isTangentNormalMap)
         if (!validFormatForCache) return null
         val width = buf.getInt()
         val height = buf.getInt()

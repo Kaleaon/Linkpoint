@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.image.TextureBlockCompressor
 import app.linkpoint.core.image.TextureCompressionProfile
 import app.linkpoint.core.image.TextureData
@@ -10,6 +11,7 @@ import app.linkpoint.core.image.TextureUsage
 import app.linkpoint.core.scene.ObjectMediaPlayback
 import app.linkpoint.core.scene.ObjectMediaPlayback.MediaFrame
 import app.linkpoint.core.scene.PredictiveTextureUsageHint
+import app.linkpoint.core.scene.RenderTierPolicy
 import app.linkpoint.viewer.MemoryTrimTier
 import app.linkpoint.viewer.world.shared.AdaptiveFrameGovernor
 import app.linkpoint.viewer.world.shared.PriorityTextureLoadQueue
@@ -36,6 +38,7 @@ class GpuTexture(
     val targetMaxDimension: Int = width,
     val pixelFormat: TexturePixelFormat = TexturePixelFormat.RGBA8,
     val requiresShaderSrgbDecode: Boolean = false,
+    val height: Int = width,
 )
 
 /**
@@ -64,16 +67,48 @@ class GpuTextures(
     blockCompressor: TextureBlockCompressor? = NativeTextureCompressor.takeIf { it.isAvailable },
     initialBudgetBytes: Long = TextureEviction.DEFAULT_BUDGET_BYTES,
     private val textureDestroyer: FilamentTextureDestroyer? = null,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+    maxTextureSize: Int = ObjectMediaPlayback.MAX_TEXTURE_SIZE,
+    allowGpuMipmapGeneration: Boolean = true,
 ) {
+    /** Hardware media texture ceiling (px). */
+    val maxTextureSize: Int = maxTextureSize.coerceAtLeast(1)
+
+    /** Active tier media texture dimension cap (px), updated via [updateDeviceTier]. */
+    @Volatile
+    var maxMediaTextureDimension: Int = RenderTierPolicy.forTier(deviceTier).maxMediaTextureDimension
+        private set
+
+    val effectiveMediaMaxDimension: Int
+        get() = minOf(maxMediaTextureDimension.coerceAtLeast(1), maxTextureSize)
+
+    /** Update the active [DeviceTier] media texture ceiling on the render thread. */
+    fun updateDeviceTier(tier: DeviceTier) {
+        val previousCap = effectiveMediaMaxDimension
+        maxMediaTextureDimension = RenderTierPolicy.forTier(tier).maxMediaTextureDimension
+        if (effectiveMediaMaxDimension < previousCap) {
+            coordinator.evictOversizedMediaTextures()
+        }
+    }
+
     /** Hardware-supported compressed texture target pair probed once from Filament at startup. */
     val compressionProfile: TextureCompressionProfile = probeCompressionProfile(engine)
 
     /** Hardware support flags probed once at startup via `Texture.isTextureFormatSupported`. */
     val supportsSrgb8A8: Boolean = probeFormatSupport(engine, Texture.InternalFormat.SRGB8_A8)
     val supportsRgb565: Boolean = probeFormatSupport(engine, Texture.InternalFormat.RGB565)
-    val supportsSrgb8A8Mipmaps: Boolean = probeFormatMipmappable(engine, Texture.InternalFormat.SRGB8_A8)
-    val supportsRgb565Mipmaps: Boolean = probeFormatMipmappable(engine, Texture.InternalFormat.RGB565)
-    val supportsRgba8Mipmaps: Boolean = probeFormatMipmappable(engine, Texture.InternalFormat.RGBA8)
+    val supportsSrgb8A8Mipmaps: Boolean = resolveGpuMipmapSupport(
+        allowGpuMipmapGeneration = allowGpuMipmapGeneration,
+        formatMipmappable = probeFormatMipmappable(engine, Texture.InternalFormat.SRGB8_A8),
+    )
+    val supportsRgb565Mipmaps: Boolean = resolveGpuMipmapSupport(
+        allowGpuMipmapGeneration = allowGpuMipmapGeneration,
+        formatMipmappable = probeFormatMipmappable(engine, Texture.InternalFormat.RGB565),
+    )
+    val supportsRgba8Mipmaps: Boolean = resolveGpuMipmapSupport(
+        allowGpuMipmapGeneration = allowGpuMipmapGeneration,
+        formatMipmappable = probeFormatMipmappable(engine, Texture.InternalFormat.RGBA8),
+    )
     private val supportsSrgbAstc4x4: Boolean = probeFormatSupport(engine, Texture.InternalFormat.SRGB8_ALPHA8_ASTC_4x4)
     private val supportsSrgbEtc2Rgba8: Boolean = probeFormatSupport(engine, Texture.InternalFormat.ETC2_EAC_SRGBA8)
     private val supportsSrgbEtc2Rgb8: Boolean = probeFormatSupport(engine, Texture.InternalFormat.ETC2_SRGB8)
@@ -150,6 +185,8 @@ class GpuTextures(
             allowCompactRgb565: Boolean,
         ): GpuTexture = uploadTexture(id, data, entry, colorSpace, allowCompactRgb565)
 
+        override fun maxMediaDimension(): Int = effectiveMediaMaxDimension
+
         override fun supportsSrgbMedia(): Boolean = supportsSrgb8A8
 
         override fun createMediaTexture(width: Int, height: Int, backgroundColorArgb: Int): GpuTexture = createFilamentMediaTexture(width, height, backgroundColorArgb, TextureColorSpace.LINEAR)
@@ -161,7 +198,22 @@ class GpuTextures(
             colorSpace: TextureColorSpace,
         ): GpuTexture = createFilamentMediaTexture(width, height, backgroundColorArgb, colorSpace)
 
+        override fun resolveMediaTextureView(
+            texture: GpuTexture,
+            colorSpace: TextureColorSpace,
+        ): GpuTexture = GpuTextures.resolveMediaTextureView(texture = texture, colorSpace = colorSpace)
+
+        override fun estimateMediaBytes(texture: GpuTexture, requestedWidth: Int, requestedHeight: Int): Long = texture.width.toLong() * texture.height.toLong() * 4L
+
+        override fun mediaTextureExceedsCap(texture: GpuTexture): Boolean {
+            val cap = effectiveMediaMaxDimension
+            return texture.width > cap || texture.height > cap
+        }
+
         override fun uploadMediaSubRect(texture: GpuTexture, frame: MediaFrame) {
+            if (!mediaSubRectFitsTexture(texture.width, texture.height, frame)) {
+                return
+            }
             val descriptor = createMediaSubRectPixelBufferDescriptor(frame, uploadStagingPool)
             try {
                 texture.texture.setImage(
@@ -271,12 +323,18 @@ class GpuTextures(
     /** Exact GPU bytes currently held by media textures (no mip chains). */
     val mediaTextureBytesUsed: Long get() = coordinator.mediaTextureBytesUsed
 
+    internal val localUploadStagingPoolPooledBytes: Long
+        get() = if (sharedPool == null) uploadStagingPool.pooledBytes else 0L
+
     /** Evict GPU textures according to [tier] via [SharedTextureCacheCoordinator.trimMemory]. */
     fun trimMemory(
         tier: MemoryTrimTier,
         protectActiveFrame: Boolean = true,
     ) {
         coordinator.trimMemory(tier, protectActiveFrame = protectActiveFrame)
+        if (tier.isAggressive && sharedPool == null) {
+            uploadStagingPool.clear()
+        }
     }
 
     /** Total textures promoted in-place from a predictive preview mipmap to full resolution on the GPU. */
@@ -353,7 +411,8 @@ class GpuTextures(
         id: UUID,
         colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
         usage: TextureUsage = defaultTextureUsage(colorSpace),
-    ): GpuTexture? = coordinator.peekResident(id, colorSpace, usage)
+        allowCompactRgb565: Boolean = true,
+    ): GpuTexture? = coordinator.peekResident(id, colorSpace, usage, allowCompactRgb565)
 
     /** Inspect any already-uploaded GPU texture variant (media, SRGB, LINEAR, or TANGENT_NORMAL) without triggering a fetch. */
     fun peekAnyResident(id: UUID): GpuTexture? = coordinator.peekAnyResident(id)
@@ -366,7 +425,8 @@ class GpuTextures(
         id: UUID,
         colorSpace: TextureColorSpace,
         usage: TextureUsage = defaultTextureUsage(colorSpace),
-    ): Boolean = coordinator.isResidentFull(id, colorSpace, usage)
+        allowCompactRgb565: Boolean = true,
+    ): Boolean = coordinator.isResidentFull(id, colorSpace, usage, allowCompactRgb565)
 
     /** Test helper for concurrent [isResidentFull] verification on JVM without a native Filament Engine. */
     internal fun markResidentFullForTest(
@@ -423,6 +483,15 @@ class GpuTextures(
     }
 
     /**
+     * Return a resident media texture for [id] without triggering asset fetches or priority
+     * queueing when no media frame has arrived yet or after a media texture was evicted.
+     */
+    fun getResidentMedia(
+        id: UUID,
+        colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
+    ): GpuTexture? = coordinator.getResidentMedia(id, colorSpace)
+
+    /**
      * Upload one decoded media frame into its texture (design §6, Phase 5
      * playback; the viewer's `doMediaTexUpdate`, `llviewermedia.cpp:3107`).
      * The texture is (re)created — filled with [backgroundColorArgb], the
@@ -449,34 +518,56 @@ class GpuTextures(
         backgroundColorArgb: Int,
         colorSpace: TextureColorSpace,
     ): GpuTexture {
+        val (safeW, safeH) = clampMediaTextureDimensions(
+            width = width,
+            height = height,
+            tierMaxDimension = maxMediaTextureDimension,
+            hardwareMaxTextureSize = maxTextureSize,
+        )
         val internalFormat = resolveMediaInternalFormat(
             colorSpace = colorSpace,
             supportsSrgb8A8 = supportsSrgb8A8,
         )
+        val requiresShaderSrgbDecode = requiresShaderSrgbDecode(colorSpace, internalFormat)
         val t =
             Texture
                 .Builder()
-                .width(width)
-                .height(height)
+                .width(safeW)
+                .height(safeH)
                 .levels(1)
                 .sampler(Texture.Sampler.SAMPLER_2D)
                 .format(internalFormat)
                 .build(engine)
-        val descriptor = createMediaClearPixelBufferDescriptor(width, height, backgroundColorArgb, uploadStagingPool)
+        val descriptor = createMediaClearPixelBufferDescriptor(safeW, safeH, backgroundColorArgb, uploadStagingPool)
         try {
             t.setImage(engine, 0, descriptor)
         } catch (err: Throwable) {
             uploadStagingPool.release(descriptor.storage as? ByteBuffer)
             throw err
         }
-        return GpuTexture(t, true, width)
+        return GpuTexture(
+            texture = t,
+            hasAlpha = true,
+            width = safeW,
+            requiresShaderSrgbDecode = requiresShaderSrgbDecode,
+            height = safeH,
+        )
     }
 
     /** Drop media textures idle longer than [ObjectMediaPlayback.MAX_INACTIVE_MS] (the viewer's 30 s rule). */
     fun pruneMediaTextures(nowMs: Long) = coordinator.pruneMediaTextures(nowMs)
 
+    /** Force-evict all resident media textures on the render thread (e.g. explicit cache clear or grid switch). */
+    fun clearMediaTextures() = coordinator.pruneMediaTextures(nowMs = 0L, forceAll = true)
+
     /** Flush all cached asset textures on the render thread while preserving active media textures. */
     fun flushCachedTextures() = coordinator.flushCachedTextures()
+
+    /** Evict all resident GPU variants of [id] on the Filament render thread. */
+    fun evictTexture(id: UUID): Boolean = coordinator.evictTexture(id)
+
+    /** Evict all resident GPU allocations for synthetic Local Texture UUIDs on the render thread. */
+    fun evictLocalTextures(): Int = coordinator.evictLocalTextures()
 
     private fun uploadTexture(
         id: UUID,
@@ -491,6 +582,7 @@ class GpuTextures(
             if (compressedType != null && d.levels.isNotEmpty()) {
                 val levels = d.levels.size.coerceAtLeast(1)
                 val internalFormat = filamentInternalFormat(d.pixelFormat, colorSpace, ::isCompressedSrgbSupported)
+                requiresShaderSrgbDecode = requiresShaderSrgbDecode(colorSpace, internalFormat)
                 val tex =
                     Texture
                         .Builder()
@@ -513,7 +605,7 @@ class GpuTextures(
                     }
                 }
                 tex
-            } else if ((d.pixelFormat == TexturePixelFormat.RG8 || (d.usage == TextureUsage.TANGENT_NORMAL && d.isTopDown)) && d.levels.isNotEmpty()) {
+            } else if ((d.pixelFormat == TexturePixelFormat.RG8 || (d.usage.isTangentNormalMap && d.isTopDown)) && d.levels.isNotEmpty()) {
                 val levels = d.levels.size.coerceAtLeast(1)
                 val isRg8 = d.pixelFormat == TexturePixelFormat.RG8
                 val internalFormat = if (isRg8) Texture.InternalFormat.RG8 else Texture.InternalFormat.RGBA8
@@ -550,12 +642,12 @@ class GpuTextures(
                     allowCompactRgb565 = allowCompactRgb565,
                     supportsRgb565 = supportsRgb565,
                 )
-                requiresShaderSrgbDecode = colorSpace == TextureColorSpace.SRGB && useRgb565
                 val internalFormat = resolveUncompressedInternalFormat(
                     colorSpace = colorSpace,
                     useCompactRgb565 = useRgb565,
                     supportsSrgb8A8 = supportsSrgb8A8,
                 )
+                requiresShaderSrgbDecode = requiresShaderSrgbDecode(colorSpace, internalFormat)
                 val mipPlan = resolveUncompressedMipPlan(
                     requestedLevels = requestedLevels,
                     formatMipmappable = isUncompressedFormatMipmappable(internalFormat),
@@ -594,14 +686,9 @@ class GpuTextures(
         if (!d.isPreviewMip) {
             sharedPool?.consumeAfterGpuUpload(id)
         }
-        return GpuTexture(
-            t,
-            d.hasAlpha,
-            d.width,
-            d.isFullyTransparent,
-            isPreviewMip = d.isPreviewMip,
-            targetMaxDimension = d.targetMaxDimension,
-            pixelFormat = d.pixelFormat,
+        return buildUploadedGpuTexture(
+            texture = t,
+            data = d,
             requiresShaderSrgbDecode = requiresShaderSrgbDecode,
         )
     }
@@ -627,6 +714,17 @@ class GpuTextures(
          * format support, which `isTextureFormatSupported` alone does not guarantee.
          */
         internal fun probeFormatMipmappable(engine: Engine, format: Texture.InternalFormat): Boolean = runCatching { Texture.isTextureFormatMipmappable(engine, format) }.getOrDefault(false)
+
+        /**
+         * Combine the backend-level [allowGpuMipmapGeneration] policy with Filament's per-format
+         * [formatMipmappable] probe. Software OpenGL ES renderers pass `allowGpuMipmapGeneration = false`
+         * so uncompressed 2D and 2D-array textures clamp to `levels = 1` without invoking
+         * `Texture.generateMipmaps(engine)`.
+         */
+        internal fun resolveGpuMipmapSupport(
+            allowGpuMipmapGeneration: Boolean,
+            formatMipmappable: Boolean,
+        ): Boolean = allowGpuMipmapGeneration && formatMipmappable
 
         /** Resolved mip level count, immutable `Texture.Usage` mask, and GPU mipmap-generation flag. */
         internal data class UncompressedMipPlan(
@@ -685,7 +783,7 @@ class GpuTextures(
             !data.isFullyTransparent &&
             !data.pixelFormat.isCompressed &&
             data.pixelFormat == TexturePixelFormat.RGBA8 &&
-            data.usage != TextureUsage.TANGENT_NORMAL &&
+            !data.usage.isTangentNormalMap &&
             data.levels.isNotEmpty() &&
             data.width > 0 &&
             data.height > 0 &&
@@ -721,6 +819,72 @@ class GpuTextures(
             useCompactRgb565 = false,
             supportsSrgb8A8 = supportsSrgb8A8,
         )
+
+        /**
+         * Returns true when an upload requested in [TextureColorSpace.SRGB] resolved to a linear
+         * Filament [Texture.InternalFormat] (such as fallback `RGBA8`, compacted `RGB565`, or
+         * linear compressed ASTC/ETC2) and therefore requires in-shader `srgbToLinear` decoding.
+         * Hardware sRGB formats (`SRGB8_A8`, `SRGB8_ALPHA8_ASTC_4x4`, `ETC2_EAC_SRGBA8`,
+         * `ETC2_SRGB8`) and all [TextureColorSpace.LINEAR] uploads return false.
+         */
+        internal fun requiresShaderSrgbDecode(
+            colorSpace: TextureColorSpace,
+            internalFormat: Texture.InternalFormat,
+        ): Boolean {
+            if (colorSpace != TextureColorSpace.SRGB) return false
+            return when (internalFormat) {
+                Texture.InternalFormat.SRGB8_A8,
+                Texture.InternalFormat.SRGB8_ALPHA8_ASTC_4x4,
+                Texture.InternalFormat.ETC2_EAC_SRGBA8,
+                Texture.InternalFormat.ETC2_SRGB8,
+                -> false
+
+                else -> true
+            }
+        }
+
+        /**
+         * Construct a [GpuTexture] from an uploaded Filament [Texture] and its decoded [TextureData],
+         * preserving exact non-square [TextureData.width] and [TextureData.height].
+         */
+        internal fun buildUploadedGpuTexture(
+            texture: Texture,
+            data: TextureData,
+            requiresShaderSrgbDecode: Boolean,
+        ): GpuTexture = GpuTexture(
+            texture = texture,
+            hasAlpha = data.hasAlpha,
+            width = data.width,
+            isFullyTransparent = data.isFullyTransparent,
+            isPreviewMip = data.isPreviewMip,
+            targetMaxDimension = data.targetMaxDimension,
+            pixelFormat = data.pixelFormat,
+            requiresShaderSrgbDecode = requiresShaderSrgbDecode,
+            height = data.height,
+        )
+
+        /**
+         * Return a [GpuTexture] view for [colorSpace] when a single linear fallback `RGBA8` media
+         * texture is shared across lookups on GPUs without `SRGB8_A8` support.
+         */
+        internal fun resolveMediaTextureView(
+            texture: GpuTexture,
+            colorSpace: TextureColorSpace,
+        ): GpuTexture = if (colorSpace == TextureColorSpace.LINEAR && texture.requiresShaderSrgbDecode) {
+            GpuTexture(
+                texture = texture.texture,
+                hasAlpha = texture.hasAlpha,
+                width = texture.width,
+                isFullyTransparent = texture.isFullyTransparent,
+                isPreviewMip = texture.isPreviewMip,
+                targetMaxDimension = texture.targetMaxDimension,
+                pixelFormat = texture.pixelFormat,
+                requiresShaderSrgbDecode = false,
+                height = texture.height,
+            )
+        } else {
+            texture
+        }
 
         /** Exact GPU byte accounting for an uploaded texture (half of RGBA8 when compacted to RGB565). */
         internal fun estimateGpuBytes(
@@ -896,6 +1060,31 @@ class GpuTextures(
                 callback = Runnable { stagingPool.release(buf) },
             )
         }
+
+        /**
+         * Clamp requested media texture dimensions to the active [RenderTierPolicy] ceiling and
+         * hardware texture limit.
+         */
+        internal fun clampMediaTextureDimensions(
+            width: Int,
+            height: Int,
+            tierMaxDimension: Int,
+            hardwareMaxTextureSize: Int = ObjectMediaPlayback.MAX_TEXTURE_SIZE,
+        ): Pair<Int, Int> {
+            val cap = minOf(tierMaxDimension.coerceAtLeast(1), hardwareMaxTextureSize.coerceAtLeast(1))
+            return width.coerceIn(1, cap) to height.coerceIn(1, cap)
+        }
+
+        /**
+         * Validate that [frame]'s dirty rectangle fits inside a Filament texture of dimensions
+         * [textureWidth] x [textureHeight] and that [frame.rgba] contains at least
+         * `dirtyWidth * dirtyHeight * 4` bytes.
+         */
+        internal fun mediaSubRectFitsTexture(
+            textureWidth: Int,
+            textureHeight: Int,
+            frame: MediaFrame,
+        ): Boolean = SharedTextureCacheCoordinator.mediaSubRectFitsTexture(textureWidth, textureHeight, frame)
 
         /**
          * Build a Filament `PixelBufferDescriptor` for initializing a media texture with

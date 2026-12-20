@@ -1,5 +1,8 @@
 package app.linkpoint.core.group
 
+import app.linkpoint.core.DeviceTierDefaults
+import app.linkpoint.core.MemoryTrimTier
+import app.linkpoint.core.SynchronizedLruMap
 import app.linkpoint.core.model.GroupAccountDetailEntry
 import app.linkpoint.core.model.GroupAccountDetails
 import app.linkpoint.core.model.GroupAccountTransaction
@@ -10,6 +13,7 @@ import app.linkpoint.core.model.GroupContributionResult
 import app.linkpoint.core.model.GroupParcelInfo
 import app.linkpoint.core.model.GroupParcelsState
 import app.linkpoint.core.model.GroupPowers
+import app.linkpoint.core.model.SessionNoticeReason
 import app.linkpoint.core.net.Incoming
 import app.linkpoint.core.net.Messages
 import app.linkpoint.core.net.Outgoing
@@ -18,7 +22,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -44,10 +47,16 @@ class GroupLandAccountingController(
     private val requestAgentDataUpdate: () -> Unit,
     private val requestGroupProfile: (UUID) -> Unit,
     private val onSystemMessage: (String) -> Unit,
-    private val onErrorNotice: (String) -> Unit,
+    private val onErrorNotice: (String) -> Unit = {},
+    private val onTypedErrorNotice: ((SessionNoticeReason, String) -> Unit)? = null,
     private val scope: CoroutineScope? = null,
     private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    maxCachedGroups: Int = DeviceTierDefaults.DEFAULT_GROUP_LAND_ACCOUNTING_CACHE_GROUPS_CAP,
 ) {
+    private fun emitErrorNotice(reason: SessionNoticeReason, message: String) {
+        onTypedErrorNotice?.invoke(reason, message)
+        onErrorNotice(message)
+    }
     private class ParcelBuffer(
         val groupId: UUID,
         val transactionId: UUID,
@@ -75,15 +84,44 @@ class GroupLandAccountingController(
         val items = ArrayList<GroupAccountTransaction>()
     }
 
+    private val cacheLock = Any()
+    private val groupParcelsBacking = SynchronizedLruMap<UUID, GroupParcelsState>(maxCachedGroups.coerceAtLeast(1))
     private val _groupParcels = MutableStateFlow<Map<UUID, GroupParcelsState>>(emptyMap())
 
     /** Per-group owned parcel list and total land-in-use state (`PlacesReply`, Low 30). */
     val groupParcels: StateFlow<Map<UUID, GroupParcelsState>> = _groupParcels
 
+    private val groupAccountingBacking = SynchronizedLruMap<UUID, GroupAccountingState>(maxCachedGroups.coerceAtLeast(1))
     private val _groupAccounting = MutableStateFlow<Map<UUID, GroupAccountingState>>(emptyMap())
 
     /** Per-group L$ accounting state (summary, itemized details, and sales transactions). */
     val groupAccounting: StateFlow<Map<UUID, GroupAccountingState>> = _groupAccounting
+
+    internal val currentMaxCachedGroups: Int get() = groupParcelsBacking.capacity
+
+    private inline fun updateGroupParcels(
+        groupId: UUID,
+        transform: (GroupParcelsState?) -> GroupParcelsState?,
+    ) {
+        synchronized(cacheLock) {
+            val existing = groupParcelsBacking[groupId]
+            val next = transform(existing) ?: return
+            groupParcelsBacking[groupId] = next
+            _groupParcels.value = groupParcelsBacking.toMap()
+        }
+    }
+
+    private inline fun updateGroupAccounting(
+        groupId: UUID,
+        transform: (GroupAccountingState?) -> GroupAccountingState?,
+    ) {
+        synchronized(cacheLock) {
+            val existing = groupAccountingBacking[groupId]
+            val next = transform(existing) ?: return
+            groupAccountingBacking[groupId] = next
+            _groupAccounting.value = groupAccountingBacking.toMap()
+        }
+    }
 
     private val activeParcelTransactions = ConcurrentHashMap<UUID, UUID>()
     private val parcelBuffers = ConcurrentHashMap<UUID, ParcelBuffer>()
@@ -114,19 +152,16 @@ class GroupLandAccountingController(
             val _ = parcelBuffers.remove(previousTx)
         }
         parcelBuffers[transactionId] = ParcelBuffer(groupId = groupId, transactionId = transactionId)
-        _groupParcels.update { map ->
-            val existing = map[groupId]
-            map + (
-                groupId to GroupParcelsState(
-                    groupId = groupId,
-                    parcels = existing?.parcels.orEmpty(),
-                    totalLandInUse = existing?.totalLandInUse ?: 0,
-                    loading = true,
-                    complete = false,
-                    hasReceivedReply = existing?.hasReceivedReply ?: false,
-                    error = null,
-                )
-                )
+        updateGroupParcels(groupId) { existing ->
+            GroupParcelsState(
+                groupId = groupId,
+                parcels = existing?.parcels.orEmpty(),
+                totalLandInUse = existing?.totalLandInUse ?: 0,
+                loading = true,
+                complete = false,
+                hasReceivedReply = existing?.hasReceivedReply ?: false,
+                error = null,
+            )
         }
         sendPacket(
             Messages.placesQuery(
@@ -141,18 +176,16 @@ class GroupLandAccountingController(
             if (activeParcelTransactions[groupId] == transactionId) {
                 val buf = parcelBuffers[transactionId]
                 val snapshot = if (buf != null) synchronized(buf) { buf.parcels.toList() } else emptyList()
-                _groupParcels.update { map ->
-                    val current = map[groupId] ?: GroupParcelsState(groupId = groupId)
-                    if (!current.loading) return@update map
-                    map + (
-                        groupId to current.copy(
-                            parcels = if (current.hasReceivedReply) snapshot else current.parcels,
-                            totalLandInUse = if (current.hasReceivedReply) snapshot.sumOf { it.actualArea } else current.totalLandInUse,
-                            loading = false,
-                            complete = current.hasReceivedReply,
-                            error = if (current.hasReceivedReply) null else TIMEOUT_ERROR_MESSAGE,
-                        )
-                        )
+                updateGroupParcels(groupId) { existing ->
+                    val current = existing ?: GroupParcelsState(groupId = groupId)
+                    if (!current.loading) return@updateGroupParcels null
+                    current.copy(
+                        parcels = if (current.hasReceivedReply) snapshot else current.parcels,
+                        totalLandInUse = if (current.hasReceivedReply) snapshot.sumOf { it.actualArea } else current.totalLandInUse,
+                        loading = false,
+                        complete = current.hasReceivedReply,
+                        error = if (current.hasReceivedReply) null else TIMEOUT_ERROR_MESSAGE,
+                    )
                 }
             }
         }
@@ -179,18 +212,16 @@ class GroupLandAccountingController(
         if (isComplete) {
             parcelTimeoutJobs.remove(groupId)?.cancel()
         }
-        _groupParcels.update { map ->
-            map + (
-                groupId to GroupParcelsState(
-                    groupId = groupId,
-                    parcels = snapshot,
-                    totalLandInUse = snapshot.sumOf { it.actualArea },
-                    loading = !isComplete,
-                    complete = isComplete,
-                    hasReceivedReply = true,
-                    error = null,
-                )
-                )
+        updateGroupParcels(groupId) {
+            GroupParcelsState(
+                groupId = groupId,
+                parcels = snapshot,
+                totalLandInUse = snapshot.sumOf { it.actualArea },
+                loading = !isComplete,
+                complete = isComplete,
+                hasReceivedReply = true,
+                error = null,
+            )
         }
     }
 
@@ -207,7 +238,10 @@ class GroupLandAccountingController(
         contribution: Int,
     ): GroupContributionResult {
         if (contribution < 0) {
-            onErrorNotice("Land tier contribution must be zero or greater")
+            emitErrorNotice(
+                SessionNoticeReason.GroupLandContributionNegative,
+                "Land tier contribution must be zero or greater",
+            )
             return GroupContributionResult.InvalidAmount
         }
         try {
@@ -223,7 +257,10 @@ class GroupLandAccountingController(
             requestAgentDataUpdate()
             requestGroupProfile(groupId)
         } catch (_: IllegalStateException) {
-            onErrorNotice("Not connected to Second Life")
+            emitErrorNotice(
+                SessionNoticeReason.NotConnected,
+                "Not connected to Second Life",
+            )
             return GroupContributionResult.NotConnected
         }
         onSystemMessage("Updated group land tier contribution to $contribution m²")
@@ -236,9 +273,8 @@ class GroupLandAccountingController(
         message: String,
     ) {
         parcelTimeoutJobs.remove(groupId)?.cancel()
-        _groupParcels.update { map ->
-            val existing = map[groupId] ?: GroupParcelsState(groupId = groupId)
-            map + (groupId to existing.copy(loading = false, error = message))
+        updateGroupParcels(groupId) { existing ->
+            (existing ?: GroupParcelsState(groupId = groupId)).copy(loading = false, error = message)
         }
     }
 
@@ -268,8 +304,8 @@ class GroupLandAccountingController(
                 GroupAccountingSubView.SALES -> transactionsTimeoutJobs.remove(groupId)?.cancel()
             }
         }
-        _groupAccounting.update { map ->
-            val existing = map[groupId] ?: GroupAccountingState(groupId = groupId)
+        updateGroupAccounting(groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = groupId)
             val effectiveInterval = (currentInterval ?: existing.currentInterval).coerceAtLeast(0)
             val intervalChanged = existing.intervalDays != safeIntervalDays || existing.currentInterval != effectiveInterval
             val base = if (intervalChanged) {
@@ -289,12 +325,11 @@ class GroupLandAccountingController(
             } else {
                 existing
             }
-            val updated = when (subView) {
+            when (subView) {
                 GroupAccountingSubView.PLANNING -> base.copy(loadingSummary = false, summaryError = message)
                 GroupAccountingSubView.DETAILS -> base.copy(loadingDetails = false, detailsError = message)
                 GroupAccountingSubView.SALES -> base.copy(loadingTransactions = false, transactionsError = message)
             }
-            map + (groupId to updated)
         }
     }
 
@@ -320,24 +355,22 @@ class GroupLandAccountingController(
             cancelAccountingRequests(groupId, exclude = GroupAccountingSubView.PLANNING)
         }
         val _ = activeSummaryRequests.put(groupId, requestId)
-        _groupAccounting.update { map ->
-            val existing = map[groupId] ?: GroupAccountingState(groupId = groupId)
+        updateGroupAccounting(groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = groupId)
             val intervalChanged = existing.intervalDays != safeIntervalDays || existing.currentInterval != safeCurrentInterval
-            map + (
-                groupId to existing.copy(
-                    intervalDays = safeIntervalDays,
-                    currentInterval = safeCurrentInterval,
-                    summary = if (intervalChanged) null else existing.summary,
-                    details = if (intervalChanged) null else existing.details,
-                    transactions = if (intervalChanged) null else existing.transactions,
-                    loadingSummary = true,
-                    loadingDetails = if (intervalChanged) false else existing.loadingDetails,
-                    loadingTransactions = if (intervalChanged) false else existing.loadingTransactions,
-                    summaryError = null,
-                    detailsError = if (intervalChanged) null else existing.detailsError,
-                    transactionsError = if (intervalChanged) null else existing.transactionsError,
-                )
-                )
+            existing.copy(
+                intervalDays = safeIntervalDays,
+                currentInterval = safeCurrentInterval,
+                summary = if (intervalChanged) null else existing.summary,
+                details = if (intervalChanged) null else existing.details,
+                transactions = if (intervalChanged) null else existing.transactions,
+                loadingSummary = true,
+                loadingDetails = if (intervalChanged) false else existing.loadingDetails,
+                loadingTransactions = if (intervalChanged) false else existing.loadingTransactions,
+                summaryError = null,
+                detailsError = if (intervalChanged) null else existing.detailsError,
+                transactionsError = if (intervalChanged) null else existing.transactionsError,
+            )
         }
         sendPacket(
             Messages.groupAccountSummaryRequest(
@@ -351,10 +384,9 @@ class GroupLandAccountingController(
         )
         scheduleTimeout(summaryTimeoutJobs, groupId) {
             if (activeSummaryRequests[groupId] == requestId) {
-                _groupAccounting.update { map ->
-                    val current = map[groupId] ?: return@update map
-                    if (!current.loadingSummary) return@update map
-                    map + (groupId to current.copy(loadingSummary = false, summaryError = TIMEOUT_ERROR_MESSAGE))
+                updateGroupAccounting(groupId) { current ->
+                    if (current == null || !current.loadingSummary) return@updateGroupAccounting null
+                    current.copy(loadingSummary = false, summaryError = TIMEOUT_ERROR_MESSAGE)
                 }
             }
         }
@@ -391,24 +423,22 @@ class GroupLandAccountingController(
             intervalDays = safeIntervalDays,
             currentInterval = safeCurrentInterval,
         )
-        _groupAccounting.update { map ->
-            val existing = map[groupId] ?: GroupAccountingState(groupId = groupId)
+        updateGroupAccounting(groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = groupId)
             val intervalChanged = existing.intervalDays != safeIntervalDays || existing.currentInterval != safeCurrentInterval
-            map + (
-                groupId to existing.copy(
-                    intervalDays = safeIntervalDays,
-                    currentInterval = safeCurrentInterval,
-                    summary = if (intervalChanged) null else existing.summary,
-                    details = if (intervalChanged) null else existing.details,
-                    transactions = if (intervalChanged) null else existing.transactions,
-                    loadingSummary = if (intervalChanged) false else existing.loadingSummary,
-                    loadingDetails = true,
-                    loadingTransactions = if (intervalChanged) false else existing.loadingTransactions,
-                    summaryError = if (intervalChanged) null else existing.summaryError,
-                    detailsError = null,
-                    transactionsError = if (intervalChanged) null else existing.transactionsError,
-                )
-                )
+            existing.copy(
+                intervalDays = safeIntervalDays,
+                currentInterval = safeCurrentInterval,
+                summary = if (intervalChanged) null else existing.summary,
+                details = if (intervalChanged) null else existing.details,
+                transactions = if (intervalChanged) null else existing.transactions,
+                loadingSummary = if (intervalChanged) false else existing.loadingSummary,
+                loadingDetails = true,
+                loadingTransactions = if (intervalChanged) false else existing.loadingTransactions,
+                summaryError = if (intervalChanged) null else existing.summaryError,
+                detailsError = null,
+                transactionsError = if (intervalChanged) null else existing.transactionsError,
+            )
         }
         sendPacket(
             Messages.groupAccountDetailsRequest(
@@ -422,10 +452,9 @@ class GroupLandAccountingController(
         )
         scheduleTimeout(detailsTimeoutJobs, groupId) {
             if (activeDetailsRequests[groupId] == requestId) {
-                _groupAccounting.update { map ->
-                    val current = map[groupId] ?: return@update map
-                    if (!current.loadingDetails) return@update map
-                    map + (groupId to current.copy(loadingDetails = false, detailsError = TIMEOUT_ERROR_MESSAGE))
+                updateGroupAccounting(groupId) { current ->
+                    if (current == null || !current.loadingDetails) return@updateGroupAccounting null
+                    current.copy(loadingDetails = false, detailsError = TIMEOUT_ERROR_MESSAGE)
                 }
             }
         }
@@ -462,24 +491,22 @@ class GroupLandAccountingController(
             intervalDays = safeIntervalDays,
             currentInterval = safeCurrentInterval,
         )
-        _groupAccounting.update { map ->
-            val existing = map[groupId] ?: GroupAccountingState(groupId = groupId)
+        updateGroupAccounting(groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = groupId)
             val intervalChanged = existing.intervalDays != safeIntervalDays || existing.currentInterval != safeCurrentInterval
-            map + (
-                groupId to existing.copy(
-                    intervalDays = safeIntervalDays,
-                    currentInterval = safeCurrentInterval,
-                    summary = if (intervalChanged) null else existing.summary,
-                    details = if (intervalChanged) null else existing.details,
-                    transactions = if (intervalChanged) null else existing.transactions,
-                    loadingSummary = if (intervalChanged) false else existing.loadingSummary,
-                    loadingDetails = if (intervalChanged) false else existing.loadingDetails,
-                    loadingTransactions = true,
-                    summaryError = if (intervalChanged) null else existing.summaryError,
-                    detailsError = if (intervalChanged) null else existing.detailsError,
-                    transactionsError = null,
-                )
-                )
+            existing.copy(
+                intervalDays = safeIntervalDays,
+                currentInterval = safeCurrentInterval,
+                summary = if (intervalChanged) null else existing.summary,
+                details = if (intervalChanged) null else existing.details,
+                transactions = if (intervalChanged) null else existing.transactions,
+                loadingSummary = if (intervalChanged) false else existing.loadingSummary,
+                loadingDetails = if (intervalChanged) false else existing.loadingDetails,
+                loadingTransactions = true,
+                summaryError = if (intervalChanged) null else existing.summaryError,
+                detailsError = if (intervalChanged) null else existing.detailsError,
+                transactionsError = null,
+            )
         }
         sendPacket(
             Messages.groupAccountTransactionsRequest(
@@ -493,10 +520,9 @@ class GroupLandAccountingController(
         )
         scheduleTimeout(transactionsTimeoutJobs, groupId) {
             if (activeTransactionsRequests[groupId] == requestId) {
-                _groupAccounting.update { map ->
-                    val current = map[groupId] ?: return@update map
-                    if (!current.loadingTransactions) return@update map
-                    map + (groupId to current.copy(loadingTransactions = false, transactionsError = TIMEOUT_ERROR_MESSAGE))
+                updateGroupAccounting(groupId) { current ->
+                    if (current == null || !current.loadingTransactions) return@updateGroupAccounting null
+                    current.copy(loadingTransactions = false, transactionsError = TIMEOUT_ERROR_MESSAGE)
                 }
             }
         }
@@ -517,17 +543,15 @@ class GroupLandAccountingController(
             return
         }
         summaryTimeoutJobs.remove(summary.groupId)?.cancel()
-        _groupAccounting.update { map ->
-            val existing = map[summary.groupId] ?: GroupAccountingState(groupId = summary.groupId)
-            map + (
-                summary.groupId to existing.copy(
-                    intervalDays = summary.intervalDays,
-                    currentInterval = summary.currentInterval,
-                    summary = summary,
-                    loadingSummary = false,
-                    summaryError = null,
-                )
-                )
+        updateGroupAccounting(summary.groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = summary.groupId)
+            existing.copy(
+                intervalDays = summary.intervalDays,
+                currentInterval = summary.currentInterval,
+                summary = summary,
+                loadingSummary = false,
+                summaryError = null,
+            )
         }
     }
 
@@ -562,17 +586,15 @@ class GroupLandAccountingController(
         } else {
             details
         }
-        _groupAccounting.update { map ->
-            val existing = map[details.groupId] ?: GroupAccountingState(groupId = details.groupId)
-            map + (
-                details.groupId to existing.copy(
-                    intervalDays = merged.intervalDays,
-                    currentInterval = merged.currentInterval,
-                    details = merged,
-                    loadingDetails = false,
-                    detailsError = null,
-                )
-                )
+        updateGroupAccounting(details.groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = details.groupId)
+            existing.copy(
+                intervalDays = merged.intervalDays,
+                currentInterval = merged.currentInterval,
+                details = merged,
+                loadingDetails = false,
+                detailsError = null,
+            )
         }
     }
 
@@ -607,17 +629,124 @@ class GroupLandAccountingController(
         } else {
             tx
         }
-        _groupAccounting.update { map ->
-            val existing = map[tx.groupId] ?: GroupAccountingState(groupId = tx.groupId)
-            map + (
-                tx.groupId to existing.copy(
-                    intervalDays = merged.intervalDays,
-                    currentInterval = merged.currentInterval,
-                    transactions = merged,
-                    loadingTransactions = false,
-                    transactionsError = null,
-                )
-                )
+        updateGroupAccounting(tx.groupId) { existingOrNull ->
+            val existing = existingOrNull ?: GroupAccountingState(groupId = tx.groupId)
+            existing.copy(
+                intervalDays = merged.intervalDays,
+                currentInterval = merged.currentInterval,
+                transactions = merged,
+                loadingTransactions = false,
+                transactionsError = null,
+            )
+        }
+    }
+
+    /** Update the maximum cached group count in place and immediately evict oldest entries over the new cap. */
+    fun updateMaxCachedGroups(maxCachedGroups: Int) {
+        val clamped = maxCachedGroups.coerceAtLeast(1)
+        synchronized(cacheLock) {
+            groupParcelsBacking.updateMaxEntries(clamped)
+            groupAccountingBacking.updateMaxEntries(clamped)
+            _groupParcels.value = groupParcelsBacking.toMap()
+            _groupAccounting.value = groupAccountingBacking.toMap()
+            cleanupEvictedCorrelationStateLocked()
+        }
+    }
+
+    /**
+     * Evict cached group parcel lists and accounting ledgers in response to memory trim signals.
+     * - [MemoryTrimTier.MODERATE]: trims to half capacity while preserving [protectedGroupIds] and in-flight requests.
+     * - [MemoryTrimTier.NORMAL]: evicts groups not in [protectedGroupIds] and not currently in-flight.
+     * - [MemoryTrimTier.AGGRESSIVE]: clears all idle entries while keeping actively in-flight requests.
+     */
+    fun trimCaches(tier: MemoryTrimTier, protectedGroupIds: Set<UUID> = emptySet()) {
+        synchronized(cacheLock) {
+            val parcelsChanged = when (tier) {
+                MemoryTrimTier.MODERATE -> {
+                    val half = (groupParcelsBacking.capacity / 2).coerceAtLeast(1)
+                    groupParcelsBacking.trimToSize(half) { groupId, state ->
+                        groupId in protectedGroupIds || isParcelInFlight(groupId, state)
+                    }
+                }
+
+                MemoryTrimTier.NORMAL -> groupParcelsBacking.removeWhere { groupId, state ->
+                    groupId !in protectedGroupIds && !isParcelInFlight(groupId, state)
+                }
+
+                MemoryTrimTier.AGGRESSIVE -> groupParcelsBacking.removeWhere { groupId, state ->
+                    !isParcelInFlight(groupId, state)
+                }
+            }
+            if (parcelsChanged) {
+                _groupParcels.value = groupParcelsBacking.toMap()
+            }
+
+            val accountingChanged = when (tier) {
+                MemoryTrimTier.MODERATE -> {
+                    val half = (groupAccountingBacking.capacity / 2).coerceAtLeast(1)
+                    groupAccountingBacking.trimToSize(half) { groupId, state ->
+                        groupId in protectedGroupIds || isAccountingInFlight(groupId, state)
+                    }
+                }
+
+                MemoryTrimTier.NORMAL -> groupAccountingBacking.removeWhere { groupId, state ->
+                    groupId !in protectedGroupIds && !isAccountingInFlight(groupId, state)
+                }
+
+                MemoryTrimTier.AGGRESSIVE -> groupAccountingBacking.removeWhere { groupId, state ->
+                    !isAccountingInFlight(groupId, state)
+                }
+            }
+            if (accountingChanged) {
+                _groupAccounting.value = groupAccountingBacking.toMap()
+            }
+
+            if (parcelsChanged || accountingChanged) {
+                cleanupEvictedCorrelationStateLocked()
+            }
+        }
+    }
+
+    private fun isParcelInFlight(groupId: UUID, state: GroupParcelsState): Boolean = state.loading || parcelTimeoutJobs.containsKey(groupId)
+
+    private fun isAccountingInFlight(groupId: UUID, state: GroupAccountingState): Boolean = state.loadingSummary ||
+        state.loadingDetails ||
+        state.loadingTransactions ||
+        summaryTimeoutJobs.containsKey(groupId) ||
+        detailsTimeoutJobs.containsKey(groupId) ||
+        transactionsTimeoutJobs.containsKey(groupId)
+
+    private fun cleanupEvictedCorrelationStateLocked() {
+        val parcelIt = activeParcelTransactions.entries.iterator()
+        while (parcelIt.hasNext()) {
+            val (gid, txId) = parcelIt.next()
+            if (!groupParcelsBacking.containsKey(gid) && !parcelTimeoutJobs.containsKey(gid)) {
+                parcelIt.remove()
+                val _ = parcelBuffers.remove(txId)
+            }
+        }
+        val summaryIt = activeSummaryRequests.entries.iterator()
+        while (summaryIt.hasNext()) {
+            val (gid, _) = summaryIt.next()
+            if (!groupAccountingBacking.containsKey(gid) && !summaryTimeoutJobs.containsKey(gid)) {
+                summaryIt.remove()
+            }
+        }
+        val detailsIt = activeDetailsRequests.entries.iterator()
+        while (detailsIt.hasNext()) {
+            val (gid, reqId) = detailsIt.next()
+            if (!groupAccountingBacking.containsKey(gid) && !detailsTimeoutJobs.containsKey(gid)) {
+                detailsIt.remove()
+                val _ = detailsBuffers.remove(reqId)
+            }
+        }
+        val txIt = activeTransactionsRequests.entries.iterator()
+        while (txIt.hasNext()) {
+            val (gid, reqId) = txIt.next()
+            if (!groupAccountingBacking.containsKey(gid) && !transactionsTimeoutJobs.containsKey(gid)) {
+                txIt.remove()
+                val _ = transactionsBuffers.remove(reqId)
+            }
         }
     }
 
@@ -627,12 +756,16 @@ class GroupLandAccountingController(
         summaryTimeoutJobs.remove(groupId)?.cancel()
         detailsTimeoutJobs.remove(groupId)?.cancel()
         transactionsTimeoutJobs.remove(groupId)?.cancel()
-        activeParcelTransactions.remove(groupId)?.let { val _ = parcelBuffers.remove(it) }
-        val _ = activeSummaryRequests.remove(groupId)
-        activeDetailsRequests.remove(groupId)?.let { val _ = detailsBuffers.remove(it) }
-        activeTransactionsRequests.remove(groupId)?.let { val _ = transactionsBuffers.remove(it) }
-        _groupParcels.update { it - groupId }
-        _groupAccounting.update { it - groupId }
+        synchronized(cacheLock) {
+            activeParcelTransactions.remove(groupId)?.let { val _ = parcelBuffers.remove(it) }
+            val _ = activeSummaryRequests.remove(groupId)
+            activeDetailsRequests.remove(groupId)?.let { val _ = detailsBuffers.remove(it) }
+            activeTransactionsRequests.remove(groupId)?.let { val _ = transactionsBuffers.remove(it) }
+            val _ = groupParcelsBacking.remove(groupId)
+            val _ = groupAccountingBacking.remove(groupId)
+            _groupParcels.value = groupParcelsBacking.toMap()
+            _groupAccounting.value = groupAccountingBacking.toMap()
+        }
     }
 
     /** Clear all cached land/accounting state and cancel pending timers (on disconnect/logout). */
@@ -645,15 +778,19 @@ class GroupLandAccountingController(
         detailsTimeoutJobs.clear()
         transactionsTimeoutJobs.values.forEach { it.cancel() }
         transactionsTimeoutJobs.clear()
-        activeParcelTransactions.clear()
-        parcelBuffers.clear()
-        activeSummaryRequests.clear()
-        activeDetailsRequests.clear()
-        detailsBuffers.clear()
-        activeTransactionsRequests.clear()
-        transactionsBuffers.clear()
-        _groupParcels.value = emptyMap()
-        _groupAccounting.value = emptyMap()
+        synchronized(cacheLock) {
+            activeParcelTransactions.clear()
+            parcelBuffers.clear()
+            activeSummaryRequests.clear()
+            activeDetailsRequests.clear()
+            detailsBuffers.clear()
+            activeTransactionsRequests.clear()
+            transactionsBuffers.clear()
+            groupParcelsBacking.clear()
+            groupAccountingBacking.clear()
+            _groupParcels.value = emptyMap()
+            _groupAccounting.value = emptyMap()
+        }
     }
 
     private fun cancelAccountingRequests(

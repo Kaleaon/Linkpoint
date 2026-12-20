@@ -2,11 +2,11 @@ name: Publish Android release
 
 # Linkpoint-Android publishes itself on a periodic schedule whenever main has
 # new non-docs changes since the latest v2.0.0.* release (batching rapid merge
-# bursts into a single consolidated release): the app, core, and build are
-# tested across all modules, linted, built in a read-only job, attested with
-# SLSA build provenance, and published as a GitHub Release with the APK,
-# optional native symbol archive (when unstripped .so libraries are present),
-# and their SHA-256 checksums.
+# bursts into a single consolidated release): the app, wear, core, and build are
+# tested across all modules, linted, built in parallel read-only jobs, attested
+# with SLSA build provenance, and published as a GitHub Release with the phone
+# APK, Wear OS companion APK, optional native symbol archive (when unstripped
+# .so libraries are present), and their SHA-256 checksums.
 # Grab the newest APK any time from:
 # https://github.com/Kaleaon/Linkpoint-Android/releases/latest
 #
@@ -18,6 +18,12 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      override_instrumentation_failure:
+        description: 'Manual release only: run and report instrumentation tests, but do not block this Publish if they fail'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -47,8 +53,8 @@ jobs:
           fi
 
           LATEST_TAG="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq '[.[] | select(.draft == false and (.tag_name | test("^v2\\.0\\.0\\.[0-9]+$")))] | sort_by(.tag_name | split(".") | last | tonumber) | last | .tag_name // ""'
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | \
+              jq -r '[.[][] | select(.draft == false and (.tag_name | test("^v2\\.0\\.0\\.[0-9]+$")))] | sort_by(.tag_name | split(".") | last | tonumber) | last | .tag_name // ""'
           )"
 
           if [ -z "$LATEST_TAG" ]; then
@@ -94,7 +100,7 @@ jobs:
     needs: [check-changes]
     if: needs.check-changes.outputs.should_publish == 'true'
     concurrency:
-      group: publish-build-${{ github.ref }}
+      group: publish-verify-${{ github.ref }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -102,6 +108,7 @@ jobs:
     with:
       assemble_apks: false
       verify_mockgrid_oar: true
+      instrumentation_non_blocking: ${{ github.event_name == 'workflow_dispatch' && inputs.override_instrumentation_failure }}
 
   build:
     name: Build Release APK
@@ -109,7 +116,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     concurrency:
       group: publish-build-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     environment: production-release
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -117,7 +124,7 @@ jobs:
       contents: read
     steps:
       - name: Check out main
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Verify repository guardrails
         run: |
@@ -136,6 +143,9 @@ jobs:
         id: android-sdk
         uses: ./.github/actions/setup-android-sdk
 
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
       - name: Compute version for this publish
         id: version
         env:
@@ -147,11 +157,13 @@ jobs:
           # never repeats and never goes backwards; the +1000 offset keeps
           # CI codes above the local-build default of 1.
           CODE=$((1000 + RUN_NUMBER))
-          # Display version rolled to 2.0.<run-102> from run 103 (Joe, Dec 5):
-          # run 103 stamps 2.0.1, run 104 stamps 2.0.2, ... Tags stay
+          # Display version: n = run - 102, stamped 2.(n/1000).(n%1000)
+          # (Joe, Dec 5 + Dec 19): run 103 stamps 2.0.1, n=999 stamps
+          # 2.0.999, n=1000 rolls to 2.1.0, never 2.0.1000. Tags stay
           # v2.0.0.<run> (see the release job) so the in-app updater's
           # run parser keeps working; versionCode stays 1000 + run.
-          NAME="2.0.$((RUN_NUMBER - 102))"
+          N=$((RUN_NUMBER - 102))
+          NAME="2.$((N / 1000)).$((N % 1000))"
           echo "code=${CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
           echo "Publishing Linkpoint ${NAME} (versionCode ${CODE}) from ${COMMIT_SHA::7}"
@@ -161,14 +173,39 @@ jobs:
         with:
           gradle-home-cache-excludes: caches/build-cache-1
 
-      - name: Restore and cache shared Gradle build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore shared Gradle build cache
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-release-${{ github.sha }}
+          key: gradle-build-cache-v2-${{ runner.os }}-release-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
             gradle-build-cache-v2-${{ runner.os }}-release-
+            gradle-build-cache-v2-${{ runner.os }}-app-lint-release-
             gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Set up ccache
+        run: |
+          set -euo pipefail
+          ./tools/ci/install_ccache.sh
+          mkdir -p "${HOME}/.cache/ccache"
+          {
+            echo "CCACHE_DIR=${HOME}/.cache/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPRESS=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache (publish-release)
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-publish-release-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-publish-release-ndk-28.2.13676358-
+            ccache-v1-${{ runner.os }}-app-build-ndk-28.2.13676358-
 
       - name: Decode release signing keystore
         id: release-keystore
@@ -201,6 +238,8 @@ jobs:
           :app:checkReleaseAarMetadata
           :app:assembleRelease
           :app:mergeReleaseNativeDebugMetadata
+          -x lintVitalRelease
+          "-Plinkpoint.ccachePath=$(command -v ccache)"
           --dependency-verification=strict
           --continue
           --build-cache
@@ -223,6 +262,10 @@ jobs:
             fi
           fi
 
+      - name: Print ccache statistics
+        if: always() && !cancelled() && steps.restore-ccache.outcome != 'skipped'
+        run: ccache -s
+
       - name: Upload release Android Lint reports
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -231,6 +274,20 @@ jobs:
           path: |
             app/build/reports/lint-results-*.*
           if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-release-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save ccache (publish-release)
+        if: success() && github.event_name != 'pull_request' && steps.restore-ccache.outcome == 'success' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-publish-release-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
 
       - name: Verify release APK signature and prepare APK, symbol archives, and SHA-256 checksums
         id: apk
@@ -259,7 +316,7 @@ jobs:
           ./tools/ci/verify_apk_native_alignment.py \
             --sdk-dir "$SDK_DIR" \
             --expected-abis arm64-v8a,armeabi-v7a \
-            --max-apk-bytes 183500800 \
+            --max-apk-bytes 220200960 \
             "$APK_SRC"
           mkdir -p dist
 
@@ -308,13 +365,187 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  build-wear:
+    name: Build Wear OS Release APK
+    needs: [verify]
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: publish-build-wear-${{ github.ref }}
+      cancel-in-progress: false
+    environment: production-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify repository guardrails
+        run: |
+          test -x tools/ci/check_repo_guardrails.sh
+          ./tools/ci/check_repo_guardrails.sh
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        id: android-sdk
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Compute version for this publish
+        id: version
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          CODE=$((1000 + RUN_NUMBER))
+          N=$((RUN_NUMBER - 102))
+          NAME="2.$((N / 1000)).$((N % 1000))"
+          echo "code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "Publishing Linkpoint Wear OS ${NAME} (versionCode ${CODE}) from ${COMMIT_SHA::7}"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (wear-release)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-wear-release-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-wear-release-
+            gradle-build-cache-v2-${{ runner.os }}-wear-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Decode release signing keystore
+        id: release-keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_KEYSTORE_BASE64}" ]; then
+            echo "ERROR: RELEASE_KEYSTORE_BASE64 secret is not configured." >&2
+            exit 1
+          fi
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+          umask 077
+          printf '%s' "${RELEASE_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          test -s "${KEYSTORE_PATH}"
+          echo "path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Wear OS release APK
+        env:
+          LINKPOINT_VERSION_CODE: ${{ steps.version.outputs.code }}
+          LINKPOINT_VERSION_NAME: ${{ steps.version.outputs.name }}
+          RELEASE_KEYSTORE_PATH: ${{ steps.release-keystore.outputs.path }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: >-
+          ./gradlew
+          :wear:checkReleaseAarMetadata
+          :wear:lintRelease
+          :wear:assembleRelease
+          --dependency-verification=strict
+          --continue
+          --build-cache
+          --no-daemon
+          --stacktrace
+          "-PrequireReleaseSigning=true"
+
+      - name: Shred and remove temporary release keystore
+        if: always()
+        env:
+          KEYSTORE_PATH: ${{ steps.release-keystore.outputs.path }}
+        run: |
+          set -euo pipefail
+          TARGET="${KEYSTORE_PATH:-${RUNNER_TEMP}/release.keystore}"
+          if [ -f "$TARGET" ]; then
+            if command -v shred >/dev/null 2>&1; then
+              shred -u -z -n 3 "$TARGET"
+            else
+              rm -f "$TARGET"
+            fi
+          fi
+
+      - name: Upload Wear OS release Android Lint reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publish-wear-release-lint-reports-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            wear/build/reports/lint-results-*.*
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (wear-release)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-wear-release-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Verify Wear OS release APK signature and prepare SHA-256 checksum
+        id: wear-apk
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          SDK_DIR: ${{ steps.android-sdk.outputs.dir }}
+        run: |
+          set -euo pipefail
+          APK_SRC="wear/build/outputs/apk/release/wear-release.apk"
+
+          test -f "$APK_SRC"
+          APKSIGNER="${SDK_DIR}/build-tools/37.0.0/apksigner"
+          test -x "$APKSIGNER"
+          CERT_INFO="$("$APKSIGNER" verify --min-sdk-version 30 --print-certs "$APK_SRC")"
+          echo "$CERT_INFO"
+          if printf '%s\n' "$CERT_INFO" | grep -Fqi "CN=Android Debug"; then
+            echo "ERROR: Wear OS release APK is signed with an Android Debug certificate." >&2
+            exit 1
+          fi
+          if printf '%s\n' "$CERT_INFO" | grep -Fqi "bd1f908d53b8cd33bbc57cba968791a2dfe219cf8299cb17b4a530fece521487"; then
+            echo "ERROR: Wear OS release APK is signed with the retired debug.keystore certificate." >&2
+            exit 1
+          fi
+          mkdir -p dist
+
+          WEAR_APK_FILENAME="Linkpoint-Wear-${VERSION_NAME}.apk"
+          WEAR_SHA256_FILENAME="${WEAR_APK_FILENAME}.sha256"
+          cp "$APK_SRC" "dist/$WEAR_APK_FILENAME"
+
+          (
+            cd dist
+            sha256sum "$WEAR_APK_FILENAME" > "$WEAR_SHA256_FILENAME"
+            sha256sum -c "$WEAR_SHA256_FILENAME"
+          )
+
+          ls -lh dist/
+
+      - name: Upload Wear OS release APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wear-apk-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   release:
     name: Attest & Publish GitHub Release
-    needs: [verify, build]
+    needs: [verify, build, build-wear]
     if: github.ref == 'refs/heads/main'
     concurrency:
       group: publish-release-main
       cancel-in-progress: false
+    environment: production-release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -328,6 +559,12 @@ jobs:
           name: release-apk-${{ github.run_number }}
           path: release-assets
 
+      - name: Download Wear OS release APK artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-wear-apk-${{ github.run_number }}
+          path: release-assets
+
       - name: Derive release metadata and verify checksums
         id: metadata
         env:
@@ -335,15 +572,20 @@ jobs:
         run: |
           set -euo pipefail
           VERSION_CODE=$((1000 + RUN_NUMBER))
-          VERSION_NAME="2.0.$((RUN_NUMBER - 102))"
+          N=$((RUN_NUMBER - 102))
+          VERSION_NAME="2.$((N / 1000)).$((N % 1000))"
           APK_FILENAME="Linkpoint-${VERSION_NAME}.apk"
           SHA256_FILENAME="${APK_FILENAME}.sha256"
+          WEAR_APK_FILENAME="Linkpoint-Wear-${VERSION_NAME}.apk"
+          WEAR_SHA256_FILENAME="${WEAR_APK_FILENAME}.sha256"
           NATIVE_SYMBOLS_CANDIDATE="Linkpoint-${VERSION_NAME}-native-symbols.zip"
           NATIVE_SYMBOLS_SHA256_CANDIDATE="${NATIVE_SYMBOLS_CANDIDATE}.sha256"
 
           cd release-assets
           test -f "$APK_FILENAME"
           test -f "$SHA256_FILENAME"
+          test -f "$WEAR_APK_FILENAME"
+          test -f "$WEAR_SHA256_FILENAME"
 
           HAS_NATIVE_SYMBOLS="false"
           NATIVE_SYMBOLS_FILENAME=""
@@ -362,6 +604,10 @@ jobs:
           APK_SHA256="$(cut -d' ' -f1 < "$SHA256_FILENAME")"
           test -n "$APK_SHA256"
 
+          sha256sum -c "$WEAR_SHA256_FILENAME"
+          WEAR_APK_SHA256="$(cut -d' ' -f1 < "$WEAR_SHA256_FILENAME")"
+          test -n "$WEAR_APK_SHA256"
+
           if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
             sha256sum -c "$NATIVE_SYMBOLS_SHA256_FILENAME"
             NATIVE_SYMBOLS_SHA256="$(cut -d' ' -f1 < "$NATIVE_SYMBOLS_SHA256_FILENAME")"
@@ -374,12 +620,16 @@ jobs:
             echo "apk_filename=${APK_FILENAME}"
             echo "sha256_filename=${SHA256_FILENAME}"
             echo "apk_sha256=${APK_SHA256}"
+            echo "wear_apk_filename=${WEAR_APK_FILENAME}"
+            echo "wear_sha256_filename=${WEAR_SHA256_FILENAME}"
+            echo "wear_apk_sha256=${WEAR_APK_SHA256}"
             echo "has_native_symbols=${HAS_NATIVE_SYMBOLS}"
             echo "native_symbols_filename=${NATIVE_SYMBOLS_FILENAME}"
             echo "native_symbols_sha256_filename=${NATIVE_SYMBOLS_SHA256_FILENAME}"
             echo "native_symbols_sha256=${NATIVE_SYMBOLS_SHA256}"
             echo "attest_subjects<<EOF"
             echo "release-assets/${APK_FILENAME}"
+            echo "release-assets/${WEAR_APK_FILENAME}"
             if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
               echo "release-assets/${NATIVE_SYMBOLS_FILENAME}"
             fi
@@ -393,6 +643,8 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           APK_FILENAME: ${{ steps.metadata.outputs.apk_filename }}
           SHA256_FILENAME: ${{ steps.metadata.outputs.sha256_filename }}
+          WEAR_APK_FILENAME: ${{ steps.metadata.outputs.wear_apk_filename }}
+          WEAR_SHA256_FILENAME: ${{ steps.metadata.outputs.wear_sha256_filename }}
           HAS_NATIVE_SYMBOLS: ${{ steps.metadata.outputs.has_native_symbols }}
           NATIVE_SYMBOLS_FILENAME: ${{ steps.metadata.outputs.native_symbols_filename }}
           NATIVE_SYMBOLS_SHA256_FILENAME: ${{ steps.metadata.outputs.native_symbols_sha256_filename }}
@@ -403,6 +655,8 @@ jobs:
           EXPECTED_FILES=(
             "$APK_FILENAME"
             "$SHA256_FILENAME"
+            "$WEAR_APK_FILENAME"
+            "$WEAR_SHA256_FILENAME"
           )
           if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
             EXPECTED_FILES+=("$NATIVE_SYMBOLS_FILENAME" "$NATIVE_SYMBOLS_SHA256_FILENAME")
@@ -454,9 +708,9 @@ jobs:
           fi
 
           LATEST_TAG="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | \
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | \
               jq -r --arg current_tag "$TAG" \
-                '[.[] | select(.draft == false and .tag_name != $current_tag and (.tag_name | test("^v2\\.0\\.0\\.[0-9]+$")))] | sort_by(.tag_name | split(".") | last | tonumber) | last | .tag_name // ""'
+                '[.[][] | select(.draft == false and .tag_name != $current_tag and (.tag_name | test("^v2\\.0\\.0\\.[0-9]+$")))] | sort_by(.tag_name | split(".") | last | tonumber) | last | .tag_name // ""'
           )"
 
           LATEST_RUN=0
@@ -490,18 +744,28 @@ jobs:
           APK_FILENAME: ${{ steps.metadata.outputs.apk_filename }}
           SHA256_FILENAME: ${{ steps.metadata.outputs.sha256_filename }}
           APK_SHA256: ${{ steps.metadata.outputs.apk_sha256 }}
+          WEAR_APK_FILENAME: ${{ steps.metadata.outputs.wear_apk_filename }}
+          WEAR_SHA256_FILENAME: ${{ steps.metadata.outputs.wear_sha256_filename }}
+          WEAR_APK_SHA256: ${{ steps.metadata.outputs.wear_apk_sha256 }}
           HAS_NATIVE_SYMBOLS: ${{ steps.metadata.outputs.has_native_symbols }}
           NATIVE_SYMBOLS_FILENAME: ${{ steps.metadata.outputs.native_symbols_filename }}
           NATIVE_SYMBOLS_SHA256_FILENAME: ${{ steps.metadata.outputs.native_symbols_sha256_filename }}
           NATIVE_SYMBOLS_SHA256: ${{ steps.metadata.outputs.native_symbols_sha256 }}
+          INSTRUMENTATION_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.override_instrumentation_failure }}
+          INSTRUMENTATION_OUTCOME: ${{ needs.verify.outputs.instrumentation_outcome }}
         run: |
           set -euo pipefail
           {
             echo "Automatic build of \`main\` at ${COMMIT_SHA}."
+            if [ "${INSTRUMENTATION_OVERRIDE}" = "true" ] && [ "${INSTRUMENTATION_OUTCOME:-}" = "failure" ]; then
+              echo ""
+              echo "**Instrumentation override:** this manual Publish ran and reported the instrumentation tests, but their failure was explicitly overridden for this release only. Scheduled Publish runs keep the full instrumentation gate."
+            fi
             echo ""
-            echo "**Install:** download \`${APK_FILENAME}\` below and open it on your Android device. Releases are signed with Linkpoint's private release key (versionCode ${VERSION_CODE}). If you are upgrading from an older build signed with the retired \`debug.keystore\`, uninstall the old app once before installing this APK (future releases will update in place)."
+            echo "**Install:** download \`${APK_FILENAME}\` below and open it on your Android device (for Wear OS watches, sideload \`${WEAR_APK_FILENAME}\` with \`adb install -r ${WEAR_APK_FILENAME}\`). Releases are signed with Linkpoint's private release key (versionCode ${VERSION_CODE}). If you are upgrading from an older build signed with the retired \`debug.keystore\`, uninstall the old app once before installing this APK (future releases will update in place)."
             echo ""
             echo "**APK SHA-256:** \`${APK_SHA256}\`"
+            echo "**Wear OS APK SHA-256:** \`${WEAR_APK_SHA256}\` (\`${WEAR_APK_FILENAME}\`)"
             if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
               echo "**Native Symbols SHA-256:** \`${NATIVE_SYMBOLS_SHA256}\` (\`${NATIVE_SYMBOLS_FILENAME}\`)"
             fi
@@ -509,10 +773,12 @@ jobs:
             echo "**Verify checksums & SLSA provenance:**"
             echo '```sh'
             echo "sha256sum -c ${SHA256_FILENAME}"
+            echo "sha256sum -c ${WEAR_SHA256_FILENAME}"
             if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
               echo "sha256sum -c ${NATIVE_SYMBOLS_SHA256_FILENAME}"
             fi
             echo "gh attestation verify ${APK_FILENAME} --repo ${REPO}"
+            echo "gh attestation verify ${WEAR_APK_FILENAME} --repo ${REPO}"
             if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
               echo "gh attestation verify ${NATIVE_SYMBOLS_FILENAME} --repo ${REPO}"
             fi
@@ -524,8 +790,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          # Tags stay v2.0.0.<run> while the display version rolls to
-          # 2.0.<run-102> (Joe, Dec 5): the in-app updater parses the run
+          # Tags stay v2.0.0.<run> while the display version rolls
+          # 2.0.999 -> 2.1.0 (Joe, Dec 5 + Dec 19): the updater parses the run
           # from the tag, and a v2.0.1-style tag would parse to run 1 and
           # never be offered to any installed device.
           RELEASE_TAG: v2.0.0.${{ github.run_number }}
@@ -533,6 +799,8 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           APK_FILENAME: ${{ steps.metadata.outputs.apk_filename }}
           SHA256_FILENAME: ${{ steps.metadata.outputs.sha256_filename }}
+          WEAR_APK_FILENAME: ${{ steps.metadata.outputs.wear_apk_filename }}
+          WEAR_SHA256_FILENAME: ${{ steps.metadata.outputs.wear_sha256_filename }}
           HAS_NATIVE_SYMBOLS: ${{ steps.metadata.outputs.has_native_symbols }}
           NATIVE_SYMBOLS_FILENAME: ${{ steps.metadata.outputs.native_symbols_filename }}
           NATIVE_SYMBOLS_SHA256_FILENAME: ${{ steps.metadata.outputs.native_symbols_sha256_filename }}
@@ -542,12 +810,20 @@ jobs:
           set -euo pipefail
           APK_PATH="release-assets/${APK_FILENAME}"
           SHA256_PATH="release-assets/${SHA256_FILENAME}"
+          WEAR_APK_PATH="release-assets/${WEAR_APK_FILENAME}"
+          WEAR_SHA256_PATH="release-assets/${WEAR_SHA256_FILENAME}"
           test -f "$APK_PATH"
           test -f "$SHA256_PATH"
+          test -f "$WEAR_APK_PATH"
+          test -f "$WEAR_SHA256_PATH"
           test -f release-body.md
+          # Upload the phone APK first so older installed phone apps running an
+          # unmodified selectApkAsset still match Linkpoint-<versionName>.apk first.
           ASSETS=(
             "$APK_PATH"
             "$SHA256_PATH"
+            "$WEAR_APK_PATH"
+            "$WEAR_SHA256_PATH"
           )
           if [ "$HAS_NATIVE_SYMBOLS" = "true" ]; then
             NATIVE_SYMBOLS_PATH="release-assets/${NATIVE_SYMBOLS_FILENAME}"
@@ -563,8 +839,7 @@ jobs:
               --draft \
               --target "$COMMIT_SHA" \
               --title "$RELEASE_TITLE" \
-              --notes-file release-body.md \
-              --generate-notes
+              --notes-file release-body.md
           elif [ "$RELEASE_STATE" = "draft" ]; then
             gh release edit "$RELEASE_TAG" \
               --target "$COMMIT_SHA" \

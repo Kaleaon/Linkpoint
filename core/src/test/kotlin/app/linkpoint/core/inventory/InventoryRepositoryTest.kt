@@ -1763,4 +1763,233 @@ class InventoryRepositoryTest {
         }
         assertTrue("Failed UDP item in partial batch must not invoke onUdpFolderMutated", partialMutated.isEmpty())
     }
+
+    @Test
+    fun testUpdateCategoryThumbnailUsesAisAndFallsBackGracefullyWhenUnavailable() = runBlocking {
+        val folderId = "11111111-1111-4111-8111-111111111111"
+        val thumbId = java.util.UUID.fromString("22222222-2222-4222-8222-222222222222")
+        var capturedThumb: java.util.UUID? = null
+        val workingAis = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+            override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+            override suspend fun deleteItem(itemId: String): Boolean = error("unused")
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+            override suspend fun updateCategoryThumbnailWithVersions(
+                folderId: String,
+                thumbnailId: java.util.UUID?,
+            ): AisMutationResult<String> {
+                capturedThumb = thumbnailId
+                return AisMutationResult(value = folderId, categoryVersions = mapOf(folderId to 4), usedAis = true)
+            }
+        }
+        val repoWithAis = InventoryRepository(workingAis, udpDataSource)
+        assertTrue(repoWithAis.isCategoryThumbnailSupported)
+        val okRes = repoWithAis.updateCategoryThumbnail(folderId, thumbId)
+        assertTrue(okRes.usedAis)
+        assertEquals(thumbId, capturedThumb)
+        assertEquals(mapOf(folderId to 4), okRes.categoryVersions)
+
+        val repoNoAis = InventoryRepository(null, udpDataSource)
+        assertFalse(repoNoAis.isCategoryThumbnailSupported)
+        val noAisRes = repoNoAis.updateCategoryThumbnail(folderId, thumbId)
+        assertFalse(noAisRes.usedAis)
+        assertEquals(folderId, noAisRes.value)
+
+        val unsupportedAis = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+            override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+            override suspend fun deleteItem(itemId: String): Boolean = error("unused")
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+            override suspend fun updateCategoryThumbnail(folderId: String, thumbnailId: java.util.UUID?): String = throw AisCapabilityUnavailableException(501, "Not supported")
+        }
+        val repoUnsupported = InventoryRepository(unsupportedAis, udpDataSource)
+        val fallbackRes = repoUnsupported.updateCategoryThumbnail(folderId, thumbId)
+        assertFalse(fallbackRes.usedAis)
+        assertFalse("Unsupported thumbnail op must be remembered without tripping other ops", repoUnsupported.isCategoryThumbnailSupported)
+        assertFalse(repoUnsupported.isAisDisabled)
+    }
+
+    @Test
+    fun testUpdateItemThumbnailIsAisOnlyWithZeroUdpFallbackOrFolderMutation() = runBlocking {
+        val folderId = java.util.UUID.fromString("11111111-1111-4111-8111-111111111111")
+        val itemId = java.util.UUID.fromString("33333333-3333-4333-8333-333333333333")
+        val thumbId = java.util.UUID.fromString("22222222-2222-4222-8222-222222222222")
+        val mutatedFolders = mutableListOf<String>()
+
+        var capturedItemId: String? = null
+        var capturedThumb: java.util.UUID? = null
+        val workingAis = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+            override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+            override suspend fun deleteItem(itemId: String): Boolean = error("unused")
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+            override suspend fun updateItemThumbnailWithVersions(
+                itemId: String,
+                thumbnailId: java.util.UUID?,
+            ): AisMutationResult<String> {
+                capturedItemId = itemId
+                capturedThumb = thumbnailId
+                return AisMutationResult(
+                    value = itemId,
+                    categoryVersions = mapOf(folderId.toString() to 5),
+                    usedAis = true,
+                )
+            }
+        }
+        val repoWithAis = InventoryRepository(
+            aisClient = workingAis,
+            udpDataSource = udpDataSource,
+            onUdpFolderMutated = { mutatedFolders += it },
+        )
+        assertTrue(repoWithAis.isItemThumbnailSupported)
+        val okRes = repoWithAis.updateItemThumbnail(itemId.toString(), thumbId)
+        assertTrue(okRes.usedAis)
+        assertEquals(itemId.toString(), capturedItemId)
+        assertEquals(thumbId, capturedThumb)
+        assertEquals(mapOf(folderId.toString() to 5), okRes.categoryVersions)
+        assertTrue(udpDataSource.operationLog.isEmpty())
+        assertTrue(mutatedFolders.isEmpty())
+
+        // Absent AISv3 -> returns usedAis = false with zero UDP calls or folder mutations.
+        val repoNoAis = InventoryRepository(
+            aisClient = null,
+            udpDataSource = udpDataSource,
+            onUdpFolderMutated = { mutatedFolders += it },
+        )
+        assertFalse(repoNoAis.isItemThumbnailSupported)
+        val noAisRes = repoNoAis.updateItemThumbnail(itemId.toString(), thumbId)
+        assertFalse(noAisRes.usedAis)
+        assertEquals(itemId.toString(), noAisRes.value)
+        assertTrue(noAisRes.categoryVersions.isEmpty())
+        assertTrue("Absent AISv3 must not send UDP UpdateInventoryItem", udpDataSource.operationLog.isEmpty())
+        assertTrue("Absent AISv3 must not invoke onUdpFolderMutated", mutatedFolders.isEmpty())
+
+        // Open circuit breaker -> returns usedAis = false with zero AIS calls, zero UDP calls, and zero folder mutations.
+        var nowMs = 1_000L
+        var itemThumbCallsWhileOpen = 0
+        val trippingAis = object : AisOperations {
+            override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+            override suspend fun moveCategory(folderId: String, targetFolderId: String): String = throw AisHttpException(503, "Service Unavailable")
+            override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+            override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+            override suspend fun deleteItem(itemId: String): Boolean = error("unused")
+            override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+            override suspend fun updateItemThumbnailWithVersions(
+                itemId: String,
+                thumbnailId: java.util.UUID?,
+            ): AisMutationResult<String> {
+                itemThumbCallsWhileOpen++
+                return AisMutationResult(value = itemId, categoryVersions = emptyMap(), usedAis = true)
+            }
+        }
+        val openUdp = UdpInventoryDataSource()
+        val openMutated = mutableListOf<String>()
+        val repoOpen = InventoryRepository(
+            aisClient = trippingAis,
+            udpDataSource = openUdp,
+            onUdpFolderMutated = { openMutated += it },
+            failureThreshold = 1,
+            cooldownMs = 30_000L,
+            clockMs = { nowMs },
+        )
+        val _ = repoOpen.moveCategory(folderId.toString(), folderId.toString())
+        assertTrue(repoOpen.isAisDisabled)
+        assertFalse(repoOpen.isItemThumbnailSupported)
+        openUdp.operationLog.clear()
+        openMutated.clear()
+
+        val openRes = repoOpen.updateItemThumbnail(itemId.toString(), thumbId)
+        assertFalse(openRes.usedAis)
+        assertEquals(itemId.toString(), openRes.value)
+        assertEquals(0, itemThumbCallsWhileOpen)
+        assertTrue("Open breaker must not send UDP UpdateInventoryItem", openUdp.operationLog.isEmpty())
+        assertTrue("Open breaker must not invoke onUdpFolderMutated", openMutated.isEmpty())
+    }
+
+    @Test
+    fun testUpdateItemThumbnailUnsupportedStatusDoesNotDisableItemPropertiesOrCategoryThumbnails() = runBlocking {
+        val folderId = java.util.UUID.fromString("11111111-1111-4111-8111-111111111111")
+        val itemId = java.util.UUID.fromString("33333333-3333-4333-8333-333333333333")
+        val thumbId = java.util.UUID.fromString("22222222-2222-4222-8222-222222222222")
+        val item = app.linkpoint.core.model.InventoryItem(
+            id = itemId,
+            parentId = folderId,
+            name = "Layer Shirt",
+            assetType = 5,
+            invType = 18,
+            description = "@0",
+            assetId = null,
+        )
+        val propUpdate = app.linkpoint.core.model.InventoryItemPropertiesUpdate(description = "@1")
+
+        for (statusCode in listOf(405, 501, 415)) {
+            var thumbAisCalls = 0
+            var propAisCalls = 0
+            val udp = UdpInventoryDataSource()
+            val mutatedFolders = mutableListOf<String>()
+            val partialAis = object : AisOperations {
+                override suspend fun copyCategory(folderId: String, targetFolderId: String): String = error("unused")
+                override suspend fun moveCategory(folderId: String, targetFolderId: String): String = error("unused")
+                override suspend fun createFolder(parentId: String, name: String, folderType: Int): String = error("unused")
+                override suspend fun deleteFolder(folderId: String): Boolean = error("unused")
+                override suspend fun deleteItem(itemId: String): Boolean = error("unused")
+                override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
+                override suspend fun updateItemThumbnailWithVersions(
+                    itemId: String,
+                    thumbnailId: java.util.UUID?,
+                ): AisMutationResult<String> {
+                    thumbAisCalls++
+                    throw AisHttpException(statusCode, "HTTP $statusCode")
+                }
+                override suspend fun updateItemPropertiesWithVersions(
+                    itemId: String,
+                    update: app.linkpoint.core.model.InventoryItemPropertiesUpdate,
+                ): AisMutationResult<String> {
+                    propAisCalls++
+                    return AisMutationResult(
+                        value = itemId,
+                        categoryVersions = mapOf(folderId.toString() to 8),
+                        usedAis = true,
+                    )
+                }
+            }
+            val repo = InventoryRepository(
+                aisClient = partialAis,
+                udpDataSource = udp,
+                onUdpFolderMutated = { mutatedFolders += it },
+            )
+
+            val thumbRes = repo.updateItemThumbnail(itemId.toString(), thumbId)
+            assertFalse("HTTP $statusCode must return usedAis = false", thumbRes.usedAis)
+            assertEquals(itemId.toString(), thumbRes.value)
+            assertTrue("HTTP $statusCode must not send UDP UpdateInventoryItem", udp.operationLog.isEmpty())
+            assertTrue("HTTP $statusCode must not invoke onUdpFolderMutated", mutatedFolders.isEmpty())
+            assertFalse("HTTP $statusCode must disable UPDATE_ITEM_THUMBNAIL", repo.isItemThumbnailSupported)
+            assertTrue("HTTP $statusCode on item thumbnail must not disable category thumbnails", repo.isCategoryThumbnailSupported)
+            assertFalse("HTTP $statusCode on item thumbnail must not open the circuit breaker", repo.isAisDisabled)
+
+            // Subsequent updateItemThumbnail skips AIS without retrying.
+            val secondThumbRes = repo.updateItemThumbnail(itemId.toString(), thumbId)
+            assertFalse(secondThumbRes.usedAis)
+            assertEquals(1, thumbAisCalls)
+
+            // Subsequent updateItemPropertiesWithVersions (e.g. COF/outfit layer-order sync) still executes over AISv3.
+            val propRes = repo.updateItemPropertiesWithVersions(item, propUpdate)
+            assertTrue("HTTP $statusCode on item thumbnail must not disable UPDATE_ITEM_PROPERTIES", propRes.usedAis)
+            assertEquals(1, propAisCalls)
+            assertEquals(mapOf(folderId.toString() to 8), propRes.categoryVersions)
+            assertTrue(udp.operationLog.isEmpty())
+            assertTrue(mutatedFolders.isEmpty())
+
+            // resetAisFallback clears UPDATE_ITEM_THUMBNAIL together with other unsupportedOperations entries.
+            repo.resetAisFallback()
+            assertTrue("resetAisFallback must re-enable UPDATE_ITEM_THUMBNAIL", repo.isItemThumbnailSupported)
+        }
+    }
 }

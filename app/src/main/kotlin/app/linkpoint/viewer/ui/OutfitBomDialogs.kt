@@ -4,12 +4,9 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -25,18 +22,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Checkroom
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.RemoveCircleOutline
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -55,7 +48,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.AppearanceSyncState
 import app.linkpoint.core.model.AttachmentPoints
-import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.scene.AvatarAppearanceResolver
@@ -66,15 +58,16 @@ import app.linkpoint.core.scene.SimObject
 import app.linkpoint.core.scene.TextureSlot
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.opaqueContainerColors
 import app.linkpoint.viewer.ui.components.SafeListItem
-import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
-import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
@@ -96,6 +89,7 @@ internal fun SaveOutfitDialogHost(
     onStatus: (OutfitStatusMessage) -> Unit,
 ) {
     if (!visible) return
+    val context = LocalContext.current
     val pendingThumb = candidateThumbnail
     SaveOutfitDialog(
         host = host,
@@ -107,14 +101,17 @@ internal fun SaveOutfitDialogHost(
                 try {
                     val result = host.session.saveCurrentOutfitResult(outfitName)
                     val savedFolderId = extractSavedOutfitFolderId(result)
-                    if (saveThumb && pendingThumb != null && savedFolderId != null) {
+                    if (savedFolderId != null) {
                         withContext(Dispatchers.IO) {
-                            val _ = host.saveOutfitThumbnail(savedFolderId, pendingThumb)
+                            if (saveThumb && pendingThumb != null) {
+                                val _ = host.saveOutfitThumbnail(savedFolderId, pendingThumb)
+                            }
+                            val _ = host.captureOutfitAppearanceSnapshot(savedFolderId)
                         }
                     }
                     onStatus(
                         OutfitStatusMessage(
-                            text = InventoryActionLogic.formatSaveOutfitResult(result),
+                            text = InventoryActionLogic.formatSaveOutfitResult(result).asString(context),
                             isError = !result.isSuccess,
                         ),
                     )
@@ -123,7 +120,8 @@ internal fun SaveOutfitDialogHost(
                 } catch (e: Exception) {
                     onStatus(
                         OutfitStatusMessage(
-                            text = e.message?.takeIf { it.isNotBlank() } ?: "Save failed",
+                            text = e.message?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.settings_outfits_save_failed),
                             isError = true,
                         ),
                     )
@@ -228,6 +226,7 @@ fun RenameOutfitDialog(
     initialName: String,
     onDismiss: () -> Unit,
     onRename: (String) -> Unit,
+    confirmEnabled: Boolean = true,
 ) {
     var name by remember(initialName) { mutableStateOf(initialName) }
     ThemedDialog(
@@ -235,8 +234,13 @@ fun RenameOutfitDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
             ThemedButton(
-                enabled = name.trim().isNotEmpty(),
-                onClick = { onRename(name.trim()) },
+                enabled = confirmEnabled && name.trim().isNotEmpty(),
+                onClick = {
+                    val trimmed = name.trim()
+                    if (confirmEnabled && trimmed.isNotEmpty()) {
+                        onRename(trimmed)
+                    }
+                },
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("rename_outfit_confirm"),
             ) { Text(stringResource(R.string.settings_outfit_bom_dialogs_rename)) }
         },
@@ -285,7 +289,7 @@ fun AttachmentPointPickerDialog(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ThemedHudChip(
-                label = "Add",
+                label = stringResource(R.string.world_outfit_lookbook_add),
                 selected = addMode,
                 role = Role.RadioButton,
                 onClick = { addMode = true },
@@ -295,7 +299,7 @@ fun AttachmentPointPickerDialog(
                     .testTag("attach_picker_mode_add"),
             )
             ThemedHudChip(
-                label = "Replace",
+                label = stringResource(R.string.world_outfit_replace_chip),
                 selected = !addMode,
                 role = Role.RadioButton,
                 onClick = { addMode = false },
@@ -306,11 +310,13 @@ fun AttachmentPointPickerDialog(
             )
         }
         Text(
-            text = if (addMode) {
-                "Adds alongside existing attachments on the chosen point."
-            } else {
-                "Replaces existing attachments on the chosen point."
-            },
+            text = stringResource(
+                if (addMode) {
+                    R.string.settings_outfit_bom_adds_alongside
+                } else {
+                    R.string.settings_outfit_bom_replaces_existing
+                },
+            ),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -320,7 +326,7 @@ fun AttachmentPointPickerDialog(
                     headlineContent = { Text(ptName) },
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
-                        .clickable(role = Role.Button) {
+                        .audioClickable(role = Role.Button) {
                             val encoded = InventoryActionLogic.encodeAttachmentPoint(ptId, add = addMode)
                             onSelect(encoded, ptName, addMode)
                         }
@@ -375,13 +381,106 @@ fun SaveShapeAsDialog(
     }
 }
 
-internal data class WornWearableChipEntry(
+internal data class WornWearableSummaryEntry(
     val itemId: UUID,
     val slot: WearableType?,
-    val slotLabel: String,
-    val itemName: String,
-    val item: InventoryItem?,
 )
+
+/**
+ * Shared appearance sync / rebake status banner displayed inside `outfits_header` (always
+ * visible even when diagnostics are collapsed) and optionally inside [BomWearablesStatusCard].
+ */
+@Composable
+internal fun AppearanceSyncStatusBanner(
+    syncState: AppearanceSyncState,
+    onRebake: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    when (syncState) {
+        is AppearanceSyncState.Idle -> Unit
+
+        is AppearanceSyncState.Uploading, is AppearanceSyncState.Baking -> {
+            val statusMessage = syncState.formatLocalized()
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = cs.surfaceContainer,
+                border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
+                modifier = modifier.fillMaxWidth().testTag("bom_rebake_progress_banner"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .linkpointPoliteStatus(statusMessage, mergeDescendants = true),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CrystalLoader(modifier = Modifier.size(16.dp), variant = CrystalLoaderVariant.Inline)
+                    Text(
+                        text = if (syncState is AppearanceSyncState.Uploading) {
+                            stringResource(R.string.settings_outfits_appearance_shape_uploading)
+                        } else {
+                            stringResource(R.string.settings_outfits_appearance_shape_baking)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.primary,
+                    )
+                }
+            }
+        }
+
+        is AppearanceSyncState.Succeeded -> {
+            val successMessage = syncState.formatLocalized()
+            Row(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .linkpointPoliteStatus(successMessage, mergeDescendants = true)
+                    .testTag("bom_rebake_success_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Filled.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp), tint = cs.primary)
+                Text(
+                    text = successMessage,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.primary,
+                )
+            }
+        }
+
+        is AppearanceSyncState.Failed -> {
+            val failedMessage = syncState.formatLocalized()
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = cs.opaqueContainerColors(ContainerTone.ERROR).container,
+                border = BorderStroke(1.dp, cs.error.copy(alpha = 0.55f)),
+                modifier = modifier.fillMaxWidth().testTag("bom_rebake_error_banner"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Filled.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp), tint = cs.error)
+                    Text(
+                        text = failedMessage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = cs.onErrorContainer,
+                        modifier = Modifier.weight(1f).linkpointPoliteStatus(),
+                    )
+                    ThemedButton(
+                        onClick = onRebake,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("outfits_rebake_retry_button"),
+                        variant = ThemedButtonVariant.TEXT,
+                    ) {
+                        Text(stringResource(R.string.settings_outfits_appearance_retry))
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Resolve hidden classic avatar slots for [attachments] using both legacy `TextureEntry` faces
@@ -413,26 +512,19 @@ internal fun resolveBomHiddenClassicSlots(
     peekBaseColorMaterial = { id -> materials.peek(id)?.textures?.get(TextureSlot.BASE_COLOR) },
 )
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun BomWearablesStatusCard(
     host: ViewerHost,
     wornItems: List<InventoryItem>,
     onRebake: () -> Unit,
     modifier: Modifier = Modifier,
-    onTakeOffWearable: ((UUID, WearableType, String) -> Unit)? = null,
-    onOpenBodyShape: (() -> Unit)? = null,
-    onManageLayers: (() -> Unit)? = null,
-    onStatusMessage: ((String) -> Unit)? = null,
+    showSyncBanner: Boolean = true,
 ) {
     val cs = MaterialTheme.colorScheme
     val inv by host.session.inventory.collectAsState()
     val liveWearables by host.session.wornWearables.collectAsState()
     val syncState by host.session.appearanceSyncState.collectAsState()
-    val connState by host.session.state.collectAsState()
-    val isConnected = connState == ConnectionState.CONNECTED
     val isSyncActive = syncState.isActive
-    var selectedWearable by remember { mutableStateOf<WornWearableChipEntry?>(null) }
 
     val selfId = host.session.selfId
     val appearanceRevision by host.session.scene.appearanceRevision.collectAsState()
@@ -450,27 +542,20 @@ fun BomWearablesStatusCard(
         )
     }
     val wearableEntries = remember(wornItems, inv, liveWearables) {
-        val entries = ArrayList<WornWearableChipEntry>()
+        val entries = ArrayList<WornWearableSummaryEntry>()
         val seenIds = HashSet<UUID>()
         for (item in wornItems) {
             if (!host.session.isWearableItem(item, inv)) continue
-            val resolved = inv.resolveItem(item)
             val targetId = inv.linkTargetId(item)
             seenIds.add(item.id)
             seenIds.add(targetId)
             val slot = host.session.resolveWearableSlot(item, inv)
-            val slotLabel = slot?.label ?: if (inv.effectiveAssetType(item) == 13) "Body Part" else "Clothing"
-            val name = resolved.name.ifBlank { item.name }
-            entries.add(WornWearableChipEntry(item.id, slot, slotLabel, name, resolved))
+            entries.add(WornWearableSummaryEntry(item.id, slot))
         }
         for ((slot, layers) in liveWearables.entries.sortedBy { it.key.code }) {
             for (worn in layers) {
                 if (seenIds.add(worn.itemId)) {
-                    val resolved = inv.findItem(worn.itemId)?.let { inv.resolveItem(it) }
-                    val itemName = resolved?.name?.takeIf { it.isNotBlank() }
-                        ?: worn.name.takeIf { it.isNotBlank() }
-                        ?: slot.label
-                    entries.add(WornWearableChipEntry(worn.itemId, slot, slot.label, itemName, resolved))
+                    entries.add(WornWearableSummaryEntry(worn.itemId, slot))
                 }
             }
         }
@@ -522,233 +607,11 @@ fun BomWearablesStatusCard(
                 }
             }
 
-            when (val st = syncState) {
-                is AppearanceSyncState.Idle -> Unit
-
-                is AppearanceSyncState.Uploading, is AppearanceSyncState.Baking -> {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = cs.surfaceContainer,
-                        border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.6f)),
-                        modifier = Modifier.fillMaxWidth().testTag("bom_rebake_progress_banner"),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                                .linkpointPoliteStatus(st.let { if (it is AppearanceSyncState.Uploading) it.message else (it as AppearanceSyncState.Baking).message }, mergeDescendants = true),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            CrystalLoader(modifier = Modifier.size(16.dp), variant = CrystalLoaderVariant.Inline)
-                            Text(
-                                text = if (st is AppearanceSyncState.Uploading) {
-                                    stringResource(R.string.settings_outfits_appearance_shape_uploading)
-                                } else {
-                                    stringResource(R.string.settings_outfits_appearance_shape_baking)
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.primary,
-                            )
-                        }
-                    }
-                }
-
-                is AppearanceSyncState.Succeeded -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .linkpointPoliteStatus(st.message, mergeDescendants = true)
-                            .testTag("bom_rebake_success_banner"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(Icons.Filled.CloudDone, contentDescription = null, modifier = Modifier.size(16.dp), tint = cs.primary)
-                        Text(
-                            text = st.message,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = cs.primary,
-                        )
-                    }
-                }
-
-                is AppearanceSyncState.Failed -> {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = cs.errorContainer.copy(alpha = 0.35f),
-                        border = BorderStroke(1.dp, cs.error.copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth().testTag("bom_rebake_error_banner"),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Filled.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp), tint = cs.error)
-                            Text(
-                                text = st.message,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = cs.onErrorContainer,
-                                modifier = Modifier.weight(1f).linkpointPoliteStatus(),
-                            )
-                            ThemedButton(
-                                onClick = onRebake,
-                                modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag("outfits_rebake_retry_button"),
-                                variant = ThemedButtonVariant.TEXT,
-                            ) {
-                                Text(stringResource(R.string.settings_outfits_appearance_retry))
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (wearableEntries.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    for (entry in wearableEntries) {
-                        val chipTag = "bom_wearable_chip_${entry.slot?.name?.lowercase() ?: entry.slotLabel.lowercase()}"
-                        ThemedChip(
-                            onClick = { selectedWearable = entry },
-                            modifier = Modifier.defaultMinSize(minHeight = 48.dp).testTag(chipTag),
-                            label = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = "${entry.slotLabel}: ${entry.itemName}",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Filled.ChevronRight,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = cs.onSurfaceVariant,
-                                    )
-                                }
-                            },
-                        )
-                    }
-                }
-            }
-            if (onManageLayers != null) {
-                ThemedButton(
-                    onClick = onManageLayers,
-                    variant = ThemedButtonVariant.OUTLINED,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("outfits_open_layer_manager"),
-                ) {
-                    Icon(Icons.Filled.Layers, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text(stringResource(R.string.bom_layer_manage_button))
-                }
-            }
-        }
-    }
-
-    val activeWearable = selectedWearable
-    if (activeWearable != null) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ThemedBottomSheet(
-            onDismissRequest = { selectedWearable = null },
-            sheetState = sheetState,
-            paneTitleText = activeWearable.itemName,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-                    .testTag("wearable_quick_action_sheet"),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = activeWearable.itemName,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+            if (showSyncBanner) {
+                AppearanceSyncStatusBanner(
+                    syncState = syncState,
+                    onRebake = onRebake,
                 )
-                Text(
-                    text = stringResource(R.string.settings_outfit_bom_dialogs_wearable_slot_detail, activeWearable.slotLabel),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSurfaceVariant,
-                )
-                if (activeWearable.slot?.isBomLayer == true) {
-                    Text(
-                        text = stringResource(R.string.settings_outfit_bom_dialogs_wearable_bom_badge),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = cs.primary,
-                    )
-                }
-                activeWearable.item?.let { item ->
-                    Text(
-                        text = stringResource(
-                            if (item.canModify) {
-                                R.string.settings_outfit_bom_dialogs_wearable_modifiable
-                            } else {
-                                R.string.settings_outfit_bom_dialogs_wearable_no_modify
-                            },
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (item.canModify) cs.onSurfaceVariant else cs.error,
-                    )
-                }
-                if (activeWearable.slot?.isMandatoryBodyPart == true) {
-                    Text(
-                        text = stringResource(R.string.settings_outfit_bom_dialogs_wearable_required_body_part),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = cs.onSurfaceVariant,
-                    )
-                }
-                if (activeWearable.slot == WearableType.SHAPE && onOpenBodyShape != null) {
-                    ThemedButton(
-                        onClick = {
-                            selectedWearable = null
-                            onOpenBodyShape()
-                        },
-                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).testTag("wearable_sheet_open_shape_studio"),
-                    ) {
-                        Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.size(8.dp))
-                        Text(stringResource(R.string.settings_outfit_bom_dialogs_open_shape_studio))
-                    }
-                }
-                val removableSlot = activeWearable.slot?.takeUnless { it.isMandatoryBodyPart }
-                if (removableSlot != null) {
-                    ThemedButton(
-                        onClick = {
-                            if (onTakeOffWearable != null) {
-                                onTakeOffWearable(activeWearable.itemId, removableSlot, activeWearable.itemName)
-                            } else {
-                                val res = host.session.takeOffWearableItemResult(activeWearable.itemId)
-                                onStatusMessage?.invoke(
-                                    InventoryActionLogic.formatOutfitActionResult(res) { "Took off ${activeWearable.itemName}" },
-                                )
-                            }
-                            selectedWearable = null
-                        },
-                        enabled = isConnected,
-                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).testTag("wearable_sheet_take_off"),
-                        variant = ThemedButtonVariant.OUTLINED,
-                    ) {
-                        Icon(Icons.Filled.RemoveCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.size(8.dp))
-                        Text(stringResource(R.string.settings_outfit_bom_dialogs_take_off))
-                    }
-                }
-                ThemedButton(
-                    onClick = { selectedWearable = null },
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp).testTag("wearable_sheet_close"),
-                    variant = ThemedButtonVariant.TEXT,
-                ) {
-                    Text(stringResource(R.string.settings_outfit_bom_dialogs_close))
-                }
-                Spacer(Modifier.size(8.dp))
             }
         }
     }

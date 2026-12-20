@@ -1,13 +1,19 @@
 name: Ruleset Drift Check
 
-# Tiered server-side drift detection for refs/heads/main branch protection.
+# Tiered server-side drift detection for refs/heads/main, refs/heads/import-build,
+# and refs/heads/tests-only branch protection plus the `production-release`
+# GitHub Environment deployment branch policy (`main`-only).
 # Validates declarative rulesets in `.github/rulesets/` offline, then queries
-# GET /repos/<owner>/<repo>/rules/branches/main using the default read-only
-# GITHUB_TOKEN (permissions: contents: read) and compares effective rules
-# against `.github/rulesets/main-protection.json`. When optional
+# GET /repos/<owner>/<repo>/rules/branches/{main,import-build,tests-only} and
+# GET /repos/<owner>/<repo>/environments/production-release{,/deployment-branch-policies}
+# using the default read-only GITHUB_TOKEN (permissions: contents: read) and
+# compares effective rules against `.github/rulesets/main-protection.json`,
+# `.github/rulesets/sync-branches-protection.json`, and the `main`-only
+# `production-release` environment policy. When optional
 # `secrets.RULESET_AUDIT_TOKEN` is configured, also runs `--verify` for full
-# admin verification (`bypass_actors`, shared branch rulesets, and
-# `delete_branch_on_merge`) without falling back to `github.token`.
+# admin verification (`bypass_actors`, shared and sync branch rulesets,
+# `delete_branch_on_merge`, and `production-release` environment policy)
+# without falling back to `github.token`.
 
 on:
   schedule:
@@ -30,19 +36,19 @@ concurrency:
 
 jobs:
   verify-main-ruleset:
-    name: Verify Effective Main Branch Ruleset
+    name: Verify Effective Branch Rulesets
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Verify declarative ruleset definitions
         run: ./tools/ci/apply_main_ruleset.sh --dry-run
 
-      - name: Verify effective branch rules on main
+      - name: Verify effective branch rules and production-release environment policy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -52,16 +58,16 @@ jobs:
             {
               echo "### Ruleset Drift Check Passed"
               echo ""
-              echo "Effective branch rules on \`${GITHUB_REPOSITORY}\` (\`main\`) are aligned with \`.github/rulesets/main-protection.json\`."
+              echo "Effective branch rules on \`${GITHUB_REPOSITORY}\` (\`main\`, \`import-build\`, and \`tests-only\`) and the \`production-release\` environment (\`main\`-only deployment branch policy) are aligned with \`.github/rulesets/main-protection.json\` and \`.github/rulesets/sync-branches-protection.json\`."
             } >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
-          echo "::error title=Branch ruleset drift detected::Effective branch rules on ${GITHUB_REPOSITORY} (main) do not match .github/rulesets/main-protection.json (or refs/heads/main has zero active rulesets). Run ./tools/ci/apply_main_ruleset.sh with repository admin credentials to restore enforcement."
+          echo "::error title=Branch ruleset or environment drift detected::Effective branch rules on ${GITHUB_REPOSITORY} (main, import-build, or tests-only) or the production-release environment deployment branch policy do not match .github/rulesets/main-protection.json, .github/rulesets/sync-branches-protection.json, and the main-only environment policy. Dispatch .github/workflows/ruleset-sync.yml (dry_run=false) or run ./tools/ci/apply_main_ruleset.sh with repository admin credentials to restore enforcement."
           {
             echo "### Ruleset Drift Check Failed"
             echo ""
-            echo "Effective branch rules on \`${GITHUB_REPOSITORY}\` (\`main\`) are missing or out of sync with \`.github/rulesets/main-protection.json\`."
+            echo "Effective branch rules on \`${GITHUB_REPOSITORY}\` (\`main\`, \`import-build\`, or \`tests-only\`) or the \`production-release\` environment (\`main\`-only deployment branch policy) are missing or out of sync with \`.github/rulesets/main-protection.json\` and \`.github/rulesets/sync-branches-protection.json\`."
             echo ""
             echo "#### Verification output"
             echo '```text'
@@ -69,7 +75,7 @@ jobs:
             echo '```'
             echo ""
             echo "#### Remediation"
-            echo "Run the following commands with repository administrator credentials:"
+            echo "Dispatch \`.github/workflows/ruleset-sync.yml\` on \`refs/heads/main\` with \`dry_run=false\` (requires \`ruleset-admin\` environment approval), or run the following commands locally with repository administrator credentials:"
             echo '```sh'
             echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY}"
             echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --verify"
@@ -77,7 +83,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           exit 1
 
-      - name: Verify full live rulesets and repository settings (optional admin check)
+      - name: Verify full live rulesets, repository settings, and production-release environment (optional admin check)
         env:
           RULESET_AUDIT_TOKEN: ${{ secrets.RULESET_AUDIT_TOKEN }}
         run: |
@@ -89,7 +95,7 @@ jobs:
               echo ""
               echo "\`RULESET_AUDIT_TOKEN\` is not configured, so full admin verification (\`--verify\`) was skipped. \`bypass_actors\`, shared branch rulesets, and \`delete_branch_on_merge\` were not checked."
               echo ""
-              echo "To enable full admin verification in CI, configure \`RULESET_AUDIT_TOKEN\`, or run locally with repository administrator credentials:"
+              echo "To enable full admin verification in CI, configure \`RULESET_AUDIT_TOKEN\` (Administration: Read-only, plus Environments: Read-only if private), or run locally with repository administrator credentials:"
               echo '```sh'
               echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --verify"
               echo '```'
@@ -102,16 +108,16 @@ jobs:
             {
               echo "### Full Admin Ruleset Verification Passed"
               echo ""
-              echo "Live rulesets (including \`bypass_actors\` and shared branch rulesets) and \`delete_branch_on_merge\` on \`${GITHUB_REPOSITORY}\` are aligned with \`.github/rulesets/\`."
+              echo "Live rulesets (including \`bypass_actors\` and shared branch rulesets), \`delete_branch_on_merge\`, and the \`production-release\` environment (\`main\`-only deployment branch policy) on \`${GITHUB_REPOSITORY}\` are aligned with \`.github/rulesets/\`."
             } >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
-          echo "::error title=Full ruleset verification failed::Live rulesets or repository settings on ${GITHUB_REPOSITORY} do not match .github/rulesets/. Run ./tools/ci/apply_main_ruleset.sh with repository admin credentials to restore enforcement."
+          echo "::error title=Full ruleset or environment verification failed::Live rulesets, repository settings, or the production-release environment policy on ${GITHUB_REPOSITORY} do not match .github/rulesets/ and the main-only environment policy. Run ./tools/ci/apply_main_ruleset.sh with repository admin credentials to restore enforcement."
           {
             echo "### Full Admin Ruleset Verification Failed"
             echo ""
-            echo "Live rulesets or repository settings on \`${GITHUB_REPOSITORY}\` are missing or out of sync with \`.github/rulesets/\`."
+            echo "Live rulesets, repository settings, or the \`production-release\` environment deployment branch policy on \`${GITHUB_REPOSITORY}\` are missing or out of sync with \`.github/rulesets/\`."
             echo ""
             echo "#### Verification output"
             echo '```text'

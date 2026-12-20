@@ -2,12 +2,12 @@
 <resources>
     <!-- Android 12+ splash screen: the static frame of the canonical
          Linkpoint logo (docs/linkpoint-logo-spec.md: the static frame is
-         the export form for icons/splash), rendered from the app's default
-         Ink Terminal palette, on that palette's background. In-app surfaces
-         draw the logo live from the selected theme instead. -->
+         the export form for icons/splash), rendered on a DayNight-aware
+         splash background. In-app surfaces draw the logo live from the
+         selected theme instead. -->
     <style name="Theme.Linkpoint.Splash" parent="Theme.Linkpoint">
-        <item name="android:windowBackground">@color/ic_launcher_background</item>
-        <item name="android:windowSplashScreenBackground">@color/ic_launcher_background</item>
+        <item name="android:windowBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_mark</item>
         <item name="android:windowSplashScreenAnimationDuration">250</item>
         <!-- No android:postSplashScreenTheme: that attribute belongs to the

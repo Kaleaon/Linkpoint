@@ -23,12 +23,12 @@ import java.net.Socket
 import java.net.SocketException
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLSocket
+import kotlin.io.encoding.Base64
 
 /** Running endpoint info displayed in the MCP Agent Control Center. */
 data class McpServerEndpoint(
@@ -594,7 +594,7 @@ class McpLocalServer(
         fun generateBearerToken(): String {
             val bytes = ByteArray(32)
             SecureRandom().nextBytes(bytes)
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+            return Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(bytes)
         }
 
         internal fun validateAndResolveBindAddress(

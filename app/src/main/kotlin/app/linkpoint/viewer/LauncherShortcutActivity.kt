@@ -17,7 +17,7 @@ class LauncherShortcutActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val resolvedHost = (application as? LinkpointApp)?.let { runCatching { it.host }.getOrNull() }
+        val resolvedHost = (application as? LinkpointApp)?.hostOrNull
         if (resolvedHost == null) {
             finish()
             return
@@ -31,7 +31,7 @@ class LauncherShortcutActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val resolvedHost = (application as? LinkpointApp)?.let { runCatching { it.host }.getOrNull() }
+        val resolvedHost = (application as? LinkpointApp)?.hostOrNull
         if (resolvedHost == null) {
             finish()
             return

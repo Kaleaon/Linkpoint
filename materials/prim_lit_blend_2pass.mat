@@ -1,0 +1,63 @@
+// Second Life prim, mesh, and GPU-skinned avatar faces, TWO-PASS LIT BLEND
+// (Filament metallic-roughness, transparent blending, depthWrite : false,
+// transparency : twoPassesTwoSides, doubleSided : true).
+// Default vertexDomain : object; variantFilter strips only unused stereo
+// variants so GPU skinning and VSM/PCSS remain enabled. Renders double-sided translucent
+// PBR faces (hair, glass, foliage, clothing) back-faces before front-faces to
+// eliminate front-back self-sorting artifacts while preserving IBL reflections,
+// normal maps, metallic-roughness maps, TE uGlow, spot-light projector,
+// analytic amblit, and underwater fog using premultiplied alpha.
+material {
+    name : prim_lit_blend_2pass,
+    shadingModel : lit,
+    reflections : screenspace,
+    blending : transparent,
+    depthWrite : false,
+    transparency : twoPassesTwoSides,
+    doubleSided : true,
+    postLightingBlending : add,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
+    variantFilter : [ stereo ],
+    parameters : [
+//!include pbr_water_fog_params.glsl
+//!include pbr_lit_params.glsl
+    ],
+    requires : [ uv0, tangents ]
+}
+
+fragment {
+//!include pbr_lit_helpers.glsl
+//!include pbr_water_fog_helpers.glsl
+
+    void material(inout MaterialInputs material) {
+//!include pbr_lit_base_sample.glsl
+        // Premultiply diffuse RGB by alpha for Filament transparent blending while
+        // preserving Fresnel specular / IBL reflections on translucent surfaces.
+        material.baseColor = vec4(c.rgb * c.a, c.a);
+//!include pbr_lit_channels.glsl
+        emissive += c.rgb * c.a * materialParams.uGlow;
+        if (materialParams.uEmissiveMask > 0.5) {
+            emissive += c.rgb * tex.a;
+        }
+        material.emissive = vec4(emissive, 1.0);
+        // Water fog for translucent PBR: scale diffuse baseColor, emissive,
+        // and dielectric reflectance by transmittance D before lighting so
+        // translucent alpha stays intact, then add premultiplied fog in-scatter
+        // via postLightingColor (alpha 0.0 under postLightingBlending : add).
+        vec3 waterFogAdd = vec3(0.0);
+        vec3 fragPos = getWorldPosition();
+        if (fragPos.z > materialParams.uWaterHeight) {
+            // Above water: no underwater attenuation or in-scatter.
+        } else {
+//!include pbr_water_fog.glsl
+            material.baseColor.rgb *= D;
+            material.emissive.rgb *= D;
+            material.reflectance *= sqrt(D);
+            waterFogAdd = srgbToLinear(materialParams.uWaterFogColor) * L * c.a;
+        }
+//!include pbr_lit_normal_and_post.glsl
+        material.postLightingColor = vec4((postAdd + waterFogAdd) * getExposure(), 0.0);
+    }
+}

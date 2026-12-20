@@ -9,7 +9,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,10 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
@@ -81,14 +77,19 @@ import app.linkpoint.viewer.input.InputConfig
 import app.linkpoint.viewer.input.KeyChord
 import app.linkpoint.viewer.input.LeftStickMode
 import app.linkpoint.viewer.input.WorldAction
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.opaqueContainerColors
 import app.linkpoint.viewer.ui.components.HapticEffect
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedRadioRow
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.audioSelectable
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -287,19 +288,14 @@ fun VisualGameControllerPanel(
     }
 
     ThemedToolPanel(
-        title = "Visual Controller Mapping",
+        title = stringResource(R.string.settings_controller_mapping_panel_title),
         subtitle = subtitleText,
         accentColor = cs.secondary,
         modifier = modifier.testTag("visual_controller_panel"),
     ) {
         // Preset strip matching Second Life control layouts
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        ThemedFlowActionRow(
+            modifier = Modifier.selectableGroup(),
         ) {
             for (preset in GamepadPreset.entries) {
                 val isSelected = activePreset == preset
@@ -314,7 +310,7 @@ fun VisualGameControllerPanel(
                     } else {
                         null
                     },
-                    label = { Text(preset.label) },
+                    label = { Text(stringResource(preset.labelRes)) },
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("gamepad_preset_${preset.name.lowercase()}"),
@@ -337,7 +333,8 @@ fun VisualGameControllerPanel(
         }
 
         Text(
-            text = activePreset?.summary ?: "Custom mapping — tap any controller button on the diagram to edit or swap.",
+            text = activePreset?.let { stringResource(it.summaryRes) }
+                ?: stringResource(R.string.settings_controller_mapping_custom_summary),
             style = MaterialTheme.typography.labelSmall,
             color = cs.onSurfaceVariant,
         )
@@ -491,7 +488,7 @@ fun VisualGameControllerPanel(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             AnalogStickCard(
-                                stickTitle = "Left Stick",
+                                stickTitle = stringResource(R.string.settings_controller_left_stick),
                                 roleLabel = ControllerMappingLabels.leftStickSummary(config.leftStickMode),
                                 axisX = liveState.leftStickX,
                                 axisY = liveState.leftStickY,
@@ -504,7 +501,7 @@ fun VisualGameControllerPanel(
                             )
 
                             AnalogStickCard(
-                                stickTitle = "Right Stick",
+                                stickTitle = stringResource(R.string.settings_controller_right_stick),
                                 roleLabel = ControllerMappingLabels.rightStickSummary(config),
                                 axisX = liveState.rightStickX,
                                 axisY = liveState.rightStickY,
@@ -535,8 +532,8 @@ fun VisualGameControllerPanel(
             )
             for (mode in LeftStickMode.entries) {
                 ThemedRadioRow(
-                    title = mode.label,
-                    summary = mode.summary,
+                    title = stringResource(mode.labelRes),
+                    summary = stringResource(mode.summaryRes),
                     selected = config.leftStickMode == mode,
                     onClick = { onChangeLeftStickMode(mode) },
                     modifier = Modifier.testTag("left_stick_mode_${mode.name.lowercase()}"),
@@ -550,14 +547,15 @@ fun VisualGameControllerPanel(
             val activeNames = liveState.pressedButtons.map { KeyChord.gamepadButtonLabel(it) }
             val statusLine = if (activeNames.isNotEmpty()) {
                 val action = config.actionForGamepadButton(liveState.pressedButtons.first())
-                val actionSuffix = if (action != null) " → ${action.label}" else " (Unbound)"
+                val actionSuffix = if (action != null) " ${LocaleFormatters.directionalArrow()} ${stringResource(action.labelRes)}" else " (Unbound)"
                 "Pressed: ${activeNames.joinToString(" + ")}$actionSuffix"
             } else {
                 "Last button pressed: ${KeyChord.gamepadButtonLabel(lastCode ?: 0)}"
             }
+            val statusColors = cs.opaqueContainerColors(ContainerTone.SECONDARY)
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = cs.secondaryContainer.copy(alpha = 0.6f),
+                color = statusColors.container,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -565,11 +563,11 @@ fun VisualGameControllerPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Filled.Gamepad, contentDescription = null, tint = cs.onSecondaryContainer, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Filled.Gamepad, contentDescription = null, tint = statusColors.content, modifier = Modifier.size(16.dp))
                     Text(
                         text = statusLine,
                         style = MaterialTheme.typography.labelMedium,
-                        color = cs.onSecondaryContainer,
+                        color = statusColors.content,
                     )
                 }
             }
@@ -650,25 +648,28 @@ private fun ShoulderButtonHotspot(
         modifier = modifier
             .defaultMinSize(minHeight = 52.dp)
             .clip(MaterialTheme.shapes.medium)
-            .selectable(
+            .audioSelectable(
                 selected = selected,
                 role = Role.Button,
             ) {
                 performHaptic(HapticEffect.CHIP_TAP)
                 onClick()
             }
-            .clearAndSetSemantics {
-                role = Role.Button
-                contentDescription = ControllerMappingAccessibility.hotspotContentDescription(spec, boundAction)
-                stateDescription = ControllerMappingAccessibility.hotspotStateDescription(
-                    pressed = pressed,
-                    selected = selected,
-                    isBound = isBound,
-                    analogPull = analogPull,
-                )
-                onClick(label = "Map ${spec.fullName}") {
-                    onClick()
-                    true
+            .let { mod ->
+                val mapActionLabel = stringResource(R.string.settings_controller_map_button_action, spec.fullName)
+                mod.clearAndSetSemantics {
+                    role = Role.Button
+                    contentDescription = ControllerMappingAccessibility.hotspotContentDescription(spec, boundAction)
+                    stateDescription = ControllerMappingAccessibility.hotspotStateDescription(
+                        pressed = pressed,
+                        selected = selected,
+                        isBound = isBound,
+                        analogPull = analogPull,
+                    )
+                    onClick(label = mapActionLabel) {
+                        onClick()
+                        true
+                    }
                 }
             }
             .testTag("pad_hotspot_${spec.keyCode}"),
@@ -906,24 +907,27 @@ private fun PadNodeButton(
         modifier = modifier
             .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
             .clip(MaterialTheme.shapes.medium)
-            .selectable(
+            .audioSelectable(
                 selected = selected,
                 role = Role.Button,
             ) {
                 performHaptic(HapticEffect.CHIP_TAP)
                 onClick()
             }
-            .clearAndSetSemantics {
-                role = Role.Button
-                contentDescription = ControllerMappingAccessibility.hotspotContentDescription(spec, boundAction)
-                stateDescription = ControllerMappingAccessibility.hotspotStateDescription(
-                    pressed = pressed,
-                    selected = selected,
-                    isBound = isBound,
-                )
-                onClick(label = "Map ${spec.fullName}") {
-                    onClick()
-                    true
+            .let { mod ->
+                val mapActionLabel = stringResource(R.string.settings_controller_map_button_action, spec.fullName)
+                mod.clearAndSetSemantics {
+                    role = Role.Button
+                    contentDescription = ControllerMappingAccessibility.hotspotContentDescription(spec, boundAction)
+                    stateDescription = ControllerMappingAccessibility.hotspotStateDescription(
+                        pressed = pressed,
+                        selected = selected,
+                        isBound = isBound,
+                    )
+                    onClick(label = mapActionLabel) {
+                        onClick()
+                        true
+                    }
                 }
             }
             .testTag("pad_hotspot_${spec.keyCode}"),
@@ -1069,7 +1073,8 @@ fun AssignGamepadButtonDialog(
         subtitle = stringResource(
             R.string.settings_controller_mapping_dia_sl_default_current,
             buttonSpec.secondLifeHint,
-            currentAction?.label ?: "Unbound",
+            currentAction?.let { stringResource(it.labelRes) }
+                ?: stringResource(R.string.settings_controller_mapping_unbound),
         ),
         onDismissRequest = onDismiss,
         scrollableBody = false,
@@ -1112,12 +1117,9 @@ fun AssignGamepadButtonDialog(
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ThemedFlowActionRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalSpacing = 6.dp,
             ) {
                 ThemedChip(
                     selected = categoryFilter == null,
@@ -1129,7 +1131,7 @@ fun AssignGamepadButtonDialog(
                     ThemedChip(
                         selected = categoryFilter == cat,
                         onClick = { categoryFilter = cat },
-                        label = { Text(cat.label) },
+                        label = { Text(stringResource(cat.labelRes)) },
                         modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                     )
                 }
@@ -1144,13 +1146,14 @@ fun AssignGamepadButtonDialog(
             ) {
                 items(filteredActions, key = { it.name }) { action ->
                     val existingButton = config.gamepadBindings[action] ?: 0
+                    val catLabel = stringResource(action.category.labelRes)
                     val existingNote = when {
                         action == currentAction -> "Currently bound to ${buttonSpec.shortGlyph}"
-                        existingButton != 0 -> "${action.category.label} · Currently on ${KeyChord.gamepadButtonLabel(existingButton)} (will reassign)"
-                        else -> "${action.category.label} · Unbound"
+                        existingButton != 0 -> "$catLabel · Currently on ${KeyChord.gamepadButtonLabel(existingButton)} (will reassign)"
+                        else -> "$catLabel · Unbound"
                     }
                     ThemedRadioRow(
-                        title = action.label,
+                        title = stringResource(action.labelRes),
                         summary = existingNote,
                         selected = action == currentAction,
                         onClick = {

@@ -42,7 +42,7 @@ class KeyboardAvoidanceSourceTest {
         )
 
         // Zen Mode applies keyboardSafeScaffoldBody(pad) directly, 7 Root shells delegate to ShellScaffoldFrame,
-        // and LCARS unions navigationBars with ime insets.
+        // and LCARS keeps safeAreaChromeInsets() on its outer frame while applying imePadding() to its content body.
         assertTrue(
             "Zen Mode must apply keyboardSafeScaffoldBody(pad)",
             Regex("""keyboardSafeScaffoldBody\s*\(\s*pad\s*\)""").findAll(root).count() >= 2,
@@ -54,8 +54,10 @@ class KeyboardAvoidanceSourceTest {
             rootFrameUsages >= 7,
         )
         assertTrue(
-            "LCARS shell must union safe-area chrome and ime insets",
-            root.contains("safeAreaChromeInsets().union(WindowInsets.ime)"),
+            "LCARS shell must use safeAreaChromeInsets() on its outer frame and .imePadding() on its content body",
+            Regex(
+                """private fun LcarsSplitFrameShell\([\s\S]*?val lcarsInsets = safeAreaChromeInsets\(\)[\s\S]*?\.imePadding\(\)""",
+            ).containsMatchIn(root),
         )
 
         // All 4 linkpoint-design shells in DesignPackShells must delegate to ShellScaffoldFrame.

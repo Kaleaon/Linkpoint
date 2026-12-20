@@ -561,16 +561,239 @@ class WorldHudCoordinatorTest {
 
     @Test
     fun shortViewportMinimapCapsCanvasHeightBeforeCollapsingToPill() {
-        // Intermediate open vertical gap (200dp) -> caps canvas to 200 - 96 = 104dp without collapsing.
-        val capped = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 200.dp)
-        assertFalse("200dp gap should cap minimap canvas rather than collapsing", capped.collapsedToPill)
-        assertEquals(104.dp, capped.canvasSizeDp)
-        assertEquals(200.dp, capped.totalHeightDp)
+        // Normal (124dp chrome): 240dp open vertical gap -> caps canvas to 240 - 124 = 116dp without collapsing.
+        val capped = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 240.dp)
+        assertFalse("240dp gap should cap minimap canvas rather than collapsing", capped.collapsedToPill)
+        assertEquals(116.dp, capped.canvasSizeDp)
+        assertEquals(240.dp, capped.totalHeightDp)
 
-        // Tight vertical gap below min canvas + chrome (184dp) -> collapses to 48dp pill.
-        val collapsed = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 120.dp)
-        assertTrue("120dp gap must collapse minimap to compact pill", collapsed.collapsedToPill)
+        // Normal (124dp chrome): tight gap below min canvas + chrome (88 + 124 = 212dp) -> collapses to 48dp pill.
+        val collapsed = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 200.dp)
+        assertTrue("200dp gap must collapse normal minimap to compact pill", collapsed.collapsedToPill)
         assertEquals(HUD_MINIMAP_COLLAPSED_PILL_HEIGHT, collapsed.totalHeightDp)
+
+        // Panned (124 + 54 = 178dp chrome): 290dp gap -> caps canvas to 290 - 178 = 112dp without collapsing.
+        val pannedCapped = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 290.dp, isPanned = true)
+        assertFalse("290dp gap should cap panned minimap canvas rather than collapsing", pannedCapped.collapsedToPill)
+        assertEquals(112.dp, pannedCapped.canvasSizeDp)
+        assertEquals(290.dp, pannedCapped.totalHeightDp)
+
+        // Panned (178dp chrome): 240dp gap is below min canvas + panned chrome (88 + 178 = 266dp) -> collapses to pill.
+        val pannedCollapsed = computeMinimapBudget(viewportWidthDp = 720.dp, availableHeightDp = 240.dp, isPanned = true)
+        assertTrue("240dp gap must collapse panned minimap to compact pill", pannedCollapsed.collapsedToPill)
+        assertEquals(HUD_MINIMAP_COLLAPSED_PILL_HEIGHT, pannedCollapsed.totalHeightDp)
+
+        // solveTopSlots propagates isPanned into minimap chrome budgeting (640 - 320 - 8 - 66 = 246dp gap).
+        val topNormal = WorldHudSlotLayout.solveTopSlots(
+            viewportWidthDp = 390f,
+            viewportHeightDp = 640f,
+            minimapVisible = true,
+            bottomReservedHeightDp = 320f,
+            isPanned = false,
+        )
+        assertFalse("Unpanned minimap with 246dp gap (>= 212dp) must stay expanded", topNormal.minimapCollapsedToPill)
+        val topPanned = WorldHudSlotLayout.solveTopSlots(
+            viewportWidthDp = 390f,
+            viewportHeightDp = 640f,
+            minimapVisible = true,
+            bottomReservedHeightDp = 320f,
+            isPanned = true,
+        )
+        assertTrue("Panned minimap with 246dp gap (< 266dp) must collapse to pill", topPanned.minimapCollapsedToPill)
+    }
+
+    @Test
+    fun midWidth600dpSeatedStandElevatesWhenHorizontalClearanceIsTightWhile720x360StaysOnBottomRow() {
+        // 600dp tablet/foldable seated with worn HUD: action cluster (228dp) + 12dp edge leaves only 52dp half-span
+        // after 8dp gutter (< 64dp half of 128dp Stand button), so Stand must elevate above bottom clusters.
+        val crowded600 = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 600f,
+            viewportHeightDp = 800f,
+            placement = ThumbstickPlacement.LEFT,
+            isSeated = true,
+            isGroundSitting = false,
+            hasWornHud = true,
+            chatBarVisible = true,
+        )
+        val stand600 = requireNotNull(crowded600.standButtonBounds)
+        assertFalse("600dp seated Stand must not overlap movement pad", stand600.overlaps(crowded600.movementPadBounds))
+        assertFalse("600dp seated Stand must not overlap opposing action cluster", stand600.overlaps(crowded600.actionClusterBounds))
+        assertTrue(
+            "600dp seated Stand must sit >= 8dp above movement pad when horizontally crowded",
+            stand600.verticalGapTo(crowded600.movementPadBounds) >= 8f,
+        )
+        assertTrue(
+            "600dp seated Stand must sit >= 8dp above action cluster when horizontally crowded",
+            stand600.verticalGapTo(crowded600.actionClusterBounds) >= 8f,
+        )
+
+        // Direct helper check for 600dp width with crowded opposing clusters (156dp + 312dp -> 108dp gap).
+        val elevatedPadding = computeBottomCenterBandBottomPadding(
+            hudBottomClearance = 70.dp,
+            measuredMovementPadHeight = 192.dp,
+            measuredActionClusterHeight = 102.dp,
+            isCompactPhone = false,
+            bottomClustersVisible = true,
+            viewportWidthDp = 600.dp,
+            measuredMovementPadWidth = 156.dp,
+            measuredActionClusterWidth = 312.dp,
+        )
+        assertEquals(70.dp + 192.dp + HUD_SLOT_VERTICAL_GUTTER, elevatedPadding)
+
+        // 720x360dp landscape phone: horizontal clearance fits 128dp Stand + 8dp gutters, so Stand stays on bottom row.
+        for (hasWornHud in listOf(false, true)) {
+            val landscape720 = WorldHudSlotLayout.solveBottomSlots(
+                viewportWidthDp = 720f,
+                viewportHeightDp = 360f,
+                placement = ThumbstickPlacement.LEFT,
+                isSeated = true,
+                isGroundSitting = false,
+                hasWornHud = hasWornHud,
+                chatBarVisible = true,
+            )
+            val stand720 = requireNotNull(landscape720.standButtonBounds)
+            assertEquals(
+                "720x360dp landscape Stand button must stay on bottom row (wornHud=$hasWornHud)",
+                70f,
+                landscape720.standButtonBottomPaddingDp,
+                1e-3f,
+            )
+            assertFalse("720x360dp Stand must not overlap movement pad", stand720.overlaps(landscape720.movementPadBounds))
+            assertFalse("720x360dp Stand must not overlap action cluster", stand720.overlaps(landscape720.actionClusterBounds))
+            assertTrue(
+                "720x360dp Stand must leave >= 8dp horizontal gap from movement pad",
+                landscape720.movementPadBounds.horizontalGapTo(stand720) >= 8f,
+            )
+            assertTrue(
+                "720x360dp Stand must leave >= 8dp horizontal gap from action cluster",
+                stand720.horizontalGapTo(landscape720.actionClusterBounds) >= 8f,
+            )
+        }
+    }
+
+    @Test
+    fun dockedTrailingDrawerElevatesSeatedStandAcross600To835dpViewports() {
+        for (widthDp in listOf(600f, 720f, 835f)) {
+            val dockedLayout = computeDockedToolHostLayout(
+                viewportWidthDp = widthDp.dp,
+                viewportHeightDp = 800.dp,
+                hudTopClearance = 66.dp,
+            )
+            assertEquals(DockedToolHostPlacement.TRAILING_SIDE_DRAWER, dockedLayout.placement)
+            val trailingClearance = dockedLayout.trailingReservedWidthDp
+
+            val elevatedPadding = computeBottomCenterBandBottomPadding(
+                hudBottomClearance = 70.dp,
+                measuredMovementPadHeight = 192.dp,
+                measuredActionClusterHeight = 48.dp,
+                isCompactPhone = false,
+                bottomClustersVisible = true,
+                viewportWidthDp = widthDp.dp,
+                measuredMovementPadWidth = 156.dp,
+                measuredActionClusterWidth = 160.dp,
+                trailingOcclusionWidthDp = trailingClearance,
+            )
+            assertEquals(
+                "Seated Stand on ${widthDp.toInt()}dp with docked trailing drawer must elevate above bottom clusters",
+                70.dp + 192.dp + HUD_SLOT_VERTICAL_GUTTER,
+                elevatedPadding,
+            )
+
+            val bottom = WorldHudSlotLayout.solveBottomSlots(
+                viewportWidthDp = widthDp,
+                viewportHeightDp = 800f,
+                placement = ThumbstickPlacement.LEFT,
+                isSeated = true,
+                isGroundSitting = false,
+                hasWornHud = false,
+                chatBarVisible = true,
+                trailingDrawerClearanceDp = trailingClearance.value,
+            )
+            val stand = requireNotNull(bottom.standButtonBounds)
+            assertFalse(
+                "${widthDp.toInt()}dp seated Stand with trailing drawer must not overlap movement pad",
+                stand.overlaps(bottom.movementPadBounds),
+            )
+            assertFalse(
+                "${widthDp.toInt()}dp seated Stand with trailing drawer must not overlap action cluster",
+                stand.overlaps(bottom.actionClusterBounds),
+            )
+            assertTrue(
+                "${widthDp.toInt()}dp seated Stand with trailing drawer must sit >= 8dp above movement pad",
+                stand.verticalGapTo(bottom.movementPadBounds) >= 8f,
+            )
+            assertTrue(
+                "${widthDp.toInt()}dp seated Stand with trailing drawer must sit >= 8dp above action cluster",
+                stand.verticalGapTo(bottom.actionClusterBounds) >= 8f,
+            )
+        }
+
+        // Wide tablet (960dp) with docked trailing drawer (360dp) still leaves 600dp unobstructed,
+        // enough for 128dp Stand + 8dp gutters between 156dp movement pad and 160dp action cluster.
+        val wideDockedLayout = computeDockedToolHostLayout(
+            viewportWidthDp = 960.dp,
+            viewportHeightDp = 800.dp,
+            hudTopClearance = 66.dp,
+        )
+        val wideBottom = WorldHudSlotLayout.solveBottomSlots(
+            viewportWidthDp = 960f,
+            viewportHeightDp = 800f,
+            placement = ThumbstickPlacement.LEFT,
+            isSeated = true,
+            isGroundSitting = false,
+            hasWornHud = false,
+            chatBarVisible = true,
+            trailingDrawerClearanceDp = wideDockedLayout.trailingReservedWidthDp.value,
+        )
+        val wideStand = requireNotNull(wideBottom.standButtonBounds)
+        assertEquals(70f, wideBottom.standButtonBottomPaddingDp, 1e-3f)
+        assertFalse("960dp seated Stand with trailing drawer must not overlap movement pad", wideStand.overlaps(wideBottom.movementPadBounds))
+        assertFalse("960dp seated Stand with trailing drawer must not overlap action cluster", wideStand.overlaps(wideBottom.actionClusterBounds))
+        assertTrue(
+            "960dp seated Stand with trailing drawer must keep >= 8dp gap from movement pad",
+            wideBottom.movementPadBounds.horizontalGapTo(wideStand) >= 8f,
+        )
+        assertTrue(
+            "960dp seated Stand with trailing drawer must keep >= 8dp gap from action cluster",
+            wideStand.horizontalGapTo(wideBottom.actionClusterBounds) >= 8f,
+        )
+    }
+
+    @Test
+    fun narrowRightHandMovementPadFallbackAccountsForTwoByTwoToolbarDpadAndAutoHide() {
+        // Narrow (< 430dp) joystick mode uses 2x2 toolbar (102dp tall) + 8dp spacing + 112dp joystick = 222dp
+        // (54dp taller than the previous 112 + 56 = 168dp undercount).
+        val (narrowJoyW, narrowJoyH) = computeMovementPadFallbackSizeDp(
+            isNarrowToolbar = true,
+            useDpad = false,
+            autoHideWhenIdle = false,
+            movementPadRevealed = true,
+            joystickDiameterDp = HUD_COMPACT_JOYSTICK_DIAMETER,
+        )
+        assertEquals(112.dp, narrowJoyW)
+        assertEquals(222.dp, narrowJoyH)
+
+        // D-pad mode uses single-row toolbar (48dp) + 8dp spacing + 152dp D-pad = 208dp.
+        val (dpadW, dpadH) = computeMovementPadFallbackSizeDp(
+            isNarrowToolbar = true,
+            useDpad = true,
+            autoHideWhenIdle = false,
+            movementPadRevealed = true,
+            joystickDiameterDp = HUD_COMPACT_JOYSTICK_DIAMETER,
+        )
+        assertEquals(152.dp, dpadW)
+        assertEquals(208.dp, dpadH)
+
+        // Auto-hidden unrevealed mode collapses to a single 48x48dp reveal button.
+        val (hiddenW, hiddenH) = computeMovementPadFallbackSizeDp(
+            isNarrowToolbar = true,
+            useDpad = false,
+            autoHideWhenIdle = true,
+            movementPadRevealed = false,
+            joystickDiameterDp = HUD_COMPACT_JOYSTICK_DIAMETER,
+        )
+        assertEquals(48.dp, hiddenW)
+        assertEquals(48.dp, hiddenH)
     }
 
     @Test

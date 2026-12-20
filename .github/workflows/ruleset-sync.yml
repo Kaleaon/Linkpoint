@@ -1,16 +1,27 @@
 name: Ruleset Sync
 
 # Administrator-gated manual synchronization for declarative GitHub Repository
-# Rulesets in `.github/rulesets/` and repository merge settings
-# (`delete_branch_on_merge=true`).
+# Rulesets in `.github/rulesets/`, repository merge settings
+# (`delete_branch_on_merge=true`), and the `production-release` GitHub
+# Environment `main`-only deployment branch policy.
 #
 # - Triggered strictly via manual `workflow_dispatch` (never on `pull_request`
 #   or automatic `push` events).
 # - Defaults to `dry_run: true`, running offline validation and payload preview
 #   without touching live GitHub settings or requiring environment approval.
+# - Supports two-phase rollout via `inputs.phase`:
+#     * `phase1`: Enforce `deletion`, `non_fast_forward`, and `pull_request` on
+#       `main` (deferring `required_status_checks` and `merge_queue` while CI
+#       stabilizes), plus shared-branch, sync-branch, `delete_branch_on_merge`,
+#       and the `production-release` `main`-only deployment branch policy.
+#     * `phase2` (default): Apply the full declarative rulesets including
+#       `required_status_checks` and `merge_queue` once `Verify Gate` is green,
+#       plus `delete_branch_on_merge` and the `production-release` environment
+#       `main`-only deployment branch policy.
 # - When dispatched on `refs/heads/main` with `dry_run: false`, requires
 #   approval in the protected `ruleset-admin` GitHub Environment before
-#   exposing `secrets.RULESET_ADMIN_TOKEN` to apply and `--verify` live rulesets.
+#   exposing `secrets.RULESET_ADMIN_TOKEN` to apply and `--verify` live rulesets
+#   and the `production-release` environment policy.
 
 on:
   workflow_dispatch:
@@ -20,6 +31,14 @@ on:
         type: boolean
         required: false
         default: true
+      phase:
+        description: 'Rollout phase: phase1 (deletion, non_fast_forward, pull_request + shared/sync rules) or phase2 (full rulesets including required_status_checks and merge_queue)'
+        type: choice
+        required: false
+        default: phase2
+        options:
+          - phase1
+          - phase2
 
 permissions:
   contents: read
@@ -38,19 +57,29 @@ jobs:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Validate declarative rulesets (dry-run)
+        env:
+          RULESET_PHASE: ${{ inputs.phase || 'phase2' }}
         run: |
           set -euo pipefail
+          PHASE="${RULESET_PHASE:-phase2}"
+          case "${PHASE}" in
+            phase1|phase2) ;;
+            *)
+              echo "::error title=Invalid rollout phase::Unsupported phase '${PHASE}' (expected 'phase1' or 'phase2')."
+              exit 1
+              ;;
+          esac
           LOG_FILE="${RUNNER_TEMP}/ruleset-sync-dry-run.log"
-          ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --dry-run 2>&1 | tee "${LOG_FILE}"
+          ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --phase "${PHASE}" --dry-run 2>&1 | tee "${LOG_FILE}"
           {
-            echo "### Ruleset Sync Dry-Run Passed"
+            echo "### Ruleset Sync Dry-Run Passed (${PHASE})"
             echo ""
-            echo "Validated declarative rulesets in \`.github/rulesets/\` for \`${GITHUB_REPOSITORY}\` without modifying live GitHub settings."
+            echo "Dry-run only (phase=\`${PHASE}\`; no live GitHub settings were modified): validated \`.github/rulesets/main-protection.json\`, \`.github/rulesets/shared-branches-protection.json\`, \`.github/rulesets/sync-branches-protection.json\`, \`delete_branch_on_merge=true\`, and the \`production-release\` environment (\`main\`-only deployment branch policy) for \`${GITHUB_REPOSITORY}\`."
           } >> "${GITHUB_STEP_SUMMARY}"
 
   apply-rulesets:
@@ -64,26 +93,36 @@ jobs:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Apply and verify live rulesets
         env:
           RULESET_ADMIN_TOKEN: ${{ secrets.RULESET_ADMIN_TOKEN }}
+          RULESET_PHASE: ${{ inputs.phase || 'phase2' }}
         run: |
           set -euo pipefail
+          PHASE="${RULESET_PHASE:-phase2}"
+          case "${PHASE}" in
+            phase1|phase2) ;;
+            *)
+              echo "::error title=Invalid rollout phase::Unsupported phase '${PHASE}' (expected 'phase1' or 'phase2')."
+              exit 1
+              ;;
+          esac
+
           if [ -z "${RULESET_ADMIN_TOKEN:-}" ]; then
-            echo "::error title=Missing RULESET_ADMIN_TOKEN::Configure the environment-scoped RULESET_ADMIN_TOKEN secret (Administration: Read and write) in the 'ruleset-admin' GitHub Environment before running ruleset-sync.yml with dry_run=false."
+            echo "::error title=Missing RULESET_ADMIN_TOKEN::Configure the environment-scoped RULESET_ADMIN_TOKEN secret (Administration: Read and write, Environments: Read and write) in the 'ruleset-admin' GitHub Environment before running ruleset-sync.yml with dry_run=false."
             {
               echo "### Ruleset Sync Failed"
               echo ""
               echo "\`RULESET_ADMIN_TOKEN\` is not configured in the \`ruleset-admin\` GitHub Environment."
               echo ""
-              echo "Configure a fine-grained personal access token scoped to \`${GITHUB_REPOSITORY}\` with **Administration: Read and write** permission as the \`RULESET_ADMIN_TOKEN\` environment secret, or run locally with repository administrator credentials:"
+              echo "Configure a fine-grained personal access token scoped to \`${GITHUB_REPOSITORY}\` with **Administration: Read and write** and **Environments: Read and write** permissions as the \`RULESET_ADMIN_TOKEN\` environment secret, or run locally with repository administrator credentials:"
               echo '```sh'
-              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY}"
-              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --verify"
+              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --phase ${PHASE}"
+              echo "./tools/ci/apply_main_ruleset.sh --repo ${GITHUB_REPOSITORY} --phase ${PHASE} --verify"
               echo '```'
             } >> "${GITHUB_STEP_SUMMARY}"
             exit 1
@@ -92,8 +131,8 @@ jobs:
           APPLY_LOG="${RUNNER_TEMP}/ruleset-sync-apply.log"
           VERIFY_LOG="${RUNNER_TEMP}/ruleset-sync-verify.log"
 
-          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" 2>&1 | tee "${APPLY_LOG}"; then
-            echo "::error title=Ruleset apply failed::Failed to apply declarative rulesets to ${GITHUB_REPOSITORY}."
+          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --phase "${PHASE}" 2>&1 | tee "${APPLY_LOG}"; then
+            echo "::error title=Ruleset or environment apply failed::Failed to apply declarative rulesets or production-release environment policy (phase=${PHASE}) to ${GITHUB_REPOSITORY}."
             {
               echo "### Ruleset Sync Failed (Apply)"
               echo ""
@@ -104,8 +143,8 @@ jobs:
             exit 1
           fi
 
-          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --verify 2>&1 | tee "${VERIFY_LOG}"; then
-            echo "::error title=Ruleset verification failed::Applied rulesets failed post-apply --verify on ${GITHUB_REPOSITORY}."
+          if ! env -u GITHUB_TOKEN GH_TOKEN="${RULESET_ADMIN_TOKEN}" ./tools/ci/apply_main_ruleset.sh --repo "${GITHUB_REPOSITORY}" --phase "${PHASE}" --verify 2>&1 | tee "${VERIFY_LOG}"; then
+            echo "::error title=Ruleset or environment verification failed::Applied rulesets or production-release environment policy (phase=${PHASE}) failed post-apply --verify on ${GITHUB_REPOSITORY}."
             {
               echo "### Ruleset Sync Failed (Verify)"
               echo ""
@@ -117,7 +156,13 @@ jobs:
           fi
 
           {
-            echo "### Ruleset Sync Applied & Verified"
+            echo "### Ruleset Sync Applied & Verified (${PHASE})"
             echo ""
-            echo "Applied and verified \`.github/rulesets/main-protection.json\`, \`.github/rulesets/shared-branches-protection.json\`, and \`delete_branch_on_merge=true\` on \`${GITHUB_REPOSITORY}\`."
+            if [ "${PHASE}" = "phase1" ]; then
+              echo "Live apply succeeded (phase=\`phase1\`): applied and verified \`deletion\`, \`non_fast_forward\`, and \`pull_request\` rules on \`main\`, plus \`.github/rulesets/shared-branches-protection.json\`, \`.github/rulesets/sync-branches-protection.json\`, \`delete_branch_on_merge=true\`, and the \`production-release\` environment (\`main\`-only deployment branch policy) on \`${GITHUB_REPOSITORY}\`."
+              echo ""
+              echo "Next step: once \`verify / Verify Gate\` is green on \`main\`, dispatch \`ruleset-sync.yml\` with \`dry_run=false\` and \`phase=phase2\` to enable \`required_status_checks\` and \`merge_queue\` and turn \`Ruleset Drift Check\` green."
+            else
+              echo "Live apply succeeded (phase=\`phase2\`): applied and verified \`.github/rulesets/main-protection.json\`, \`.github/rulesets/shared-branches-protection.json\`, \`.github/rulesets/sync-branches-protection.json\`, \`delete_branch_on_merge=true\`, and the \`production-release\` environment (\`main\`-only deployment branch policy) on \`${GITHUB_REPOSITORY}\` (\`main\`, shared branches, \`import-build\`, \`tests-only\`, and \`production-release\`)."
+            fi
           } >> "${GITHUB_STEP_SUMMARY}"

@@ -159,4 +159,35 @@ class AuroraAtmosphereTest {
         assertEquals(0f, zeroFog.fogDensity, 1e-5f)
         assertTrue(noGlow.fogDensity > zeroFog.fogDensity)
     }
+
+    @Test
+    fun skyFogParametersRemainAboveWaterHazeWhenCameraDives() {
+        val abovePose = CameraPose(Vec3(128f, 128f, 30f), Vec3(138f, 128f, 30f), Vec3(0f, 0f, 1f))
+        val belowPose = abovePose.copy(eye = Vec3(128f, 128f, 12f), center = Vec3(138f, 128f, 12f))
+        val day = sampleWithLight(sunDir = doubleArrayOf(0.8, 0.0, 0.6))
+
+        val above = AuroraAtmosphere.evaluate(
+            sample = day,
+            cameraPose = abovePose,
+            aspectRatio = 16f / 9f,
+            waterHeight = 20f,
+            timeSeconds = 2f,
+        )
+        val below = AuroraAtmosphere.evaluate(
+            sample = day,
+            cameraPose = belowPose,
+            aspectRatio = 16f / 9f,
+            waterHeight = 20f,
+            timeSeconds = 2f,
+        )
+
+        assertFalse(above.underwater)
+        assertTrue(below.underwater)
+        assertEquals(above.skyFogDensity, below.skyFogDensity, 1e-6f)
+        assertEquals(above.skyFogHeightFalloff, below.skyFogHeightFalloff, 1e-6f)
+        assertEquals(above.skyFogHorizonColor[0], below.skyFogHorizonColor[0], 1e-6f)
+        assertEquals(above.skyFogHorizonColor[1], below.skyFogHorizonColor[1], 1e-6f)
+        assertEquals(above.skyFogHorizonColor[2], below.skyFogHorizonColor[2], 1e-6f)
+        assertTrue("Underwater fogDensity must still reflect EEP water density", below.fogDensity > below.skyFogDensity)
+    }
 }

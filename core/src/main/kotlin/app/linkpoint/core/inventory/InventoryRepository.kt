@@ -51,11 +51,13 @@ class InventoryRepository(
         MOVE_CATEGORY,
         CREATE_FOLDER,
         RENAME_FOLDER,
+        UPDATE_CATEGORY_THUMBNAIL,
         DELETE_FOLDER,
         PURGE_FOLDER,
         MOVE_ITEM,
         RENAME_ITEM,
         UPDATE_ITEM_PROPERTIES,
+        UPDATE_ITEM_THUMBNAIL,
         DELETE_ITEM,
         CREATE_LINK,
     }
@@ -94,6 +96,16 @@ class InventoryRepository(
     val isAisDisabled: Boolean
         get() = aisClient == null || synchronized(breakerLock) {
             isBreakerOpenLocked(clockMs())
+        }
+
+    val isCategoryThumbnailSupported: Boolean
+        get() = aisClient != null && synchronized(breakerLock) {
+            !isBreakerOpenLocked(clockMs()) && AisOperation.UPDATE_CATEGORY_THUMBNAIL !in unsupportedOperations
+        }
+
+    val isItemThumbnailSupported: Boolean
+        get() = aisClient != null && synchronized(breakerLock) {
+            !isBreakerOpenLocked(clockMs()) && AisOperation.UPDATE_ITEM_THUMBNAIL !in unsupportedOperations
         }
 
     fun resetAisFallback() {
@@ -150,6 +162,22 @@ class InventoryRepository(
         udpCall = { udpDataSource.renameFolder(folderId, parentId, newName, folderType).also { onUdpFolderMutated?.invoke(folderId) } },
     )
 
+    /**
+     * Persists a server-synced category thumbnail (`thumbnail.asset_id`) via AISv3 `PATCH /category/{folderId}`.
+     * Legacy UDP has no category thumbnail message, so when AISv3 is unavailable or unsupported on the grid
+     * this returns `AisMutationResult(value = folderId, usedAis = false)` without throwing.
+     */
+    suspend fun updateCategoryThumbnail(
+        folderId: String,
+        thumbnailId: UUID?,
+    ): AisMutationResult<String> = withFallback(
+        operation = AisOperation.UPDATE_CATEGORY_THUMBNAIL,
+        aisCall = { it.updateCategoryThumbnailWithVersions(folderId, thumbnailId) },
+        udpCall = {
+            AisMutationResult(value = folderId, categoryVersions = emptyMap(), usedAis = false)
+        },
+    )
+
     suspend fun deleteFolder(
         folderId: String,
         parentFolderId: String? = null,
@@ -194,8 +222,11 @@ class InventoryRepository(
         targetFolderId: String,
         newName: String = "",
         oldAgentId: UUID? = null,
+        notifyFolderMutated: Boolean = true,
     ): String? = udpDataSource.copyItem(itemId, targetFolderId, newName, oldAgentId).also {
-        onUdpFolderMutated?.invoke(targetFolderId)
+        if (notifyFolderMutated) {
+            onUdpFolderMutated?.invoke(targetFolderId)
+        }
     }
 
     suspend fun renameItem(
@@ -223,6 +254,23 @@ class InventoryRepository(
             val id = udpDataSource.updateItemProperties(updatedItem)
             onUdpFolderMutated?.invoke(updatedItem.parentId.toString())
             AisMutationResult(value = id, categoryVersions = emptyMap(), usedAis = false)
+        },
+    )
+
+    /**
+     * Persists a server-synced item thumbnail (`thumbnail.asset_id`) via AISv3 `PATCH /item/{itemId}`.
+     * Legacy UDP `UpdateInventoryItem` has no thumbnail field, so when AISv3 is unavailable or unsupported
+     * on the grid this returns `AisMutationResult(value = itemId, usedAis = false)` without sending UDP
+     * or bumping local folder versions.
+     */
+    suspend fun updateItemThumbnail(
+        itemId: String,
+        thumbnailId: UUID?,
+    ): AisMutationResult<String> = withFallback(
+        operation = AisOperation.UPDATE_ITEM_THUMBNAIL,
+        aisCall = { it.updateItemThumbnailWithVersions(itemId, thumbnailId) },
+        udpCall = {
+            AisMutationResult(value = itemId, categoryVersions = emptyMap(), usedAis = false)
         },
     )
 

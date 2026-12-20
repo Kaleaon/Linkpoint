@@ -18,6 +18,12 @@ object LlMesh {
     const val CONSTRAINED_MAX_INFLATED_BYTES: Int = 16 * 1024 * 1024
 
     /**
+     * Minimum share of total vertex skinning weight on head-region joints (`mHead` and descendants)
+     * required to classify a decoded rigged mesh as a head-region attachment.
+     */
+    const val HEAD_REGION_WEIGHT_THRESHOLD: Float = 0.25f
+
+    /**
      * The rig of a skinned mesh: which skeleton joints deform it and how. Matrices are 16 floats in the file's (column
      * major, as the official viewer reads them) order.
      */
@@ -31,13 +37,66 @@ object LlMesh {
         /** Joints this viewer's avatar skeleton does not know (custom or Bento bones); informational. */
         val unknownJoints: List<String> get() = jointNames.filterNot { AvatarSkeleton.isKnown(it) }
 
+        /**
+         * Whether this skin can affect the shared skeleton pose, via either
+         * `alt_inverse_bind_matrix` joint position overrides or a finite non-zero `pelvis_offset`.
+         */
+        val hasSkeletonOverrides: Boolean
+            get() = altInverseBind != null || (pelvisOffset != null && pelvisOffset.isFinite() && pelvisOffset != 0f)
+
         /** Lazily precomputed static bind invariants shared across posed frames. */
         internal val prepared: MeshSkinner.PreparedSkin by lazy(LazyThreadSafetyMode.PUBLICATION) {
             MeshSkinner.prepareSkin(this)
         }
     }
 
-    class Decoded(val lod: String, val faces: List<MeshFace>, val hasSkin: Boolean, val skin: MeshSkin? = null)
+    class Decoded(val lod: String, val faces: List<MeshFace>, val hasSkin: Boolean, val skin: MeshSkin? = null) {
+        /** Lazily precomputed compact per-joint bind-space bounding boxes for posed AABB updates. */
+        val jointBounds: MeshSkinner.JointBounds? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val activeSkin = skin ?: return@lazy null
+            MeshSkinner.computeJointBounds(faces, activeSkin.jointNames.size)
+        }
+
+        /**
+         * Lazily classifies whether this decoded rigged mesh has a significant share
+         * (`>= [HEAD_REGION_WEIGHT_THRESHOLD]`) of its total vertex skinning weight on head-region
+         * skeleton joints (`mHead` and descendants).
+         */
+        val isRiggedHeadRegion: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            val activeSkin = skin ?: return@lazy false
+            val jointNames = activeSkin.jointNames
+            if (jointNames.isEmpty()) return@lazy false
+            val isHeadJoint = BooleanArray(jointNames.size) { i ->
+                AvatarRig.isHeadRegionJoint(jointNames[i])
+            }
+            var anyHeadJoint = false
+            for (flag in isHeadJoint) {
+                if (flag) {
+                    anyHeadJoint = true
+                    break
+                }
+            }
+            if (!anyHeadJoint) return@lazy false
+            var headWeight = 0.0
+            var totalWeight = 0.0
+            for (face in faces) {
+                val joints = face.skinJoints ?: continue
+                val weights = face.skinWeights ?: continue
+                val count = minOf(joints.size, weights.size)
+                for (i in 0 until count) {
+                    val w = weights[i]
+                    if (!w.isFinite() || w <= 0f) continue
+                    val j = joints[i]
+                    if (j !in isHeadJoint.indices) continue
+                    totalWeight += w.toDouble()
+                    if (isHeadJoint[j]) {
+                        headWeight += w.toDouble()
+                    }
+                }
+            }
+            totalWeight > 0.0 && (headWeight / totalWeight) >= HEAD_REGION_WEIGHT_THRESHOLD.toDouble()
+        }
+    }
 
     /** Decode the best available level of detail, or the one named by [preferred]. Throws on malformed assets. */
     fun decode(

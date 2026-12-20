@@ -50,6 +50,12 @@ object AvatarBodyMesh {
         )
     }
 
+    /** Precomputed compact per-joint bind-space bounding boxes for [FACES] and [SKIN]. */
+    val JOINT_BOUNDS: MeshSkinner.JointBounds by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        MeshSkinner.computeJointBounds(FACES, SKIN.jointNames.size)
+            ?: MeshSkinner.JointBounds(IntArray(0), FloatArray(0), floatArrayOf(-0.35f, -0.35f, -1.0f, 0.35f, 0.35f, 1.0f))
+    }
+
     /** Skin the four system avatar body faces for [pose]. */
     fun skinFor(pose: AvatarPose): List<MeshFace> {
         val pal = MeshSkinner.palette(SKIN, pose)

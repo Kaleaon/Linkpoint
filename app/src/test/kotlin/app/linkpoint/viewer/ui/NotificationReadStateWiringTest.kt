@@ -1,10 +1,18 @@
 package app.linkpoint.viewer.ui
 
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.NotificationCategory
+import app.linkpoint.core.model.NotificationKind
+import app.linkpoint.core.model.NotificationRecord
 import app.linkpoint.viewer.TestLinkpointApp
 import app.linkpoint.viewer.closeNotificationDrawerIfOpen
 import app.linkpoint.viewer.theme.LinkpointTheme
@@ -20,7 +28,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class NotificationReadStateWiringTest {
 
     @get:Rule
@@ -87,5 +95,49 @@ class NotificationReadStateWiringTest {
             .assertIsDisplayed()
             .assertIsNotEnabled()
         val _ = composeRule.onNodeWithTag("notification_clear_read").assertIsDisplayed()
+    }
+
+    @Test
+    fun notificationCenterEmptyCategoryTabOffersShowAllWhenOtherNotificationsExist() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val notifField = ViewerSession::class.java.getDeclaredField("_notifications")
+        notifField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val notifFlow = notifField.get(app.host.session) as MutableStateFlow<List<NotificationRecord>>
+        notifFlow.value = listOf(
+            NotificationRecord(
+                id = "alert-1",
+                category = NotificationCategory.ALERTS,
+                kind = NotificationKind.SIMULATOR_ALERT,
+                title = "Region Restart",
+                body = "Region restarting in 5 minutes.",
+                timestampMs = 1_700_000_000_000L,
+            ),
+        )
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                NotificationCenterDrawer(
+                    host = app.host,
+                    onDismiss = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Switch to Links tab (empty) while Alerts tab holds an item
+        val _ = composeRule.onNodeWithTag("notification_filter_links").performClick()
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("notification_empty_state").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("linkpoint_state_block_empty").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("linkpoint_state_block_primary_cta")
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.waitForIdle()
+
+        // Show all switches back to ALL and displays the alert
+        val _ = composeRule.onNodeWithText("Region Restart").assertIsDisplayed()
     }
 }

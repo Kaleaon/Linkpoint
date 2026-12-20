@@ -31,11 +31,16 @@ import app.linkpoint.core.voice.VoiceSignaling
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,47 +79,61 @@ class EventDrivenIdleAndDozeRecoveryTest {
         raw = emptyMap(),
     )
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun circuitSocketsHaveZeroSoTimeoutAndMaintenanceLoopSleepsUntilDeadlineAndWakesOnEvents(): Unit = runBlocking {
         val peer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         val sc = scope()
+        // Fake monotonic clock + virtual-time maintenance dispatcher: the loop's only timer
+        // is its next deadline, so advancing virtual time to just before that deadline proves
+        // there is no fixed-interval polling wakeup in between, with no wall-clock sleep.
+        val scheduler = TestCoroutineScheduler()
+        val fakeMono = AtomicLong(1_000L)
         val circuit = Circuit(
             scope = sc,
             remote = InetSocketAddress("127.0.0.1", peer.localPort),
             resendIntervalMs = 2_000L,
             ackIntervalMs = 100L,
+            monotonicClock = fakeMono::get,
             pingIntervalMs = 5_000L,
             endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            maintenanceDispatcher = StandardTestDispatcher(scheduler),
         )
         try {
             assertEquals(0, circuit.currentSocketTimeoutMs)
             circuit.start()
+            scheduler.runCurrent()
 
-            // Idle for 350ms (> 3x ackIntervalMs): zero fixed polling wakeups when no packets/deadlines are due.
-            delay(350L)
+            // No pending/ack work: the only deadline is ping silence (2 x pingIntervalMs).
+            assertEquals(11_000L, circuit.nextMaintenanceDeadlineAt())
+            scheduler.advanceTimeBy(9_999L)
+            scheduler.runCurrent()
+            assertEquals(0L, circuit.maintenanceWakeRequestCount)
             assertEquals(0L, circuit.maintenanceWakeCount)
 
-            // Queueing a reliable packet wakes maintenanceLoop immediately.
+            // Queueing a reliable packet wakes maintenanceLoop immediately: the request is
+            // recorded synchronously and processed with no virtual-time advance.
             circuit.send(Messages.agentPause(UUID.randomUUID(), UUID.randomUUID(), 1))
-            val wokeAfterSend = withTimeout(1_000L) {
-                while (circuit.maintenanceWakeCount < 1L) {
-                    delay(10L)
-                }
-                circuit.maintenanceWakeCount
-            }
+            assertEquals(1L, circuit.maintenanceWakeRequestCount)
+            scheduler.runCurrent()
+            val wokeAfterSend = circuit.maintenanceWakeCountFlow.awaitState(
+                timeoutMs = 1_000L,
+                what = "maintenance wakeup after reliable send",
+            ) { it >= 1L }
             assertTrue("Expected reliable send to wake maintenanceLoop", wokeAfterSend >= 1L)
+            assertEquals(1L, wokeAfterSend)
 
             // Rebinding creates a new socket with soTimeout == 0 and wakes maintenanceLoop immediately.
             val beforeRebind = circuit.maintenanceWakeCount
             assertTrue(circuit.rebind())
             assertEquals(0, circuit.currentSocketTimeoutMs)
-            val wokeAfterRebind = withTimeout(1_000L) {
-                while (circuit.maintenanceWakeCount <= beforeRebind) {
-                    delay(10L)
-                }
-                circuit.maintenanceWakeCount
-            }
+            scheduler.runCurrent()
+            val wokeAfterRebind = circuit.maintenanceWakeCountFlow.awaitState(
+                timeoutMs = 1_000L,
+                what = "maintenance wakeup after rebind",
+            ) { it > beforeRebind }
             assertTrue("Expected rebind() to wake maintenanceLoop", wokeAfterRebind > beforeRebind)
+            assertEquals(beforeRebind + 1L, wokeAfterRebind)
         } finally {
             circuit.close()
             peer.close()
@@ -122,54 +141,81 @@ class EventDrivenIdleAndDozeRecoveryTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun circuitReceiveLoopSkipsWakeupsForUnreliablePacketsAndWakesOncePerAckWindow(): Unit = runBlocking {
         val peer = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
         val sc = scope()
+        // Fake monotonic clock + virtual-time maintenance dispatcher, as above: the ack
+        // deadline is arithmetic (first reliable packet + ackIntervalMs), not a sleep that
+        // can race across it under load.
+        val scheduler = TestCoroutineScheduler()
+        val fakeMono = AtomicLong(1_000L)
         val circuit = Circuit(
             scope = sc,
             remote = InetSocketAddress("127.0.0.1", peer.localPort),
             resendIntervalMs = 60_000L,
             ackIntervalMs = 180L,
+            monotonicClock = fakeMono::get,
             pingIntervalMs = 30_000L,
             endpointPolicy = EndpointPolicy.ALLOW_LOCAL,
+            maintenanceDispatcher = StandardTestDispatcher(scheduler),
         )
         val received = circuit.messages.recordIn(sc)
         try {
             circuit.start()
+            scheduler.runCurrent()
             val dest = InetAddress.getByName("127.0.0.1")
 
             // Unreliable packets and incoming PacketAcks must not wake maintenanceLoop.
             for (seq in 1..15) {
                 val unreliable = PacketCodec.encode(seq, 0, Msg.ChatFromSimulator, byteArrayOf(seq.toByte()))
                 peer.send(DatagramPacket(unreliable, unreliable.size, dest, circuit.localPort))
-                delay(5L)
             }
             val ackBody = WireWriter().u8(1).u32(999L).toByteArray()
             val ackPacket = PacketCodec.encode(16, 0, Msg.PacketAck, ackBody)
             peer.send(DatagramPacket(ackPacket, ackPacket.size, dest, circuit.localPort))
 
             val _ = received.awaitState(what = "15 unreliable packets received") { it.size >= 15 }
-            delay(80L)
+            // Barrier: all 16 datagrams fully processed, wake decision included.
+            val _ = circuit.inboundPacketCountFlow.awaitState(what = "16 inbound packets processed") { it == 16L }
+            scheduler.runCurrent()
+            assertEquals("Unreliable packets and PacketAck must not wake maintenanceLoop", 0L, circuit.maintenanceWakeRequestCount)
             assertEquals("Unreliable packets and PacketAck must not wake maintenanceLoop", 0L, circuit.maintenanceWakeCount)
+            // No ack window was opened: the only deadline is still ping silence (2 x 30s).
+            assertEquals(61_000L, circuit.nextMaintenanceDeadlineAt())
 
             // Multiple reliable packets in one ACK window must trigger only one wakeup (empty -> non-empty toAck).
             val reliableSeqs = (101..105).toList()
             for (seq in reliableSeqs) {
                 val reliable = PacketCodec.encode(seq, PacketFlags.RELIABLE, Msg.ChatFromSimulator, byteArrayOf(seq.toByte()))
                 peer.send(DatagramPacket(reliable, reliable.size, dest, circuit.localPort))
-                delay(10L)
             }
             val _ = received.awaitState(what = "5 reliable packets received") { it.size >= 20 }
-            val wakesAfterBurst = withTimeout(1_000L) {
-                while (circuit.maintenanceWakeCount < 1L) {
-                    delay(5L)
-                }
-                circuit.maintenanceWakeCount
-            }
+            val _ = circuit.inboundPacketCountFlow.awaitState(what = "21 inbound packets processed") { it == 21L }
+            assertEquals("Expected exactly one wakeup request for the ACK window", 1L, circuit.maintenanceWakeRequestCount)
+            scheduler.runCurrent()
+            val wakesAfterBurst = circuit.maintenanceWakeCountFlow.awaitState(
+                timeoutMs = 1_000L,
+                what = "maintenance wakeup for ACK window",
+            ) { it >= 1L }
             assertEquals("Expected exactly one wakeup for the ACK window", 1L, wakesAfterBurst)
 
-            // Wait for the ACK deadline to fire and verify all 5 reliable sequences are acknowledged.
+            // The ACK is due exactly ackIntervalMs after the first reliable packet: a
+            // maintenance tick 1ms before that deadline must not flush it, and a tick at
+            // the deadline must. Explicit wakes are the processed-tick barrier.
+            assertEquals(1_180L, circuit.nextMaintenanceDeadlineAt())
+            fakeMono.set(1_179L)
+            circuit.wakeMaintenance()
+            scheduler.runCurrent()
+            assertEquals(2L, circuit.maintenanceWakeCount)
+            assertEquals(1_180L, circuit.nextMaintenanceDeadlineAt())
+            fakeMono.set(1_180L)
+            circuit.wakeMaintenance()
+            scheduler.runCurrent()
+            assertEquals(3L, circuit.maintenanceWakeCount)
+
+            // Verify all 5 reliable sequences are acknowledged in the flushed PacketAck.
             val ackedSeqs = mutableSetOf<Int>()
             val deadline = System.currentTimeMillis() + 1_500L
             val buf = ByteArray(2048)
@@ -256,12 +302,10 @@ class EventDrivenIdleAndDozeRecoveryTest {
             val wakesBeforeCompletePing = circuit.maintenanceWakeCount
             val pong = PacketCodec.encode(1, 0, Msg.CompletePingCheck, byteArrayOf(lastPingId.toByte()))
             peer.send(DatagramPacket(pong, pong.size, dest, circuit.localPort))
-            val wakesAfterCompletePing = withTimeout(1_000L) {
-                while (circuit.maintenanceWakeCount <= wakesBeforeCompletePing) {
-                    delay(10L)
-                }
-                circuit.maintenanceWakeCount
-            }
+            val wakesAfterCompletePing = circuit.maintenanceWakeCountFlow.awaitState(
+                timeoutMs = 1_000L,
+                what = "maintenance wakeup after CompletePingCheck recovery",
+            ) { it > wakesBeforeCompletePing }
             assertFalse(circuit.isTimedOut)
             assertTrue(
                 "Expected CompletePingCheck timeout recovery to wake maintenanceLoop",
@@ -286,12 +330,10 @@ class EventDrivenIdleAndDozeRecoveryTest {
             val wakesBeforeGeneric = circuit.maintenanceWakeCount
             val genericUnreliable = PacketCodec.encode(2, 0, Msg.ChatFromSimulator, byteArrayOf(42))
             peer.send(DatagramPacket(genericUnreliable, genericUnreliable.size, dest, circuit.localPort))
-            val wakesAfterGeneric = withTimeout(1_000L) {
-                while (circuit.maintenanceWakeCount <= wakesBeforeGeneric) {
-                    delay(10L)
-                }
-                circuit.maintenanceWakeCount
-            }
+            val wakesAfterGeneric = circuit.maintenanceWakeCountFlow.awaitState(
+                timeoutMs = 1_000L,
+                what = "maintenance wakeup after generic packet recovery",
+            ) { it > wakesBeforeGeneric }
             assertFalse(circuit.isTimedOut)
             assertTrue(
                 "Expected unreliable packet timeout recovery to wake maintenanceLoop",
@@ -338,12 +380,10 @@ class EventDrivenIdleAndDozeRecoveryTest {
                 val wakesBeforeShortReset = shortCircuit.maintenanceWakeCount
                 val reply = PacketCodec.encode(1, 0, Msg.ChatFromSimulator, byteArrayOf(7))
                 shortPeer.send(DatagramPacket(reply, reply.size, dest, shortCircuit.localPort))
-                val wakesAfterShortReset = withTimeout(1_000L) {
-                    while (shortCircuit.maintenanceWakeCount <= wakesBeforeShortReset) {
-                        delay(10L)
-                    }
-                    shortCircuit.maintenanceWakeCount
-                }
+                val wakesAfterShortReset = shortCircuit.maintenanceWakeCountFlow.awaitState(
+                    timeoutMs = 1_000L,
+                    what = "maintenance wakeup after short ping-silence reset",
+                ) { it > wakesBeforeShortReset }
                 assertEquals(0, shortCircuit.unansweredPingCount)
                 assertTrue(
                     "Expected clearing unansweredPings with pingSilenceMs < pingTimeoutMs to wake maintenanceLoop",
@@ -434,10 +474,13 @@ class EventDrivenIdleAndDozeRecoveryTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun voiceChannelSessionSuspendsSpatialLoopWhenUnchangedAndThrottlesTo500msWhenBackgroundPaused(): Unit = runBlocking {
+    fun voiceChannelSessionSuspendsSpatialLoopWhenUnchangedAndThrottlesTo500msWhenBackgroundPaused() = runTest {
         val powerProfile = MutableStateFlow(BackgroundPowerProfile.FOREGROUND)
-        val sc = scope()
+        // The ticker already takes its dispatcher from parentScope and its clock from
+        // monotonicClock, so virtual time drives both: no wall-clock sleep or elapsed assert.
+        val sc = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val channel = FakeVoiceDataChannel()
         val engine = FakeVoiceEngine(channel)
         val http = FakeHttp { url, _ ->
@@ -460,47 +503,56 @@ s=test
             gridKey = { "agni" },
             spatialIntervalMs = 40L,
             powerProfile = powerProfile,
+            monotonicClock = { testScheduler.currentTime },
         )
         try {
             session.join(VoiceChannelSpec.Local(), primary = true, availability = VoiceAvailability.WebRtc)
             channel.open()
+            runCurrent()
 
             // No spatial updates offered: ticker suspends with zero wakeups.
-            delay(200L)
+            advanceTimeBy(200L)
+            runCurrent()
             assertEquals(0L, session.spatialTickerWakeCount)
 
             val handle = (256_000L shl 32) or 256_000L
             val pos1 = SlData.GlobalPos.fromRegionHandle(handle, 128f, 128f, 25f)
             val heading = SlData.Heading(1, 0, 0, 0)
             session.updateSpatial(pos1, heading, pos1, heading)
-            channel.firstSpatialSent.await()
+            runCurrent()
+            assertTrue("Expected first spatial frame to be sent", channel.firstSpatialSent.isCompleted)
             assertEquals(1L, session.spatialTickerWakeCount)
 
             // Leaving pendingSpatial unchanged must not wake the spatial loop.
-            delay(200L)
+            advanceTimeBy(200L)
+            runCurrent()
             assertEquals(1L, session.spatialTickerWakeCount)
+            assertFalse(channel.secondSpatialSent.isCompleted)
 
             // Switch to BACKGROUND_PAUSED (500ms interval) and offer a new position immediately after a fresh send.
             val pos2 = SlData.GlobalPos.fromRegionHandle(handle, 129f, 128f, 25f)
             session.updateSpatial(pos2, heading, pos2, heading)
-            channel.secondSpatialSent.await()
-            val sentAtBgStart = System.nanoTime() / 1_000_000L
+            runCurrent()
+            assertTrue("Expected second spatial frame to be sent", channel.secondSpatialSent.isCompleted)
+            assertEquals(2L, session.spatialTickerWakeCount)
 
             powerProfile.value = BackgroundPowerProfile.BACKGROUND_PAUSED
             val pos3 = SlData.GlobalPos.fromRegionHandle(handle, 130f, 128f, 25f)
             session.updateSpatial(pos3, heading, pos3, heading)
+            runCurrent()
 
-            // Must still be throttled well before BACKGROUND_VOICE_SPATIAL_TICK_MS (500ms).
-            delay(220L)
+            // Must still be throttled 1ms before BACKGROUND_VOICE_SPATIAL_TICK_MS (500ms)
+            // after the previous send...
+            advanceTimeBy(BackgroundPowerProfile.BACKGROUND_VOICE_SPATIAL_TICK_MS - 1L)
+            runCurrent()
             assertFalse("Expected spatial frame to be throttled during background pause", channel.thirdSpatialSent.isCompleted)
+            assertEquals(2L, session.spatialTickerWakeCount)
 
-            // Must fire once the 500ms background-paused interval elapses.
-            withTimeout(1_000L) { channel.thirdSpatialSent.await() }
-            val elapsedMs = (System.nanoTime() / 1_000_000L) - sentAtBgStart
-            assertTrue(
-                "Expected background-paused spatial update to wait ~${BackgroundPowerProfile.BACKGROUND_VOICE_SPATIAL_TICK_MS}ms (actual=${elapsedMs}ms)",
-                elapsedMs >= 420L,
-            )
+            // ...and must fire exactly when the 500ms background-paused interval elapses.
+            advanceTimeBy(1L)
+            runCurrent()
+            assertTrue("Expected background-paused spatial update at exactly 500ms", channel.thirdSpatialSent.isCompleted)
+            assertEquals(3L, session.spatialTickerWakeCount)
         } finally {
             session.leave()
             sc.cancel()

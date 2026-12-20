@@ -20,6 +20,12 @@ import javax.net.ssl.SSLSocketFactory
 class UrlConnectionHttp @JvmOverloads constructor(
     private val endpointPolicy: EndpointPolicy = EndpointPolicy.PUBLIC_ONLY,
 ) : Http {
+    // Resolve the default TLS factory (SSLContext + trust-manager/cacerts init) at
+    // construction, outside any request deadline: that one-time provider setup is
+    // blocking work no socket timeout can bound, so paying it inside a request
+    // would let first-use init overshoot timeoutMs before soTimeout is armed.
+    private val sslSocketFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+
     override suspend fun get(
         url: String,
         headers: Map<String, String>,
@@ -94,13 +100,17 @@ class UrlConnectionHttp @JvmOverloads constructor(
         cont.invokeOnCancellation {
             val _ = runCatching { activeSocket.getAndSet(null)?.close() }
         }
+        // Start the monotonic deadline before dispatching to the IO pool, not inside
+        // it: queueing for a pool thread is caller-visible request latency, and a
+        // deadline computed after dispatch silently extends timeoutMs by however
+        // long the request waited for a thread.
+        val deadlineNanos = if (timeoutMs > 0) {
+            System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        } else {
+            Long.MAX_VALUE
+        }
         Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext) {
             if (!cont.isActive) return@dispatch
-            val deadlineNanos = if (timeoutMs > 0) {
-                System.nanoTime() + timeoutMs.toLong() * 1_000_000L
-            } else {
-                Long.MAX_VALUE
-            }
             var currentUri = initialUri
             var currentUrl = u
             var currentMethod = upperMethod
@@ -112,8 +122,12 @@ class UrlConnectionHttp @JvmOverloads constructor(
             try {
                 while (true) {
                     if (!cont.isActive) return@dispatch
+                    val isHttps = (currentUri.scheme ?: currentUrl.protocol).equals("https", ignoreCase = true)
                     val validatedAddresses = currentAddresses
-                        ?: endpointPolicy.resolveAndValidate(currentUri.host ?: currentUrl.host)
+                        ?: endpointPolicy.resolveAndValidate(
+                            currentUri.host ?: currentUrl.host,
+                            allowTrustedGridPrivateProxy = isHttps,
+                        )
                     val hopResult = pinnedSocketRequest(
                         uri = currentUri,
                         u = currentUrl,
@@ -234,7 +248,7 @@ class UrlConnectionHttp @JvmOverloads constructor(
         try {
             if (!isActive()) throw IOException("Request cancelled")
             val socket: Socket = if (isHttps) {
-                ((SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(rawSocket, peerHost, port, true) as SSLSocket).apply {
+                (sslSocketFactory.createSocket(rawSocket, peerHost, port, true) as SSLSocket).apply {
                     activeTransportSocket = this
                     activeSocket?.set(this)
                     soTimeout = remainingTimeoutMs(deadlineNanos, "TLS handshake")

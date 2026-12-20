@@ -447,9 +447,17 @@ class LindenPaymentTest {
             assertEquals("Thanks for the synth!", grid.moneyTransfers[1].description)
 
             // 4. Refreshing balance explicitly via MoneyBalanceRequest updates balance when grid balance changes
+            val seqBeforeChange = s.balanceReplySequence.value
             grid.currentBalance = 1500
             s.refreshBalance()
             val _ = s.balance.awaitState(what = "refreshed balance 1500") { it == 1500 }
+            val seqAfterChange = s.balanceReplySequence.awaitState(what = "balanceReplySequence after change") { it > seqBeforeChange }
+
+            // 5. Refreshing balance when the amount is unchanged still advances balanceReplySequence
+            s.refreshBalance()
+            val seqAfterSameBalance = s.balanceReplySequence.awaitState(what = "balanceReplySequence after identical balance") { it > seqAfterChange }
+            assertEquals(1500, s.balance.value)
+            assertTrue("balanceReplySequence must be strictly monotonic", seqAfterSameBalance > seqAfterChange)
 
             s.logout()
             scope.cancel()

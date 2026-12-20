@@ -23,6 +23,9 @@ import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.SimEvent
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.PCode
+import app.linkpoint.core.scene.SimObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1343,5 +1346,218 @@ class NotificationCenterAndLoadUrlTest {
         assertFalse(session.doNotDisturb.value)
 
         sc.cancel()
+    }
+
+    @Test
+    fun teleportPrunesWorldScriptPermissionAndExpiresNotificationWhilePreservingUnrelatedNotifications() = runBlocking {
+        FakeSim("Origin", 1000, 1001).use { origin ->
+            FakeSim("Destination", 2000, 2001).use { dest ->
+                val sc = scope()
+                val s = createTestViewerSession(http = noHttp, scope = sc)
+                try {
+                    s.connect(login(origin))
+                    val _ = s.region.awaitStateValue(what = "Origin region") { it?.takeIf { r -> r.name == "Origin" } }
+
+                    val worldDebitTaskId = UUID.fromString("20000000-0000-4000-8000-000000000001")
+                    val wornHudTaskId = UUID.fromString("20000000-0000-4000-8000-000000000002")
+                    val urlObjId = UUID.fromString("20000000-0000-4000-8000-000000000003")
+                    val itemId = UUID.fromString("20000000-0000-4000-8000-000000000004")
+
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 1L,
+                            fullId = origin.agent,
+                            parentId = 0L,
+                            pcode = PCode.AVATAR,
+                            attachmentPoint = 0,
+                        ),
+                    )
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 600L,
+                            fullId = wornHudTaskId,
+                            parentId = 1L,
+                            pcode = PCode.PRIM,
+                            attachmentPoint = AttachmentPoint.HUD_CENTER,
+                        ),
+                    )
+                    s.scene.putForTest(
+                        SimObject(
+                            localId = 601L,
+                            fullId = worldDebitTaskId,
+                            parentId = 0L,
+                            pcode = PCode.PRIM,
+                            attachmentPoint = 0,
+                        ),
+                    )
+
+                    origin.inject(
+                        Outgoing(
+                            Msg.ScriptQuestion,
+                            scriptQuestionBody(
+                                taskId = worldDebitTaskId,
+                                itemId = itemId,
+                                objectName = "World Vendor",
+                                objectOwner = "Merchant Resident",
+                                questions = ScriptPermissionPrompt.PERM_DEBIT,
+                            ),
+                            true,
+                        ),
+                    )
+                    origin.inject(
+                        Outgoing(
+                            Msg.ScriptQuestion,
+                            scriptQuestionBody(
+                                taskId = wornHudTaskId,
+                                itemId = itemId,
+                                objectName = "AO HUD",
+                                objectOwner = "Test Resident",
+                                questions = ScriptPermissionPrompt.PERM_TRIGGER_ANIMATION,
+                            ),
+                            true,
+                        ),
+                    )
+                    origin.inject(
+                        Outgoing(
+                            Msg.LoadURL,
+                            loadUrlBody(
+                                objectName = "Info Kiosk",
+                                objectId = urlObjId,
+                                ownerId = UUID.randomUUID(),
+                                ownerIsGroup = false,
+                                message = "Visit our docs",
+                                url = "https://example.org/docs",
+                            ),
+                            true,
+                        ),
+                    )
+
+                    val queuedPerms = s.scriptPermissions.awaitState(what = "2 script permissions queued") { it.size == 2 }
+                    val _ = s.notifications.awaitState(what = "3 notifications recorded") { it.size == 3 }
+                    val _ = s.unreadNotificationCount.awaitState(what = "3 unread notifications recorded") { it == 3 }
+
+                    val worldPerm = queuedPerms.first { it.taskId == worldDebitTaskId }
+                    val wornPerm = queuedPerms.first { it.taskId == wornHudTaskId }
+                    val worldPermRef = s.scriptPermissionRefId(worldPerm)
+                    val wornPermRef = s.scriptPermissionRefId(wornPerm)
+
+                    origin.packets.clear()
+                    s.enterSimulator(
+                        ip = "127.0.0.1",
+                        port = dest.socket.localPort,
+                        seedCapability = "",
+                        isRegionCrossing = false,
+                        startCapabilities = false,
+                    )
+
+                    assertEquals(listOf(wornHudTaskId), s.scriptPermissions.value.map { it.taskId })
+                    assertEquals(2, s.unreadNotificationCount.value)
+
+                    val worldNotif = s.notifications.value.first { it.referenceId == worldPermRef }
+                    assertEquals(NotificationStatus.EXPIRED, worldNotif.status)
+                    assertEquals("Expired (left region)", worldNotif.resolutionSummary)
+
+                    val wornNotif = s.notifications.value.first { it.referenceId == wornPermRef }
+                    assertEquals(NotificationStatus.UNREAD, wornNotif.status)
+
+                    val webLinkNotif = s.notifications.value.first { it.kind == NotificationKind.WEB_LINK }
+                    assertEquals(NotificationStatus.UNREAD, webLinkNotif.status)
+
+                    assertTrue(
+                        "Pruning must not transmit ScriptAnswerYes to origin",
+                        origin.packets.none { it.first == Msg.ScriptAnswerYes },
+                    )
+                    assertTrue(
+                        "Pruning must not transmit ScriptAnswerYes to destination",
+                        dest.packets.none { it.first == Msg.ScriptAnswerYes },
+                    )
+                } finally {
+                    s.logout()
+                    sc.cancel()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun clearReadNotificationsWithSnapshotAndRestoreRoundTripMergesDeduplicatesAndPersists() = runBlocking {
+        FakeSim("UndoSim", 1000, 1000).use { sim ->
+            val store = InMemoryNotificationStore()
+            var now = 10_000L
+            val sc = scope()
+            val s = ViewerSession(
+                http = noHttp,
+                scope = sc,
+                notificationStore = store,
+                clock = { now },
+                endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL,
+            )
+            try {
+                s.connect(login(sim))
+                val _ = s.region.awaitStateValue(what = "UndoSim region") { it?.takeIf { r -> r.name == "UndoSim" } }
+
+                now = 10_100L
+                s.onAlertMessage("First alert", modal = false)
+                now = 10_200L
+                s.onAlertMessage("Second alert", modal = false)
+                now = 10_300L
+                s.onAlertMessage("Third alert", modal = false)
+
+                val initial = s.notifications.value
+                assertEquals(3, initial.size)
+                val firstId = initial.first { it.body == "First alert" }.id
+                val secondId = initial.first { it.body == "Second alert" }.id
+                val thirdId = initial.first { it.body == "Third alert" }.id
+
+                s.markNotificationRead(firstId)
+                s.dismissNotification(secondId)
+
+                val removed = s.clearReadNotificationsWithSnapshot()
+                assertEquals(2, removed.size)
+                assertEquals(setOf(firstId, secondId), removed.map { it.id }.toSet())
+                assertEquals(listOf(thirdId), s.notifications.value.map { it.id })
+                assertEquals(listOf(thirdId), store.load(sim.agent)?.items?.map { it.id })
+
+                // Clearing again with only UNREAD remaining returns empty snapshot.
+                assertTrue(s.clearReadNotificationsWithSnapshot().isEmpty())
+
+                // A new notification arrives during the 5-second Undo window.
+                now = 10_400L
+                s.onAlertMessage("Fourth alert", modal = false)
+                val fourthId = s.notifications.value.first { it.body == "Fourth alert" }.id
+
+                // Restoring merges with newer items, deduplicates by ID, sorts newest-first, and persists.
+                val duplicateAndExtra = removed + listOf(
+                    s.notifications.value.first { it.id == fourthId }.copy(body = "Stale duplicate"),
+                    removed.first(),
+                )
+                s.restoreClearedNotifications(duplicateAndExtra)
+
+                val restored = s.notifications.value
+                assertEquals(listOf(fourthId, thirdId, secondId, firstId), restored.map { it.id })
+                assertEquals("Fourth alert", restored.first().body)
+                assertEquals(listOf(fourthId, thirdId, secondId, firstId), store.load(sim.agent)?.items?.map { it.id })
+
+                // Restoring beyond MAX_HISTORY caps the persisted list at NotificationCodec.MAX_HISTORY.
+                val overflow = (1..NotificationCodec.MAX_HISTORY + 15).map { idx ->
+                    NotificationRecord(
+                        id = "overflow_$idx",
+                        category = NotificationCategory.ALERTS,
+                        kind = NotificationKind.SIMULATOR_ALERT,
+                        title = "Overflow $idx",
+                        body = "Body $idx",
+                        timestampMs = idx.toLong(),
+                        status = NotificationStatus.READ,
+                    )
+                }
+                s.restoreClearedNotifications(overflow)
+                assertEquals(NotificationCodec.MAX_HISTORY, s.notifications.value.size)
+                assertEquals(NotificationCodec.MAX_HISTORY, store.load(sim.agent)?.items?.size)
+                assertEquals(fourthId, s.notifications.value.first().id)
+            } finally {
+                s.logout()
+                sc.cancel()
+            }
+        }
     }
 }

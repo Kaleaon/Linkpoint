@@ -3,6 +3,7 @@ package app.linkpoint.viewer.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -32,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -48,6 +50,7 @@ import app.linkpoint.core.scene.WorldBeacon
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.SubViewEntry
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
@@ -55,6 +58,7 @@ import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedTextField
@@ -77,25 +81,29 @@ object EstateTopObjectsState {
         entries: List<LandStatEntry>,
         filterText: String,
         sortOrder: LandStatSortOrder,
+        locale: Locale = Locale.getDefault(),
     ): List<LandStatEntry> {
-        val needle = filterText.trim().lowercase(Locale.getDefault())
+        val needle = filterText.trim().lowercase(locale)
         val filtered = if (needle.isEmpty()) {
             entries
         } else {
             entries.filter { entry ->
-                entry.taskName.lowercase(Locale.getDefault()).contains(needle) ||
-                    entry.ownerName.lowercase(Locale.getDefault()).contains(needle)
+                entry.taskName.lowercase(locale).contains(needle) ||
+                    entry.ownerName.lowercase(locale).contains(needle)
             }
         }
+        val nameComparator = LocaleFormatters.stringComparator(locale = locale)
         return when (sortOrder) {
             LandStatSortOrder.SCORE_DESC -> filtered.sortedWith(
                 compareByDescending<LandStatEntry> { it.score }
-                    .thenBy { it.taskName.lowercase(Locale.getDefault()) },
+                    .thenBy(nameComparator) { it.taskName }
+                    .thenBy { it.taskLocalId },
             )
 
             LandStatSortOrder.NAME_ASC -> filtered.sortedWith(
-                compareBy<LandStatEntry> { it.taskName.lowercase(Locale.getDefault()) }
-                    .thenByDescending { it.score },
+                compareBy<LandStatEntry, String>(nameComparator) { it.taskName }
+                    .thenByDescending { it.score }
+                    .thenBy { it.taskLocalId },
             )
         }
     }
@@ -289,8 +297,10 @@ internal fun EstateTopObjectsContent(
     onRequestReturn: (LandStatEntry) -> Unit,
     modifier: Modifier = Modifier,
     filterFieldModifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(),
 ) {
     val cs = MaterialTheme.colorScheme
+    val densityTokens = LocalLinkpointLook.current.densityTokens
     val topScriptsLabel = stringResource(R.string.settings_estate_tools_top_scripts)
     val topCollidersLabel = stringResource(R.string.settings_estate_tools_top_colliders)
     val tabs = remember(topScriptsLabel, topCollidersLabel) {
@@ -304,16 +314,18 @@ internal fun EstateTopObjectsContent(
     } else {
         EstateTopObjectsState.TAB_TOP_COLLIDERS
     }
-    val visibleEntries = remember(reportState.entries, filterText, sortOrder) {
-        EstateTopObjectsState.filterAndSort(reportState.entries, filterText, sortOrder)
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    val visibleEntries = remember(reportState.entries, filterText, sortOrder, activeLocaleTags, defaultLocale) {
+        EstateTopObjectsState.filterAndSort(reportState.entries, filterText, sortOrder, locale = defaultLocale)
     }
     val msTemplate = stringResource(R.string.settings_estate_top_objects_score_ms)
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(contentPadding),
+        verticalArrangement = Arrangement.spacedBy(densityTokens.listSpacing),
     ) {
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "estate_top_objects_reconnecting_banner")
@@ -443,7 +455,7 @@ internal fun EstateTopObjectsContent(
 
             else -> {
                 LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(densityTokens.listSpacing),
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 460.dp)
@@ -480,6 +492,7 @@ private fun EstateTopObjectCard(
     onReturn: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val densityTokens = LocalLinkpointLook.current.densityTokens
     val objectTitle = entry.taskName.ifBlank {
         stringResource(R.string.settings_estate_top_objects_unnamed_object)
     }
@@ -496,8 +509,8 @@ private fun EstateTopObjectCard(
             .testTag(itemTagPrefix),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(densityTokens.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(densityTokens.listSpacing),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -539,15 +552,12 @@ private fun EstateTopObjectCard(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            ThemedFlowActionRow {
                 ThemedButton(
                     onClick = onToggleBeacon,
                     variant = if (isBeaconActive) ThemedButtonVariant.TONAL else ThemedButtonVariant.OUTLINED,
+                    checked = isBeaconActive,
                     modifier = Modifier
-                        .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("${itemTagPrefix}_beacon_btn"),
                 ) {
@@ -562,7 +572,6 @@ private fun EstateTopObjectCard(
                     enabled = isConnected,
                     variant = ThemedButtonVariant.OUTLINED,
                     modifier = Modifier
-                        .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("${itemTagPrefix}_teleport_btn"),
                 ) {
@@ -580,7 +589,6 @@ private fun EstateTopObjectCard(
                         contentColor = cs.error,
                     ),
                     modifier = Modifier
-                        .weight(1f)
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("${itemTagPrefix}_return_btn"),
                 ) {

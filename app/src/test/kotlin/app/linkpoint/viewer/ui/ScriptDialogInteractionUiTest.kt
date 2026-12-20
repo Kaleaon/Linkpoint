@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import app.linkpoint.core.model.PendingOffer
@@ -29,7 +30,7 @@ import java.io.File
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ScriptDialogInteractionUiTest {
 
     @get:Rule
@@ -100,6 +101,41 @@ class ScriptDialogInteractionUiTest {
     }
 
     @Test
+    fun textBoxByteStateAllowsZeroThroughMaxBytesAndRejectsOverLimit() {
+        assertTrue(ScriptTextBoxByteState(byteCount = 0).canSubmit)
+        assertTrue(ScriptTextBoxByteState(byteCount = 1).canSubmit)
+        assertTrue(ScriptTextBoxByteState(byteCount = ScriptDialog.MAX_REPLY_BYTES).canSubmit)
+        assertFalse(ScriptTextBoxByteState(byteCount = ScriptDialog.MAX_REPLY_BYTES + 1).canSubmit)
+        assertTrue(ScriptTextBoxByteState(byteCount = ScriptDialog.MAX_REPLY_BYTES + 1).isOverLimit)
+    }
+
+    @Test
+    fun textBoxAllowsEmptySubmissionViaButtonAndImeSend() {
+        val dialog = sampleDialog(listOf(ScriptDialog.TEXT_BOX_MARKER))
+        val submitted = mutableListOf<String>()
+        val worldInput = WorldInputController()
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ScriptDialogInteractionContent(
+                    dialog = dialog,
+                    worldInput = worldInput,
+                    isConnected = true,
+                    onSelectButton = {},
+                    onSubmitText = { text ->
+                        submitted += text
+                        true
+                    },
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("script_dialog_textbox_submit").assertIsEnabled().performClick()
+        composeRule.onNodeWithTag("script_dialog_textbox_input").performImeAction()
+        assertEquals(listOf("", ""), submitted)
+    }
+
+    @Test
     fun textBoxCountsMultiByteUtf8DisablesSubmitOver254BytesAndShowsInlineError() {
         val dialog = sampleDialog(listOf(ScriptDialog.TEXT_BOX_MARKER))
         val submitted = mutableListOf<String>()
@@ -120,8 +156,8 @@ class ScriptDialogInteractionUiTest {
             }
         }
 
-        // Empty input disables submit and shows 0 / 254 bytes.
-        val _ = composeRule.onNodeWithTag("script_dialog_textbox_submit").assertIsNotEnabled()
+        // Empty input enables submit and shows 0 / 254 bytes.
+        val _ = composeRule.onNodeWithTag("script_dialog_textbox_submit").assertIsEnabled()
         val _ = composeRule.onNodeWithTag("script_dialog_textbox_byte_counter", useUnmergedTree = true)
             .assertTextContains("0 / 254 bytes")
 
@@ -141,6 +177,27 @@ class ScriptDialogInteractionUiTest {
         val _ = composeRule.onNodeWithTag("script_dialog_textbox_error", useUnmergedTree = true)
             .assertIsDisplayed()
         assertTrue(submitted.isEmpty())
+    }
+
+    @Test
+    fun disconnectedEmptyTextBoxStillDisablesSubmit() {
+        val dialog = sampleDialog(listOf(ScriptDialog.TEXT_BOX_MARKER))
+        val worldInput = WorldInputController()
+
+        composeRule.setContent {
+            LinkpointTheme(palette = Palettes.ALL.first()) {
+                ScriptDialogInteractionContent(
+                    dialog = dialog,
+                    worldInput = worldInput,
+                    isConnected = false,
+                    onSelectButton = {},
+                    onSubmitText = { false },
+                )
+            }
+        }
+
+        val _ = composeRule.onNodeWithTag("script_dialog_reconnecting_banner").assertIsDisplayed()
+        val _ = composeRule.onNodeWithTag("script_dialog_textbox_submit").assertIsNotEnabled()
     }
 
     @Test

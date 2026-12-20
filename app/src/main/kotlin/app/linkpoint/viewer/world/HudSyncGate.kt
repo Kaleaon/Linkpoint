@@ -226,7 +226,8 @@ internal class HudSyncGate {
     companion object {
         /**
          * Returns `true` when any face on a HUD prim still has a desired texture replacement,
-         * an active low-res preview mip, or a non-null PBR material asset missing from the cache.
+         * an active low-res preview mip, a non-null PBR material asset missing from the cache,
+         * or an in-flight legacy `RenderMaterials` fetch.
          */
         fun hasPendingTextures(
             desiredBase: Array<UUID?>,
@@ -237,6 +238,8 @@ internal class HudSyncGate {
             appliedPbrPreview: BooleanArray,
             materialIds: List<UUID>,
             isMaterialPresent: (UUID) -> Boolean,
+            faceAppearances: List<FaceAppearance?> = emptyList(),
+            isLegacyMaterialPending: (UUID) -> Boolean = { false },
         ): Boolean {
             for (i in desiredBase.indices) {
                 if (desiredBase[i] != null) return true
@@ -259,6 +262,12 @@ internal class HudSyncGate {
             for (i in materialIds.indices) {
                 val matId = materialIds[i]
                 if (matId != FaceAppearance.NULL_ID && !isMaterialPresent(matId)) return true
+            }
+            for (i in faceAppearances.indices) {
+                val legacyMatId = faceAppearances[i]?.materialId
+                if (legacyMatId != null && legacyMatId != FaceAppearance.NULL_ID && isLegacyMaterialPending(legacyMatId)) {
+                    return true
+                }
             }
             return false
         }

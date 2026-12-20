@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.captionBar
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -32,7 +34,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -47,17 +48,30 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.DragAndDropTargetModifierNode
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.inset
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatingNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
@@ -75,23 +89,38 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.ViewerSession
-import app.linkpoint.core.model.ChatEntry
-import app.linkpoint.core.model.GroupChatEntry
+import app.linkpoint.core.model.ChatUnreadState
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.layout.LpLayoutModel
+import app.linkpoint.viewer.layout.LpPackGeometry
 import app.linkpoint.viewer.theme.DEFAULT_FOCUS_HALO_WIDTH
 import app.linkpoint.viewer.theme.DEFAULT_FOCUS_RING_WIDTH
+import app.linkpoint.viewer.theme.LayoutPack
+import app.linkpoint.viewer.theme.LayoutPacks
 import app.linkpoint.viewer.theme.LocalLargeTypeEnabled
+import app.linkpoint.viewer.theme.LocalLinkpointColorScheme
+import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.LocalLinkpointShapes
+import app.linkpoint.viewer.theme.LookResolver
+import app.linkpoint.viewer.theme.ResolvedLook
+import app.linkpoint.viewer.theme.ShadowPolicy
 import app.linkpoint.viewer.theme.effectiveFontScale
 import app.linkpoint.viewer.theme.linkpointFocusRingIndicator
+import app.linkpoint.viewer.ui.components.audioSelectable
+import app.linkpoint.viewer.ui.components.chromeSurfaceUsesShaderBackdrop
+import app.linkpoint.viewer.ui.components.resolveChromeSurfaceContainerColor
+import app.linkpoint.viewer.ui.components.themedChromeSurfaceDecoration
 import kotlinx.coroutines.launch
-import java.util.UUID
+import kotlin.math.roundToInt
 
 internal const val SHELL_LARGE_FONT_SCALE_THRESHOLD: Float = 1.3f
 internal val SHELL_COMPACT_SCROLL_WIDTH_THRESHOLD: Dp = 360.dp
 internal val SHELL_ADAPTIVE_RAIL_MAX_WIDTH: Dp = 148.dp
 internal const val SHELL_ADAPTIVE_RAIL_MAX_VIEWPORT_FRACTION: Float = 0.35f
+internal val SHELL_PACK_RAIL_MIN_WIDTH: Dp = 68.dp
+internal val SHELL_PACK_RAIL_MAX_BASE_WIDTH: Dp = 120.dp
 
 /**
  * Shared responsive scaling policy matching [shouldCollapseHeaderActions] in `Root.kt`.
@@ -174,12 +203,67 @@ internal fun rememberAdaptiveRailWidth(
 }
 
 /**
+ * Maps a layout pack's declared [LpPackGeometry.dockRailWidthDp] into the wide navigation rail
+ * band while preserving exact standards contracts (such as LCARS `76.dp`) verbatim and keeping
+ * desktop side-dock budgets (`260dp-328dp`) within `[SHELL_PACK_RAIL_MIN_WIDTH, SHELL_PACK_RAIL_MAX_BASE_WIDTH]`.
+ */
+internal fun resolvePackRailBaseWidth(packGeometry: LpPackGeometry): Dp {
+    val declared = packGeometry.dockRailWidthDp
+    if (declared <= SHELL_ADAPTIVE_RAIL_MAX_WIDTH.value.toInt()) {
+        return declared.dp.coerceIn(SHELL_PACK_RAIL_MIN_WIDTH, SHELL_ADAPTIVE_RAIL_MAX_WIDTH)
+    }
+    return (declared / 3f).roundToInt().dp.coerceIn(
+        SHELL_PACK_RAIL_MIN_WIDTH,
+        SHELL_PACK_RAIL_MAX_BASE_WIDTH,
+    )
+}
+
+/**
+ * Resolves the adaptive wide navigation rail width for [packGeometry], honoring both the pack's
+ * geometry contract and font-scale / viewport caps via [rememberAdaptiveRailWidth].
+ */
+@Composable
+internal fun rememberPackRailWidth(
+    packGeometry: LpPackGeometry,
+    maxWidth: Dp = SHELL_ADAPTIVE_RAIL_MAX_WIDTH,
+    maxViewportFraction: Float = SHELL_ADAPTIVE_RAIL_MAX_VIEWPORT_FRACTION,
+): Dp = rememberAdaptiveRailWidth(
+    baseWidth = resolvePackRailBaseWidth(packGeometry),
+    maxWidth = maxWidth,
+    maxViewportFraction = maxViewportFraction,
+)
+
+/**
+ * Resolves shell chrome elevation from [shadowPolicy] and [cardElevation].
+ * Flat (`ShadowPolicy.NONE`) and beveled (`ShadowPolicy.BEVEL`) packs suppress drop shadows (`0.dp`),
+ * while elevated packs apply their resolved [cardElevation].
+ */
+internal fun resolveShellChromeElevation(
+    shadowPolicy: ShadowPolicy,
+    cardElevation: Dp,
+): Dp = when (shadowPolicy) {
+    ShadowPolicy.NONE -> 0.dp
+    ShadowPolicy.BEVEL -> 0.dp
+    ShadowPolicy.ELEVATED -> cardElevation
+}
+
+/**
+ * Resolves a structural chrome divider/rule stroke width from [borderWidth], falling back to
+ * [fallback] when a pack declares `0.dp` panel borders.
+ */
+internal fun resolveShellRuleWidth(
+    borderWidth: Dp,
+    fallback: Dp = 1.dp,
+): Dp = if (borderWidth > 0.dp) borderWidth else fallback
+
+/**
  * Scope provided to callers of the container-form [AdaptiveCompactNavBar] overload, allowing
  * standard `forEach` item loops while inheriting adaptive scrolling and bring-into-view behavior.
  */
 internal interface AdaptiveCompactNavBarScope : RowScope {
     val isScrollable: Boolean
 
+    @Composable
     fun Modifier.adaptiveItemModifier(
         selected: Boolean,
         minScrollItemWidth: Dp = 48.dp,
@@ -189,9 +273,14 @@ internal interface AdaptiveCompactNavBarScope : RowScope {
 @Composable
 internal fun AdaptiveCompactNavBar(
     modifier: Modifier = Modifier,
-    contentPadding: PaddingValues = PaddingValues(0.dp),
+    contentPadding: PaddingValues = PaddingValues(
+        horizontal = (LocalLinkpointLayout.current.spacingUnit * 0.5f).coerceIn(4.dp, 8.dp),
+        vertical = (LocalLinkpointLayout.current.spacingUnit * 0.35f).coerceIn(2.dp, 6.dp),
+    ),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.SpaceEvenly,
-    scrollHorizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(4.dp),
+    scrollHorizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(
+        (LocalLinkpointLook.current.listSpacing * 0.5f).coerceIn(2.dp, 8.dp),
+    ),
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     forceScroll: Boolean = false,
     content: @Composable AdaptiveCompactNavBarScope.() -> Unit,
@@ -213,17 +302,18 @@ internal fun AdaptiveCompactNavBar(
         val navScope = object : AdaptiveCompactNavBarScope, RowScope by rowScope {
             override val isScrollable: Boolean = isScrollable
 
+            @Composable
             override fun Modifier.adaptiveItemModifier(
                 selected: Boolean,
                 minScrollItemWidth: Dp,
-            ): Modifier = composed {
+            ): Modifier {
                 val bringIntoViewRequester = remember { BringIntoViewRequester() }
                 LaunchedEffect(selected, isScrollable) {
                     if (isScrollable && selected) {
                         bringIntoViewRequester.bringIntoView()
                     }
                 }
-                if (isScrollable) {
+                return if (isScrollable) {
                     defaultMinSize(minWidth = minScrollItemWidth, minHeight = 48.dp)
                         .bringIntoViewRequester(bringIntoViewRequester)
                         .onFocusChanged { focusState ->
@@ -256,9 +346,14 @@ internal fun <T> AdaptiveCompactNavBar(
     items: List<T>,
     selectedItem: T?,
     modifier: Modifier = Modifier,
-    contentPadding: PaddingValues = PaddingValues(0.dp),
+    contentPadding: PaddingValues = PaddingValues(
+        horizontal = (LocalLinkpointLayout.current.spacingUnit * 0.5f).coerceIn(4.dp, 8.dp),
+        vertical = (LocalLinkpointLayout.current.spacingUnit * 0.35f).coerceIn(2.dp, 6.dp),
+    ),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.SpaceEvenly,
-    scrollHorizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(4.dp),
+    scrollHorizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(
+        (LocalLinkpointLook.current.listSpacing * 0.5f).coerceIn(2.dp, 8.dp),
+    ),
     verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
     minScrollItemWidth: Dp = 48.dp,
     forceScroll: Boolean = false,
@@ -323,36 +418,163 @@ internal fun Modifier.shellTabFocusRing(
 )
 
 /**
+ * Attaches a Compose `dragAndDropTarget` to the persistent wide-rail [NavDestination.CHAT]
+ * selector (which maps to `SplitCockpitPane.CHAT` in split-cockpit mode) so dragging an
+ * inventory landmark or transferable item onto the Chat tab highlights it, switches the docked
+ * pane to Chat, and hands off the dropped payload to `ChatScreen`.
+ */
+internal fun Modifier.shellChatDropTarget(
+    state: ShellChromeState,
+    destination: NavDestination,
+    shape: Shape? = null,
+): Modifier {
+    if (!state.isWide || destination != NavDestination.CHAT) return this
+    return this then ShellChatDropTargetElement(
+        state = state,
+        shape = shape,
+    )
+}
+
+private data class ShellChatDropTargetElement(
+    val state: ShellChromeState,
+    val shape: Shape?,
+) : ModifierNodeElement<ShellChatDropTargetNode>() {
+
+    override fun create(): ShellChatDropTargetNode = ShellChatDropTargetNode(
+        state = state,
+        shape = shape,
+    )
+
+    override fun update(node: ShellChatDropTargetNode) {
+        node.update(
+            state = state,
+            shape = shape,
+        )
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "shellChatDropTarget"
+        properties["state"] = state
+        properties["shape"] = shape
+    }
+}
+
+private class ShellChatDropTargetNode(
+    private var state: ShellChromeState,
+    private var shape: Shape?,
+) : DelegatingNode(),
+    DrawModifierNode,
+    CompositionLocalConsumerModifierNode {
+
+    private var isHovering: Boolean = false
+
+    init {
+        val _ = delegate(
+            DragAndDropTargetModifierNode(
+                shouldStartDragAndDrop = InventoryDragPayload::hasInventoryMimeType,
+                target = object : DragAndDropTarget {
+                    override fun onEntered(event: DragAndDropEvent) {
+                        setHovering(true)
+                        state.onSelectDestination(NavDestination.CHAT)
+                    }
+
+                    override fun onExited(event: DragAndDropEvent) {
+                        setHovering(false)
+                    }
+
+                    override fun onEnded(event: DragAndDropEvent) {
+                        setHovering(false)
+                    }
+
+                    override fun onDrop(event: DragAndDropEvent): Boolean {
+                        setHovering(false)
+                        val payload = InventoryDragPayload.fromDragEvent(event) ?: return false
+                        state.onSelectDestination(NavDestination.CHAT)
+                        state.host.pendingChatDropPayload.value = payload
+                        return true
+                    }
+                },
+            ),
+        )
+    }
+
+    fun update(
+        state: ShellChromeState,
+        shape: Shape?,
+    ) {
+        val shapeChanged = this.shape != shape
+        this.state = state
+        this.shape = shape
+        if (shapeChanged && isHovering && isAttached) {
+            invalidateDraw()
+        }
+    }
+
+    override fun onDetach() {
+        isHovering = false
+    }
+
+    private fun setHovering(hovering: Boolean) {
+        if (isHovering != hovering) {
+            isHovering = hovering
+            if (isAttached) {
+                invalidateDraw()
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        if (!isHovering) return
+        val strokeWidthPx = 2.dp.toPx()
+        if (size.width <= strokeWidthPx || size.height <= strokeWidthPx) return
+        val primaryColor = currentValueOf(LocalLinkpointColorScheme).primary
+        val resolvedShape = shape ?: currentValueOf(LocalLinkpointShapes).medium
+        val halfStroke = strokeWidthPx / 2f
+        inset(halfStroke) {
+            val outline = resolvedShape.createOutline(size, layoutDirection, this)
+            drawOutline(
+                outline = outline,
+                color = primaryColor,
+                style = Stroke(width = strokeWidthPx),
+            )
+        }
+    }
+}
+
+/**
  * Shared selectable primary-tab modifier for all Linkpoint layout shells.
  *
  * Wires [Role.Tab] selection semantics, touch [ripple] feedback, and a shape-matched inset
  * focus ring via [shellTabFocusRing] so custom-shaped tabs draw a single crisp focus ring
  * matching [shape] instead of the generic `LocalIndication` fallback.
  */
+@Composable
 internal fun Modifier.shellTabSelectable(
     selected: Boolean,
     shape: Shape,
     onClick: () -> Unit,
     role: Role = Role.Tab,
     interactionSource: MutableInteractionSource? = null,
-): Modifier = composed {
+): Modifier {
     val resolvedInteractionSource = interactionSource ?: remember { MutableInteractionSource() }
-    this
+    return this
         .shellTabFocusRing(
             interactionSource = resolvedInteractionSource,
             shape = shape,
         )
-        .selectable(
+        .audioSelectable(
             selected = selected,
             interactionSource = resolvedInteractionSource,
             indication = ripple(),
             role = role,
+            sound = null,
             onClick = onClick,
         )
 }
 
 /**
- * Shared navigation and chrome state passed from [Main] to all 17 Linkpoint layout-pack shells.
+ * Shared navigation and chrome state passed from [Main] to all 21 Linkpoint layout-pack shells.
  */
 internal data class ShellChromeState(
     val title: String,
@@ -369,93 +591,44 @@ internal data class ShellChromeState(
     val selectedDestination: NavDestination,
     val onSelectDestination: (NavDestination) -> Unit,
     val dockedDestination: NavDestination? = null,
+    val layout: LayoutPack = LayoutPacks.DEFAULT,
+    val look: ResolvedLook = LookResolver.default(),
+    val packGeometry: LpPackGeometry = LpLayoutModel.geometryFor(layout.key),
 ) {
     fun badgeCount(destination: NavDestination): Int = (destinationBadges[destination] ?: 0).coerceAtLeast(0)
     fun isDestinationActive(destination: NavDestination): Boolean = selectedDestination == destination || dockedDestination == destination
 }
 
 /**
- * Pure UI-layer tracker deriving live unread counts for [NavDestination.CHAT] from incoming non-outgoing
- * entries in [ViewerSession.chat] and [ViewerSession.groupChat] that arrive while [NavDestination.CHAT]
- * is not the active destination. Opening [NavDestination.CHAT] clears the unread counter.
+ * Derives top-level shell navigation badges directly from incremental [ChatUnreadState]
+ * and pending social counts without rescanning retained chat transcripts.
  */
-internal class ChatUnreadBadgeTracker {
-    private var initialized: Boolean = false
-    private var seenChatIds: Set<Long> = emptySet()
-    private var seenGroupChatKeys: Set<Pair<UUID, Long>> = emptySet()
-    var unreadCount: Int = 0
-        private set
-
-    fun update(
-        chat: List<ChatEntry>,
-        groupChat: Map<UUID, List<GroupChatEntry>>,
-        selectedDestination: NavDestination,
-    ): Int {
-        val currentChatIds = chat.mapTo(HashSet(chat.size)) { it.id }
-        val currentGroupKeys = HashSet<Pair<UUID, Long>>()
-        for ((groupId, entries) in groupChat) {
-            for (entry in entries) {
-                currentGroupKeys.add(groupId to entry.id)
-            }
-        }
-
-        if (!initialized) {
-            initialized = true
-            seenChatIds = currentChatIds
-            seenGroupChatKeys = currentGroupKeys
-            unreadCount = 0
-            return unreadCount
-        }
-
-        if (selectedDestination == NavDestination.CHAT) {
-            unreadCount = 0
-            seenChatIds = currentChatIds
-            seenGroupChatKeys = currentGroupKeys
-            return unreadCount
-        }
-
-        var newlyArrived = 0
-        for (entry in chat) {
-            if (!entry.outgoing && entry.id !in seenChatIds) {
-                newlyArrived++
-            }
-        }
-        for ((groupId, entries) in groupChat) {
-            for (entry in entries) {
-                if (!entry.outgoing && (groupId to entry.id) !in seenGroupChatKeys) {
-                    newlyArrived++
-                }
-            }
-        }
-
-        if (newlyArrived > 0) {
-            unreadCount += newlyArrived
-        }
-        seenChatIds = currentChatIds
-        seenGroupChatKeys = currentGroupKeys
-        return unreadCount
-    }
-}
+internal fun resolveShellDestinationBadges(
+    chatUnread: ChatUnreadState,
+    unreadNotices: Int,
+    pendingOffersCount: Int,
+): Map<NavDestination, Int> = mapOf(
+    NavDestination.CHAT to chatUnread.totalCount.coerceAtLeast(0),
+    NavDestination.FRIENDS to (unreadNotices.coerceAtLeast(0) + pendingOffersCount.coerceAtLeast(0)),
+)
 
 /**
- * Observes [ViewerSession.chat] and [ViewerSession.groupChat] in the UI layer and returns
- * the current unread badge count for [NavDestination.CHAT].
+ * Observes incremental session unread/social counters ([ViewerSession.chatUnreadState],
+ * [ViewerSession.unreadNoticeCount], and [ViewerSession.offers]) to derive top-level shell
+ * destination badge counts without subscribing to or rescanning full chat transcripts.
  */
 @Composable
-internal fun rememberChatUnreadCount(
-    session: ViewerSession,
-    selectedDestination: NavDestination,
-): Int {
-    val chat by session.chat.collectAsState()
-    val groupChat by session.groupChat.collectAsState()
-    val tracker = remember(session) { ChatUnreadBadgeTracker() }
-    var unread by remember(session) { mutableIntStateOf(0) }
-
-    LaunchedEffect(session, chat, groupChat, selectedDestination) {
-        unread = tracker.update(chat = chat, groupChat = groupChat, selectedDestination = selectedDestination)
+internal fun rememberShellDestinationBadges(session: ViewerSession): Map<NavDestination, Int> {
+    val chatUnread by session.chatUnreadState.collectAsState()
+    val unreadNotices by session.unreadNoticeCount.collectAsState()
+    val pendingOffers by session.offers.collectAsState()
+    return remember(chatUnread.totalCount, unreadNotices, pendingOffers.size) {
+        resolveShellDestinationBadges(
+            chatUnread = chatUnread,
+            unreadNotices = unreadNotices,
+            pendingOffersCount = pendingOffers.size,
+        )
     }
-
-    return unread
 }
 
 /**
@@ -588,9 +761,10 @@ internal fun safeAreaChromeInsets(): WindowInsets = WindowInsets.systemBars
  * bars) along the specified [sides]. Uses [WindowInsetsSides.Start]/[WindowInsetsSides.End]
  * rather than hardcoded left/right edges so RTL layouts mirror automatically.
  */
-internal fun Modifier.safeAreaChromePadding(sides: WindowInsetsSides): Modifier = composed {
+@Composable
+internal fun Modifier.safeAreaChromePadding(sides: WindowInsetsSides): Modifier {
     val insets = safeAreaChromeInsets().only(sides)
-    this
+    return this
         .windowInsetsPadding(insets)
         .consumeWindowInsets(insets)
 }
@@ -600,9 +774,10 @@ internal fun Modifier.safeAreaChromePadding(sides: WindowInsetsSides): Modifier 
  * and desktop caption bars) without IME insets so drawers, overlays, and full-screen dialogs
  * stay clear of cutouts and window title bars while pairing cleanly with `.imePadding()`.
  */
-internal fun Modifier.safeAreaChromePadding(): Modifier = composed {
+@Composable
+internal fun Modifier.safeAreaChromePadding(): Modifier {
     val insets = safeAreaChromeInsets()
-    this
+    return this
         .windowInsetsPadding(insets)
         .consumeWindowInsets(insets)
 }
@@ -611,19 +786,173 @@ internal fun Modifier.safeAreaChromePadding(): Modifier = composed {
  * Top-bar safe-area inset modifier covering top and horizontal edges
  * (status bar, desktop caption bar, and top/side display cutouts).
  */
+@Composable
 internal fun Modifier.safeTopBarPadding(): Modifier = safeAreaChromePadding(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
 
 /**
  * Navigation-rail safe-area inset modifier covering start and vertical edges
  * (status bar, desktop caption bar, navigation bar, and start/top/bottom display cutouts).
  */
+@Composable
 internal fun Modifier.safeStartRailPadding(): Modifier = safeAreaChromePadding(WindowInsetsSides.Start + WindowInsetsSides.Vertical)
 
 /**
  * Bottom-bar safe-area inset modifier covering bottom and horizontal edges
  * (navigation bar and bottom/side display cutouts).
  */
+@Composable
 internal fun Modifier.safeBottomBarPadding(): Modifier = safeAreaChromePadding(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+
+@Composable
+private fun DecoratedChromeSurface(
+    color: Color,
+    contentColor: Color,
+    shape: Shape,
+    border: BorderStroke?,
+    tonalElevation: Dp,
+    shadowElevation: Dp,
+    applySurfaceTreatment: Boolean,
+    glassAlpha: Float,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val pack = LocalLinkpointLayout.current
+    val cs = MaterialTheme.colorScheme
+    val usesShaderBackdrop = applySurfaceTreatment && chromeSurfaceUsesShaderBackdrop(pack)
+    val effectiveColor = if (applySurfaceTreatment) {
+        resolveChromeSurfaceContainerColor(pack = pack, fallbackContainerColor = color)
+    } else {
+        color
+    }
+    val effectiveTonalElevation = if (usesShaderBackdrop) 0.dp else tonalElevation
+    val effectiveShadowElevation = if (usesShaderBackdrop) 0.dp else shadowElevation
+    val decoratedModifier = modifier.then(
+        if (applySurfaceTreatment) {
+            Modifier
+                .clip(shape)
+                .themedChromeSurfaceDecoration(
+                    pack = pack,
+                    accentColor = cs.primary,
+                    colorScheme = cs,
+                    glassAlpha = glassAlpha,
+                )
+        } else {
+            Modifier
+        },
+    )
+    Surface(
+        color = effectiveColor,
+        contentColor = contentColor,
+        shape = shape,
+        border = border,
+        tonalElevation = effectiveTonalElevation,
+        shadowElevation = effectiveShadowElevation,
+        modifier = decoratedModifier,
+        content = content,
+    )
+}
+
+/**
+ * Shared edge-to-edge bottom-bar container for Linkpoint layout shells.
+ *
+ * Draws the outer chrome background, shape, border, and elevation continuously behind the system
+ * navigation bar, then applies [safeBottomBarPadding] BEFORE enforcing `heightIn(min = minHeight)`
+ * on the inner content column so gesture insets never shrink the interactive bar area.
+ */
+@Composable
+internal fun ShellBottomBarContainer(
+    minHeight: Dp,
+    color: Color,
+    modifier: Modifier = Modifier,
+    containerModifier: Modifier = Modifier,
+    shape: Shape = RectangleShape,
+    border: BorderStroke? = null,
+    tonalElevation: Dp = 0.dp,
+    shadowElevation: Dp = 0.dp,
+    applySystemBarPadding: Boolean = true,
+    applySurfaceTreatment: Boolean = false,
+    glassAlpha: Float = 0.82f,
+    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
+    horizontalAlignment: Alignment.Horizontal = Alignment.Start,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DecoratedChromeSurface(
+        color = color,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = shape,
+        border = border,
+        tonalElevation = tonalElevation,
+        shadowElevation = shadowElevation,
+        applySurfaceTreatment = applySurfaceTreatment,
+        glassAlpha = glassAlpha,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(containerModifier),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (applySystemBarPadding) Modifier.safeBottomBarPadding() else Modifier)
+                .heightIn(min = minHeight)
+                .then(modifier),
+            verticalArrangement = verticalArrangement,
+            horizontalAlignment = horizontalAlignment,
+            content = content,
+        )
+    }
+}
+
+/**
+ * Shared wide-screen navigation rail container that wraps [ScrollableShellRail] in a [Surface]
+ * decorated via [themedChromeSurfaceDecoration] while keeping [safeStartRailPadding] inside the
+ * scrollable rail content so the rail surface extends continuously behind system bars and cutouts.
+ */
+@Composable
+internal fun DecoratedScrollableShellRail(
+    color: Color,
+    modifier: Modifier = Modifier,
+    railModifier: Modifier = Modifier,
+    baseWidth: Dp? = null,
+    packGeometry: LpPackGeometry? = null,
+    shape: Shape = RectangleShape,
+    border: BorderStroke? = null,
+    tonalElevation: Dp = 0.dp,
+    shadowElevation: Dp = 0.dp,
+    applySystemBarPadding: Boolean = true,
+    applySurfaceTreatment: Boolean = true,
+    glassAlpha: Float = 0.82f,
+    contentPadding: PaddingValues = PaddingValues(
+        vertical = (LocalLinkpointLayout.current.spacingUnit * 0.5f).coerceIn(0.dp, 8.dp),
+    ),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(
+        (LocalLinkpointLook.current.listSpacing * 0.5f).coerceIn(0.dp, 8.dp),
+    ),
+    horizontalAlignment: Alignment.Horizontal = Alignment.Start,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DecoratedChromeSurface(
+        color = color,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = shape,
+        border = border,
+        tonalElevation = tonalElevation,
+        shadowElevation = shadowElevation,
+        applySurfaceTreatment = applySurfaceTreatment,
+        glassAlpha = glassAlpha,
+        modifier = modifier.fillMaxHeight(),
+    ) {
+        ScrollableShellRail(
+            modifier = railModifier.fillMaxHeight(),
+            baseWidth = baseWidth,
+            packGeometry = packGeometry,
+            applySystemBarPadding = applySystemBarPadding,
+            contentPadding = contentPadding,
+            verticalArrangement = verticalArrangement,
+            horizontalAlignment = horizontalAlignment,
+            content = content,
+        )
+    }
+}
 
 /**
  * Reusable vertically scrollable wide-screen navigation rail container that guarantees
@@ -634,14 +963,20 @@ internal fun Modifier.safeBottomBarPadding(): Modifier = safeAreaChromePadding(W
 internal fun ScrollableShellRail(
     modifier: Modifier = Modifier,
     baseWidth: Dp? = null,
+    packGeometry: LpPackGeometry? = null,
     applySystemBarPadding: Boolean = true,
-    contentPadding: PaddingValues = PaddingValues(0.dp),
-    verticalArrangement: Arrangement.Vertical = Arrangement.Top,
+    contentPadding: PaddingValues = PaddingValues(
+        vertical = (LocalLinkpointLayout.current.spacingUnit * 0.5f).coerceIn(0.dp, 8.dp),
+    ),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(
+        (LocalLinkpointLook.current.listSpacing * 0.5f).coerceIn(0.dp, 8.dp),
+    ),
     horizontalAlignment: Alignment.Horizontal = Alignment.Start,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val adaptiveWidthModifier = if (baseWidth != null) {
-        Modifier.width(rememberAdaptiveRailWidth(baseWidth))
+    val resolvedBaseWidth = packGeometry?.let(::resolvePackRailBaseWidth) ?: baseWidth
+    val adaptiveWidthModifier = if (resolvedBaseWidth != null) {
+        Modifier.width(rememberAdaptiveRailWidth(resolvedBaseWidth))
     } else {
         Modifier
     }
@@ -673,16 +1008,53 @@ internal fun ScrollableShellRail(
 internal fun ShellTopBarFrame(
     host: ViewerHost,
     modifier: Modifier = Modifier,
+    containerModifier: Modifier = Modifier,
     applyStatusBarsPadding: Boolean = true,
+    applySurfaceTreatment: Boolean = false,
+    containerColor: Color = Color.Unspecified,
+    contentColor: Color = Color.Unspecified,
+    shape: Shape = RectangleShape,
+    border: BorderStroke? = null,
+    tonalElevation: Dp = 0.dp,
+    shadowElevation: Dp = 0.dp,
+    glassAlpha: Float = 0.82f,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(
-        modifier = modifier
+    if (!applySurfaceTreatment) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .then(if (applyStatusBarsPadding) Modifier.safeTopBarPadding() else Modifier),
+        ) {
+            ErrorRecoveryBanner(host)
+            content()
+        }
+        return
+    }
+    val cs = MaterialTheme.colorScheme
+    val fallbackColor = if (containerColor != Color.Unspecified) containerColor else cs.surfaceContainer
+    val resolvedContentColor = if (contentColor != Color.Unspecified) contentColor else cs.onSurface
+    DecoratedChromeSurface(
+        color = fallbackColor,
+        contentColor = resolvedContentColor,
+        shape = shape,
+        border = border,
+        tonalElevation = tonalElevation,
+        shadowElevation = shadowElevation,
+        applySurfaceTreatment = true,
+        glassAlpha = glassAlpha,
+        modifier = Modifier
             .fillMaxWidth()
-            .then(if (applyStatusBarsPadding) Modifier.safeTopBarPadding() else Modifier),
+            .then(containerModifier),
     ) {
-        ErrorRecoveryBanner(host)
-        content()
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .then(if (applyStatusBarsPadding) Modifier.safeTopBarPadding() else Modifier),
+        ) {
+            ErrorRecoveryBanner(host)
+            content()
+        }
     }
 }
 
@@ -721,10 +1093,10 @@ internal fun ShellTitleHeading(
 @Composable
 internal fun ShellTabSurface(
     selected: Boolean,
-    shape: Shape,
     color: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    shape: Shape = LocalLinkpointLook.current.navIndicatorShape,
     contentColor: Color = LocalContentColor.current,
     border: BorderStroke? = null,
     contentAlignment: Alignment = Alignment.Center,

@@ -23,7 +23,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,14 +43,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.net.MapBlockInfo
+import app.linkpoint.core.tools.MapTiles
 import app.linkpoint.core.tools.ResolvedLandmark
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.RegionHealthBadge
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import java.util.Locale
 import java.util.UUID
 
 /** Pure filtering, sorting, and viewport pin projection logic for World Map Landmarks. */
@@ -61,6 +66,7 @@ internal object WorldMapLandmarksLogic {
         favorites: List<InventoryItem>,
         allLandmarks: List<InventoryItem>,
         inv: InventoryState,
+        locale: Locale = Locale.getDefault(),
     ): List<ResolvedLandmark> {
         val favIds = favorites.map { it.id }.toHashSet()
         val combined = LinkedHashMap<UUID, ResolvedLandmark>()
@@ -90,7 +96,8 @@ internal object WorldMapLandmarksLogic {
         }
         return combined.values.sortedWith(
             compareByDescending<ResolvedLandmark> { it.isFavorite }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
+                .thenBy(LocaleFormatters.stringComparator(locale = locale)) { it.name }
+                .thenBy { it.itemId },
         )
     }
 
@@ -135,6 +142,8 @@ internal fun WorldMapLandmarksPanel(
     onEditLandmark: ((ResolvedLandmark) -> Unit)? = null,
     onDeleteLandmark: ((ResolvedLandmark) -> Unit)? = null,
     canMutateLandmark: (ResolvedLandmark) -> Boolean = { true },
+    mapBlocks: Map<Pair<Int, Int>, MapBlockInfo> = emptyMap(),
+    mapBlocksFetchedAtMs: Long = 0L,
 ) {
     val cs = MaterialTheme.colorScheme
     var filterQuery by rememberSaveable { mutableStateOf("") }
@@ -233,7 +242,7 @@ internal fun WorldMapLandmarksPanel(
                             val subtitle = when (lm.status) {
                                 ResolvedLandmark.Status.RESOLVED -> {
                                     val regionLabel = lm.regionName?.takeIf { it.isNotBlank() }
-                                        ?: "Grid ${lm.gridX}, ${lm.gridY}"
+                                        ?: stringResource(R.string.world_map_grid_coords_fallback, lm.gridX ?: 0, lm.gridY ?: 0)
                                     "$regionLabel (${lm.localX.toInt()}, ${lm.localY.toInt()}, ${lm.localZ.toInt()})"
                                 }
 
@@ -284,6 +293,23 @@ internal fun WorldMapLandmarksPanel(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                    val regionHealth = if (
+                                        lm.status == ResolvedLandmark.Status.RESOLVED &&
+                                        lm.gridX != null &&
+                                        lm.gridY != null
+                                    ) {
+                                        MapTiles.regionHealth(
+                                            mapBlocks[lm.gridX to lm.gridY],
+                                            mapBlocksFetchedAtMs,
+                                            System.currentTimeMillis(),
+                                        )
+                                    } else {
+                                        MapTiles.RegionHealth.UNKNOWN
+                                    }
+                                    RegionHealthBadge(
+                                        health = regionHealth,
+                                        testTag = "world_map_landmark_health_${lm.itemId}",
+                                    )
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -331,7 +357,7 @@ internal fun WorldMapLandmarksPanel(
                                                     tint = cs.onSurfaceVariant,
                                                 )
                                             }
-                                            DropdownMenu(
+                                            ThemedDropdownMenu(
                                                 expanded = menuExpanded,
                                                 onDismissRequest = { menuExpanded = false },
                                             ) {

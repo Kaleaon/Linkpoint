@@ -4,6 +4,10 @@ import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.tools.MapTiles
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.floor
 
@@ -67,8 +71,10 @@ data class ChatEntry(
     val timestampMs: Long,
     /** Resolved conversation peer name (recipient on outgoing IMs, sender on incoming IMs). */
     val peerName: String? = null,
-    /** True when hydrated from persisted local chat logs rather than received live in this session. */
+    /** True when hydrated from persisted local chat logs or server history rather than received live in this session. */
     val isHistorical: Boolean = false,
+    /** Server-assigned UUIDv1 message identifier when known (e.g. Second Life 26.5 direct message history). */
+    val serverMessageId: String? = null,
 )
 
 /** Session-scoped unread chat counts derived from per-channel message ID read cursors. */
@@ -179,6 +185,60 @@ data class NearbyAvatar(
     val distance: Double?,
 )
 
+/** Standard Second Life region and estate flag bitmasks (`llregionflags.h`). */
+object RegionFlags {
+    const val ALLOW_DAMAGE: Long = 1L shl 0
+    const val ALLOW_LANDMARK: Long = 1L shl 1
+    const val ALLOW_SET_HOME: Long = 1L shl 2
+    const val RESET_HOME_ON_TELEPORT: Long = 1L shl 3
+    const val SUN_FIXED: Long = 1L shl 4
+    const val ALLOW_ACCESS_OVERRIDE: Long = 1L shl 5
+    const val BLOCK_TERRAFORM: Long = 1L shl 6
+    const val BLOCK_LAND_RESELL: Long = 1L shl 7
+    const val SANDBOX: Long = 1L shl 8
+    const val DISABLE_COLLISIONS: Long = 1L shl 12
+    const val DISABLE_SCRIPTS: Long = 1L shl 13
+    const val DISABLE_PHYSICS: Long = 1L shl 14
+    const val EXTERNALLY_VISIBLE: Long = 1L shl 15
+    const val MAINLAND_VISIBLE: Long = 1L shl 16
+    const val PUBLIC_ALLOWED: Long = 1L shl 17
+    const val BLOCK_DWELL: Long = 1L shl 18
+    const val NO_FLY: Long = 1L shl 19
+    const val ALLOW_DIRECT_TELEPORT: Long = 1L shl 20
+    const val ESTATE_SKIP_SCRIPTS: Long = 1L shl 21
+    const val RESTRICT_PUSHOBJECT: Long = 1L shl 22
+    const val DENY_ANONYMOUS: Long = 1L shl 23
+    const val ALLOW_PARCEL_CHANGES: Long = 1L shl 26
+    const val BLOCK_FLYOVER: Long = 1L shl 27
+    const val ALLOW_VOICE: Long = 1L shl 28
+    const val BLOCK_PARCEL_SEARCH: Long = 1L shl 29
+    const val DENY_AGEUNVERIFIED: Long = 1L shl 30
+    const val ALLOW_ENVIRONMENT_OVERRIDE: Long = 1L shl 31
+}
+
+/** Bitmask flags for outgoing `EstateOwnerMessage("estateaccessdelta", ...)` commands (`llregionflags.h`). */
+object EstateAccessDeltaFlags {
+    const val APPLY_TO_ALL_ESTATES: Int = 1
+    const val APPLY_TO_MANAGED_ESTATES: Int = 2
+    const val ALLOWED_AGENT_ADD: Int = 4
+    const val ALLOWED_AGENT_REMOVE: Int = 8
+    const val ALLOWED_GROUP_ADD: Int = 16
+    const val ALLOWED_GROUP_REMOVE: Int = 32
+    const val BANNED_AGENT_ADD: Int = 64
+    const val BANNED_AGENT_REMOVE: Int = 128
+    const val MANAGER_ADD: Int = 256
+    const val MANAGER_REMOVE: Int = 512
+    const val NO_REPLY: Int = 1024
+}
+
+/** Bitmask flags carried in incoming `EstateOwnerMessage("setaccess", ...)` replies. */
+object EstateAccessListFlags {
+    const val ALLOWED_AGENTS: Int = 1
+    const val ALLOWED_GROUPS: Int = 2
+    const val BANNED_AGENTS: Int = 4
+    const val MANAGERS: Int = 8
+}
+
 data class RegionInfo(
     val name: String?,
     val access: Int?,
@@ -192,10 +252,131 @@ data class RegionInfo(
     val isEstateManager: Boolean = false,
     /** Region UUID from `RegionHandshake.RegionInfo2.RegionID`, when provided. */
     val regionId: UUID? = null,
+    /** 32-bit region flags from `RegionHandshake` or `RegionInfo`. */
+    val regionFlags: Long = 0L,
+    /** 64-bit extended region flags from `RegionHandshake.RegionInfo4` or `RegionInfo.RegionInfo3`. */
+    val regionFlagsExtended: Long = 0L,
+    /** Estate ID from `RegionInfo` (Low 142). */
+    val estateId: Long = 0L,
+    /** Maximum concurrent agents allowed in the region (`MaxAgents` / `MaxAgents32`). */
+    val maxAgents: Int = 0,
+    /** Region prim/object bonus multiplier (`ObjectBonusFactor`). */
+    val objectBonusFactor: Float = 1f,
+    /** Parent estate ID from `RegionInfo` (Low 142). */
+    val parentEstateId: Long = 0L,
+    /** Simulator billable factor from `RegionInfo`. */
+    val billableFactor: Float = 1f,
+    /** Terrain raise/lower limits in metres from `RegionInfo`. */
+    val terrainRaiseLimit: Float = 4f,
+    val terrainLowerLimit: Float = -4f,
+    /** Price per square metre from `RegionInfo`. */
+    val pricePerMeter: Int = 0,
+    /** Whether the region uses estate sun settings. */
+    val useEstateSun: Boolean = true,
+    /** Fixed sun hour when `useEstateSun` is false. */
+    val sunHour: Float = 0f,
+    /** Simulator product SKU and human-readable product name from `RegionInfo2`. */
+    val productSku: String = "",
+    val productName: String = "",
+    /** Hard simulator limits from `RegionInfo2`. */
+    val hardMaxAgents: Int = 0,
+    val hardMaxObjects: Int = 0,
 ) {
     /** Region grid coordinates (region index, not metres) from the region handle. */
     val gridX: Int get() = ((handle ushr 32) / 256).toInt()
     val gridY: Int get() = ((handle and 0xFFFFFFFFL) / 256).toInt()
+
+    /** Effective region flags combining 64-bit extended flags with 32-bit base flags. */
+    val effectiveRegionFlags: Long
+        get() = if (regionFlagsExtended != 0L) regionFlagsExtended else regionFlags
+
+    val blockTerraform: Boolean get() = (effectiveRegionFlags and RegionFlags.BLOCK_TERRAFORM) != 0L
+    val blockFly: Boolean get() = (effectiveRegionFlags and RegionFlags.NO_FLY) != 0L
+    val allowDamage: Boolean get() = (effectiveRegionFlags and RegionFlags.ALLOW_DAMAGE) != 0L
+    val restrictPushObject: Boolean get() = (effectiveRegionFlags and RegionFlags.RESTRICT_PUSHOBJECT) != 0L
+    val allowLandResell: Boolean get() = (effectiveRegionFlags and RegionFlags.BLOCK_LAND_RESELL) == 0L
+    val allowParcelChanges: Boolean get() = (effectiveRegionFlags and RegionFlags.ALLOW_PARCEL_CHANGES) != 0L
+    val blockFlyOver: Boolean get() = (effectiveRegionFlags and RegionFlags.BLOCK_FLYOVER) != 0L
+    val disableScripts: Boolean get() = (effectiveRegionFlags and RegionFlags.DISABLE_SCRIPTS) != 0L
+    val disableCollisions: Boolean get() = (effectiveRegionFlags and RegionFlags.DISABLE_COLLISIONS) != 0L
+    val disablePhysics: Boolean get() = (effectiveRegionFlags and RegionFlags.DISABLE_PHYSICS) != 0L
+}
+
+/** Reactive estate access lists populated from incoming `EstateOwnerMessage` replies. */
+data class EstateAccessState(
+    val estateId: Long = 0L,
+    val allowedAgents: List<UUID> = emptyList(),
+    val allowedGroups: List<UUID> = emptyList(),
+    val bannedAgents: List<UUID> = emptyList(),
+    val managers: List<UUID> = emptyList(),
+    val loaded: Boolean = false,
+)
+
+/** Reactive estate-level settings populated from incoming `estateupdateinfo` replies. */
+data class EstateSettingsState(
+    val estateId: Long = 0L,
+    val parentEstateId: Long = 0L,
+    val estateName: String = "",
+    val estateOwnerId: UUID? = null,
+    val estateFlags: Long = 0L,
+    val sunHour: Float = 0f,
+    val covenantId: UUID? = null,
+    val covenantTimestamp: Long = 0L,
+    val abuseEmail: String = "",
+    val loaded: Boolean = false,
+) {
+    val publicAccess: Boolean get() = (estateFlags and RegionFlags.EXTERNALLY_VISIBLE) != 0L
+    val allowDirectTeleport: Boolean get() = (estateFlags and RegionFlags.ALLOW_DIRECT_TELEPORT) != 0L
+    val denyAnonymous: Boolean get() = (estateFlags and RegionFlags.DENY_ANONYMOUS) != 0L
+    val denyAgeUnverified: Boolean get() = (estateFlags and RegionFlags.DENY_AGEUNVERIFIED) != 0L
+    val allowVoiceChat: Boolean get() = (estateFlags and RegionFlags.ALLOW_VOICE) != 0L
+    val blockFlyOver: Boolean get() = (estateFlags and RegionFlags.BLOCK_FLYOVER) != 0L
+    val sunFixed: Boolean get() = (estateFlags and RegionFlags.SUN_FIXED) != 0L
+    val allowAccessOverride: Boolean get() = (estateFlags and RegionFlags.ALLOW_ACCESS_OVERRIDE) != 0L
+}
+
+/** Typed decoded payload for incoming `EstateOwnerMessage` (Low 260) replies. */
+sealed class EstateOwnerReply {
+    data class EstateUpdateInfo(
+        val estateName: String,
+        val estateOwnerId: UUID?,
+        val estateId: Long,
+        val estateFlags: Long,
+        val sunHour: Float = 0f,
+        val parentEstateId: Long = 0L,
+        val covenantId: UUID? = null,
+        val covenantTimestamp: Long = 0L,
+        val abuseEmail: String = "",
+    ) : EstateOwnerReply()
+
+    data class SetAccess(
+        val estateId: Long,
+        val flags: Int,
+        val allowedAgents: List<UUID>? = null,
+        val allowedGroups: List<UUID>? = null,
+        val bannedAgents: List<UUID>? = null,
+        val managers: List<UUID>? = null,
+    ) : EstateOwnerReply()
+
+    data class SetManagers(
+        val estateId: Long?,
+        val managers: List<UUID>,
+    ) : EstateOwnerReply()
+
+    data class SetAllowedGroups(
+        val estateId: Long?,
+        val allowedGroups: List<UUID>,
+    ) : EstateOwnerReply()
+
+    data class SetBanned(
+        val estateId: Long?,
+        val bannedAgents: List<UUID>,
+    ) : EstateOwnerReply()
+
+    data class Unknown(
+        val method: String,
+        val params: List<String>,
+    ) : EstateOwnerReply()
 }
 
 /** Terrain texturing parameters from the region handshake. */
@@ -215,22 +396,307 @@ class TerrainInfo(
 
 enum class ConnectionState { DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING, LOGGING_OUT }
 
+/**
+ * Pure-JVM typed reason for [ViewerNotice.Disconnected], mapped exhaustively to localized Android
+ * string resources in `:app` while [ViewerNotice.Disconnected.debugMessage] retains raw English.
+ */
+sealed interface DisconnectReason {
+    data object SimulatorUnresponsive : DisconnectReason
+    data object EventQueueExpired : DisconnectReason
+    data object CapabilitiesExpired : DisconnectReason
+    data class CapabilitiesUnreachable(val detail: String? = null) : DisconnectReason
+    data object EventQueueUnresponsive : DisconnectReason
+    data class KickedByGrid(val gridMessage: String) : DisconnectReason
+    data class Other(val detail: String) : DisconnectReason
+
+    companion object {
+        fun fromLegacyReason(reason: String, kicked: Boolean = false): DisconnectReason {
+            if (kicked) return KickedByGrid(reason)
+            val trimmed = reason.trim()
+            return when {
+                trimmed.isEmpty() || trimmed.equals("The simulator stopped responding", ignoreCase = true) ->
+                    SimulatorUnresponsive
+
+                trimmed.equals("The region's event queue expired (HTTP 404)", ignoreCase = true) ->
+                    EventQueueExpired
+
+                trimmed.equals("The region's capabilities expired and could not be restored", ignoreCase = true) ->
+                    CapabilitiesExpired
+
+                trimmed.startsWith("Could not reach the region's capabilities:", ignoreCase = true) ->
+                    CapabilitiesUnreachable(trimmed.substringAfter(':').trim().takeIf { it.isNotEmpty() })
+
+                trimmed.equals("The region's event queue stopped responding and could not be restored", ignoreCase = true) ->
+                    EventQueueUnresponsive
+
+                else -> Other(trimmed)
+            }
+        }
+    }
+}
+
+/** Pure-JVM action kind for world object target validation errors. */
+enum class WorldObjectAction {
+    DELETE,
+    TAKE,
+    TAKE_COPY,
+    RETURN,
+    TRASH,
+    ATTACH,
+}
+
+/** Pure-JVM inventory creation target kind for library/trash/COF restrictions. */
+enum class InventoryCreationKind {
+    FOLDER,
+    NOTECARD,
+    SCRIPT,
+    WEARABLE,
+    GESTURE,
+    UPLOAD,
+    LANDMARK,
+}
+
+/** Pure-JVM action blocked on read-only Library items. */
+enum class LibraryItemAction {
+    MODIFY,
+    RENAME,
+    SHARE,
+    MOVE,
+    MOVE_TO_TRASH,
+    DELETE,
+    ADD_TO_OBJECT,
+}
+
+/** Pure-JVM action blocked on items inside Current Outfit Folder. */
+enum class CurrentOutfitItemAction {
+    RENAME,
+    MOVE,
+    MOVE_TO_TRASH,
+    COPY,
+    CREATE_LINK,
+    DELETE,
+}
+
+/** Pure-JVM editable inventory item kind for notecard/script/gesture edit checks. */
+enum class EditableInventoryItemKind {
+    NOTECARD,
+    SCRIPT,
+    GESTURE,
+}
+
+/** Pure-JVM issue preventing editing an inventory item. */
+enum class EditableInventoryItemIssue {
+    LINK_TARGET_NOT_LOADED,
+    LIBRARY_READ_ONLY,
+    IN_TRASH,
+    NO_MODIFY,
+}
+
+/** Pure-JVM action blocked while an inventory item is in Trash. */
+enum class TrashBlockedAction {
+    COPY,
+    CREATE_LINK,
+    WEAR,
+    ATTACH,
+    REZ,
+    ACTIVATE_GESTURE,
+    PLAY_GESTURE,
+}
+
+/** Pure-JVM inventory mutation operation for failure notices. */
+enum class InventoryMutationOp {
+    PIN_FAVORITE,
+    UNPIN_FAVORITE,
+    CREATE_FOLDER,
+    RENAME_FOLDER,
+    MOVE_FOLDER,
+    DELETE_FOLDER,
+    RENAME_ITEM,
+    MOVE_ITEM,
+    COPY_ITEM,
+    DELETE_ITEM,
+    EMPTY_FOLDER,
+    REMOVE_OUTFIT_ITEM,
+}
+
+/** Pure-JVM outfit folder action for COF/Trash validation notices. */
+enum class OutfitFolderAction {
+    WEAR,
+    REMOVE,
+    UPDATE,
+}
+
+/** Pure-JVM failure kind for Current Outfit Folder server sync. */
+enum class CofSyncFailureKind {
+    SAVE_LINK,
+    REFRESH_AFTER_CREATE,
+    SAVE_LAYER_ORDER,
+    LOAD_BEFORE_UPDATE,
+    DELETE_LINK,
+}
+
+/**
+ * Pure-JVM typed reason for [ViewerNotice.Error] and [ViewerNotice.Info], mapped exhaustively
+ * to localized Android string resources in `:app` while `debugMessage` retains raw English.
+ */
+sealed interface SessionNoticeReason {
+    data object NotConnected : SessionNoticeReason
+    data object RlvaEnvironmentRestricted : SessionNoticeReason
+    data object RlvaPublicChatRestricted : SessionNoticeReason
+    data object RlvaTeleportLocationRestricted : SessionNoticeReason
+    data object RlvaTeleportHomeRestricted : SessionNoticeReason
+    data object RlvaTeleportLandmarkRestricted : SessionNoticeReason
+    data object RlvaTeleportSeatedRestricted : SessionNoticeReason
+    data object RlvaTeleportLureRestricted : SessionNoticeReason
+    data object RlvaFlyingRestricted : SessionNoticeReason
+    data object RlvaSittingRestricted : SessionNoticeReason
+    data object RlvaGroundSittingRestricted : SessionNoticeReason
+    data object RlvaStandingUpRestricted : SessionNoticeReason
+    data object RlvaAlwaysRunRestricted : SessionNoticeReason
+    data object RlvaOutfitRestricted : SessionNoticeReason
+    data object RlvaShapeRestricted : SessionNoticeReason
+    data class RlvaTouchDistanceExceeded(val maxMeters: Float) : SessionNoticeReason
+    data class RlvaSitDistanceExceeded(val maxMeters: Float) : SessionNoticeReason
+    data class RlvaRemoveWearableRestricted(val wearableType: WearableType) : SessionNoticeReason
+    data class RlvaReorderWearableRestricted(val wearableType: WearableType) : SessionNoticeReason
+    data class RlvaAllClothingRestricted(val lockedCount: Int) : SessionNoticeReason
+    data class RlvaAllOutfitItemsRestricted(val folderName: String, val lockedCount: Int) : SessionNoticeReason
+    data class RlvaAllAttachmentsRestricted(val lockedCount: Int) : SessionNoticeReason
+    data object RlvaAttachDefaultPointRestricted : SessionNoticeReason
+    data object RlvaAttachObjectsRestricted : SessionNoticeReason
+    data class RlvaAttachPointRestricted(val pointLabel: String) : SessionNoticeReason
+    data object RlvaReplaceAttachmentsRestricted : SessionNoticeReason
+    data class RlvaReplaceAttachmentOnPointRestricted(val pointLabel: String) : SessionNoticeReason
+    data class RlvaReplaceLockedAttachmentOnPointRestricted(val pointLabel: String) : SessionNoticeReason
+    data object RlvaReplaceDefaultPointRestricted : SessionNoticeReason
+    data object RlvaDetachRestricted : SessionNoticeReason
+    data object RlvaDetachLockedAttachmentRestricted : SessionNoticeReason
+    data class RlvaDetachPointRestricted(val pointLabel: String) : SessionNoticeReason
+    data class RlvaAttachSharedFolderRestricted(val folderPath: String) : SessionNoticeReason
+    data class RlvaDetachSharedFolderRestricted(val folderPath: String) : SessionNoticeReason
+    data object RlvaRezRestricted : SessionNoticeReason
+    data object RlvaShareRestricted : SessionNoticeReason
+    data object TeleportTimedOut : SessionNoticeReason
+    data class TeleportFailed(val detail: String? = null) : SessionNoticeReason
+    data object CircuitRequestUnanswered : SessionNoticeReason
+    data object EventQueueGone : SessionNoticeReason
+    data class EventQueueError(val detail: String) : SessionNoticeReason
+    data object CapabilitiesExpiredRestoring : SessionNoticeReason
+    data class CapabilitiesUnreachable(val detail: String? = null) : SessionNoticeReason
+    data class RegionCrossingFailed(val detail: String? = null) : SessionNoticeReason
+    data class RegionRestartCancelled(val regionName: String? = null, val serverDetail: String? = null) : SessionNoticeReason
+    data object StandUpBeforeFlying : SessionNoticeReason
+    data object UnableToSitOnObject : SessionNoticeReason
+    data object ResidentNotInRegion : SessionNoticeReason
+    data object ResidentNotNearbyToFollow : SessionNoticeReason
+    data object ParcelDetailsUnavailableForTeleport : SessionNoticeReason
+    data class DestinationCoordinatesUnavailable(val destinationName: String) : SessionNoticeReason
+    data object GroupEjectFailed : SessionNoticeReason
+    data object GroupJoinFailed : SessionNoticeReason
+    data object GroupLeaveFailed : SessionNoticeReason
+    data class GroupBanRequestHttpFailed(val statusCode: Int) : SessionNoticeReason
+    data class GroupBanRequestFailed(val detail: String? = null) : SessionNoticeReason
+    data class GroupServerMessage(val message: String) : SessionNoticeReason
+    data object GroupLandContributionNegative : SessionNoticeReason
+    data class PaymentFailed(val serverDetail: String? = null) : SessionNoticeReason
+    data class InsufficientLindenBalance(val requiredAmount: Int, val currentBalance: Int) : SessionNoticeReason
+    data class CannotTargetAvatar(val action: WorldObjectAction) : SessionNoticeReason
+    data class CannotTargetWornAttachment(val action: WorldObjectAction) : SessionNoticeReason
+    data object NoModifyPermissionForObject : SessionNoticeReason
+    data object NoModifyPermissionForScript : SessionNoticeReason
+    data class LibraryFolderReadOnly(val folderName: String? = null) : SessionNoticeReason
+    data class LibraryFolderCannotEmpty(val folderName: String) : SessionNoticeReason
+    data class SystemFolderProtected(val folderName: String) : SessionNoticeReason
+    data class SystemFolderCannotEmpty(val folderName: String) : SessionNoticeReason
+    data object CurrentOutfitFoldersProtected : SessionNoticeReason
+    data class CannotCreateInLibrary(val kind: InventoryCreationKind) : SessionNoticeReason
+    data object CannotCreateInCurrentOutfit : SessionNoticeReason
+    data class CannotCreateInTrash(val kind: InventoryCreationKind) : SessionNoticeReason
+    data class LibraryItemReadOnly(val action: LibraryItemAction) : SessionNoticeReason
+    data class CurrentOutfitItemProtected(val action: CurrentOutfitItemAction) : SessionNoticeReason
+    data class EditableInventoryItemError(
+        val itemKind: EditableInventoryItemKind,
+        val issue: EditableInventoryItemIssue,
+    ) : SessionNoticeReason
+    data object DestinationFolderNotFound : SessionNoticeReason
+    data object CannotPlaceInLibrary : SessionNoticeReason
+    data object CannotPlaceInCurrentOutfit : SessionNoticeReason
+    data object UseMoveToTrashForTrash : SessionNoticeReason
+    data class CannotMoveFolderIntoSelf(val folderName: String? = null) : SessionNoticeReason
+    data class ItemInTrashBeforeAction(val itemName: String, val action: TrashBlockedAction) : SessionNoticeReason
+    data class CannotCopyInventoryLink(val itemName: String) : SessionNoticeReason
+    data class NoCopyPermission(val itemName: String) : SessionNoticeReason
+    data class InventoryMutationFailed(val operation: InventoryMutationOp, val detail: String? = null) : SessionNoticeReason
+    data object PersonalInventoryNotReady : SessionNoticeReason
+    data object InventoryRootUnavailable : SessionNoticeReason
+    data class CopyToMyInventoryFailed(val itemName: String, val detail: String? = null) : SessionNoticeReason
+    data class CopySkippedItems(val count: Int, val sourceName: String) : SessionNoticeReason
+    data class CreatePersonalFolderFailed(val folderName: String, val detail: String? = null) : SessionNoticeReason
+    data class ItemCannotBeRezzed(val itemName: String) : SessionNoticeReason
+    data class RezLinkOpenOriginalFolderFirst(val itemName: String) : SessionNoticeReason
+    data class ItemAlreadyBeingRezzed(val itemName: String) : SessionNoticeReason
+    data object OutfitOperationInProgress : SessionNoticeReason
+    data class BrokenOutfitLinksSkipped(val count: Int) : SessionNoticeReason
+    data class LinkedItemLoadFailed(val itemName: String, val detail: String? = null) : SessionNoticeReason
+    data object WearablesSyncingFromServer : SessionNoticeReason
+    data class MaxWornWearablesExceeded(val maxWearables: Int) : SessionNoticeReason
+    data class CannotRemoveRequiredBodyPart(val wearableType: WearableType? = null) : SessionNoticeReason
+    data class CurrentOutfitFolderActionDisallowed(val action: OutfitFolderAction) : SessionNoticeReason
+    data class FolderInTrashBeforeOutfitAction(val action: OutfitFolderAction) : SessionNoticeReason
+    data class OutfitFolderLoadFailed(val detail: String? = null) : SessionNoticeReason
+    data object CofLoadFailedBeforeSave : SessionNoticeReason
+    data object CofLoadFailedBeforeUpdate : SessionNoticeReason
+    data class CreateOutfitFolderFailed(val outfitName: String, val detail: String? = null) : SessionNoticeReason
+    data class SaveOutfitAllLinksFailed(val outfitName: String, val linkCount: Int, val detail: String? = null) : SessionNoticeReason
+    data class SaveOutfitPartiallySaved(val outfitName: String, val savedCount: Int, val failedCount: Int) : SessionNoticeReason
+    data class UpdateOutfitPartiallyUpdated(val savedCount: Int, val failedCount: Int, val detail: String? = null) : SessionNoticeReason
+    data class UpdateOutfitLinksFailed(val detail: String? = null) : SessionNoticeReason
+    data class UpdateOutfitLayerOrderFailed(val detail: String? = null) : SessionNoticeReason
+    data class RemoveStaleOutfitLinksFailed(val detail: String? = null) : SessionNoticeReason
+    data object SomeStaleOutfitLinksNotRemoved : SessionNoticeReason
+    data class OutfitUpdatedRefreshFailed(val folderName: String, val detail: String? = null) : SessionNoticeReason
+    data class SaveShapeFailed(val isNewShape: Boolean, val detail: String? = null) : SessionNoticeReason
+    data class CofSyncFailed(val kind: CofSyncFailureKind) : SessionNoticeReason
+    data object GesturesDisabled : SessionNoticeReason
+    data class Generic(val detail: String) : SessionNoticeReason
+}
+
 sealed class ViewerNotice {
     data class Teleport(
         val text: String,
     ) : ViewerNotice()
 
+    data class Info(
+        val text: String,
+        val typedReason: SessionNoticeReason,
+    ) : ViewerNotice() {
+        /** Raw English diagnostic message preserved for telemetry logs and bug reports. */
+        val debugMessage: String get() = text
+    }
+
     data class Disconnected(
         val reason: String,
         val kicked: Boolean = false,
-    ) : ViewerNotice()
+        val typedReason: DisconnectReason = DisconnectReason.fromLegacyReason(reason, kicked),
+    ) : ViewerNotice() {
+        /** Raw English diagnostic reason preserved for telemetry logs and bug reports. */
+        val debugMessage: String get() = reason
+    }
 
     data class Error(
         val text: String,
+        val typedReason: SessionNoticeReason,
         val expectedUserError: Boolean = false,
         val reasonCode: String? = null,
         val transientRecovery: Boolean = false,
-    ) : ViewerNotice()
+    ) : ViewerNotice() {
+        /** Raw English diagnostic message preserved for telemetry logs and bug reports. */
+        val debugMessage: String get() = text
+    }
+
+    companion object {
+        const val REASON_BROKEN_OUTFIT_LINKS: String = "BROKEN_OUTFIT_LINKS"
+    }
 }
 
 data class InventoryFolder(
@@ -240,6 +706,7 @@ data class InventoryFolder(
     val typeDefault: Int,
     val version: Int,
     val descendents: Int = -1,
+    val thumbnailId: UUID? = null,
 ) {
     /** System root and default-typed folders (`typeDefault != -1`) except user outfits (`FT_OUTFIT = 47`) cannot be renamed, moved, or deleted. */
     val isProtectedDefault: Boolean get() = typeDefault != -1 && typeDefault != 47
@@ -274,6 +741,8 @@ data class InventoryItemPropertiesUpdate(
     val salePrice: Int? = null,
     val groupId: UUID? = null,
     val groupOwned: Boolean? = null,
+    val thumbnailId: UUID? = null,
+    val clearThumbnail: Boolean = false,
 )
 
 /** Progress snapshot for the throttled background inventory folder crawler. */
@@ -308,6 +777,7 @@ data class InventoryItem(
     val salePrice: Int = 0,
     val creationDate: Int = 0,
     val crc32: Long = 0L,
+    val thumbnailId: UUID? = null,
 ) {
     /** True when this entry is an inventory link (`AT_LINK = 24` or `AT_LINK_FOLDER = 25`). */
     val isLink: Boolean get() = assetType == 24 || assetType == 25
@@ -383,6 +853,9 @@ data class InventoryItem(
         creationDate = creationDate,
     )
 
+    /** Return a copy of this item with [crc32] refreshed from its current fields. */
+    fun withRecomputedCrc32(): InventoryItem = copy(crc32 = computeCrc32())
+
     companion object {
         /** Official Second Life inventory permission bits (`llpermissionsflags.h`). */
         const val PERM_TRANSFER = 0x00002000L
@@ -456,6 +929,12 @@ data class InventoryDeliveryEvent(
     val items: List<InventoryItem> = emptyList(),
 )
 
+/** Typed reason why an in-world object cannot be purchased as listed. */
+enum class InvalidObjectSaleReason {
+    /** The object's sale type or sale price is not a valid Second Life sale configuration. */
+    NOT_VALIDLY_LISTED_FOR_SALE,
+}
+
 /** Outcome of `ViewerSession.buyObject` / `buyObjectAsync`. */
 sealed class BuyObjectResult {
     data class Sent(
@@ -469,7 +948,7 @@ sealed class BuyObjectResult {
     ) : BuyObjectResult()
 
     data class InvalidSale(
-        val reason: String,
+        val saleReason: InvalidObjectSaleReason = InvalidObjectSaleReason.NOT_VALIDLY_LISTED_FOR_SALE,
     ) : BuyObjectResult()
 
     data object Disconnected : BuyObjectResult()
@@ -562,31 +1041,149 @@ enum class WearableType(
     }
 }
 
+/** Typed stage emitted while uploading or creating a wearable asset. */
+sealed interface AppearanceUploadStage {
+    data object UploadingShape : AppearanceUploadStage
+
+    data object SavingNewShape : AppearanceUploadStage
+
+    data class UploadingWearable(
+        val wearableType: WearableType,
+    ) : AppearanceUploadStage
+
+    data class SavingNewWearable(
+        val wearableType: WearableType,
+    ) : AppearanceUploadStage
+}
+
+/** Typed stage emitted while a simulator or legacy appearance bake is in flight. */
+enum class AppearanceBakeStage {
+    REQUESTING_GRID_BAKE,
+    SYNCING_BODY_SHAPE,
+    BAKING_APPEARANCE,
+}
+
+/** Typed outcome emitted when an appearance upload or bake succeeds. */
+sealed interface AppearanceSyncSuccessReason {
+    data object SyncedToGrid : AppearanceSyncSuccessReason
+
+    data object BakedOnGrid : AppearanceSyncSuccessReason
+
+    data object SyncedBodyShape : AppearanceSyncSuccessReason
+
+    data object SavedAndSyncedShape : AppearanceSyncSuccessReason
+
+    data class SavedNewShapeBaked(
+        val shapeName: String,
+    ) : AppearanceSyncSuccessReason
+
+    data class SavedNewShapeSynced(
+        val shapeName: String,
+    ) : AppearanceSyncSuccessReason
+
+    data class SavedBodyShape(
+        val shapeName: String,
+    ) : AppearanceSyncSuccessReason
+
+    data class SavedAndEquippedNewShape(
+        val shapeName: String,
+    ) : AppearanceSyncSuccessReason
+
+    data class SavedWearable(
+        val wearableType: WearableType,
+        val wearableName: String,
+    ) : AppearanceSyncSuccessReason
+
+    data class SavedWearableCopyBaked(
+        val wearableName: String,
+    ) : AppearanceSyncSuccessReason
+}
+
+/** Typed failure reason emitted when an appearance upload or bake fails. */
+sealed interface AppearanceSyncFailureReason {
+    /** Optional raw server or transport detail for diagnostics and localized fallback wrapping. */
+    val diagnosticDetail: String? get() = null
+
+    data object NotConnected : AppearanceSyncFailureReason
+
+    data object RlvaShapeRestricted : AppearanceSyncFailureReason
+
+    data object WornShapeMetadataUnavailable : AppearanceSyncFailureReason
+
+    data object WornShapeNoModify : AppearanceSyncFailureReason
+
+    data object ShapeUploadedBakeFailed : AppearanceSyncFailureReason
+
+    data object WearableUploadedBakeFailed : AppearanceSyncFailureReason
+
+    data class GridBakeHttpError(
+        val statusCode: Int,
+    ) : AppearanceSyncFailureReason
+
+    data class GridBakeRequestFailed(
+        val detail: String? = null,
+    ) : AppearanceSyncFailureReason {
+        override val diagnosticDetail: String? get() = detail
+    }
+
+    data class LegacyBakeFailed(
+        val detail: String? = null,
+    ) : AppearanceSyncFailureReason {
+        override val diagnosticDetail: String? get() = detail
+    }
+
+    data class ShapeSyncFailed(
+        val detail: String? = null,
+    ) : AppearanceSyncFailureReason {
+        override val diagnosticDetail: String? get() = detail
+    }
+
+    data class SaveShapeFailed(
+        val isNewShape: Boolean,
+        val detail: String? = null,
+    ) : AppearanceSyncFailureReason {
+        override val diagnosticDetail: String? get() = detail
+    }
+
+    data class SaveWearableFailed(
+        val isCopy: Boolean,
+        val detail: String? = null,
+    ) : AppearanceSyncFailureReason {
+        override val diagnosticDetail: String? get() = detail
+    }
+}
+
 /** Live status of shape upload and server-side or legacy avatar appearance baking. */
 sealed class AppearanceSyncState {
     /** No upload or bake is currently active. */
     data object Idle : AppearanceSyncState()
 
-    /** Serialized Shape wearable asset is being uploaded to the grid. */
+    /** Serialized wearable asset is being uploaded to the grid. */
     data class Uploading(
-        val message: String = "Uploading Shape wearable…",
+        val stage: AppearanceUploadStage = AppearanceUploadStage.UploadingShape,
     ) : AppearanceSyncState()
 
     /** Simulator bake (`UpdateAvatarAppearance` or legacy `AgentSetAppearance`) is in progress. */
     data class Baking(
-        val message: String = "Requesting grid bake…",
+        val stage: AppearanceBakeStage = AppearanceBakeStage.REQUESTING_GRID_BAKE,
     ) : AppearanceSyncState()
 
     /** Upload and/or bake completed and was accepted by the simulator. */
     data class Succeeded(
-        val message: String = "Appearance synced to grid",
+        val outcome: AppearanceSyncSuccessReason = AppearanceSyncSuccessReason.SyncedToGrid,
     ) : AppearanceSyncState()
 
-    /** Upload or bake failed, or the worn Shape requires saving as a new editable copy. */
+    /**
+     * Upload or bake failed, or the worn Shape requires saving as a new editable copy.
+     *
+     * When [persisted] is true, the wearable asset upload and equip/COF persistence already
+     * succeeded and only the subsequent grid rebake failed.
+     */
     data class Failed(
-        val message: String,
+        val failureReason: AppearanceSyncFailureReason,
         val requiresSaveAsNew: Boolean = false,
         val retryable: Boolean = true,
+        val persisted: Boolean = false,
     ) : AppearanceSyncState()
 
     /** True while an upload or bake operation is actively running. */
@@ -638,6 +1235,26 @@ sealed interface OutfitActionResult {
     data class Failed(
         val reason: String,
     ) : OutfitActionResult
+
+    /** Formats this outcome into a readable user-facing message while keeping [toString] structured for logs. */
+    fun toUserMessage(): String = when (this) {
+        is Success -> detail?.takeIf { it.isNotBlank() } ?: "Outfit action succeeded."
+
+        NotConnected -> "Not connected to Second Life. Connect first to make outfit changes."
+
+        is BlockedByRlva -> reason?.takeIf { it.isNotBlank() } ?: "Action is restricted by RLVa."
+
+        is MandatoryBodyPart -> wearableType?.let {
+            "Cannot remove required ${it.label} without a replacement."
+        } ?: "Cannot remove required body part without a replacement."
+
+        is UnsupportedItem -> detail?.takeIf { it.isNotBlank() }
+            ?: "This item type cannot be worn, attached, or rezzed."
+
+        is NotWorn -> detail?.takeIf { it.isNotBlank() } ?: "Item is not currently worn."
+
+        is Failed -> reason.takeIf { it.isNotBlank() } ?: "Outfit action failed."
+    }
 }
 
 /** Typed outcome for saving the current outfit into a new outfit folder. */
@@ -650,6 +1267,7 @@ sealed interface SaveOutfitResult {
         val linkedItemCount: Int,
         val unconfirmedItemCount: Int = 0,
         val cofUpdated: Boolean = true,
+        val skippedBrokenLinkCount: Int = 0,
     ) : SaveOutfitResult
 
     data class PartialFailure(
@@ -661,7 +1279,7 @@ sealed interface SaveOutfitResult {
     ) : SaveOutfitResult
 
     data class Failed(
-        val reason: String,
+        val failureReason: SessionNoticeReason,
         val rolledBack: Boolean = false,
     ) : SaveOutfitResult
 
@@ -1043,16 +1661,27 @@ data class InventoryState(
         inLibrary
     }
 
+    private val personalFoldersByTypeDefault: Map<Int, List<InventoryFolder>> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (folders.isEmpty()) return@lazy emptyMap()
+        val grouped = HashMap<Int, ArrayList<InventoryFolder>>()
+        for (folder in folders.values) {
+            if (folder.typeDefault < 0) continue
+            if (isLibraryFolder(folder.id)) continue
+            grouped.getOrPut(folder.typeDefault) { ArrayList(1) }.add(folder)
+        }
+        grouped
+    }
+
     private val trashFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        folders.values.firstOrNull { it.typeDefault == 14 && !isLibraryFolder(it.id) }?.id
+        personalSystemFolderId(14)
     }
 
     private val lostAndFoundFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        folders.values.firstOrNull { it.typeDefault == 16 && !isLibraryFolder(it.id) }?.id
+        personalSystemFolderId(16)
     }
 
     private val favoritesFolderIdCached: UUID? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        folders.values.firstOrNull { it.typeDefault == 23 }?.id
+        personalSystemFolderId(23)
     }
 
     private val trashSubtreeIds: Set<UUID> by lazy(LazyThreadSafetyMode.PUBLICATION) {
@@ -1128,6 +1757,14 @@ data class InventoryState(
      */
     fun resolveItem(item: InventoryItem): InventoryItem {
         if (item.assetType != 24) return item
+        // Landmark/link targets are already in the incremental landmark
+        // index: resolving a tracked chain (e.g. a Favorites AT_LINK to a
+        // loaded landmark, which automatic favorite resolution does on
+        // every crawl wave) must not build the full itemById map. Chains
+        // ending at an untracked or missing target fall through to the
+        // full lookup below, preserving the previous result exactly.
+        val tracked = landmarkIndex.resolveItem(item)
+        if (tracked.assetType != 24) return tracked
         var cur = item
         val visited = HashSet<UUID>()
         while (cur.assetType == 24 && visited.add(cur.id)) {
@@ -1140,6 +1777,8 @@ data class InventoryState(
     /** Return the target item UUID for an `AT_LINK` item, or `item.id` when direct/unresolved. */
     fun linkTargetId(item: InventoryItem): UUID {
         if (item.assetType != 24) return item.id
+        val tracked = landmarkIndex.resolveItem(item)
+        if (tracked.assetType != 24) return tracked.id
         var cur = item
         val visited = HashSet<UUID>()
         while (cur.assetType == 24 && visited.add(cur.id)) {
@@ -1148,6 +1787,26 @@ data class InventoryState(
             cur = next
         }
         return cur.id
+    }
+
+    /**
+     * Return the validated target item UUID for [item], or `null` when an `AT_LINK` has a null or
+     * zero (`00000000-0000-0000-0000-000000000000`) target UUID, forms a cycle, or when a direct
+     * item has a zero UUID.
+     */
+    fun validatedLinkTargetId(item: InventoryItem): UUID? {
+        val zeroUuid = UUID(0L, 0L)
+        if (item.assetType != 24) return item.id.takeUnless { it == zeroUuid }
+        var cur = item
+        val visited = HashSet<UUID>()
+        while (cur.assetType == 24) {
+            if (!visited.add(cur.id)) return null
+            val targetId = cur.assetId ?: return null
+            if (targetId == zeroUuid || targetId in visited) return null
+            val next = findItem(targetId) ?: return targetId
+            cur = next
+        }
+        return cur.id.takeUnless { it == zeroUuid }
     }
 
     /** Return the target folder UUID for an `AT_LINK_FOLDER` (`assetType == 25`) item when present in [folders]. */
@@ -1264,6 +1923,15 @@ data class InventoryState(
         }
     }
 
+    /** Returns the first personal (non-Library) system folder matching [typeDefault], or `null` if absent. */
+    fun personalSystemFolder(typeDefault: Int): InventoryFolder? = if (typeDefault < 0) null else personalFoldersByTypeDefault[typeDefault]?.firstOrNull()
+
+    /** Returns the UUID of the first personal (non-Library) system folder matching [typeDefault], or `null` if absent. */
+    fun personalSystemFolderId(typeDefault: Int): UUID? = personalSystemFolder(typeDefault)?.id
+
+    /** Returns all personal (non-Library) system folders matching [typeDefault] in folder iteration order. */
+    fun personalSystemFolders(typeDefault: Int): List<InventoryFolder> = if (typeDefault < 0) emptyList() else personalFoldersByTypeDefault[typeDefault].orEmpty()
+
     /** Returns the Trash system folder (`FT_TRASH = 14`), if present in the folder skeleton. */
     fun trashFolderId(): UUID? = trashFolderIdCached
 
@@ -1273,11 +1941,18 @@ data class InventoryState(
     /** Returns the Favorites system folder (`FT_FAVORITES = 23`), if present in the folder skeleton. */
     fun favoritesFolderId(): UUID? = favoritesFolderIdCached
 
+    /** Returns the Landmarks system folder (`FT_LANDMARK = 3`), if present in the folder skeleton. */
+    fun landmarksFolderId(): UUID? = personalSystemFolderId(3)
+
     /**
      * Extract landmark items from the `Favorites` system folder (`typeDefault == 23`),
      * resolving `AT_LINK` items through [landmarkIndex] without building [itemById].
+     *
+     * When [customOrder] is non-empty, items whose UUID appears in [customOrder] are placed first
+     * in that exact sequence, and any newly added or unlisted Favorites are appended in
+     * alphabetical order by lowercase name.
      */
-    fun extractFavoriteLandmarks(): List<InventoryItem> {
+    fun extractFavoriteLandmarks(customOrder: List<UUID> = emptyList()): List<InventoryItem> {
         val favFolderId = favoritesFolderId() ?: return emptyList()
         val index = landmarkIndex
         val candidates = index.candidatesByFolder[favFolderId] ?: return emptyList()
@@ -1288,9 +1963,233 @@ data class InventoryState(
             }
         }
         if (result.size > 1) {
-            result.sortBy { it.name.lowercase() }
+            if (customOrder.isEmpty()) {
+                result.sortBy { it.name.lowercase() }
+            } else {
+                val orderIndex = HashMap<UUID, Int>(customOrder.size)
+                for (id in customOrder) {
+                    if (id !in orderIndex) {
+                        orderIndex[id] = orderIndex.size
+                    }
+                }
+                result.sortWith { a, b ->
+                    val idxA = orderIndex[a.id]
+                    val idxB = orderIndex[b.id]
+                    when {
+                        idxA != null && idxB != null -> idxA.compareTo(idxB)
+                        idxA != null -> -1
+                        idxB != null -> 1
+                        else -> a.name.lowercase().compareTo(b.name.lowercase())
+                    }
+                }
+            }
         }
         return result
+    }
+
+    /**
+     * Extract a hierarchical landmark folder tree rooted at the personal `Landmarks` system folder
+     * (`typeDefault == 3`), excluding Trash and Library folders, and grouping non-Trash,
+     * non-Library landmarks outside `Landmarks` under a virtual `Other Folders` node.
+     */
+    fun extractLandmarkFolderTree(): LandmarkFolderTree {
+        val index = landmarkIndex
+        val trashId = trashFolderId()
+        val favId = favoritesFolderId()
+        val landmarksRootId = landmarksFolderId()?.takeIf {
+            it != trashId && !isFolderInTrash(it) && !isLibraryFolder(it)
+        }
+        val visitedLandmarksSubtree = HashSet<UUID>()
+        val folderPathByItemId = LinkedHashMap<UUID, String>()
+        val destinationFolders = ArrayList<LandmarkDestinationFolder>()
+        val seenAssetIds = HashSet<UUID>()
+        val seenNameDesc = HashSet<Pair<String, String>>()
+
+        fun directLandmarksIn(folderId: UUID): List<InventoryItem> {
+            val candidates = index.candidatesByFolder[folderId] ?: return emptyList()
+            val list = ArrayList<InventoryItem>(candidates.size)
+            for (item in candidates) {
+                val resolved = index.resolveItem(item)
+                if (effectiveAssetTypeForResolved(resolved) != 3) continue
+                list += item
+                resolved.assetId?.let {
+                    val _ = seenAssetIds.add(it)
+                }
+                val _ = seenNameDesc.add(item.name.lowercase() to item.description.lowercase())
+            }
+            if (list.size > 1) {
+                list.sortBy { it.name.lowercase() }
+            }
+            return list
+        }
+
+        fun buildSubfolderNode(
+            folderId: UUID,
+            parentPath: String,
+            uiDepth: Int,
+            pickerDepth: Int,
+        ): LandmarkFolderNode {
+            val _ = visitedLandmarksSubtree.add(folderId)
+            val folder = folders[folderId]
+            val folderName = folder?.name?.takeIf { it.isNotBlank() } ?: "Folder"
+            val path = if (parentPath.isEmpty()) folderName else "$parentPath / $folderName"
+            destinationFolders += LandmarkDestinationFolder(
+                folderId = folderId,
+                name = folderName,
+                path = path,
+                depth = pickerDepth,
+            )
+            val direct = directLandmarksIn(folderId)
+            for (item in direct) {
+                folderPathByItemId[item.id] = path
+            }
+            val childFolders = children(folderId)
+                .filter { child ->
+                    child.id !in visitedLandmarksSubtree &&
+                        child.id != trashId &&
+                        !isFolderInTrash(child.id) &&
+                        !isLibraryFolder(child.id)
+                }
+                .sortedBy { it.name.lowercase() }
+                .map { child ->
+                    buildSubfolderNode(
+                        folderId = child.id,
+                        parentPath = path,
+                        uiDepth = uiDepth + 1,
+                        pickerDepth = pickerDepth + 1,
+                    )
+                }
+            return LandmarkFolderNode(
+                folderId = folderId,
+                name = folderName,
+                path = path,
+                depth = uiDepth,
+                isVirtualOther = false,
+                isLoaded = folderId in loaded,
+                directLandmarks = direct,
+                subfolders = childFolders,
+            )
+        }
+
+        val rootLandmarks: List<InventoryItem>
+        val rootSubfolders: List<LandmarkFolderNode>
+        if (landmarksRootId != null) {
+            val _ = visitedLandmarksSubtree.add(landmarksRootId)
+            val rootName = folders[landmarksRootId]?.name?.takeIf { it.isNotBlank() } ?: "Landmarks"
+            destinationFolders += LandmarkDestinationFolder(
+                folderId = landmarksRootId,
+                name = rootName,
+                path = rootName,
+                depth = 0,
+            )
+            rootLandmarks = directLandmarksIn(landmarksRootId)
+            for (item in rootLandmarks) {
+                folderPathByItemId[item.id] = rootName
+            }
+            rootSubfolders = children(landmarksRootId)
+                .filter { child ->
+                    child.id !in visitedLandmarksSubtree &&
+                        child.id != trashId &&
+                        !isFolderInTrash(child.id) &&
+                        !isLibraryFolder(child.id)
+                }
+                .sortedBy { it.name.lowercase() }
+                .map { child ->
+                    buildSubfolderNode(
+                        folderId = child.id,
+                        parentPath = rootName,
+                        uiDepth = 0,
+                        pickerDepth = 1,
+                    )
+                }
+        } else {
+            rootLandmarks = emptyList()
+            rootSubfolders = emptyList()
+        }
+
+        fun folderPathFor(folderId: UUID): String {
+            val segments = ArrayList<String>()
+            var cur: UUID? = folderId
+            val seen = HashSet<UUID>()
+            while (cur != null && cur != rootId && seen.add(cur)) {
+                val folder = folders[cur] ?: break
+                val name = folder.name.trim()
+                if (name.isNotEmpty()) {
+                    segments += name
+                }
+                cur = folder.parentId
+            }
+            if (segments.isEmpty()) return "Other Folders"
+            segments.reverse()
+            return segments.joinToString(" / ")
+        }
+
+        val otherLandmarks = ArrayList<InventoryItem>()
+        for ((folderId, candidates) in index.candidatesByFolder) {
+            if (
+                folderId in visitedLandmarksSubtree ||
+                folderId == trashId ||
+                folderId == favId ||
+                isFolderInTrash(folderId) ||
+                isLibraryFolder(folderId)
+            ) {
+                continue
+            }
+            val checkOrphanLibrary = folderId !in folders
+            val pathLabel = folderPathFor(folderId)
+            for (item in candidates) {
+                if (checkOrphanLibrary && isLibraryItem(item)) continue
+                val resolved = index.resolveItem(item)
+                if (effectiveAssetTypeForResolved(resolved) != 3) continue
+                otherLandmarks += item
+                folderPathByItemId[item.id] = pathLabel
+                resolved.assetId?.let {
+                    val _ = seenAssetIds.add(it)
+                }
+                val _ = seenNameDesc.add(item.name.lowercase() to item.description.lowercase())
+            }
+        }
+        if (favId != null) {
+            val favCandidates = index.candidatesByFolder[favId]
+            if (favCandidates != null) {
+                val favLabel = folders[favId]?.name?.takeIf { it.isNotBlank() } ?: "Favorites"
+                for (item in favCandidates) {
+                    val resolved = index.resolveItem(item)
+                    if (effectiveAssetTypeForResolved(resolved) != 3) continue
+                    val resolvedAsset = resolved.assetId
+                    val alreadyPresent = (resolvedAsset != null && resolvedAsset in seenAssetIds) ||
+                        (item.name.lowercase() to item.description.lowercase()) in seenNameDesc
+                    if (!alreadyPresent) {
+                        otherLandmarks += item
+                        folderPathByItemId[item.id] = favLabel
+                    }
+                }
+            }
+        }
+        if (otherLandmarks.size > 1) {
+            otherLandmarks.sortBy { it.name.lowercase() }
+        }
+        val otherNode = if (otherLandmarks.isNotEmpty()) {
+            LandmarkFolderNode(
+                folderId = null,
+                name = "Other Folders",
+                path = "Other Folders",
+                depth = 0,
+                isVirtualOther = true,
+                isLoaded = true,
+                directLandmarks = otherLandmarks,
+            )
+        } else {
+            null
+        }
+        return LandmarkFolderTree(
+            rootFolderId = landmarksRootId,
+            rootLandmarks = rootLandmarks,
+            subfolders = rootSubfolders,
+            otherFoldersNode = otherNode,
+            folderPathByItemId = folderPathByItemId,
+            destinationFolders = destinationFolders,
+        )
     }
 
     /**
@@ -1340,10 +2239,10 @@ data class InventoryState(
     }
 
     /** Returns the Received Items / Marketplace inbox folder (`FT_INBOX = 50`), if present. */
-    fun receivedItemsFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 50 && !isLibraryFolder(it.id) }?.id
+    fun receivedItemsFolderId(): UUID? = personalSystemFolderId(50)
 
     /** Returns the Current Outfit folder (`FT_CURRENT_OUTFIT = 46`), if present. */
-    fun currentOutfitFolderId(): UUID? = folders.values.firstOrNull { it.typeDefault == 46 && !isLibraryFolder(it.id) }?.id
+    fun currentOutfitFolderId(): UUID? = personalSystemFolderId(46)
 
     /** Deduplicated list of all currently loaded items across loaded folders. Excludes Library items by default. */
     fun allLoadedItems(
@@ -1414,6 +2313,21 @@ data class InventoryState(
         return item.parentId in trashSubtreeIds
     }
 
+    /**
+     * True when [item] or its resolved `AT_LINK` target resides in Trash or inside a subfolder
+     * under Trash. Callers that have already resolved [item] may pass [resolved] to avoid a
+     * duplicate link lookup.
+     */
+    fun isItemOrTargetInTrash(
+        item: InventoryItem,
+        resolved: InventoryItem? = null,
+    ): Boolean {
+        if (trashFolderIdCached == null) return false
+        if (isItemInTrash(item)) return true
+        val target = resolved ?: resolveItem(item)
+        return target !== item && isItemInTrash(target)
+    }
+
     /** True when [folderId] is inside Trash (strictly below the Trash root itself). */
     fun isFolderInTrash(folderId: UUID): Boolean {
         val trash = trashFolderIdCached ?: return false
@@ -1442,43 +2356,68 @@ data class InventoryState(
     fun isItemInCurrentOutfit(item: InventoryItem): Boolean = isCurrentOutfitFolder(item.parentId)
 
     /**
-     * Returns a user-facing error message when [destinationFolderId] is not a valid destination for
-     * a move, copy, or link operation, or `null` when the destination is allowed.
+     * Typed counterpart of [destinationValidationError] for localized UI notices.
      *
      * Rejects:
      * - Unknown folder IDs not present in [folders]
+     * - Library folders (`isLibraryFolder`)
      * - Current Outfit (`typeDefault == 46`) and any of its descendants
      * - Trash (`typeDefault == 14`) and its descendants unless [allowTrash] is true
      * - [movingFolderId] itself or any of its descendants (to prevent folder cycles)
      */
-    fun destinationValidationError(
+    fun destinationValidationReason(
         destinationFolderId: UUID,
         movingFolderId: UUID? = null,
         allowTrash: Boolean = false,
-    ): String? {
+    ): SessionNoticeReason? {
         val destination = folders[destinationFolderId]
-            ?: return "Destination folder not found."
+            ?: return SessionNoticeReason.DestinationFolderNotFound
         if (isLibraryFolder(destination.id)) {
-            return "Cannot place items or folders in the Library."
+            return SessionNoticeReason.CannotPlaceInLibrary
         }
         if (isInCurrentOutfit(destination.id)) {
-            return "Cannot place items or folders in Current Outfit."
+            return SessionNoticeReason.CannotPlaceInCurrentOutfit
         }
         if (!allowTrash) {
             val trash = trashFolderId()
             if (destination.typeDefault == 14 || (trash != null && isInSubtree(destination.id, trash))) {
-                return "Use Move to Trash to move items or folders into Trash."
+                return SessionNoticeReason.UseMoveToTrashForTrash
             }
         }
         if (movingFolderId != null && isInSubtree(destination.id, movingFolderId)) {
-            val movingName = folders[movingFolderId]?.name
-            return if (movingName != null) {
-                "Cannot move \"$movingName\" into itself or one of its subfolders."
-            } else {
-                "Cannot move a folder into itself or one of its subfolders."
-            }
+            return SessionNoticeReason.CannotMoveFolderIntoSelf(folders[movingFolderId]?.name)
         }
         return null
+    }
+
+    fun destinationValidationError(
+        destinationFolderId: UUID,
+        movingFolderId: UUID? = null,
+        allowTrash: Boolean = false,
+    ): String? = when (
+        val reason = destinationValidationReason(
+            destinationFolderId = destinationFolderId,
+            movingFolderId = movingFolderId,
+            allowTrash = allowTrash,
+        )
+    ) {
+        null -> null
+
+        SessionNoticeReason.DestinationFolderNotFound -> "Destination folder not found."
+
+        SessionNoticeReason.CannotPlaceInLibrary -> "Cannot place items or folders in the Library."
+
+        SessionNoticeReason.CannotPlaceInCurrentOutfit -> "Cannot place items or folders in Current Outfit."
+
+        SessionNoticeReason.UseMoveToTrashForTrash -> "Use Move to Trash to move items or folders into Trash."
+
+        is SessionNoticeReason.CannotMoveFolderIntoSelf -> if (reason.folderName != null) {
+            "Cannot move \"${reason.folderName}\" into itself or one of its subfolders."
+        } else {
+            "Cannot move a folder into itself or one of its subfolders."
+        }
+
+        else -> null
     }
 
     /** True when [destinationFolderId] satisfies [destinationValidationError]. */
@@ -1657,25 +2596,39 @@ data class InventoryState(
         query: String,
         knownNames: Map<UUID, String> = emptyMap(),
         resolved: InventoryItem = resolveItem(item),
+    ): Boolean = matchesSearchQuery(item, PreparedInventoryQuery.from(query), knownNames, resolved)
+
+    /**
+     * Returns true when [item] (or its resolved `AT_LINK` target [resolved]) matches
+     * [preparedQuery] against item name, description, item UUID, non-zero asset UUID, non-zero
+     * creator UUID, or cached creator name in [knownNames].
+     */
+    fun matchesSearchQuery(
+        item: InventoryItem,
+        preparedQuery: PreparedInventoryQuery,
+        knownNames: Map<UUID, String> = emptyMap(),
+        resolved: InventoryItem = resolveItem(item),
     ): Boolean {
-        val q = query.trim()
-        if (q.isEmpty()) return true
-        if (matchesSingleItemQuery(item, q, knownNames)) return true
-        return resolved !== item && matchesSingleItemQuery(resolved, q, knownNames)
+        if (preparedQuery.isEmpty) return true
+        if (matchesSingleItemQuery(item, preparedQuery, knownNames)) return true
+        return resolved !== item && matchesSingleItemQuery(resolved, preparedQuery, knownNames)
     }
 
     private fun matchesSingleItemQuery(
         candidate: InventoryItem,
-        trimmedQuery: String,
+        preparedQuery: PreparedInventoryQuery,
         knownNames: Map<UUID, String>,
     ): Boolean {
+        val trimmedQuery = preparedQuery.trimmed
         if (candidate.name.contains(trimmedQuery, ignoreCase = true)) return true
         if (candidate.description.contains(trimmedQuery, ignoreCase = true)) return true
-        if (candidate.id != ZERO_UUID && candidate.id.toString().contains(trimmedQuery, ignoreCase = true)) return true
-        val assetId = candidate.assetId
-        if (assetId != null && assetId != ZERO_UUID && assetId.toString().contains(trimmedQuery, ignoreCase = true)) return true
-        if (candidate.creatorId != ZERO_UUID) {
-            if (candidate.creatorId.toString().contains(trimmedQuery, ignoreCase = true)) return true
+        if (preparedQuery.canMatchUuid) {
+            if (candidate.id != ZERO_UUID && preparedQuery.matchesUuid(candidate.id)) return true
+            val assetId = candidate.assetId
+            if (assetId != null && assetId != ZERO_UUID && preparedQuery.matchesUuid(assetId)) return true
+            if (candidate.creatorId != ZERO_UUID && preparedQuery.matchesUuid(candidate.creatorId)) return true
+        }
+        if (knownNames.isNotEmpty() && candidate.creatorId != ZERO_UUID) {
             if (knownNames[candidate.creatorId]?.contains(trimmedQuery, ignoreCase = true) == true) return true
         }
         return false
@@ -1692,7 +2645,10 @@ data class InventoryState(
         sortOrder: InventorySortOrder = InventorySortOrder.NEWEST_FIRST,
         knownNames: Map<UUID, String> = emptyMap(),
     ): List<InventoryItem> {
-        val q = query.trim()
+        val preparedQuery = PreparedInventoryQuery.from(query)
+        val hasAssetTypes = assetTypes.isNotEmpty()
+        val hasQuery = preparedQuery.isNotEmpty
+        val needsResolve = hasAssetTypes || hasQuery
         val seen = HashSet<UUID>()
         val matches = ArrayList<InventoryItem>()
         for ((folderId, folderItems) in items) {
@@ -1702,8 +2658,9 @@ data class InventoryState(
                 if (isLibraryItem(item)) continue
                 if (isItemInTrash(item)) continue
                 if (minCreationDateSec > 0 && item.creationDate < minCreationDateSec) continue
-                if (assetTypes.isNotEmpty() && effectiveAssetType(item) !in assetTypes) continue
-                if (q.isNotEmpty() && !matchesSearchQuery(item, q, knownNames)) {
+                val resolved = if (needsResolve) resolveItem(item) else item
+                if (hasAssetTypes && effectiveAssetTypeForResolved(resolved) !in assetTypes) continue
+                if (hasQuery && !matchesSearchQuery(item, preparedQuery, knownNames, resolved)) {
                     continue
                 }
                 matches.add(item)
@@ -1724,10 +2681,28 @@ data class InventoryState(
         includeTrash: Boolean = false,
         sortOrder: InventorySortOrder = InventorySortOrder.NAME_ASC,
         knownNames: Map<UUID, String> = emptyMap(),
+    ): List<InventoryItem> = searchItems(
+        preparedQuery = PreparedInventoryQuery.from(query),
+        assetTypes = assetTypes,
+        includeTrash = includeTrash,
+        sortOrder = sortOrder,
+        knownNames = knownNames,
+    )
+
+    /**
+     * Searches across all loaded items using a pre-parsed [preparedQuery], resolving `AT_LINK`
+     * chains at most once per candidate item.
+     */
+    fun searchItems(
+        preparedQuery: PreparedInventoryQuery,
+        assetTypes: Set<Int>? = null,
+        includeTrash: Boolean = false,
+        sortOrder: InventorySortOrder = InventorySortOrder.NAME_ASC,
+        knownNames: Map<UUID, String> = emptyMap(),
     ): List<InventoryItem> {
-        val q = query.trim()
-        if (q.isEmpty()) return emptyList()
+        if (preparedQuery.isEmpty) return emptyList()
         val excludedTrash = if (includeTrash || trashFolderIdCached == null) emptySet() else trashSubtreeIds
+        val hasAssetTypes = !assetTypes.isNullOrEmpty()
         val seen = HashSet<UUID>()
         val matches = ArrayList<InventoryItem>()
         for ((folderId, folderItems) in items) {
@@ -1735,8 +2710,9 @@ data class InventoryState(
             for (item in folderItems) {
                 if (isLibraryItem(item)) continue
                 if (item.parentId in excludedTrash) continue
-                if (!assetTypes.isNullOrEmpty() && effectiveAssetType(item) !in assetTypes) continue
-                if (matchesSearchQuery(item, q, knownNames) && seen.add(item.id)) {
+                val resolved = resolveItem(item)
+                if (hasAssetTypes && effectiveAssetTypeForResolved(resolved) !in assetTypes) continue
+                if (matchesSearchQuery(item, preparedQuery, knownNames, resolved) && seen.add(item.id)) {
                     matches.add(item)
                 }
             }
@@ -1790,10 +2766,172 @@ data class InventoryState(
     }
 }
 
+/** A writable personal landmark folder destination eligible for saving or moving landmarks. */
+data class LandmarkDestinationFolder(
+    val folderId: UUID,
+    val name: String,
+    val path: String,
+    val depth: Int,
+)
+
+/** Hierarchical node representing a landmark folder (or the virtual `Other Folders` group). */
+data class LandmarkFolderNode(
+    val folderId: UUID?,
+    val name: String,
+    val path: String,
+    val depth: Int,
+    val isVirtualOther: Boolean = false,
+    val isLoaded: Boolean = true,
+    val directLandmarks: List<InventoryItem> = emptyList(),
+    val subfolders: List<LandmarkFolderNode> = emptyList(),
+) {
+    val totalLandmarkCount: Int
+        get() = directLandmarks.size + subfolders.sumOf { it.totalLandmarkCount }
+}
+
+/** Hierarchical landmark folder tree extracted from [InventoryState]. */
+data class LandmarkFolderTree(
+    val rootFolderId: UUID?,
+    val rootLandmarks: List<InventoryItem> = emptyList(),
+    val subfolders: List<LandmarkFolderNode> = emptyList(),
+    val otherFoldersNode: LandmarkFolderNode? = null,
+    val folderPathByItemId: Map<UUID, String> = emptyMap(),
+    val destinationFolders: List<LandmarkDestinationFolder> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = rootLandmarks.isEmpty() && subfolders.isEmpty() && otherFoldersNode == null
+}
+
 /** Sort order for displaying inventory items. */
 enum class InventorySortOrder {
     NAME_ASC,
     NEWEST_FIRST,
+}
+
+/**
+ * Pre-parsed inventory search query reused across all candidate items in a single search pass.
+ *
+ * Precomputes whether [trimmed] can possibly match a canonical 36-character UUID substring
+ * (`8-4-4-4-12` ASCII hex digits with hyphens at positions 8, 13, 18, and 23) and matches UUID
+ * bits directly against [UUID.mostSignificantBits] and [UUID.leastSignificantBits] with zero
+ * string allocations.
+ */
+class PreparedInventoryQuery private constructor(
+    val trimmed: String,
+    private val validUuidStartMask: Long,
+) {
+    val isEmpty: Boolean
+        get() = trimmed.isEmpty()
+
+    val isNotEmpty: Boolean
+        get() = trimmed.isNotEmpty()
+
+    val canMatchUuid: Boolean
+        get() = validUuidStartMask != 0L
+
+    /**
+     * Returns true when the canonical lowercase string form of [uuid] would contain [trimmed]
+     * case-insensitively, comparing directly against [UUID.mostSignificantBits] and
+     * [UUID.leastSignificantBits] without allocating a string.
+     */
+    fun matchesUuid(uuid: UUID): Boolean {
+        var mask = validUuidStartMask
+        if (mask == 0L) return false
+        val msb = uuid.mostSignificantBits
+        val lsb = uuid.leastSignificantBits
+        val len = trimmed.length
+        while (mask != 0L) {
+            val start = mask.countTrailingZeroBits()
+            mask = mask and (mask - 1L)
+            var matched = true
+            for (i in 0 until len) {
+                val shift = UUID_POS_SHIFTS[start + i]
+                if (shift < 0) continue
+                val expectedNibble = hexNibble(trimmed[i])
+                val actualNibble =
+                    if (shift < 64) {
+                        ((msb ushr shift) and 0xFL).toInt()
+                    } else {
+                        ((lsb ushr (shift - 64)) and 0xFL).toInt()
+                    }
+                if (actualNibble != expectedNibble) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
+    override fun equals(other: Any?): Boolean = this === other || (other is PreparedInventoryQuery && trimmed == other.trimmed)
+
+    override fun hashCode(): Int = trimmed.hashCode()
+
+    override fun toString(): String = "PreparedInventoryQuery(trimmed=$trimmed, canMatchUuid=$canMatchUuid)"
+
+    companion object {
+        private const val CANONICAL_UUID_LENGTH = 36
+
+        /**
+         * Maps each canonical UUID character position `0..35` to:
+         * - `-1` for canonical hyphen positions (`8, 13, 18, 23`)
+         * - `0..60` for the right-shift into `UUID.mostSignificantBits`
+         * - `64..124` for `64 + right-shift` into `UUID.leastSignificantBits`
+         */
+        private val UUID_POS_SHIFTS = IntArray(CANONICAL_UUID_LENGTH) { pos ->
+            when (pos) {
+                in 0..7 -> (15 - pos) * 4
+                8 -> -1
+                in 9..12 -> (16 - pos) * 4
+                13 -> -1
+                in 14..17 -> (17 - pos) * 4
+                18 -> -1
+                in 19..22 -> 64 + (34 - pos) * 4
+                23 -> -1
+                else -> 64 + (35 - pos) * 4
+            }
+        }
+
+        private fun hexNibble(c: Char): Int = when (c) {
+            in '0'..'9' -> c.code - '0'.code
+            in 'a'..'f' -> c.code - 'a'.code + 10
+            in 'A'..'F' -> c.code - 'A'.code + 10
+            else -> -1
+        }
+
+        /** Pre-parses [rawQuery] by trimming whitespace and computing valid canonical UUID alignments. */
+        fun from(rawQuery: String): PreparedInventoryQuery {
+            val trimmed = rawQuery.trim()
+            val len = trimmed.length
+            if (len == 0 || len > CANONICAL_UUID_LENGTH) {
+                return PreparedInventoryQuery(trimmed, 0L)
+            }
+            for (i in 0 until len) {
+                val c = trimmed[i]
+                if (c != '-' && hexNibble(c) < 0) {
+                    return PreparedInventoryQuery(trimmed, 0L)
+                }
+            }
+            var mask = 0L
+            val maxStart = CANONICAL_UUID_LENGTH - len
+            for (start in 0..maxStart) {
+                var aligns = true
+                for (i in 0 until len) {
+                    val isQueryHyphen = trimmed[i] == '-'
+                    val isUuidHyphen = UUID_POS_SHIFTS[start + i] < 0
+                    if (isQueryHyphen != isUuidHyphen) {
+                        aligns = false
+                        break
+                    }
+                }
+                if (aligns) {
+                    mask = mask or (1L shl start)
+                }
+            }
+            return PreparedInventoryQuery(trimmed, mask)
+        }
+    }
 }
 
 /** Aggregated result of a bulk inventory mutation (move, trash, wear/add, detach, share). */
@@ -1802,6 +2940,7 @@ data class BulkInventoryResult(
     val failed: Int,
     val failedIds: Set<UUID> = emptySet(),
     val errors: List<String> = emptyList(),
+    val outfitFailures: List<OutfitActionResult> = emptyList(),
 ) {
     val total: Int get() = succeeded + failed
     val allSucceeded: Boolean get() = failed == 0 && succeeded > 0
@@ -1835,6 +2974,9 @@ object GroupPowers {
     /** Subdivide and join group-owned land parcels (`GP_LAND_DIVIDE_JOIN = 0x1 << 15`). */
     const val GP_LAND_DIVIDE_JOIN: Long = 1L shl 15
 
+    /** Deed objects to group (`GP_OBJECT_DEED = 0x1 << 36`). */
+    const val GP_OBJECT_DEED: Long = 1L shl 36
+
     /** Moderate group chat and voice sessions (`GP_SESSION_MODERATOR = 0x1 << 37`). */
     const val SESSION_MODERATE: Long = 1L shl 37
 
@@ -1843,8 +2985,12 @@ object GroupPowers {
     const val NOTICES_SEND: Long = 1L shl 42
     const val NOTICES_RECEIVE: Long = 1L shl 43
 
-    /** Manage the group ban list (`GP_GROUP_BAN_ACCESS = 0x1 << 47`). */
-    const val GROUP_BAN_ACCESS: Long = 1L shl 47
+    /**
+     * Manage the group ban list (`GP_GROUP_BAN_ACCESS = 0x1LL << 51` in
+     * official `roles_constants.h`; bit 47 is `GP_MEMBER_VISIBLE_IN_DIR`,
+     * which must not read as ban access).
+     */
+    const val GROUP_BAN_ACCESS: Long = 1L shl 51
     const val ALL_POWERS: Long = -1L
 
     fun hasPower(
@@ -1869,6 +3015,9 @@ data class GroupInfo(
 
     /** True when the resident holds the `GP_LAND_DEED` ability to buy or deed land for this group. */
     val canBuyLandForGroup: Boolean get() = (powers and GroupPowers.GP_LAND_DEED) != 0L
+
+    /** True when the resident holds the `GP_OBJECT_DEED` ability to deed objects to this group. */
+    val canDeedObjectsToGroup: Boolean get() = (powers and GroupPowers.GP_OBJECT_DEED) != 0L
 }
 
 /**
@@ -1876,20 +3025,22 @@ data class GroupInfo(
  * on group-owned parcels.
  */
 object ParcelGroupPowers {
-    const val LAND_CHANGE_IDENTITY = 1L shl 15
-    const val LAND_SET_LANDING_POINT = 1L shl 16
-    const val LAND_CHANGE_MEDIA = 1L shl 17
-    const val LAND_EDIT = 1L shl 18
-    const val LAND_OPTIONS = 1L shl 19
-    const val LAND_ALLOW_EDIT_LAND = 1L shl 20
-    const val LAND_ALLOW_FLY = 1L shl 21
-    const val LAND_ALLOW_CREATE = 1L shl 22
-    const val LAND_ALLOW_LANDMARK = 1L shl 23
-    const val LAND_ALLOW_SET_HOME = 1L shl 25
-    const val LAND_MANAGE_ALLOWED = 1L shl 26
-    const val LAND_MANAGE_BANNED = 1L shl 27
-    const val LAND_MANAGE_PASSES = 1L shl 28
-    const val LAND_ADMIN = 1L shl 29
+    // Bit positions are official roles_constants.h GP_LAND_* values
+    // (secondlife/viewer); the land block is not sequential from 15.
+    const val LAND_CHANGE_IDENTITY = 1L shl 18
+    const val LAND_SET_LANDING_POINT = 1L shl 19
+    const val LAND_CHANGE_MEDIA = 1L shl 20
+    const val LAND_EDIT = 1L shl 21
+    const val LAND_OPTIONS = 1L shl 22
+    const val LAND_ALLOW_EDIT_LAND = 1L shl 23
+    const val LAND_ALLOW_FLY = 1L shl 24
+    const val LAND_ALLOW_CREATE = 1L shl 25
+    const val LAND_ALLOW_LANDMARK = 1L shl 26
+    const val LAND_ALLOW_SET_HOME = 1L shl 28
+    const val LAND_MANAGE_ALLOWED = 1L shl 29
+    const val LAND_MANAGE_BANNED = 1L shl 30
+    const val LAND_MANAGE_PASSES = 1L shl 31
+    const val LAND_ADMIN = 1L shl 32
     const val LAND_RETURN_GROUP_SET = 1L shl 33
     const val LAND_RETURN_NON_GROUP = 1L shl 34
     const val SESSION_MODERATOR = 1L shl 37
@@ -2021,6 +3172,10 @@ data class ParcelInfo(
     val ownerId: UUID?,
     val maxPrims: Int?,
     val totalPrims: Int?,
+    val ownerPrims: Int? = null,
+    val groupPrims: Int? = null,
+    val otherPrims: Int? = null,
+    val tempPrims: Int? = null,
     val musicUrl: String,
     val mediaUrl: String,
     /** The parcel's media settings, or null when it has no media. */
@@ -2044,7 +3199,44 @@ data class ParcelInfo(
     val userLookAt: Vec3 = Vec3(1f, 0f, 0f),
     /** Auto-return timer in minutes for non-group objects (`ParcelProperties.OtherCleanTime`; 0 = disabled). */
     val otherCleanTime: Int = 0,
+    /** Global parcel UUID when provided by the simulator (`ParcelProperties.ParcelID` or `RemoteParcelRequest`). */
+    val parcelId: UUID? = null,
+    /** When true, visitors cannot see the parcel's music stream URL (`MediaData.ObscureMusic`). */
+    val obscureMusic: Boolean = false,
+    /** When true, visitors cannot see the parcel's media URL (`MediaData.ObscureMedia`). */
+    val obscureMedia: Boolean = false,
+    /** Second Life parcel search directory category byte code (`ParcelProperties.Category` / `LLParcel::ECategory`). */
+    val category: Int = 0,
+    /** Place snapshot texture UUID shown in search and About Land (`ParcelProperties.SnapshotID`). */
+    val snapshotId: UUID? = null,
 )
+
+/** Official Second Life parcel search directory categories (`LLParcel::ECategory`). */
+enum class ParcelCategory(
+    val code: Int,
+    val label: String,
+) {
+    NONE(0, "None"),
+    LINDEN(1, "Linden Location"),
+    ADULT(2, "Adult"),
+    ARTS(3, "Arts & Culture"),
+    BUSINESS(4, "Business"),
+    EDUCATIONAL(5, "Educational"),
+    GAMING(6, "Gaming"),
+    HANGOUT(7, "Hangout"),
+    NEWCOMER(8, "Newcomer Friendly"),
+    PARK(9, "Parks & Nature"),
+    RESIDENTIAL(10, "Residential"),
+    SHOPPING(11, "Shopping"),
+    STAGE(12, "Stage"),
+    OTHER(13, "Other"),
+    RENTAL(14, "Rental"),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): ParcelCategory = entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
 
 /** Per-owner prim count entry returned by `ParcelObjectOwnersReply` (Low 57). */
 data class ParcelObjectOwner(
@@ -2108,6 +3300,9 @@ object ParcelUpdateFlags {
     /** Sale listing fields only: `FOR_SALE` parcel flag, sale price, and authorized buyer UUID. */
     const val SALE: Long = PARCEL_FLAGS or SALE_PRICE or AUTH_BUYER_ID
 
+    /** Access and pass fields only: parcel flags, pass price (L$), and pass duration (hours). */
+    const val ACCESS: Long = PARCEL_FLAGS or PASS_PRICE or PASS_HOURS
+
     /** Entry pass selling fields only: `USE_PASS_LIST` parcel flag, pass price, and pass duration in hours. */
     const val PASS: Long = PARCEL_FLAGS or PASS_PRICE or PASS_HOURS
 
@@ -2132,7 +3327,7 @@ object ParcelUpdateFlags {
             LANDING_TYPE
 }
 
-/** Official Second Life ParcelFlags bits (llparcel.h). */
+/** Official Second Life ParcelFlags bits (`indra/llinventory/llparcelflags.h`). */
 object ParcelFlags {
     const val ALLOW_FLY = 0x00000001L
     const val ALLOW_OTHER_SCRIPTS = 0x00000002L
@@ -2145,15 +3340,18 @@ object ParcelFlags {
     const val USE_ACCESS_LIST = 0x00000200L
     const val USE_BAN_LIST = 0x00000400L
     const val USE_PASS_LIST = 0x00000800L
-    const val SHOW_DIRECTORY = 0x00002000L
-    const val ALLOW_DEED_TO_GROUP = 0x00008000L
+    const val SHOW_DIRECTORY = 0x00001000L
+    const val ALLOW_DEED_TO_GROUP = 0x00002000L
+    const val SOUND_LOCAL = 0x00008000L
     const val RESTRICT_PUSHOBJECT = 0x00200000L
-    const val ALLOW_ALL_OBJECT_ENTRY = 0x00800000L
-    const val ALLOW_GROUP_OBJECT_ENTRY = 0x01000000L
+    const val DENY_ANONYMOUS = 0x00400000L
     const val ALLOW_GROUP_SCRIPTS = 0x02000000L
     const val CREATE_GROUP_OBJECTS = 0x04000000L
-    const val ALLOW_VOICE_CHAT = 0x08000000L
-    const val USE_ESTATE_VOICE_CHAN = 0x10000000L
+    const val ALLOW_ALL_OBJECT_ENTRY = 0x08000000L
+    const val ALLOW_GROUP_OBJECT_ENTRY = 0x10000000L
+    const val ALLOW_VOICE_CHAT = 0x20000000L
+    const val USE_ESTATE_VOICE_CHAN = 0x40000000L
+    const val DENY_AGEUNVERIFIED = 0x80000000L
 }
 
 /** One entry in a parcel's Allowed Residents (flags=1) or Banned Residents (flags=2) list. */
@@ -2934,6 +4132,10 @@ data class TeleportHistoryEntry(
     val z: Float,
     val timestampMs: Long,
 ) {
+    /** Region grid coordinates (region index, not metres) from the region handle. */
+    val gridX: Int get() = ((regionHandle ushr 32) / 256).toInt()
+    val gridY: Int get() = ((regionHandle and 0xFFFFFFFFL) / 256).toInt()
+
     val coordinatesLabel: String
         get() = "(${x.toInt()}, ${y.toInt()}, ${z.toInt()})"
 
@@ -3180,6 +4382,17 @@ data class ExperienceSummary(
 }
 
 /**
+ * Bitmask flags used in Second Life `ParcelAccessListRequest`, `ParcelAccessListReply`,
+ * and `ParcelAccessListUpdate` UDP messages (`llparcel.h`).
+ */
+object ParcelAccessFlags {
+    const val ACCESS: Long = 1L // AL_ACCESS (1 << 0)
+    const val BAN: Long = 2L // AL_BAN (1 << 1)
+    const val ALLOW_EXPERIENCE: Long = 8L // AL_ALLOW_EXPERIENCE (1 << 3)
+    const val BLOCK_EXPERIENCE: Long = 16L // AL_BLOCK_EXPERIENCE (1 << 4)
+}
+
+/**
  * Session-scoped state for a resident's allowed and blocked Second Life Experiences,
  * synced lazily via `AgentExperiences` and enriched via cached `GetExperienceInfo` lookups.
  */
@@ -3192,6 +4405,40 @@ data class AgentExperiencesState(
     val error: String? = null,
     val capabilitiesAvailable: Boolean = false,
     val canManage: Boolean = false,
+)
+
+/**
+ * Session-scoped state for parcel-level Allowed and Blocked Second Life Experiences,
+ * synced via `ParcelAccessListRequest`/`Reply` (`AL_ALLOW_EXPERIENCE` / `AL_BLOCK_EXPERIENCE`)
+ * and enriched through the shared `GetExperienceInfo` cache.
+ */
+data class ParcelExperiencesState(
+    val parcelLocalId: Int = -1,
+    val allowedIds: List<UUID> = emptyList(),
+    val blockedIds: List<UUID> = emptyList(),
+    val summaries: Map<UUID, ExperienceSummary> = emptyMap(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val capabilitiesAvailable: Boolean = false,
+    val findByNameAvailable: Boolean = false,
+)
+
+/**
+ * Session-scoped state for region/estate-level Key (`trusted`), Allowed, and Blocked Second Life
+ * Experiences, synced via the `RegionExperiences` HTTP capability and enriched through the shared
+ * `GetExperienceInfo` cache.
+ */
+data class RegionExperiencesState(
+    val keyIds: List<UUID> = emptyList(),
+    val allowedIds: List<UUID> = emptyList(),
+    val blockedIds: List<UUID> = emptyList(),
+    val summaries: Map<UUID, ExperienceSummary> = emptyMap(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val capabilitiesAvailable: Boolean = false,
+    val findByNameAvailable: Boolean = false,
 )
 
 /**
@@ -4026,6 +5273,12 @@ object SimStatId {
     const val PHYSICS_FPS = 2
     const val AGENT_UPDATES = 3
     const val FRAME_MS = 4
+    const val NET_TIME = 5
+    const val SIM_OTHER_TIME = 6
+    const val PHYSICS_TIME = 7
+    const val AGENT_TIME = 8
+    const val IMAGE_TIME = 9
+    const val SCRIPTS_TIME = 10
     const val AGENTS = 13
     const val ACTIVE_SCRIPTS = 15
     const val MIN_TELEMETRY_INTERVAL_MS = 1_000L
@@ -4044,6 +5297,12 @@ data class SimTelemetry(
     val activeAgents: Int? = null,
     val activeScripts: Int? = null,
     val updatedAtMs: Long = 0L,
+    val frameTimeMs: Float? = null,
+    val netTimeMs: Float? = null,
+    val physicsTimeMs: Float? = null,
+    val scriptsTimeMs: Float? = null,
+    val agentTimeMs: Float? = null,
+    val imageTimeMs: Float? = null,
 ) {
     val hasLiveSample: Boolean get() = updatedAtMs > 0L
 
@@ -4072,8 +5331,7 @@ data class SimTelemetry(
 
     /** Last-update wall time `yyyy-MM-dd HH:mm:ss` local, or null without a sample. */
     fun lastUpdateLabel(): String? = if (updatedAtMs > 0L) {
-        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            .format(java.util.Date(updatedAtMs))
+        LAST_UPDATE_FORMATTER.format(Instant.ofEpochMilli(updatedAtMs).atZone(ZoneId.systemDefault()))
     } else {
         null
     }
@@ -4109,6 +5367,9 @@ data class SimTelemetry(
     companion object {
         /** Live window pinned by mirror cycle 578 / design C.17. */
         const val LIVE_MAX_AGE_MS: Long = 2_500L
+
+        private val LAST_UPDATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
     }
 }
 
@@ -4923,7 +6184,10 @@ data class GroupNoticeSummary(
     val subject: String,
     val hasAttachment: Boolean,
     val assetType: Int,
-)
+) {
+    val attachmentTypeLabel: String?
+        get() = if (hasAttachment) PendingOffer.assetTypeLabelFor(assetType) else null
+}
 
 /** Full notice body received via `ImprovedInstantMessage` dialog 37/38 after `GroupNoticeRequest`. */
 data class GroupNoticeMessage(
@@ -4964,6 +6228,10 @@ data class TaskInventoryItem(
     val ownerMask: Long = 0L,
     val nextOwnerMask: Long = 0L,
     val ownerId: UUID? = null,
+    val baseMask: Long = 0L,
+    val groupMask: Long = 0L,
+    val everyoneMask: Long = 0L,
+    val groupId: UUID? = null,
 ) {
     val isScript: Boolean get() = assetType == 10
     val isNotecard: Boolean get() = assetType == 7
@@ -4974,26 +6242,82 @@ data class TaskInventoryItem(
         when (assetType) {
             0 -> "Texture"
             1 -> "Sound"
+            2 -> "Calling Card"
             3 -> "Landmark"
+            4 -> "Legacy Script"
             5 -> "Clothing"
             6 -> "Object"
             7 -> "Notecard"
+            8 -> "Folder"
             10 -> "LSL Script"
+            11 -> "LSL Bytecode"
+            12 -> "Texture (TGA)"
             13 -> "Body Part"
+            15 -> "Snapshot"
+            17 -> "Sound (WAV)"
+            18 -> "Image (TGA)"
+            19 -> "Image (JPEG)"
             20 -> "Animation"
             21 -> "Gesture"
+            22 -> "Simstate"
+            24 -> "Link"
+            25 -> "Folder Link"
             49 -> "Mesh"
             56 -> "Settings"
+            57 -> "Material"
             else -> "Asset ($assetType)"
         }
 }
 
-/** Runtime status of an LSL script inside an object (`ScriptRunningReply`). */
+/** High-level scripting language family supported by the mobile script studio. */
+enum class ScriptLanguage {
+    LSL,
+    SLUA,
+}
+
+/**
+ * Compiler/runtime target serialized in `UpdateScriptTask` and `UpdateScriptAgent` LLSD payloads.
+ *
+ * `SLUA` serializes as `"luau"` by default (or `"slua"` when explicitly advertised by the
+ * simulator's `SimulatorFeatures`), while `MONO` and `LSL2` preserve legacy `"mono"` and `"lsl2"`.
+ */
+enum class ScriptTarget(
+    val wireValue: String,
+    val language: ScriptLanguage,
+) {
+    MONO(wireValue = "mono", language = ScriptLanguage.LSL),
+    LSL2(wireValue = "lsl2", language = ScriptLanguage.LSL),
+    SLUA(wireValue = "luau", language = ScriptLanguage.SLUA),
+    ;
+
+    val isMono: Boolean get() = this == MONO
+    val isSlua: Boolean get() = this == SLUA
+
+    /** Resolve the exact `target` wire string for a region's advertised SLua target name. */
+    fun wireValueFor(sluaWireOverride: String? = null): String = when (this) {
+        MONO -> "mono"
+        LSL2 -> "lsl2"
+        SLUA -> sluaWireOverride?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: wireValue
+    }
+
+    companion object {
+        fun fromMonoFlag(isMono: Boolean): ScriptTarget = if (isMono) MONO else LSL2
+
+        fun fromWireValue(raw: String?): ScriptTarget = when (raw?.trim()?.lowercase()) {
+            "lsl2", "lso" -> LSL2
+            "luau", "slua" -> SLUA
+            else -> MONO
+        }
+    }
+}
+
+/** Runtime status of a script inside an object (`ScriptRunningReply` and `UpdateScriptTask`). */
 data class ScriptRunStatus(
     val objectId: UUID,
     val itemId: UUID,
     val running: Boolean,
     val mono: Boolean,
+    val target: ScriptTarget = ScriptTarget.fromMonoFlag(mono),
 )
 
 /** Outcome of compiling/saving an LSL script via `UpdateScriptTask` capability. */
@@ -5030,15 +6354,25 @@ object TaskInventoryParser {
             "callcard" to 2,
             "landmark" to 3,
             "lndmrk" to 3,
+            "script" to 4,
             "clothing" to 5,
             "object" to 6,
             "notecard" to 7,
+            "category" to 8,
             "lsltext" to 10,
             "lslbyte" to 11,
+            "txtr_tga" to 12,
             "bodypart" to 13,
+            "snapshot" to 15,
+            "snd_wav" to 17,
+            "img_tga" to 18,
+            "jpeg" to 19,
             "animatn" to 20,
             "animation" to 20,
             "gesture" to 21,
+            "simstate" to 22,
+            "link" to 24,
+            "link_f" to 25,
             "mesh" to 49,
             "settings" to 56,
             "material" to 57,
@@ -5084,9 +6418,13 @@ object TaskInventoryParser {
         var assetType = -1
         var invType = -1
         var flags = 0L
+        var baseMask = 0L
         var ownerMask = 0L
+        var groupMask = 0L
+        var everyoneMask = 0L
         var nextMask = 0L
         var ownerId: UUID? = null
+        var groupId: UUID? = null
 
         fun flush() {
             val id = itemId ?: return
@@ -5102,6 +6440,10 @@ object TaskInventoryParser {
                 ownerMask = ownerMask,
                 nextOwnerMask = nextMask,
                 ownerId = ownerId?.takeIf { it.mostSignificantBits != 0L || it.leastSignificantBits != 0L },
+                baseMask = baseMask,
+                groupMask = groupMask,
+                everyoneMask = everyoneMask,
+                groupId = groupId?.takeIf { it.mostSignificantBits != 0L || it.leastSignificantBits != 0L },
             )
             itemId = null
             parentId = UUID(0, 0)
@@ -5111,9 +6453,13 @@ object TaskInventoryParser {
             assetType = -1
             invType = -1
             flags = 0L
+            baseMask = 0L
             ownerMask = 0L
+            groupMask = 0L
+            everyoneMask = 0L
             nextMask = 0L
             ownerId = null
+            groupId = null
         }
 
         for (raw in rawText.lineSequence()) {
@@ -5157,9 +6503,13 @@ object TaskInventoryParser {
                         "type" -> assetType = value.toIntOrNull() ?: (assetTypeMap[value.lowercase()] ?: -1)
                         "inv_type" -> invType = value.toIntOrNull() ?: (invTypeMap[value.lowercase()] ?: -1)
                         "flags" -> flags = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
+                        "base_mask" -> baseMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
                         "owner_mask" -> ownerMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
+                        "group_mask" -> groupMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
+                        "everyone_mask" -> everyoneMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
                         "next_owner_mask", "next_mask" -> nextMask = value.toLongOrNull(16) ?: value.toLongOrNull() ?: 0L
                         "owner_id" -> ownerId = runCatching { UUID.fromString(value) }.getOrNull()
+                        "group_id" -> groupId = runCatching { UUID.fromString(value) }.getOrNull()
                     }
                 }
             }

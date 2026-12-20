@@ -8,13 +8,14 @@
 material {
     name : prim_mirror,
     shadingModel : lit,
+    reflections : screenspace,
     blending : opaque,
     doubleSided : false,
     postLightingBlending : add,
     specularAntiAliasing : true,
     specularAmbientOcclusion : bentNormals,
     multiBounceAmbientOcclusion : true,
-    variantFilter : [ skinning, vsm, stereo ],
+    variantFilter : [ skinning, stereo, motionVectors ],
     parameters : [
         { type : float4, name : uColor },
         { type : float,  name : uRoughness },

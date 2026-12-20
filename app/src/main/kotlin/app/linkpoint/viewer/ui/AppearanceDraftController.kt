@@ -139,19 +139,33 @@ internal class AppearanceDraftController(
 
     fun onResetNeutral(itemId: UUID? = null): BodyShapeEditorState = updateAndReturnLocked { it.onResetNeutral(itemId) }
 
-    fun onSyncStarted() {
-        updateLocked { it.onSyncStarted() }
+    fun onSyncStarted(
+        saveAsNew: Boolean = false,
+        newShapeName: String? = null,
+    ) {
+        updateLocked { it.onSyncStarted(saveAsNew = saveAsNew, newShapeName = newShapeName) }
     }
 
     fun onSyncFinishedWithError() {
-        updateLocked { it.copy(syncPending = false) }
+        updateLocked { it.onSyncFinishedWithError() }
     }
 
     fun onSyncStateChanged(
         syncState: AppearanceSyncState,
         shapeItemId: UUID? = null,
+        shapeName: String? = null,
+        ownerId: UUID? = null,
+        savedAsNew: Boolean = false,
     ) {
-        updateLocked { it.onSyncStateChanged(syncState, shapeItemId) }
+        updateLocked {
+            it.onSyncStateChanged(
+                syncState = syncState,
+                shapeItemId = shapeItemId,
+                shapeName = shapeName,
+                ownerId = ownerId,
+                savedAsNew = savedAsNew,
+            )
+        }
     }
 
     fun onWearableLoading(slot: WearableType, itemId: UUID? = null) {
@@ -206,15 +220,6 @@ internal class AppearanceDraftController(
         itemId: UUID? = null,
     ): BodyShapeEditorState = updateAndReturnLocked {
         it.restoreSlotSnapshot(slot, previousWearable, previousParams, wasSlotDirty, itemId)
-    }
-
-    fun restoreStateSnapshot(snapshot: BodyShapeEditorState) {
-        updateLocked {
-            snapshot.copy(
-                baselineParams = snapshot.baselineParams?.copyOf(),
-                params = snapshot.params.copyOf(),
-            )
-        }
     }
 
     private inline fun updateLocked(transform: (BodyShapeEditorState) -> BodyShapeEditorState) {

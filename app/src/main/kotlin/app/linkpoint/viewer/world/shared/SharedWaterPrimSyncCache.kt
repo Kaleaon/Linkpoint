@@ -2,7 +2,6 @@ package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.env.Water
-import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.MeshLod
 import app.linkpoint.core.scene.PrimMesh
@@ -27,9 +26,9 @@ import java.util.UUID
  *   [WaterPrimRender.WallGeometry], [WaterPrimRender.DisplacerCutGeometry], and world-space AABB
  *   keyed by a lightweight value fingerprint ([WaterPrimFingerprint]) so static water prims
  *   trigger zero CPU mesh builds or geometry allocations across repeated scene sync ticks.
- * - Rejects water prims beyond `drawDistanceMeters` or outside the camera frustum (with a
- *   near-camera proximity guard for exact `isEyeInsideVolume` and reflection bounds) before
- *   building meshes, while keeping marked non-displacer local IDs in `hiddenLocalIds` so
+ * - Rejects water prims beyond `drawDistanceMeters` before building meshes while retaining all
+ *   in-range water prims and displacers regardless of camera frustum orientation (renderers perform
+ *   per-frame frustum culling), and keeps marked non-displacer local IDs in `hiddenLocalIds` so
  *   [SharedSceneCuller] never flashes their placeholder prim faces.
  * - Skips displacer entries immediately when [includeDisplacers] is `false` (OpenGL ES).
  * - Throttles non-structural reconciliation according to [DeviceTier],
@@ -229,8 +228,8 @@ class SharedWaterPrimSyncCache(
 
     /**
      * Reconcile active water prims and displacers against [waterPrims] and [scene], reusing cached
-     * geometry whenever a prim's [WaterPrimFingerprint] is unchanged and skipping out-of-range or
-     * off-screen prims before CPU mesh construction.
+     * geometry whenever a prim's [WaterPrimFingerprint] is unchanged and skipping out-of-range
+     * prims before CPU mesh construction while delegating view-frustum culling to each renderer.
      */
     fun reconcile(
         nowMs: Long,
@@ -242,7 +241,6 @@ class SharedWaterPrimSyncCache(
         eepWater: Water,
         eye: Vec3,
         drawDistanceMeters: Float,
-        frustumCuller: FrustumCuller?,
         lodFactor: Float,
         deviceTier: DeviceTier,
         budgetTier: AdaptiveFrameGovernor.BudgetTier,
@@ -337,22 +335,11 @@ class SharedWaterPrimSyncCache(
             val dz = worldPos.z - eye.z
             val distSq = dx * dx + dy * dy + dz * dz
 
-            // 1. Distance culling beyond effectiveDrawDistanceMeters (+ prim radius).
+            // Distance culling beyond effectiveDrawDistanceMeters (+ prim radius).
+            // View-frustum culling runs per frame in each renderer so camera pans never leave
+            // throttled water holes, flooded boat displacers, or GPU mesh churn.
             val reach = drawDistanceMeters + radius
             if (distSq > reach * reach) {
-                if (!settings.isDisplacer && existing?.plan !is WaterPrimRender.Plan.NotWater) {
-                    val _ = hidden.add(obj.localId)
-                }
-                continue
-            }
-
-            // 2. Frustum culling for distant prims, exempting prims within camera proximity so
-            //    isEyeInsideVolume and nearby reflection bounds stay exact.
-            val proximityGuard = NEAR_CAMERA_PROXIMITY_METERS + radius
-            if (frustumCuller != null &&
-                distSq > proximityGuard * proximityGuard &&
-                !frustumCuller.intersectsSphere(worldPos, radius)
-            ) {
                 if (!settings.isDisplacer && existing?.plan !is WaterPrimRender.Plan.NotWater) {
                     val _ = hidden.add(obj.localId)
                 }
@@ -548,9 +535,6 @@ class SharedWaterPrimSyncCache(
     }
 
     companion object {
-        /** Camera proximity guard (meters) added to prim radius to exempt nearby prims from frustum culling. */
-        const val NEAR_CAMERA_PROXIMITY_METERS: Float = 8f
-
         const val INTERVAL_HIGH_END_MS: Long = 200L
         const val INTERVAL_STANDARD_MS: Long = 250L
         const val INTERVAL_CONSTRAINED_OR_BALANCED_MS: Long = 500L

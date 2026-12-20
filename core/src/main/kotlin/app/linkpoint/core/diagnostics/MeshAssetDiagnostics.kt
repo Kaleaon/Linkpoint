@@ -27,15 +27,18 @@ enum class MeshAssetSourceKind(val label: String) {
     AVATAR_BODY("Avatar Body Rig"),
 }
 
-enum class MeshAnomalyType(val label: String) {
+enum class MeshAnomalyType(
+    val label: String,
+    val isInformational: Boolean = false,
+) {
     REVERSED_NORMALS("Reversed Normals / Winding"),
     DEGENERATE_NORMALS("Zero or Non-Finite Normals"),
-    INVERTED_UV_COORDS("Inverted UV Winding (Mirrored UVs)"),
+    INVERTED_UV_COORDS("Inverted UV Winding (Mirrored UVs)", isInformational = true),
     OUT_OF_RANGE_UVS("Non-Finite or Extreme UV Coordinates"),
     NEGATIVE_OBJECT_SCALE("Negative Object Scale"),
     NEGATIVE_BIND_SHAPE_DETERMINANT("Negative Bind-Shape Matrix Scale"),
     NEGATIVE_INVERSE_BIND_DETERMINANT("Negative Joint Inverse-Bind Scale"),
-    NEGATIVE_TEXTURE_ENTRY_REPEATS("Inverted TextureEntry UV Repeats"),
+    NEGATIVE_TEXTURE_ENTRY_REPEATS("Inverted TextureEntry UV Repeats", isInformational = true),
 }
 
 data class MeshFaceMetadataReport(
@@ -88,7 +91,10 @@ data class MeshAssetDiagnosticReport(
     val anomalies: List<MeshAnomalyType>,
     val summaryMessage: String,
 ) {
-    val isHealthy: Boolean get() = anomalies.isEmpty()
+    val defectAnomalies: List<MeshAnomalyType>
+        get() = anomalies.filterNot { it.isInformational }
+
+    val isHealthy: Boolean get() = anomalies.none { !it.isInformational }
 
     val hasReversedNormals: Boolean
         get() = MeshAnomalyType.REVERSED_NORMALS in anomalies || MeshAnomalyType.DEGENERATE_NORMALS in anomalies
@@ -476,10 +482,16 @@ object MeshAssetDiagnostics {
             anomalies += MeshAnomalyType.NEGATIVE_TEXTURE_ENTRY_REPEATS
         }
 
-        val summary = if (anomalies.isEmpty()) {
-            "OK · ${faces.size} face(s), $totalVerts verts, $totalTriangles tris — normals outward, UVs consistent, positive scale"
-        } else {
-            anomalies.joinToString(" · ") { it.label }
+        val defectAnomalies = anomalies.filterNot { it.isInformational }
+        val infoAnomalies = anomalies.filter { it.isInformational }
+        val summary = when {
+            defectAnomalies.isNotEmpty() -> anomalies.joinToString(" · ") { it.label }
+
+            infoAnomalies.isNotEmpty() ->
+                "OK (${infoAnomalies.joinToString(" · ") { it.label }}) · ${faces.size} face(s), $totalVerts verts, $totalTriangles tris"
+
+            else ->
+                "OK · ${faces.size} face(s), $totalVerts verts, $totalTriangles tris — normals outward, UVs consistent, positive scale"
         }
 
         return MeshAssetDiagnosticReport(
@@ -633,9 +645,10 @@ object MeshAssetDiagnostics {
             )
         }
 
-        // Sort flagged assets first so any anomalies appear at the top of the report.
+        // Sort flagged assets (actual defects) first, then informational-only assets, so defects appear at the top.
         val sorted = reports.sortedWith(
-            compareByDescending<MeshAssetDiagnosticReport> { it.anomalies.size }
+            compareByDescending<MeshAssetDiagnosticReport> { it.defectAnomalies.size }
+                .thenByDescending { it.anomalies.size }
                 .thenBy { it.sourceKind.ordinal }
                 .thenBy { it.name },
         )
@@ -661,11 +674,15 @@ object MeshAssetDiagnostics {
         appendLine("- **Timestamp:** `${Instant.ofEpochMilli(summary.timestampMs)}`")
         appendLine("- **Total 3D Assets Scanned:** ${summary.totalAssetsScanned} (${summary.healthyCount} healthy, ${summary.flaggedCount} flagged)")
         appendLine("- **Reversed Normals / Winding Issues:** ${summary.reversedNormalsCount}")
-        appendLine("- **Inverted UV Coordinates:** ${summary.invertedUvsCount}")
+        appendLine("- **Inverted UV Coordinates (Informational):** ${summary.invertedUvsCount}")
         appendLine("- **Negative Scaling / Bind-Matrix Issues:** ${summary.negativeScalingCount}")
         appendLine()
         for (r in summary.reports.take(40)) {
-            val statusTag = if (r.isHealthy) "OK" else "FLAGGED (${r.anomalies.joinToString { it.label }})"
+            val statusTag = when {
+                !r.isHealthy -> "FLAGGED (${r.defectAnomalies.joinToString { it.label }})"
+                r.anomalies.isNotEmpty() -> "OK (${r.anomalies.joinToString { it.label }})"
+                else -> "OK"
+            }
             appendLine("## [$statusTag] ${r.name}")
             appendLine("- **Asset ID:** `${r.assetId}` · **Type:** ${r.sourceKind.label} · **LOD:** `${r.lod}`")
             appendLine(

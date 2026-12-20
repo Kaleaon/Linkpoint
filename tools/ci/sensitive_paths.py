@@ -255,12 +255,6 @@ def classify_sensitive_paths(
         }
 
     files = [normalize_repo_path(path) for path in changed_files if path and path.strip()]
-    if not files:
-        return {
-            "sensitive": True,
-            "sensitive_categories": ["diff_unavailable"],
-            "automerge_eligible": False,
-        }
 
     if policy is None:
         try:

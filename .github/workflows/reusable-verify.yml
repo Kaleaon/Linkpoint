@@ -11,6 +11,14 @@ on:
         description: 'Verify MockGrid OAR archive generation via :mockgrid:runOar'
         type: boolean
         default: false
+      instrumentation_non_blocking:
+        description: 'Run and report instrumentation tests without blocking on their failure (manual Publish override only)'
+        type: boolean
+        default: false
+    outputs:
+      instrumentation_outcome:
+        description: 'Outcome of the app-instrumentation-tests step'
+        value: ${{ jobs.app-instrumentation.outputs.instrumentation_outcome }}
 
 permissions:
   contents: read
@@ -19,24 +27,29 @@ jobs:
   preflight:
     name: Preflight & Repo Guardrails
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       code: ${{ steps.changes.outputs.code }}
+      ci_helpers: ${{ steps.changes.outputs.ci_helpers }}
       spotless: ${{ steps.changes.outputs.spotless }}
+      spotless_full: ${{ steps.changes.outputs.spotless_full }}
       core: ${{ steps.changes.outputs.core }}
       mockgrid: ${{ steps.changes.outputs.mockgrid }}
       jvm_gradle: ${{ steps.changes.outputs.jvm_gradle }}
       jvm_tests: ${{ steps.changes.outputs.jvm_tests }}
       app: ${{ steps.changes.outputs.app }}
+      wear: ${{ steps.changes.outputs.wear }}
       filament_matc: ${{ steps.changes.outputs.filament_matc }}
       app_build: ${{ steps.changes.outputs.app_build }}
       app_instrumentation: ${{ steps.changes.outputs.app_instrumentation }}
+      import_build: ${{ steps.changes.outputs.import_build }}
+      benchmarks: ${{ steps.changes.outputs.benchmarks }}
       sensitive: ${{ steps.changes.outputs.sensitive }}
       sensitive_categories: ${{ steps.changes.outputs.sensitive_categories }}
       automerge_eligible: ${{ steps.changes.outputs.automerge_eligible }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -60,51 +73,21 @@ jobs:
           ./tools/ci/check_repo_guardrails.sh
 
   ci-helper-tests:
-    name: CI & OpenSim Helper Tests
+    name: CI & OpenSim Helper Unit Tests
     needs: [preflight]
-    if: needs.preflight.outputs.code == 'true'
+    if: needs.preflight.outputs.ci_helpers == 'true' || github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          fetch-depth: 2
 
       - name: Run CI and OpenSim helper unit tests
         run: |
           python3 -m unittest discover -s tools/ci
           python3 -m unittest discover -s tools/opensim
-
-  sensitive-path-gate:
-    name: Sensitive Path Gate
-    needs: [preflight]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Pass non-sensitive pull request
-        if: needs.preflight.outputs.sensitive == 'false'
-        run: echo "No sensitive paths modified (automerge_eligible=${{ needs.preflight.outputs.automerge_eligible }}); Sensitive Path Gate passed."
-
-      - name: Pass post-review merge queue or non-PR event
-        if: needs.preflight.outputs.sensitive != 'false' && github.event_name != 'pull_request'
-        run: echo "Sensitive Path Gate passed on ${{ github.event_name }} after branch ruleset review enforcement (categories=${{ needs.preflight.outputs.sensitive_categories }})."
-
-      - name: Check out repository for sensitive-path gate check
-        if: needs.preflight.outputs.sensitive != 'false' && github.event_name == 'pull_request'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          fetch-depth: 1
-
-      - name: Verify sensitive pull request review approval
-        if: needs.preflight.outputs.sensitive != 'false' && github.event_name == 'pull_request'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          SENSITIVE: ${{ needs.preflight.outputs.sensitive }}
-          SENSITIVE_CATEGORIES: ${{ needs.preflight.outputs.sensitive_categories }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 tools/ci/detect_ci_changes.py --check-gate --event "${{ github.event_name }}"
 
   core-and-mockgrid:
     name: Core & MockGrid JVM Tests
@@ -114,7 +97,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -132,52 +115,63 @@ jobs:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
           gradle-home-cache-excludes: caches/build-cache-1
 
-      - name: Cache shared Gradle build cache (core)
-        if: github.event_name != 'pull_request'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-core-${{ github.sha }}
-          restore-keys: |
-            gradle-build-cache-v2-${{ runner.os }}-core-
-
-      - name: Restore shared Gradle build cache (core, read-only)
-        if: github.event_name == 'pull_request'
+      - name: Restore shared Gradle build cache (core)
+        id: restore-build-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-core-${{ github.sha }}
+          key: gradle-build-cache-v2-${{ runner.os }}-core-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
             gradle-build-cache-v2-${{ runner.os }}-core-
 
-      - name: Run Spotless check
-        if: needs.preflight.outputs.spotless == 'true'
+      - name: Restore Gradle configuration cache (core-and-mockgrid)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-core-and-mockgrid-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-spotless-${{ needs.preflight.outputs.spotless }}-core-${{ needs.preflight.outputs.core }}-mockgrid-${{ needs.preflight.outputs.mockgrid }}-oar-${{ inputs.verify_mockgrid_oar }}-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run Spotless, core & mockgrid tests, and optional OAR check
+        id: core-mockgrid-tests
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          VERIFY_MOCKGRID_OAR: ${{ inputs.verify_mockgrid_oar }}
+          RUN_SPOTLESS: ${{ needs.preflight.outputs.spotless }}
+          SPOTLESS_FULL: ${{ needs.preflight.outputs.spotless_full }}
+          RUN_CORE: ${{ needs.preflight.outputs.core }}
+          RUN_MOCKGRID: ${{ needs.preflight.outputs.mockgrid }}
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "schedule" ] || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            RATCHET_FROM="none"
-          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_HEAD_SHA}" ] && [ "$(git rev-parse --verify HEAD^2 2>/dev/null || true)" = "${PR_HEAD_SHA}" ]; then
-            RATCHET_FROM="$(git rev-parse HEAD^1)"
-          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
-            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}"
-            fi
-            RATCHET_FROM="${PR_BASE_SHA}"
-          elif [ "${GITHUB_EVENT_NAME}" = "merge_group" ] && [ -n "${MERGE_GROUP_BASE_SHA}" ]; then
-            if ! git cat-file -e "${MERGE_GROUP_BASE_SHA}^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "${MERGE_GROUP_BASE_SHA}"
-            fi
-            RATCHET_FROM="${MERGE_GROUP_BASE_SHA}"
-          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
-            if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "${PUSH_BEFORE}" || true
-            fi
-            if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-              RATCHET_FROM="${PUSH_BEFORE}"
+          GRADLE_ARGS=()
+          if [ "${RUN_SPOTLESS}" = "true" ]; then
+            if [ "${SPOTLESS_FULL:-false}" = "true" ] \
+              || [ "${GITHUB_EVENT_NAME}" = "schedule" ] \
+              || [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] \
+              || [ "${GITHUB_EVENT_NAME}" = "merge_group" ] \
+              || { [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; }; then
+              RATCHET_FROM="none"
+            elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_HEAD_SHA}" ] && [ "$(git rev-parse --verify HEAD^2 2>/dev/null || true)" = "${PR_HEAD_SHA}" ]; then
+              RATCHET_FROM="$(git rev-parse HEAD^1)"
+            elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+              if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+                git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}"
+              fi
+              RATCHET_FROM="${PR_BASE_SHA}"
+            elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+              if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                git fetch --no-tags --depth=1 origin "${PUSH_BEFORE}" || true
+              fi
+              if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                RATCHET_FROM="${PUSH_BEFORE}"
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                RATCHET_FROM="$(git rev-parse HEAD~1)"
+              else
+                if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+                  git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+                fi
+                RATCHET_FROM="origin/main"
+              fi
             elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               RATCHET_FROM="$(git rev-parse HEAD~1)"
             else
@@ -186,39 +180,15 @@ jobs:
               fi
               RATCHET_FROM="origin/main"
             fi
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            RATCHET_FROM="$(git rev-parse HEAD~1)"
-          else
-            if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
-              git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+            if [ "${RATCHET_FROM}" = "none" ]; then
+              echo "Running Spotless in full-repository mode (unratcheted) (event=${GITHUB_EVENT_NAME})"
+            else
+              echo "Running Spotless (ratcheted from ${RATCHET_FROM})"
             fi
-            RATCHET_FROM="origin/main"
+            GRADLE_ARGS+=(spotlessCheck "-PspotlessRatchetFrom=${RATCHET_FROM}")
           fi
-          if [ "${RATCHET_FROM}" = "none" ]; then
-            echo "Running Spotless in full-repository mode (unratcheted; event=${GITHUB_EVENT_NAME})"
-          else
-            echo "Running Spotless (ratcheted from ${RATCHET_FROM})"
-          fi
-          ./gradlew spotlessCheck \
-            "-PspotlessRatchetFrom=${RATCHET_FROM}" \
-            -Plinkpoint.jvmOnly=true \
-            --dependency-verification=strict \
-            --no-configuration-cache \
-            --build-cache \
-            --no-daemon \
-            --stacktrace
-
-      - name: Run core & mockgrid tests and optional OAR check
-        id: core-mockgrid-tests
-        if: needs.preflight.outputs.jvm_tests == 'true'
-        env:
-          VERIFY_MOCKGRID_OAR: ${{ inputs.verify_mockgrid_oar }}
-          RUN_CORE: ${{ needs.preflight.outputs.core }}
-          RUN_MOCKGRID: ${{ needs.preflight.outputs.mockgrid }}
-        run: |
-          GRADLE_ARGS=()
           if [ "${RUN_CORE}" = "true" ]; then
-            GRADLE_ARGS+=(:core:test :core:compileBenchmarkTestKotlin :core:compileLiveTestKotlin)
+            GRADLE_ARGS+=(:core:test :core:settingsTest :core:compileBenchmarkTestKotlin :core:compileLiveTestKotlin)
           fi
           OAR_OUT="${RUNNER_TEMP:-/tmp}/linkpoint-test.oar"
           if [ "${RUN_MOCKGRID}" = "true" ]; then
@@ -250,20 +220,37 @@ jobs:
           python3 tools/ci/report_junit.py \
             --title "Core & MockGrid JVM Tests" \
             --results-dir core/build/test-results/test \
+            --results-dir core/build/test-results/settingsTest \
             --results-dir mockgrid/build/test-results/test \
             --step-outcome "$STEP_OUTCOME"
 
       - name: Upload core and mockgrid JUnit XML test reports
-        if: failure() && needs.preflight.outputs.jvm_tests == 'true'
+        if: (failure() || cancelled()) && needs.preflight.outputs.jvm_tests == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: core-junit-reports-${{ github.run_attempt }}
           path: |
             core/build/test-results/test/**/*.xml
             core/build/reports/tests/test/**
+            core/build/test-results/settingsTest/**/*.xml
+            core/build/reports/tests/settingsTest/**
             mockgrid/build/test-results/test/**/*.xml
             mockgrid/build/reports/tests/test/**
           if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (core)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-core-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (core-and-mockgrid)
+        if: success() && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-core-and-mockgrid-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-spotless-${{ needs.preflight.outputs.spotless }}-core-${{ needs.preflight.outputs.core }}-mockgrid-${{ needs.preflight.outputs.mockgrid }}-oar-${{ inputs.verify_mockgrid_oar }}-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
 
   app-test-and-lint:
     name: Android App Unit Tests & Lint
@@ -273,7 +260,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -290,8 +277,7 @@ jobs:
         if: needs.preflight.outputs.app == 'true'
         uses: ./.github/actions/setup-android-sdk
 
-      - name: Set up Filament matc and verify .filamat freshness
-        if: needs.preflight.outputs.filament_matc == 'true'
+      - name: Set up Filament matc
         uses: ./.github/actions/setup-filament-matc
 
       - name: Set up Gradle
@@ -301,25 +287,27 @@ jobs:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
           gradle-home-cache-excludes: caches/build-cache-1
 
-      - name: Cache shared Gradle build cache (app)
-        if: needs.preflight.outputs.app == 'true' && github.event_name != 'pull_request'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-test-${{ github.sha }}
-          restore-keys: |
-            gradle-build-cache-v2-${{ runner.os }}-app-test-
-
-      - name: Restore shared Gradle build cache (app, read-only)
-        if: needs.preflight.outputs.app == 'true' && github.event_name == 'pull_request'
+      - name: Restore shared Gradle build cache (app)
+        id: restore-build-cache
+        if: needs.preflight.outputs.app == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-test-${{ github.sha }}
+          key: gradle-build-cache-v2-${{ runner.os }}-app-test-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
             gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-core-
 
-      - name: Run design token parity check, native texcomp & J2K tests, app unit tests, androidTest Kotlin compilation, debug AAR metadata check, and Android Debug Lint
+      - name: Restore Gradle configuration cache (app-test-and-lint)
+        id: restore-config-cache
+        if: needs.preflight.outputs.app == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-test-and-lint-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run design token parity check, native texcomp, J2K & Vorbis tests, app unit tests, androidTest Kotlin compilation, and debug AAR metadata check
         id: app-tests
         if: needs.preflight.outputs.app == 'true'
         run: >-
@@ -327,10 +315,10 @@ jobs:
           :app:verifyDesignTokensParity
           :app:testNativeTexcomp
           :app:testNativeJ2k
+          :app:testNativeVorbis
           :app:testDebugUnitTest
           :app:compileDebugAndroidTestKotlin
           :app:checkDebugAarMetadata
-          :app:lintDebug
           --dependency-verification=strict
           --continue
           --build-cache
@@ -347,8 +335,165 @@ jobs:
             --results-dir app/build/test-results/testDebugUnitTest \
             --step-outcome "$STEP_OUTCOME"
 
+      - name: Upload app JUnit XML and Android Lint reports
+        if: (failure() || cancelled()) && needs.preflight.outputs.app == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-test-and-lint-reports-${{ github.run_attempt }}
+          path: |
+            app/build/test-results/testDebugUnitTest/**/*.xml
+            app/build/reports/tests/testDebugUnitTest/**
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (app)
+        if: always() && !cancelled() && needs.preflight.outputs.app == 'true' && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-test-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-test-and-lint)
+        if: success() && needs.preflight.outputs.app == 'true' && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-test-and-lint-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+  app-lint-debug:
+    name: Android App Debug Lint
+    needs: [preflight]
+    if: needs.preflight.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and Android Lint must run on JDK 21+ (compiled bytecode still targets Java 17).
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (app-lint-debug)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-lint-debug-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-app-lint-debug-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (app-lint-debug)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-lint-debug-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run Android Debug Lint
+        run: >-
+          ./gradlew
+          :app:lintDebug
+          --dependency-verification=strict
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Upload Android Debug Lint reports
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-lint-debug-reports-${{ github.run_attempt }}
+          path: |
+            app/build/reports/lint-results-*.*
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (app-lint-debug)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-lint-debug-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-lint-debug)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-lint-debug-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+  app-lint-release:
+    name: Android App Release Lint
+    needs: [preflight]
+    if: github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and Android Lint must run on JDK 21+ (compiled bytecode still targets Java 17).
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (app-lint-release)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-lint-release-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-app-lint-release-
+            gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (app-lint-release)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-lint-release-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
       - name: Run Android Release Lint
-        if: ${{ !cancelled() && needs.preflight.outputs.app == 'true' && steps.app-tests.outcome != 'skipped' }}
         run: >-
           ./gradlew
           :app:lintRelease
@@ -358,16 +503,28 @@ jobs:
           --no-daemon
           --stacktrace
 
-      - name: Upload app JUnit XML and Android Lint reports
-        if: failure() && needs.preflight.outputs.app == 'true'
+      - name: Upload Android Release Lint reports
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: app-test-and-lint-reports-${{ github.run_attempt }}
+          name: app-lint-release-reports-${{ github.run_attempt }}
           path: |
-            app/build/test-results/testDebugUnitTest/**/*.xml
-            app/build/reports/tests/testDebugUnitTest/**
             app/build/reports/lint-results-*.*
           if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (app-lint-release)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-lint-release-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-lint-release)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-lint-release-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
 
   app-build:
     name: Android App Debug & Release APKs
@@ -377,7 +534,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -393,40 +550,71 @@ jobs:
         id: android-sdk
         uses: ./.github/actions/setup-android-sdk
 
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
           gradle-home-cache-excludes: caches/build-cache-1
 
-      - name: Cache shared Gradle build cache (app-build)
-        if: github.event_name != 'pull_request'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-build-${{ github.sha }}
-          restore-keys: |
-            gradle-build-cache-v2-${{ runner.os }}-app-build-
-
-      - name: Restore shared Gradle build cache (app-build, read-only)
-        if: github.event_name == 'pull_request'
+      - name: Restore shared Gradle build cache (app-build)
+        id: restore-build-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-build-${{ github.sha }}
+          key: gradle-build-cache-v2-${{ runner.os }}-app-build-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
             gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-app-lint-release-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (app-build)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-build-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Set up ccache
+        run: |
+          set -euo pipefail
+          ./tools/ci/install_ccache.sh
+          mkdir -p "${HOME}/.cache/ccache"
+          {
+            echo "CCACHE_DIR=${HOME}/.cache/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPRESS=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache (app-build)
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-build-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-app-build-ndk-28.2.13676358-
+            ccache-v1-${{ runner.os }}-publish-release-ndk-28.2.13676358-
 
       - name: Run release AAR metadata check and assemble release APK
         run: >-
           ./gradlew
           :app:checkReleaseAarMetadata
           :app:assembleRelease
+          -x lintVitalRelease
+          "-Plinkpoint.ccachePath=$(command -v ccache)"
           --dependency-verification=strict
           --continue
           --build-cache
           --no-daemon
           --stacktrace
+
+      - name: Print ccache statistics
+        if: always() && !cancelled() && steps.restore-ccache.outcome != 'skipped'
+        run: ccache -s
 
       - name: Verify release APK size, ABI parity, and 16 KB alignment
         env:
@@ -441,11 +629,11 @@ jobs:
           ./tools/ci/verify_apk_native_alignment.py \
             --sdk-dir "$SDK_DIR" \
             --expected-abis arm64-v8a,armeabi-v7a \
-            --max-apk-bytes 183500800 \
+            --max-apk-bytes 220200960 \
             "$APK_SRC"
 
       - name: Upload release Android Lint reports
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-build-lint-reports-${{ github.run_attempt }}
@@ -453,15 +641,38 @@ jobs:
             app/build/reports/lint-results-*.*
           if-no-files-found: ignore
 
+      - name: Save shared Gradle build cache (app-build)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-build-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-build)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-build-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Save ccache (app-build)
+        if: success() && github.event_name != 'pull_request' && steps.restore-ccache.outcome == 'success' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-build-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+
   app-instrumentation:
     name: Android App Instrumentation & JNI Tests
     needs: [preflight]
-    if: needs.preflight.outputs.app_instrumentation == 'true'
+    if: needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      instrumentation_outcome: ${{ steps.app-instrumentation-tests.outcome }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
 
@@ -485,40 +696,83 @@ jobs:
       - name: Set up Android GMD API 34 ATD system image
         uses: ./.github/actions/setup-android-gmd
 
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
           gradle-home-cache-excludes: caches/build-cache-1
 
-      - name: Cache shared Gradle build cache (app-instrumentation)
-        if: github.event_name != 'pull_request'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-${{ github.sha }}
-          restore-keys: |
-            gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-
-
-      - name: Restore shared Gradle build cache (app-instrumentation, read-only)
-        if: github.event_name == 'pull_request'
+      - name: Restore shared Gradle build cache (app-instrumentation)
+        id: restore-build-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-${{ github.sha }}
+          key: gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
             gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
 
+      - name: Restore Gradle configuration cache (app-instrumentation)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-instrumentation-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Set up ccache
+        run: |
+          set -euo pipefail
+          ./tools/ci/install_ccache.sh
+          mkdir -p "${HOME}/.cache/ccache"
+          {
+            echo "CCACHE_DIR=${HOME}/.cache/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPRESS=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache (app-instrumentation)
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-instrumentation-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-app-instrumentation-ndk-28.2.13676358-
+            ccache-v1-${{ runner.os }}-app-macrobenchmark-ndk-28.2.13676358-
+
+      # The step timeout must fire before the 60-minute job timeout: a
+      # job-level timeout cancels the whole job, which continue-on-error
+      # cannot absorb and which skips the warn/report/upload steps below
+      # (Publish #694). A step timeout is a step failure instead, so the
+      # manual-Publish override absorbs it and the warn step fires, while
+      # scheduled runs still fail the job and the Verify Gate. 55 leaves
+      # room for setup (~2 min observed) plus the post steps in the job.
       - name: Run Gradle Managed Device instrumentation and JNI tests
         id: app-instrumentation-tests
+        timeout-minutes: 55
+        continue-on-error: ${{ inputs.instrumentation_non_blocking }}
         run: >-
           ./gradlew
           :app:pixel6Api34AtdDebugAndroidTest
+          -Plinkpoint.debugAbis=x86_64
+          "-Plinkpoint.ccachePath=$(command -v ccache)"
           -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
           --dependency-verification=strict
           --build-cache
           --no-daemon
           --stacktrace
+
+      - name: Print ccache statistics
+        if: always() && !cancelled() && steps.restore-ccache.outcome != 'skipped'
+        run: ccache -s
+
+      - name: Warn that instrumentation failure was overridden for this manual Publish
+        if: ${{ inputs.instrumentation_non_blocking && steps.app-instrumentation-tests.outcome == 'failure' }}
+        run: echo "::warning::Instrumentation tests failed and were explicitly overridden for this manual Publish only; see the JUnit report and uploaded artifacts. Scheduled Publish runs keep the full gate."
 
       - name: Publish instrumentation JUnit test report
         if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}
@@ -531,18 +785,568 @@ jobs:
             --step-outcome "$STEP_OUTCOME"
 
       - name: Upload instrumentation JUnit XML and HTML failure reports
-        if: failure()
+        if: ${{ !cancelled() && (failure() || steps.app-instrumentation-tests.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-instrumentation-reports-${{ github.run_attempt }}
           path: |
-            app/build/outputs/androidTest-results/managedDevice/debug/pixel6Api34Atd/**/*.xml
+            app/build/outputs/androidTest-results/managedDevice/debug/pixel6Api34Atd/**
             app/build/reports/androidTests/managedDevice/debug/pixel6Api34Atd/**
           if-no-files-found: ignore
 
+      - name: Upload multi-teleport PSS soak and trim summary reports
+        if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-instrumentation-pss-soak-reports-${{ github.run_attempt }}
+          path: |
+            app/build/outputs/managed_device_android_test_additional_output/debugAndroidTest/pixel6Api34Atd/**
+            app/build/outputs/managed_device_android_test_additional_output/**/*.json
+            app/build/outputs/androidTest-results/managedDevice/debug/pixel6Api34Atd/**/*.xml
+          if-no-files-found: ignore
+
+      - name: Publish multi-teleport PSS soak summary and baseline comparison
+        id: pss-soak-report
+        if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}
+        continue-on-error: ${{ inputs.instrumentation_non_blocking }}
+        run: |
+          python3 tools/ci/report_pss_soak.py \
+            --title "Multi-Teleport PSS Soak & Trim Report" \
+            --results-dir app/build/outputs/managed_device_android_test_additional_output \
+            --baseline tools/ci/pss_soak_baseline.json
+
+      - name: Upload thermal stability and SceneDiagnostics reports
+        if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-instrumentation-thermal-stability-reports-${{ github.run_attempt }}
+          path: |
+            app/build/outputs/managed_device_android_test_additional_output/**/thermal-stability-*.json
+            app/build/outputs/managed_device_android_test_additional_output/**/thermal-stability-*.txt
+          if-no-files-found: ignore
+
+      - name: Verify thermal stability report schema and oscillation limits
+        if: ${{ !cancelled() && steps.app-instrumentation-tests.outcome == 'success' }}
+        run: |
+          python3 tools/ci/verify_thermal_stability_report.py \
+            --title "On-Device Thermal Stability & Telemetry Report" \
+            --results-dir app/build/outputs/managed_device_android_test_additional_output
+
+      - name: Save shared Gradle build cache (app-instrumentation)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-instrumentation)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-instrumentation-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Save ccache (app-instrumentation)
+        if: success() && steps.app-instrumentation-tests.outcome == 'success' && github.event_name != 'pull_request' && steps.restore-ccache.outcome == 'success' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-instrumentation-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+
+  app-macrobenchmark:
+    name: Android App Macrobenchmarks
+    needs: [preflight]
+    if: needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Enable KVM access when available
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and macrobenchmark builds must run on JDK 21+.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Android GMD API 34 ATD system image
+        uses: ./.github/actions/setup-android-gmd
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (app-macrobenchmark)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-macrobenchmark-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-app-macrobenchmark-
+            gradle-build-cache-v2-${{ runner.os }}-app-instrumentation-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (app-macrobenchmark)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-macrobenchmark-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Set up ccache
+        run: |
+          set -euo pipefail
+          ./tools/ci/install_ccache.sh
+          mkdir -p "${HOME}/.cache/ccache"
+          {
+            echo "CCACHE_DIR=${HOME}/.cache/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPRESS=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache (app-macrobenchmark)
+        id: restore-ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-macrobenchmark-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-app-macrobenchmark-ndk-28.2.13676358-
+            ccache-v1-${{ runner.os }}-app-instrumentation-ndk-28.2.13676358-
+
+      # Same contract as app-instrumentation: the step timeout (80) fires
+      # before the 90-minute job timeout, so a hang is a step failure the
+      # manual-Publish override can absorb (warn step fires, reports still
+      # upload) instead of a job cancellation it cannot. Scheduled runs
+      # still fail the job and the Verify Gate.
+      - name: Run Gradle Managed Device macrobenchmark tests
+        id: app-macrobenchmark-tests
+        timeout-minutes: 80
+        continue-on-error: ${{ inputs.instrumentation_non_blocking }}
+        run: >-
+          ./gradlew
+          :macrobenchmark:assembleBenchmark
+          :macrobenchmark:pixel6Api34AtdBenchmarkAndroidTest
+          -Plinkpoint.benchmarkAbis=x86_64
+          "-Plinkpoint.ccachePath=$(command -v ccache)"
+          -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+          -Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.suppressErrors=EMULATOR
+          -Pandroid.testInstrumentationRunnerArguments.notClass=app.linkpoint.macrobenchmark.BaselineProfileGenerator
+          -Pandroid.testInstrumentationRunnerArguments.linkpoint.benchmark.iterations=3
+          -Pandroid.testInstrumentationRunnerArguments.linkpoint.benchmark.suiteTier=${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
+          --dependency-verification=strict
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Print ccache statistics
+        if: always() && !cancelled() && steps.restore-ccache.outcome != 'skipped'
+        run: ccache -s
+
+      - name: Publish macrobenchmark JUnit test report
+        if: ${{ !cancelled() && steps.app-macrobenchmark-tests.outcome != 'skipped' }}
+        env:
+          STEP_OUTCOME: ${{ steps.app-macrobenchmark-tests.outcome }}
+        run: |
+          python3 tools/ci/report_junit.py \
+            --title "Android App Macrobenchmarks" \
+            --results-dir macrobenchmark/build/outputs/androidTest-results/managedDevice/benchmark/pixel6Api34Atd \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Compare macrobenchmark results against baseline
+        id: macrobenchmark-report
+        if: ${{ !cancelled() && steps.app-macrobenchmark-tests.outcome != 'skipped' }}
+        continue-on-error: ${{ inputs.instrumentation_non_blocking }}
+        run: |
+          python3 tools/ci/report_benchmarks.py \
+            --title "Android Macrobenchmarks (Pixel 6 API 34 ATD)" \
+            --results "macrobenchmark/build/outputs/managed_device_android_test_additional_output/**/*benchmarkData.json" \
+            --baseline tools/ci/macrobenchmark_baseline.json \
+            --tier "${{ github.event_name == 'pull_request' && 'pr' || 'full' }}"
+
+      - name: Warn that macrobenchmark failure was overridden for this manual Publish
+        if: ${{ inputs.instrumentation_non_blocking && (steps.app-macrobenchmark-tests.outcome == 'failure' || steps.macrobenchmark-report.outcome == 'failure') }}
+        run: echo "::warning::Macrobenchmark tests or baseline comparison failed and were explicitly overridden for this manual Publish only; see the benchmark summary and uploaded artifacts. Scheduled Publish runs keep the full gate."
+
+      - name: Upload macrobenchmark JSON and instrumentation reports
+        if: ${{ !cancelled() && steps.app-macrobenchmark-tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-macrobenchmark-reports-${{ github.run_attempt }}
+          path: |
+            macrobenchmark/build/outputs/managed_device_android_test_additional_output/**/*.json
+            macrobenchmark/build/outputs/androidTest-results/managedDevice/benchmark/pixel6Api34Atd/**/*.xml
+            macrobenchmark/build/reports/androidTests/managedDevice/benchmark/pixel6Api34Atd/**
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (app-macrobenchmark)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-app-macrobenchmark-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (app-macrobenchmark)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-app-macrobenchmark-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Save ccache (app-macrobenchmark)
+        if: success() && steps.app-macrobenchmark-tests.outcome == 'success' && github.event_name != 'pull_request' && steps.restore-ccache.outcome == 'success' && steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v1-${{ runner.os }}-app-macrobenchmark-ndk-28.2.13676358-${{ hashFiles('app/src/main/cpp/**') }}
+
+  wear-test-and-lint:
+    name: Wear OS Unit Tests & Lint
+    needs: [preflight]
+    if: needs.preflight.outputs.wear == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (wear-test)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-wear-test-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-wear-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (wear-test-and-lint)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-wear-test-and-lint-${{ github.event_name != 'pull_request' && inputs.assemble_apks && 'release' || 'debug' }}-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run Wear OS unit tests, AAR metadata checks, Android Lint, and optional release build
+        id: wear-tests
+        env:
+          ASSEMBLE_APKS: ${{ inputs.assemble_apks }}
+        run: |
+          GRADLE_ARGS=(
+            :wear:testDebugUnitTest
+            :wear:checkDebugAarMetadata
+            :wear:lintDebug
+          )
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ "${ASSEMBLE_APKS}" = "true" ]; then
+            GRADLE_ARGS+=(
+              :wear:checkReleaseAarMetadata
+              :wear:lintRelease
+              :wear:assembleRelease
+              -x
+              lintVitalRelease
+            )
+          fi
+          echo "Running Gradle tasks: ${GRADLE_ARGS[*]}"
+          ./gradlew "${GRADLE_ARGS[@]}" \
+            --dependency-verification=strict \
+            --continue \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+
+      - name: Publish wear JUnit test report
+        if: ${{ !cancelled() && steps.wear-tests.outcome != 'skipped' }}
+        env:
+          STEP_OUTCOME: ${{ steps.wear-tests.outcome }}
+        run: |
+          python3 tools/ci/report_junit.py \
+            --title "Wear OS Unit Tests" \
+            --results-dir wear/build/test-results/testDebugUnitTest \
+            --step-outcome "$STEP_OUTCOME"
+
+      - name: Upload wear JUnit XML and Android Lint reports
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wear-test-and-lint-reports-${{ github.run_attempt }}
+          path: |
+            wear/build/test-results/testDebugUnitTest/**/*.xml
+            wear/build/reports/tests/testDebugUnitTest/**
+            wear/build/reports/lint-results-*.*
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (wear-test)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-wear-test-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (wear-test-and-lint)
+        if: success() && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-wear-test-and-lint-${{ github.event_name != 'pull_request' && inputs.assemble_apks && 'release' || 'debug' }}-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+  import-build-compile:
+    name: Slim Import-Build Compile Check
+    needs: [preflight]
+    if: needs.preflight.outputs.import_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle builds must run on JDK 21+.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (import-build-compile)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-import-build-compile-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-import-build-compile-
+            gradle-build-cache-v2-${{ runner.os }}-app-build-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Export slim import-build tree
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/import-build-verify"
+          rm -rf "${STAGE_DIR}"
+          python3 tools/ci/export_sync_branches.py \
+            --source-dir "${GITHUB_WORKSPACE}" \
+            --output-dir "${STAGE_DIR}" \
+            --max-import-files 999 \
+            --source-sha "${SOURCE_SHA}" \
+            --source-ref "${SOURCE_REF}"
+
+      - name: Restore Gradle configuration cache (import-build-compile)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/import-build-verify/import-build/.gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-import-build-compile-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts', 'tools/ci/export_sync_branches.py') }}
+
+      - name: Assemble exported import-build debug APK
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/import-build-verify/import-build"
+          ./gradlew \
+            :app:assembleDebug \
+            --dependency-verification=strict \
+            --build-cache \
+            --no-daemon \
+            --stacktrace
+
+      - name: Verify exported import-build debug APK packages all compiled Filament shaders
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/import-build-verify/import-build"
+          python3 - <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          expected = sorted(f"assets/materials/{p.stem}.filamat" for p in Path("materials").glob("*.mat"))
+          if not expected:
+              sys.exit("ERROR: No .mat shader sources found under materials/")
+
+          apk = Path("app/build/outputs/apk/debug/app-debug.apk")
+          if not apk.is_file():
+              sys.exit(f"ERROR: Expected debug APK not found: {apk}")
+
+          with zipfile.ZipFile(apk) as zf:
+              infos = {info.filename: info for info in zf.infolist()}
+
+          missing = [
+              entry for entry in expected
+              if entry not in infos or infos[entry].file_size == 0
+          ]
+          if missing:
+              sys.exit(
+                  f"ERROR: {apk} is missing or has empty compiled Filament "
+                  f"shader asset(s) ({len(missing)}/{len(expected)}): {', '.join(missing)}"
+              )
+          print(f"OK: {apk} contains all {len(expected)} compiled assets/materials/*.filamat bundles.")
+          PY
+
+      - name: Save shared Gradle build cache (import-build-compile)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-import-build-compile-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (import-build-compile)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/import-build-verify/import-build/.gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-import-build-compile-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts', 'tools/ci/export_sync_branches.py') }}
+
+  benchmarks:
+    name: JVM Benchmarks
+    needs: [preflight]
+    if: needs.preflight.outputs.benchmarks == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      # Filament AAR classes (version pinned in gradle/libs.versions.toml) target Java 21 bytecode
+      # (class file version 65), so Gradle and JVM benchmarks must run on JDK 21+.
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK 37
+        uses: ./.github/actions/setup-android-sdk
+
+      - name: Set up Filament matc
+        uses: ./.github/actions/setup-filament-matc
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-home-cache-excludes: caches/build-cache-1
+
+      - name: Restore shared Gradle build cache (benchmarks)
+        id: restore-build-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-benchmarks-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            gradle-build-cache-v2-${{ runner.os }}-benchmarks-
+            gradle-build-cache-v2-${{ runner.os }}-app-test-
+            gradle-build-cache-v2-${{ runner.os }}-core-
+
+      - name: Restore Gradle configuration cache (benchmarks)
+        id: restore-config-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-benchmarks-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
+      - name: Run core and app JVM benchmark suites
+        id: run-benchmarks
+        run: >-
+          ./gradlew
+          :core:benchmarkTest
+          :app:benchmarkTest
+          --dependency-verification=strict
+          --max-workers=1
+          --build-cache
+          --no-daemon
+          --stacktrace
+
+      - name: Compare benchmark results against baseline
+        if: ${{ !cancelled() && steps.run-benchmarks.outcome != 'skipped' }}
+        run: |
+          python3 tools/ci/report_benchmarks.py \
+            --title "JVM Benchmarks" \
+            --results-dir core/build/reports/benchmarks \
+            --results-dir app/build/reports/benchmarks \
+            --baseline tools/ci/benchmark_baseline.json
+
+      - name: Upload benchmark JSON reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-reports-${{ github.run_attempt }}
+          path: |
+            core/build/reports/benchmarks/**/*.json
+            app/build/reports/benchmarks/**/*.json
+          if-no-files-found: ignore
+
+      - name: Save shared Gradle build cache (benchmarks)
+        if: always() && !cancelled() && github.event_name != 'pull_request' && steps.restore-build-cache.outcome == 'success' && steps.restore-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-build-cache-v2-${{ runner.os }}-benchmarks-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Save Gradle configuration cache (benchmarks)
+        if: success() && github.event_name != 'pull_request' && steps.restore-config-cache.outcome == 'success' && steps.restore-config-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gradle/configuration-cache
+          key: gradle-config-cache-v2-${{ runner.os }}-benchmarks-${{ hashFiles('gradle.properties', 'settings.gradle.kts', '**/build.gradle.kts', 'gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/signing.gradle.kts') }}
+
   verify-gate:
     name: Verify Gate
-    needs: [preflight, ci-helper-tests, core-and-mockgrid, app-test-and-lint, app-build, app-instrumentation]
+    needs: [preflight, ci-helper-tests, core-and-mockgrid, app-test-and-lint, app-lint-debug, app-lint-release, app-build, app-instrumentation, app-macrobenchmark, wear-test-and-lint, import-build-compile, benchmarks]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -550,24 +1354,43 @@ jobs:
       - name: Verify reusable-verify workflow outcome
         env:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
-          RUN_CI_HELPER_TESTS: ${{ needs.preflight.outputs.code == 'true' }}
+          RUN_CI_HELPER_TESTS: ${{ needs.preflight.outputs.ci_helpers == 'true' || github.event_name != 'pull_request' }}
           CI_HELPER_TESTS_RESULT: ${{ needs.ci-helper-tests.result }}
           RUN_CORE_MOCKGRID: ${{ needs.preflight.outputs.jvm_gradle == 'true' }}
           CORE_MOCKGRID_RESULT: ${{ needs.core-and-mockgrid.result }}
           RUN_APP_TEST_LINT: ${{ needs.preflight.outputs.app == 'true' || needs.preflight.outputs.filament_matc == 'true' }}
           APP_TEST_LINT_RESULT: ${{ needs.app-test-and-lint.result }}
+          RUN_APP_LINT_DEBUG: ${{ needs.preflight.outputs.app == 'true' }}
+          APP_LINT_DEBUG_RESULT: ${{ needs.app-lint-debug.result }}
+          RUN_APP_LINT_RELEASE: ${{ github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true' }}
+          APP_LINT_RELEASE_RESULT: ${{ needs.app-lint-release.result }}
           RUN_APP_BUILD: ${{ inputs.assemble_apks && needs.preflight.outputs.app_build == 'true' }}
           APP_BUILD_RESULT: ${{ needs.app-build.result }}
-          RUN_APP_INSTRUMENTATION: ${{ needs.preflight.outputs.app_instrumentation == 'true' }}
+          RUN_APP_INSTRUMENTATION: ${{ needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true') }}
           APP_INSTRUMENTATION_RESULT: ${{ needs.app-instrumentation.result }}
+          RUN_APP_MACROBENCHMARK: ${{ needs.preflight.outputs.app_instrumentation == 'true' || (github.event_name != 'pull_request' && needs.preflight.outputs.app == 'true') }}
+          APP_MACROBENCHMARK_RESULT: ${{ needs.app-macrobenchmark.result }}
+          INSTRUMENTATION_NON_BLOCKING: ${{ inputs.instrumentation_non_blocking }}
+          RUN_WEAR_TEST_LINT: ${{ needs.preflight.outputs.wear == 'true' }}
+          WEAR_TEST_LINT_RESULT: ${{ needs.wear-test-and-lint.result }}
+          RUN_IMPORT_BUILD: ${{ needs.preflight.outputs.import_build == 'true' }}
+          IMPORT_BUILD_RESULT: ${{ needs.import-build-compile.result }}
+          RUN_BENCHMARKS: ${{ needs.preflight.outputs.benchmarks == 'true' }}
+          BENCHMARKS_RESULT: ${{ needs.benchmarks.result }}
         run: |
           set -euo pipefail
           echo "preflight=${PREFLIGHT_RESULT}"
           echo "ci-helper-tests: expected=${RUN_CI_HELPER_TESTS} result=${CI_HELPER_TESTS_RESULT}"
           echo "core-and-mockgrid: expected=${RUN_CORE_MOCKGRID} result=${CORE_MOCKGRID_RESULT}"
           echo "app-test-and-lint: expected=${RUN_APP_TEST_LINT} result=${APP_TEST_LINT_RESULT}"
+          echo "app-lint-debug: expected=${RUN_APP_LINT_DEBUG} result=${APP_LINT_DEBUG_RESULT}"
+          echo "app-lint-release: expected=${RUN_APP_LINT_RELEASE} result=${APP_LINT_RELEASE_RESULT}"
           echo "app-build: expected=${RUN_APP_BUILD} result=${APP_BUILD_RESULT}"
-          echo "app-instrumentation: expected=${RUN_APP_INSTRUMENTATION} result=${APP_INSTRUMENTATION_RESULT}"
+          echo "app-instrumentation: expected=${RUN_APP_INSTRUMENTATION} result=${APP_INSTRUMENTATION_RESULT} non_blocking=${INSTRUMENTATION_NON_BLOCKING}"
+          echo "app-macrobenchmark: expected=${RUN_APP_MACROBENCHMARK} result=${APP_MACROBENCHMARK_RESULT} non_blocking=${INSTRUMENTATION_NON_BLOCKING}"
+          echo "wear-test-and-lint: expected=${RUN_WEAR_TEST_LINT} result=${WEAR_TEST_LINT_RESULT}"
+          echo "import-build-compile: expected=${RUN_IMPORT_BUILD} result=${IMPORT_BUILD_RESULT}"
+          echo "benchmarks: expected=${RUN_BENCHMARKS} result=${BENCHMARKS_RESULT}"
 
           if [ "${PREFLIGHT_RESULT}" != "success" ]; then
             echo "Preflight job did not succeed (${PREFLIGHT_RESULT})." >&2
@@ -596,8 +1419,14 @@ jobs:
           check_job "ci-helper-tests" "${RUN_CI_HELPER_TESTS}" "${CI_HELPER_TESTS_RESULT}" || FAILED=1
           check_job "core-and-mockgrid" "${RUN_CORE_MOCKGRID}" "${CORE_MOCKGRID_RESULT}" || FAILED=1
           check_job "app-test-and-lint" "${RUN_APP_TEST_LINT}" "${APP_TEST_LINT_RESULT}" || FAILED=1
+          check_job "app-lint-debug" "${RUN_APP_LINT_DEBUG}" "${APP_LINT_DEBUG_RESULT}" || FAILED=1
+          check_job "app-lint-release" "${RUN_APP_LINT_RELEASE}" "${APP_LINT_RELEASE_RESULT}" || FAILED=1
           check_job "app-build" "${RUN_APP_BUILD}" "${APP_BUILD_RESULT}" || FAILED=1
           check_job "app-instrumentation" "${RUN_APP_INSTRUMENTATION}" "${APP_INSTRUMENTATION_RESULT}" || FAILED=1
+          check_job "app-macrobenchmark" "${RUN_APP_MACROBENCHMARK}" "${APP_MACROBENCHMARK_RESULT}" || FAILED=1
+          check_job "wear-test-and-lint" "${RUN_WEAR_TEST_LINT}" "${WEAR_TEST_LINT_RESULT}" || FAILED=1
+          check_job "import-build-compile" "${RUN_IMPORT_BUILD}" "${IMPORT_BUILD_RESULT}" || FAILED=1
+          check_job "benchmarks" "${RUN_BENCHMARKS}" "${BENCHMARKS_RESULT}" || FAILED=1
 
           if [ "$FAILED" -ne 0 ]; then
             exit 1

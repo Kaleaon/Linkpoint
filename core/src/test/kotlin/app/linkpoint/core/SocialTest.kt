@@ -7,6 +7,8 @@ import app.linkpoint.core.net.*
 import app.linkpoint.core.tools.PresenceConfig
 import app.linkpoint.core.tools.PresenceStatus
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
@@ -518,7 +520,9 @@ class MuteListTest {
         }
     }
 
-    @Test fun muteXferEnforcesTimeoutActiveCapAndMaxByteLimit() = runBlocking {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun muteXferEnforcesTimeoutActiveCapAndMaxByteLimit() = runBlocking {
         val agent = UUID.randomUUID()
 
         // 1. Stalled mute Xfer expires after muteXferTimeoutMs and active entry count is capped.
@@ -529,9 +533,10 @@ class MuteListTest {
                 // Never send packets so the transfer stalls until timeout.
             },
         ).use { sim ->
-            val sc = scope()
+            val scheduler = TestCoroutineScheduler()
+            val sc = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(scheduler))
             val s = ViewerSession(noHttp, sc, endpointPolicy = app.linkpoint.core.net.EndpointPolicy.ALLOW_LOCAL)
-            s.muteXferTimeoutMs = 150L
+            s.muteXferTimeoutMs = 137L
             try {
                 s.connect(sim.login())
                 val _ = sim.signal.awaitValue(what = "initial mute xfer request") { sim.xferRequests.firstOrNull() }
@@ -544,15 +549,22 @@ class MuteListTest {
                 val _ = sim.signal.awaitValue(what = "flooded mute xfer requests") {
                     sim.xferRequests.takeIf { it.size >= ViewerSession.MAX_ACTIVE_MUTE_XFERS + 5 }
                 }
-                assertTrue(
-                    "Active mute xfers must be capped at ${ViewerSession.MAX_ACTIVE_MUTE_XFERS}, was ${s.activeMuteXferCount()}",
-                    s.activeMuteXferCount() <= ViewerSession.MAX_ACTIVE_MUTE_XFERS,
+                assertEquals(
+                    "Active mute xfers must be capped at exactly ${ViewerSession.MAX_ACTIVE_MUTE_XFERS}",
+                    ViewerSession.MAX_ACTIVE_MUTE_XFERS,
+                    s.activeMuteXferCount(),
                 )
 
-                // Wait for timeouts to clean up all stalled mute xfers.
-                withTimeout(5_000L) {
-                    while (s.activeMuteXferCount() != 0) delay(25)
-                }
+                // UnconfinedTestDispatcher enters each timeout coroutine's delay(137L)
+                // synchronously before RequestXfer is sent, so advancing virtual time by
+                // muteXferTimeoutMs expires all remaining stalled xfers deterministically.
+                scheduler.advanceTimeBy(137L)
+                scheduler.runCurrent()
+                assertEquals(
+                    "Stalled mute xfers must expire when their timeout delay elapses",
+                    0,
+                    s.activeMuteXferCount(),
+                )
             } finally {
                 s.logout()
                 sc.cancel()
@@ -560,19 +572,22 @@ class MuteListTest {
         }
 
         // 2. Oversized mute Xfer is rejected and removed without applying entries or confirming.
+        val oversizedInjected = java.util.concurrent.atomic.AtomicBoolean(false)
         MuteSim(
             agent = agent,
             muteFileText = "1 ${UUID.randomUUID()} Oversized|0\n",
             onXferRequest = { sim, xferId ->
-                sim.inject(
-                    Messages.sendXferPacket(
-                        xferId = xferId,
-                        packetNum = 0,
-                        payload = "1 ${UUID.randomUUID()} Bad|0\n".toByteArray(Charsets.UTF_8),
-                        isLast = true,
-                        totalSizePrefix = 512,
-                    ),
-                )
+                if (oversizedInjected.compareAndSet(false, true)) {
+                    sim.inject(
+                        Messages.sendXferPacket(
+                            xferId = xferId,
+                            packetNum = 0,
+                            payload = "1 ${UUID.randomUUID()} Bad|0\n".toByteArray(Charsets.UTF_8),
+                            isLast = true,
+                            totalSizePrefix = 512,
+                        ),
+                    )
+                }
             },
         ).use { sim ->
             val sc = scope()
@@ -580,10 +595,22 @@ class MuteListTest {
             s.maxMuteListXferBytes = 64
             try {
                 s.connect(sim.login())
-                val _ = sim.signal.awaitValue(what = "oversized mute xfer request") { sim.xferRequests.firstOrNull() }
-                withTimeout(5_000L) {
-                    while (s.activeMuteXferCount() != 0) delay(25)
+                val _ = sim.signal.awaitValue(what = "oversized packet injected") {
+                    if (oversizedInjected.get()) true else null
                 }
+                // Packet dispatch is sequential per circuit, so a marker MuteListUpdate
+                // injected after the oversized packet is handled after it: when the
+                // marker's RequestXfer is observed, the oversized xfer must already
+                // have been removed, leaving only the marker xfer active.
+                sim.inject(Messages.muteListUpdate(agent, "mute_marker.tmp"))
+                val _ = sim.signal.awaitValue(what = "marker mute xfer request") {
+                    sim.xferRequests.takeIf { it.size >= 2 }
+                }
+                assertEquals(
+                    "Oversized mute xfer must be removed, leaving only the marker xfer",
+                    1,
+                    s.activeMuteXferCount(),
+                )
                 assertTrue("Oversized mute list must not be applied", s.muteList.value.isEmpty())
                 assertTrue("Oversized mute xfer packet 0 must not be confirmed", sim.xferConfirms.isEmpty())
             } finally {

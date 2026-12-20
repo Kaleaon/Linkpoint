@@ -24,6 +24,8 @@ data class BlendedPose(
     val jointPriorities: Map<String, Int> = emptyMap(),
     /** Total claimed weight at the highest contributing priority for each touched joint. */
     val jointWeights: Map<String, Float> = emptyMap(),
+    /** Total accumulated position blend weight in `[0, 1]` for each joint in [positions]. */
+    val positionWeights: Map<String, Float> = emptyMap(),
 )
 
 /**
@@ -485,6 +487,7 @@ class AnimationPlayer {
         var animPosCount = 0
         val animPosJointIndices = workspace.animPosJointIndices
         val animPos = workspace.animPos
+        val animPosWeights = workspace.animPosWeights
         for (t in 0 until posTouchedCount) {
             val jIdx = posTouched[t]
             var rx = 0f
@@ -522,6 +525,7 @@ class AnimationPlayer {
                 animPos[k3] = rx
                 animPos[k3 + 1] = ry
                 animPos[k3 + 2] = rz
+                animPosWeights[animPosCount] = totalApplied.coerceIn(0f, 1f)
                 animPosCount++
                 if (topWeight > 1e-4f) {
                     workspace.recordAnimJointOwnership(jIdx, topPri, topWeight)
@@ -790,6 +794,7 @@ class AnimationPlayer {
         }
 
         val finalPos = HashMap<String, Vec3>(posContribs.size)
+        val finalPosWeights = HashMap<String, Float>(posContribs.size)
         for ((joint, list) in posContribs) {
             list.sortWith(compareByDescending<JointPosContrib> { it.priority }.thenByDescending { it.sequenceId })
             var rx = 0f
@@ -817,6 +822,7 @@ class AnimationPlayer {
             }
             if (totalApplied > 1e-4f) {
                 finalPos[joint] = Vec3(rx, ry, rz)
+                finalPosWeights[joint] = totalApplied.coerceIn(0f, 1f)
                 recordOwnership(joint, topPri, topWeight)
             }
         }
@@ -845,6 +851,7 @@ class AnimationPlayer {
             constraints = sortedConstraints,
             jointPriorities = jointPriorities,
             jointWeights = jointWeights,
+            positionWeights = finalPosWeights,
         )
     }
 

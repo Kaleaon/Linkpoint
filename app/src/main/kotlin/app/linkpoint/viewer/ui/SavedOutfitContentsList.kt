@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,10 +14,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Checkroom
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.RemoveCircleOutline
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.linkpoint.core.model.InventoryItem
@@ -41,6 +44,7 @@ import app.linkpoint.core.model.WornWearable
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
 import app.linkpoint.viewer.ui.components.ThemedHudChip
@@ -54,14 +58,18 @@ import java.util.UUID
  * [InventoryActionLogic.formatOutfitActionResult] for the shared [OutfitStatusMessage] banner.
  */
 internal fun executeOutfitItemWearAction(
+    context: Context,
     itemName: String,
     replace: Boolean,
     action: () -> OutfitActionResult,
 ): OutfitStatusMessage {
     val res = action()
-    val fallbackSuccess = if (replace) "Wearing $itemName" else "Added $itemName"
+    val fallbackSuccess = context.getString(
+        if (replace) R.string.outfits_item_wearing else R.string.outfits_item_added,
+        itemName,
+    )
     return OutfitStatusMessage(
-        text = InventoryActionLogic.formatOutfitActionResult(res) { ok ->
+        text = InventoryActionLogic.formatOutfitActionResult(context, res) { ok ->
             ok.detail?.takeIf { it.isNotBlank() } ?: fallbackSuccess
         },
         isError = !res.isSuccess,
@@ -73,14 +81,18 @@ internal fun executeOutfitItemWearAction(
  * [InventoryActionLogic.formatOutfitActionResult] for the shared [OutfitStatusMessage] banner.
  */
 internal fun executeOutfitItemTakeOffOrDetachAction(
+    context: Context,
     itemName: String,
     isAttachment: Boolean,
     action: () -> OutfitActionResult,
 ): OutfitStatusMessage {
     val res = action()
-    val fallbackSuccess = if (isAttachment) "Detached $itemName" else "Took off $itemName"
+    val fallbackSuccess = context.getString(
+        if (isAttachment) R.string.outfits_item_detached else R.string.outfits_item_took_off,
+        itemName,
+    )
     return OutfitStatusMessage(
-        text = InventoryActionLogic.formatOutfitActionResult(res) { ok ->
+        text = InventoryActionLogic.formatOutfitActionResult(context, res) { ok ->
             ok.detail?.takeIf { it.isNotBlank() } ?: fallbackSuccess
         },
         isError = !res.isSuccess,
@@ -93,39 +105,48 @@ internal fun executeOutfitItemTakeOffOrDetachAction(
  * [InventoryActionLogic.formatOutfitActionResult].
  */
 internal suspend fun executeOutfitItemRemoveFromOutfitAction(
+    context: Context,
     linkItem: InventoryItem,
     isConnected: Boolean,
     successMessage: String,
     failureMessage: String,
-    removeItem: suspend (UUID) -> Unit,
+    removeItem: suspend (UUID) -> OutfitActionResult,
 ): OutfitStatusMessage {
     if (linkItem.assetType != InventoryActionLogic.ASSET_LINK) {
         return OutfitStatusMessage(
-            text = InventoryActionLogic.formatOutfitActionResult(OutfitActionResult.Failed(failureMessage)) { "" },
+            text = InventoryActionLogic.formatOutfitActionResult(
+                context,
+                OutfitActionResult.Failed(failureMessage),
+            ) { "" },
             isError = true,
         )
     }
     if (!isConnected) {
         return OutfitStatusMessage(
-            text = InventoryActionLogic.formatOutfitActionResult(OutfitActionResult.NotConnected) { "" },
+            text = InventoryActionLogic.formatOutfitActionResult(
+                context,
+                OutfitActionResult.NotConnected,
+            ) { "" },
             isError = true,
         )
     }
     return try {
-        removeItem(linkItem.id)
-        val result = OutfitActionResult.Success(itemCount = 1, detail = successMessage)
+        val result = removeItem(linkItem.id)
         OutfitStatusMessage(
-            text = InventoryActionLogic.formatOutfitActionResult(result) { ok ->
+            text = InventoryActionLogic.formatOutfitActionResult(context, result) { ok ->
                 ok.detail?.takeIf { it.isNotBlank() } ?: successMessage
             },
-            isError = false,
+            isError = !result.isSuccess,
         )
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         val reason = e.message?.takeIf { it.isNotBlank() } ?: failureMessage
         OutfitStatusMessage(
-            text = InventoryActionLogic.formatOutfitActionResult(OutfitActionResult.Failed(reason)) { "" },
+            text = InventoryActionLogic.formatOutfitActionResult(
+                context,
+                OutfitActionResult.Failed(reason),
+            ) { "" },
             isError = true,
         )
     }
@@ -154,6 +175,7 @@ internal fun SavedOutfitContentsList(
     modifier: Modifier = Modifier,
     testTagPrefix: String = "outfit",
     onFindOriginalItem: ((InventoryItem) -> Unit)? = null,
+    onEditWearableItem: ((WornWearable) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val mutationsEnabled = isConnected && !isOutfitSwapBusy
@@ -162,7 +184,8 @@ internal fun SavedOutfitContentsList(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
-        if (isLoadingContents) {
+        val isFolderLoaded = folderId in inv.loaded
+        if (isLoadingContents || !isFolderLoaded) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -197,10 +220,12 @@ internal fun SavedOutfitContentsList(
                 val takeOffLabel = stringResource(R.string.settings_outfit_bom_dialogs_take_off)
                 val detachLabel = stringResource(R.string.bom_layer_detach)
                 val wornBadgeLabel = stringResource(R.string.bom_wardrobe_badge_worn)
+                val inTrashBadgeLabel = stringResource(R.string.outfits_item_badge_in_trash)
                 val requiredBodyPartState = stringResource(R.string.bom_layer_slot_required_body_part)
                 val moreActionsLabel = stringResource(R.string.world_area_search_action_more)
                 val removeFromOutfitLabel = stringResource(R.string.outfits_item_remove_from_outfit)
                 val findOriginalLabel = stringResource(R.string.inventory_action_find_original)
+                val editLabel = stringResource(R.string.social_info_edit)
 
                 Column(
                     modifier = Modifier
@@ -230,15 +255,18 @@ internal fun SavedOutfitContentsList(
                             takeOffLabel = takeOffLabel,
                             detachLabel = detachLabel,
                             wornBadgeLabel = wornBadgeLabel,
+                            inTrashBadgeLabel = inTrashBadgeLabel,
                             requiredBodyPartState = requiredBodyPartState,
                             moreActionsLabel = moreActionsLabel,
                             removeFromOutfitLabel = removeFromOutfitLabel,
                             findOriginalLabel = findOriginalLabel,
+                            editLabel = editLabel,
                             testTagPrefix = testTagPrefix,
                             onWearItem = onWearItem,
                             onTakeOffOrDetachItem = onTakeOffOrDetachItem,
                             onRemoveItemFromOutfit = onRemoveItemFromOutfit,
                             onFindOriginalItem = onFindOriginalItem,
+                            onEditWearableItem = onEditWearableItem,
                         )
                     }
                 }
@@ -258,15 +286,18 @@ private fun SavedOutfitContentItemRow(
     takeOffLabel: String,
     detachLabel: String,
     wornBadgeLabel: String,
+    inTrashBadgeLabel: String,
     requiredBodyPartState: String,
     moreActionsLabel: String,
     removeFromOutfitLabel: String,
     findOriginalLabel: String,
+    editLabel: String,
     testTagPrefix: String,
     onWearItem: (InventoryItem, Boolean) -> Unit,
     onTakeOffOrDetachItem: (InventoryItem) -> Unit,
     onRemoveItemFromOutfit: (InventoryItem) -> Unit,
     onFindOriginalItem: ((InventoryItem) -> Unit)? = null,
+    onEditWearableItem: ((WornWearable) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     var menuExpanded by remember(item.id) { mutableStateOf(false) }
@@ -308,6 +339,28 @@ private fun SavedOutfitContentItemRow(
                         text = wornBadgeLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = cs.onPrimaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (actionState.isTargetInTrash) {
+                Surface(
+                    shape = LocalLinkpointLook.current.badgeShape,
+                    color = cs.errorContainer,
+                    modifier = Modifier
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = AccessibleControlsDefaults.formatEntityActionLabel(
+                                inTrashBadgeLabel,
+                                actionState.resolvedName,
+                            )
+                        }
+                        .testTag("${testTagPrefix}_item_trash_badge_${item.id}"),
+                ) {
+                    Text(
+                        text = inTrashBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = cs.onErrorContainer,
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
@@ -430,7 +483,7 @@ private fun SavedOutfitContentItemRow(
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                 .testTag("${testTagPrefix}_item_overflow_${item.id}"),
                         )
-                        DropdownMenu(
+                        ThemedDropdownMenu(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false },
                         ) {
@@ -471,6 +524,26 @@ private fun SavedOutfitContentItemRow(
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = 48.dp)
                                         .testTag("${testTagPrefix}_item_menu_wear_${item.id}"),
+                                )
+                            }
+                            val wornWearable = actionState.wornWearable
+                            if (actionState.canEditWearable && wornWearable != null && onEditWearableItem != null) {
+                                ThemedDropdownMenuItem(
+                                    text = { Text(editLabel) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Edit,
+                                            contentDescription = null,
+                                            tint = cs.primary,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onEditWearableItem(wornWearable)
+                                    },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("${testTagPrefix}_item_menu_edit_${item.id}"),
                                 )
                             }
                             if (actionState.isWorn) {

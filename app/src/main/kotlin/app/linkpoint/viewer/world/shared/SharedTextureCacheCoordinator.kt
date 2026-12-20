@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.image.KeyedTextureLruTracker
+import app.linkpoint.core.image.LocalTextureRegistry
 import app.linkpoint.core.image.TextureData
 import app.linkpoint.core.image.TextureEviction
 import app.linkpoint.core.image.TextureFetcher
@@ -16,21 +17,22 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Color space in which a GPU texture is uploaded and sampled. */
 enum class TextureColorSpace {
-    /** Hardware-decoded sRGB color texture (lit base-color, emissive, spot-projector). */
+    /** Hardware-decoded sRGB color texture (lit/unlit base-color, HUD, fullbright, emissive, particles, sky, spot-projector). */
     SRGB,
 
-    /** Linear data or unlit color texture (normal, metallic-roughness, unlit prim/HUD/particles). */
+    /** Linear non-color data texture (normal, metallic-roughness, occlusion, cloud noise, heightmap). */
     LINEAR,
 }
 
 /** Default [TextureUsage] inferred from [TextureColorSpace] when no explicit usage is supplied. */
 fun defaultTextureUsage(colorSpace: TextureColorSpace): TextureUsage = if (colorSpace == TextureColorSpace.SRGB) TextureUsage.SRGB_COLOR else TextureUsage.LINEAR_DATA
 
-/** Composite residency key allowing the same texture UUID to coexist across color spaces and [TextureUsage] roles. */
+/** Composite residency key allowing the same texture UUID to coexist across color spaces, [TextureUsage] roles, and RGB565 compaction eligibility. */
 data class TextureCacheKey(
     val id: UUID,
     val colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
     val usage: TextureUsage = defaultTextureUsage(colorSpace),
+    val allowCompactRgb565: Boolean = true,
 )
 
 /**
@@ -61,16 +63,24 @@ interface TextureCacheBackend<T : Any> {
         allowCompactRgb565: Boolean,
     ): T = upload(id, data, entry)
 
+    fun maxMediaDimension(): Int = ObjectMediaPlayback.MAX_TEXTURE_SIZE
+
     fun supportsSrgbMedia(): Boolean = false
-
     fun createMediaTexture(width: Int, height: Int, backgroundColorArgb: Int): T
-
     fun createMediaTexture(
         width: Int,
         height: Int,
         backgroundColorArgb: Int,
         colorSpace: TextureColorSpace,
     ): T = createMediaTexture(width, height, backgroundColorArgb)
+
+    fun resolveMediaTextureView(
+        texture: T,
+        colorSpace: TextureColorSpace,
+    ): T = texture
+
+    fun estimateMediaBytes(texture: T, requestedWidth: Int, requestedHeight: Int): Long = requestedWidth.toLong() * requestedHeight.toLong() * 4L
+    fun mediaTextureExceedsCap(texture: T): Boolean = false
     fun uploadMediaSubRect(texture: T, frame: MediaFrame)
     fun destroyPromotedPreview(id: UUID, oldTexture: T, replacement: T)
     fun destroyReplacedMedia(id: UUID, oldTexture: T, replacement: T)
@@ -101,15 +111,27 @@ class SharedTextureCacheCoordinator<T : Any>(
     private val textures = HashMap<TextureCacheKey, T>()
     private val residentFullKeys = ConcurrentHashMap.newKeySet<TextureCacheKey>()
     private val residentFullIds = ConcurrentHashMap.newKeySet<UUID>()
+    private val residentMediaKeys = ConcurrentHashMap.newKeySet<MediaTextureKey>()
 
     private data class TextureHintKey(
         val colorSpace: TextureColorSpace,
         val usage: TextureUsage,
+        val allowCompactRgb565: Boolean = true,
     )
 
+    private sealed interface LruEntryKey {
+        val id: UUID
+
+        data class Asset(val key: TextureCacheKey) : LruEntryKey {
+            override val id: UUID get() = key.id
+        }
+
+        data class Media(override val id: UUID) : LruEntryKey
+    }
+
     /** Per-UUID requested color space + usage + RGB565 eligibility hints for queued priority uploads. */
-    private val queuedHints = HashMap<UUID, LinkedHashMap<TextureHintKey, Boolean>>()
-    private val lru = KeyedTextureLruTracker<TextureCacheKey>()
+    private val queuedHints = HashMap<UUID, LinkedHashSet<TextureHintKey>>()
+    private val lru = KeyedTextureLruTracker<LruEntryKey>()
     private val uploadBudget = TextureUploadBudget(
         maxUploadsPerFrame = maxUploadsPerFrame,
         maxPreloadUploadsPerFrame = maxPreloadUploadsPerFrame,
@@ -135,7 +157,7 @@ class SharedTextureCacheCoordinator<T : Any>(
     private val mediaLastUsed = HashMap<UUID, Long>()
     private var mediaBytesUsed = 0L
 
-    val textureBytesUsed: Long get() = lru.bytesUsed
+    val textureBytesUsed: Long get() = (lru.bytesUsed - mediaBytesUsed).coerceAtLeast(0L)
     val mediaTextureBytesUsed: Long get() = mediaBytesUsed
     val previewMipCount: Int get() = textures.values.count { backend.isPreviewMip(it) }
     var upgradedOnGpuCount: Int = 0
@@ -162,12 +184,16 @@ class SharedTextureCacheCoordinator<T : Any>(
 
     private fun normalizeColorSpace(colorSpace: TextureColorSpace): TextureColorSpace = if (forceLinearColorSpace) TextureColorSpace.LINEAR else colorSpace
 
-    private fun normalizeMediaColorSpace(colorSpace: TextureColorSpace): TextureColorSpace = if (forceLinearColorSpace || !backend.supportsSrgbMedia()) TextureColorSpace.LINEAR else colorSpace
+    private fun normalizeMediaColorSpace(colorSpace: TextureColorSpace): TextureColorSpace = when {
+        forceLinearColorSpace -> TextureColorSpace.LINEAR
+        backend.supportsSrgbMedia() -> colorSpace
+        else -> TextureColorSpace.SRGB
+    }
 
-    private fun activeMediaColorSpaces(): List<TextureColorSpace> = if (!forceLinearColorSpace && backend.supportsSrgbMedia()) {
-        MEDIA_COLOR_SPACES_SRGB_AND_LINEAR
-    } else {
-        MEDIA_COLOR_SPACES_LINEAR_ONLY
+    private fun activeMediaColorSpaces(): List<TextureColorSpace> = when {
+        forceLinearColorSpace -> MEDIA_COLOR_SPACES_LINEAR_ONLY
+        backend.supportsSrgbMedia() -> MEDIA_COLOR_SPACES_SRGB_AND_LINEAR
+        else -> MEDIA_COLOR_SPACES_SRGB_ONLY
     }
 
     private fun hasAnyMediaResident(id: UUID): Boolean = mediaTextures.containsKey(MediaTextureKey(id, TextureColorSpace.SRGB)) ||
@@ -175,7 +201,7 @@ class SharedTextureCacheCoordinator<T : Any>(
 
     private fun isUsageCompatible(data: TextureData, requestedUsage: TextureUsage): Boolean {
         if (data.usage == requestedUsage) return true
-        if (requestedUsage == TextureUsage.TANGENT_NORMAL || data.usage == TextureUsage.TANGENT_NORMAL) return false
+        if (requestedUsage.isTangentNormalMap || data.usage.isTangentNormalMap) return false
         return data.pixelFormat == TexturePixelFormat.RGBA8 && !data.isTopDown
     }
 
@@ -191,11 +217,18 @@ class SharedTextureCacheCoordinator<T : Any>(
         usage: TextureUsage = defaultTextureUsage(colorSpace),
     ) {
         val resolvedCs = normalizeColorSpace(colorSpace)
-        val hintKey = TextureHintKey(resolvedCs, usage)
-        val map = queuedHints.getOrPut(id) { LinkedHashMap(2) }
-        val prev = map[hintKey]
-        // Never relax a false (data-map) restriction if any slot requested non-quantized linear.
-        map[hintKey] = if (prev == null) allowCompactRgb565 else (prev && allowCompactRgb565)
+        val set = queuedHints.getOrPut(id) { LinkedHashSet(2) }
+        val nonCompactHint = TextureHintKey(resolvedCs, usage, allowCompactRgb565 = false)
+        // Never relax a false (non-compact) restriction if any slot requested full precision;
+        // a non-compact upload satisfies both non-compact and compact callers.
+        if (allowCompactRgb565) {
+            if (!set.contains(nonCompactHint)) {
+                val _ = set.add(TextureHintKey(resolvedCs, usage, allowCompactRgb565 = true))
+            }
+        } else {
+            val _ = set.remove(TextureHintKey(resolvedCs, usage, allowCompactRgb565 = true))
+            val _ = set.add(nonCompactHint)
+        }
     }
 
     /**
@@ -267,23 +300,23 @@ class SharedTextureCacheCoordinator<T : Any>(
                 maxPriorityTier = maxPriorityTier,
                 shouldContinue = { canAcceptForegroundUpload() },
                 consumer = { req ->
-                    val hints = queuedHints[req.id]?.entries?.toList()
+                    val hints = queuedHints[req.id]?.toList()
                         ?: listOf(
-                            java.util.AbstractMap.SimpleImmutableEntry(
-                                TextureHintKey(TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA),
-                                true,
+                            TextureHintKey(
+                                TextureColorSpace.LINEAR,
+                                TextureUsage.LINEAR_DATA,
+                                allowCompactRgb565 = true,
                             ),
                         )
                     var anyUploaded = false
-                    for ((hintKey, allowRgb565) in hints) {
-                        val key = TextureCacheKey(req.id, hintKey.colorSpace, hintKey.usage)
-                        val prev = textures[key]
+                    for (hintKey in hints) {
+                        val prev = peekResident(req.id, hintKey.colorSpace, hintKey.usage, hintKey.allowCompactRgb565)
                         val res = get(
                             id = req.id,
                             highPriority = req.highPriority,
                             targetMaxDimension = req.targetMaxDimension,
                             colorSpace = hintKey.colorSpace,
-                            allowCompactRgb565 = allowRgb565,
+                            allowCompactRgb565 = hintKey.allowCompactRgb565,
                             usage = hintKey.usage,
                         )
                         if (res != null && (prev == null || res !== prev)) {
@@ -300,6 +333,38 @@ class SharedTextureCacheCoordinator<T : Any>(
                     !uploadBudget.deferredThisFrame
                 },
             )
+        }
+        if (remaining > 0 && !uploadBudget.deferredThisFrame && queuedHints.isNotEmpty()) {
+            val pendingHintIds = queuedHints.keys.toList()
+            for (id in pendingHintIds) {
+                if (remaining <= 0 || uploadBudget.deferredThisFrame || !canAcceptForegroundUpload()) break
+                val hints = queuedHints[id]?.toList() ?: continue
+                var anyUploaded = false
+                for (hintKey in hints) {
+                    if (isResidentFull(id, hintKey.colorSpace, hintKey.usage, hintKey.allowCompactRgb565)) continue
+                    val readyData = fetcher.peek(id, hintKey.usage) ?: continue
+                    val prev = peekResident(id, hintKey.colorSpace, hintKey.usage, hintKey.allowCompactRgb565)
+                    val res = get(
+                        id = id,
+                        highPriority = false,
+                        targetMaxDimension = readyData.targetMaxDimension,
+                        colorSpace = hintKey.colorSpace,
+                        allowCompactRgb565 = hintKey.allowCompactRgb565,
+                        usage = hintKey.usage,
+                    )
+                    if (res != null && (prev == null || res !== prev)) {
+                        anyUploaded = true
+                        remaining = (remaining - 1).coerceAtLeast(0)
+                    }
+                    if (remaining <= 0 || uploadBudget.deferredThisFrame) break
+                }
+                if (anyUploaded) {
+                    val _ = uploadedIds.add(id)
+                }
+                if (!uploadBudget.deferredThisFrame) {
+                    pruneCompletedHints(id)
+                }
+            }
         }
         return uploadedIds
     }
@@ -368,27 +433,34 @@ class SharedTextureCacheCoordinator<T : Any>(
         val isPrefetchTier = req.priorityTier >= PriorityTextureLoadQueue.TIER_PREVIEW_MIP
         req.usageHint?.let { recordPrefetchHint(id, it) }
         val fallbackColorSpace = normalizeColorSpace(if (isPrefetchTier) defaultColorSpace else TextureColorSpace.LINEAR)
-        val fallbackUsage = if (entry.data.usage == TextureUsage.TANGENT_NORMAL) {
-            TextureUsage.TANGENT_NORMAL
+        val fallbackUsage = if (entry.data.usage.isTangentNormalMap) {
+            entry.data.usage
         } else {
             defaultTextureUsage(fallbackColorSpace)
         }
-        val hints = queuedHints[id]?.entries?.toList()
+        val hints = queuedHints[id]?.toList()
             ?: listOf(
-                java.util.AbstractMap.SimpleImmutableEntry(
-                    TextureHintKey(fallbackColorSpace, fallbackUsage),
-                    true,
+                TextureHintKey(
+                    fallbackColorSpace,
+                    fallbackUsage,
+                    allowCompactRgb565 = true,
                 ),
             )
         var anyUploaded = false
-        for ((hintKey, allowCompactRgb565) in hints) {
+        for (hintKey in hints) {
             if (!isUsageCompatible(entry.data, hintKey.usage)) continue
             val colorSpace = hintKey.colorSpace
-            val key = TextureCacheKey(id, colorSpace, hintKey.usage)
+            val nonCompactKey = TextureCacheKey(id, colorSpace, hintKey.usage, allowCompactRgb565 = false)
+            val key = if (hintKey.allowCompactRgb565 && textures.containsKey(nonCompactKey)) {
+                nonCompactKey
+            } else {
+                TextureCacheKey(id, colorSpace, hintKey.usage, hintKey.allowCompactRgb565)
+            }
+            val uploadAllowCompactRgb565 = key.allowCompactRgb565
             val existing = textures[key]
             if (existing != null) {
                 if (!isPrefetchTier) {
-                    lru.recordTouch(key)
+                    lru.recordTouch(LruEntryKey.Asset(key))
                 }
                 if (!backend.isPreviewMip(existing) && !shouldPromote(existing, entry.data)) continue
                 if (!backend.supportsFormat(entry.data.pixelFormat)) {
@@ -401,7 +473,7 @@ class SharedTextureCacheCoordinator<T : Any>(
                     return anyUploaded
                 }
                 if (!shouldPromote(existing, entry.data)) continue
-                val upgraded = promoteFromPreview(key, existing, entry.data, entry, allowCompactRgb565)
+                val upgraded = promoteFromPreview(key, existing, entry.data, entry, uploadAllowCompactRgb565)
                 if (upgraded === existing && uploadBudget.deferredThisFrame) {
                     sharedPool?.textureStreamer?.requeueReadyForGpu(req)
                     return anyUploaded
@@ -418,7 +490,7 @@ class SharedTextureCacheCoordinator<T : Any>(
                 )
                 return anyUploaded
             }
-            val b = backend.estimateBytes(entry.data, colorSpace, allowCompactRgb565)
+            val b = backend.estimateBytes(entry.data, colorSpace, uploadAllowCompactRgb565)
             val nowNs = clockNs()
             val allowed = if (isPrefetchTier) {
                 uploadBudget.canPreload(b, nowNanos = nowNs)
@@ -430,7 +502,7 @@ class SharedTextureCacheCoordinator<T : Any>(
                 sharedPool?.textureStreamer?.requeueReadyForGpu(req)
                 return anyUploaded
             }
-            val uploaded = backend.upload(id, entry.data, entry, colorSpace, allowCompactRgb565)
+            val uploaded = backend.upload(id, entry.data, entry, colorSpace, uploadAllowCompactRgb565)
             if (!backend.isValid(uploaded)) continue
             uploadBudget.recordUpload(b)
             evictFor(b)
@@ -447,16 +519,26 @@ class SharedTextureCacheCoordinator<T : Any>(
         id: UUID,
         colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
         usage: TextureUsage = defaultTextureUsage(colorSpace),
-    ): T? = mediaTextures[MediaTextureKey(id, normalizeMediaColorSpace(colorSpace))]
-        ?: textures[TextureCacheKey(id, normalizeColorSpace(colorSpace), usage)]
+        allowCompactRgb565: Boolean = true,
+    ): T? {
+        mediaTextures[MediaTextureKey(id, normalizeMediaColorSpace(colorSpace))]?.let {
+            return backend.resolveMediaTextureView(it, colorSpace)
+        }
+        val resolvedCs = normalizeColorSpace(colorSpace)
+        val nonCompact = textures[TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565 = false)]
+        if (nonCompact != null || !allowCompactRgb565) return nonCompact
+        return textures[TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565 = true)]
+    }
 
     /** Inspect any resident variant of [id] (media, SRGB, LINEAR, or TANGENT_NORMAL) without triggering a fetch. */
-    fun peekAnyResident(id: UUID): T? = mediaTextures[MediaTextureKey(id, TextureColorSpace.SRGB)]
-        ?: mediaTextures[MediaTextureKey(id, TextureColorSpace.LINEAR)]
-        ?: textures[TextureCacheKey(id, TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR)]
-        ?: textures[TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA)]
-        ?: textures[TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL)]
-        ?: textures[TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR)]
+    fun peekAnyResident(id: UUID): T? {
+        mediaTextures[MediaTextureKey(id, TextureColorSpace.SRGB)]?.let { return it }
+        mediaTextures[MediaTextureKey(id, TextureColorSpace.LINEAR)]?.let { return it }
+        for (variant in ASSET_KEY_VARIANTS) {
+            textures[TextureCacheKey(id, variant.colorSpace, variant.usage, variant.allowCompactRgb565)]?.let { return it }
+        }
+        return null
+    }
 
     fun isResidentFull(id: UUID): Boolean = residentFullIds.contains(id)
 
@@ -464,23 +546,27 @@ class SharedTextureCacheCoordinator<T : Any>(
         id: UUID,
         colorSpace: TextureColorSpace,
         usage: TextureUsage = defaultTextureUsage(colorSpace),
-    ): Boolean = mediaTextures.containsKey(MediaTextureKey(id, normalizeMediaColorSpace(colorSpace))) ||
-        residentFullKeys.contains(TextureCacheKey(id, normalizeColorSpace(colorSpace), usage))
+        allowCompactRgb565: Boolean = true,
+    ): Boolean {
+        if (residentMediaKeys.contains(MediaTextureKey(id, normalizeMediaColorSpace(colorSpace)))) return true
+        val resolvedCs = normalizeColorSpace(colorSpace)
+        if (residentFullKeys.contains(TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565 = false))) return true
+        return allowCompactRgb565 && residentFullKeys.contains(TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565 = true))
+    }
 
     internal val queuedHintCount: Int get() = queuedHints.size
 
     internal fun hasQueuedHints(id: UUID): Boolean = queuedHints.containsKey(id)
 
     internal fun markResidentFullForTest(id: UUID, resident: Boolean) {
-        val key = TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA)
+        val key = TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA, allowCompactRgb565 = true)
         if (resident) {
             val _ = residentFullKeys.add(key)
             val _ = residentFullIds.add(id)
         } else {
-            val _ = residentFullKeys.remove(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA))
-            val _ = residentFullKeys.remove(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL))
-            val _ = residentFullKeys.remove(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR))
-            val _ = residentFullKeys.remove(TextureCacheKey(id, TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR))
+            for (variant in ASSET_KEY_VARIANTS) {
+                val _ = residentFullKeys.remove(TextureCacheKey(id, variant.colorSpace, variant.usage, variant.allowCompactRgb565))
+            }
             val _ = residentFullIds.remove(id)
         }
     }
@@ -490,7 +576,7 @@ class SharedTextureCacheCoordinator<T : Any>(
         usageHint: PredictiveTextureUsageHint,
     ): Boolean {
         recordPrefetchHint(id, usageHint)
-        val targets = queuedHints[id]?.entries?.toList() ?: return false
+        val targets = queuedHints[id]?.toList() ?: return false
         return warmPreviewMipTargets(id, targets)
     }
 
@@ -503,35 +589,40 @@ class SharedTextureCacheCoordinator<T : Any>(
         val resolvedCs = normalizeColorSpace(colorSpace)
         return warmPreviewMipTargets(
             id = id,
-            targets = listOf(
-                java.util.AbstractMap.SimpleImmutableEntry(
-                    TextureHintKey(resolvedCs, usage),
-                    allowCompactRgb565,
-                ),
-            ),
+            targets = listOf(TextureHintKey(resolvedCs, usage, allowCompactRgb565)),
         )
     }
 
     private fun warmPreviewMipTargets(
         id: UUID,
-        targets: List<Map.Entry<TextureHintKey, Boolean>>,
+        targets: List<TextureHintKey>,
     ): Boolean {
         if (hasAnyMediaResident(id)) {
             pruneCompletedHints(id)
             return false
         }
-        val missingTargets = targets.filter { (hintKey, _) ->
-            !textures.containsKey(TextureCacheKey(id, normalizeColorSpace(hintKey.colorSpace), hintKey.usage))
+        val missingTargets = targets.filter { hintKey ->
+            val resolvedCs = normalizeColorSpace(hintKey.colorSpace)
+            val nonCompactKey = TextureCacheKey(id, resolvedCs, hintKey.usage, allowCompactRgb565 = false)
+            if (hintKey.allowCompactRgb565) {
+                !textures.containsKey(nonCompactKey) &&
+                    !textures.containsKey(TextureCacheKey(id, resolvedCs, hintKey.usage, allowCompactRgb565 = true))
+            } else {
+                !textures.containsKey(nonCompactKey)
+            }
         }
         if (missingTargets.isEmpty()) {
             pruneCompletedHints(id)
             return false
         }
         var anyWarmed = false
-        for ((hintKey, allowCompactRgb565) in missingTargets) {
+        for (hintKey in missingTargets) {
             val resolvedCs = normalizeColorSpace(hintKey.colorSpace)
             val usage = hintKey.usage
-            val key = TextureCacheKey(id, resolvedCs, usage)
+            val allowCompactRgb565 = hintKey.allowCompactRgb565
+            val nonCompactKey = TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565 = false)
+            if (textures.containsKey(nonCompactKey)) continue
+            val key = TextureCacheKey(id, resolvedCs, usage, allowCompactRgb565)
             if (textures.containsKey(key)) continue
             val pooled = sharedPool?.peekTexture(id)?.takeIf { isUsageCompatible(it.data, usage) }
             val mip = pooled?.data ?: fetcher.peekMip(id, usage) ?: continue
@@ -573,61 +664,74 @@ class SharedTextureCacheCoordinator<T : Any>(
     ): T? {
         mediaTextures[MediaTextureKey(id, normalizeMediaColorSpace(colorSpace))]?.let {
             mediaLastUsed[id] = clockMs()
-            return it
+            lru.recordTouch(LruEntryKey.Media(id))
+            return backend.resolveMediaTextureView(it, colorSpace)
         }
         val resolvedColorSpace = normalizeColorSpace(colorSpace)
-        val key = TextureCacheKey(id, resolvedColorSpace, usage)
+        val nonCompactKey = TextureCacheKey(id, resolvedColorSpace, usage, allowCompactRgb565 = false)
+        val requestedKey = TextureCacheKey(id, resolvedColorSpace, usage, allowCompactRgb565)
         val activeCap = fetcher.maxDimension
         val effectiveTarget = minOf(targetMaxDimension, activeCap)
-        val existing = textures[key]
-        if (existing != null) {
-            val residentTarget = backend.targetMaxDimension(existing)
-            if (residentTarget > activeCap) {
-                evictResident(key)
+        var existingKey = if (allowCompactRgb565 && textures.containsKey(nonCompactKey)) nonCompactKey else requestedKey
+        var existing = textures[existingKey]
+        if (existing != null && backend.targetMaxDimension(existing) > activeCap) {
+            evictResident(existingKey)
+            if (existingKey != requestedKey) {
+                existingKey = requestedKey
+                existing = textures[existingKey]
+                if (existing != null && backend.targetMaxDimension(existing) > activeCap) {
+                    evictResident(existingKey)
+                    existing = null
+                }
             } else {
-                lru.recordTouch(key)
-                if (!backend.isPreviewMip(existing) && residentTarget >= effectiveTarget) return existing
-                var current = existing
-                val pooled = sharedPool?.peekTexture(id)?.takeIf { isUsageCompatible(it.data, usage) }
-                if (pooled != null) {
-                    if (!backend.supportsFormat(pooled.data.pixelFormat)) {
-                        purgeIncompatible(id, usage)
-                    } else if (shouldPromote(current, pooled.data)) {
-                        current = promoteFromPreview(key, current, pooled.data, pooled, allowCompactRgb565)
-                        if (!backend.isPreviewMip(current) && backend.targetMaxDimension(current) >= effectiveTarget) {
-                            return current
-                        }
-                    }
-                }
-                val needsHigherTarget =
-                    highPriority ||
-                        effectiveTarget > backend.targetMaxDimension(current) ||
-                        (backend.isPreviewMip(current) && effectiveTarget >= activeCap)
-                if (needsHigherTarget) {
-                    if (effectiveTarget < activeCap && !highPriority) {
-                        val _ = fetcher.requestForDistance(id, effectiveTarget, highPriority = false, usage = usage)
-                    } else {
-                        val _ = fetcher.request(id, highPriority = highPriority, usage = usage)
-                    }
-                }
-                val candidate = fetcher.peek(id, usage)
-                if (candidate != null) {
-                    if (!backend.supportsFormat(candidate.pixelFormat)) {
-                        purgeIncompatibleAndReRequest(id, highPriority = highPriority, targetMaxDimension = effectiveTarget, usage = usage)
-                        return current
-                    }
-                    if (shouldPromote(current, candidate)) {
-                        val entry = if (sharedPool?.isBackendSwapPinned == true) sharedPool.putTexture(id, candidate) else null
-                        val upgraded = promoteFromPreview(key, current, candidate, entry, allowCompactRgb565)
-                        if (upgraded !== current) {
-                            if (candidate.isPreviewMip) fetcher.releaseMip(id, usage) else fetcher.release(id, usage)
-                        }
-                        return upgraded
-                    }
-                }
-                return current
+                existing = null
             }
         }
+        if (existing != null) {
+            val residentTarget = backend.targetMaxDimension(existing)
+            lru.recordTouch(LruEntryKey.Asset(existingKey))
+            if (!backend.isPreviewMip(existing) && residentTarget >= effectiveTarget) return existing
+            var current = existing
+            val pooled = sharedPool?.peekTexture(id)?.takeIf { isUsageCompatible(it.data, usage) }
+            if (pooled != null) {
+                if (!backend.supportsFormat(pooled.data.pixelFormat)) {
+                    purgeIncompatible(id, usage)
+                } else if (shouldPromote(current, pooled.data)) {
+                    current = promoteFromPreview(existingKey, current, pooled.data, pooled, existingKey.allowCompactRgb565)
+                    if (!backend.isPreviewMip(current) && backend.targetMaxDimension(current) >= effectiveTarget) {
+                        return current
+                    }
+                }
+            }
+            val needsHigherTarget =
+                highPriority ||
+                    effectiveTarget > backend.targetMaxDimension(current) ||
+                    (backend.isPreviewMip(current) && effectiveTarget >= activeCap)
+            if (needsHigherTarget) {
+                if (effectiveTarget < activeCap && !highPriority) {
+                    val _ = fetcher.requestForDistance(id, effectiveTarget, highPriority = false, usage = usage)
+                } else {
+                    val _ = fetcher.request(id, highPriority = highPriority, usage = usage)
+                }
+            }
+            val candidate = fetcher.peek(id, usage)
+            if (candidate != null) {
+                if (!backend.supportsFormat(candidate.pixelFormat)) {
+                    purgeIncompatibleAndReRequest(id, highPriority = highPriority, targetMaxDimension = effectiveTarget, usage = usage)
+                    return current
+                }
+                if (shouldPromote(current, candidate)) {
+                    val entry = if (sharedPool?.isBackendSwapPinned == true) sharedPool.putTexture(id, candidate) else null
+                    val upgraded = promoteFromPreview(existingKey, current, candidate, entry, existingKey.allowCompactRgb565)
+                    if (upgraded !== current) {
+                        if (candidate.isPreviewMip) fetcher.releaseMip(id, usage) else fetcher.release(id, usage)
+                    }
+                    return upgraded
+                }
+            }
+            return current
+        }
+        val key = requestedKey
 
         val pooled = sharedPool?.peekTexture(id)?.takeIf { isUsageCompatible(it.data, usage) }?.let { sharedPool.getTexture(id) }
         if (pooled != null && isUsageCompatible(pooled.data, usage)) {
@@ -710,7 +814,7 @@ class SharedTextureCacheCoordinator<T : Any>(
 
     private fun evictResident(key: TextureCacheKey) {
         val removed = textures.remove(key) ?: return
-        lru.remove(key)
+        lru.remove(LruEntryKey.Asset(key))
         val _ = residentFullKeys.remove(key)
         if (!hasAnyMediaResident(key.id) && !hasAnyFullNonMediaResident(key.id)) {
             val _ = residentFullIds.remove(key.id)
@@ -728,7 +832,7 @@ class SharedTextureCacheCoordinator<T : Any>(
             val _ = residentFullIds.add(key.id)
             pruneCompletedHints(key.id)
         }
-        lru.recordInsert(key, byteSize, markUsedThisFrame = markUsedThisFrame)
+        lru.recordInsert(LruEntryKey.Asset(key), byteSize, markUsedThisFrame = markUsedThisFrame)
     }
 
     private fun promoteFromPreview(
@@ -750,7 +854,8 @@ class SharedTextureCacheCoordinator<T : Any>(
         val upgraded = backend.upload(key.id, fullData, entry, key.colorSpace, allowCompactRgb565)
         if (!backend.isValid(upgraded)) return existing
         uploadBudget.recordUpload(newBytes)
-        val oldBytes = lru.bytesOf(key)
+        val lruKey = LruEntryKey.Asset(key)
+        val oldBytes = lru.bytesOf(lruKey)
         evictFor((newBytes - oldBytes).coerceAtLeast(0L))
         backend.destroyPromotedPreview(key.id, existing, upgraded)
         textures[key] = upgraded
@@ -764,7 +869,7 @@ class SharedTextureCacheCoordinator<T : Any>(
                 val _ = residentFullIds.remove(key.id)
             }
         }
-        lru.recordResize(key, newBytes)
+        lru.recordResize(lruKey, newBytes)
         upgradedOnGpuCount++
         return upgraded
     }
@@ -772,34 +877,67 @@ class SharedTextureCacheCoordinator<T : Any>(
     fun failed(id: UUID): Boolean = fetcher.failure(id) != null
 
     /**
-     * Refresh the LRU position of any resident color-space variant of [id] to the current frame.
-     * Called when a surface unbinds a texture or leaves the scene so newly unbound textures age
-     * out in true least-recently-unbound order.
+     * Return a resident media texture for [id] and refresh its LRU recency and idle timestamp
+     * without ever triggering network asset fetches or priority queueing on a miss.
+     */
+    fun getResidentMedia(
+        id: UUID,
+        colorSpace: TextureColorSpace = TextureColorSpace.LINEAR,
+    ): T? = mediaTextures[MediaTextureKey(id, normalizeMediaColorSpace(colorSpace))]?.let {
+        mediaLastUsed[id] = clockMs()
+        lru.recordTouch(LruEntryKey.Media(id))
+        backend.resolveMediaTextureView(it, colorSpace)
+    }
+
+    /**
+     * Refresh the LRU position of any resident color-space variant or media texture of [id] to the
+     * current frame. Called when a surface unbinds a texture or leaves the scene so newly unbound
+     * textures age out in true least-recently-unbound order.
      */
     fun touch(id: UUID) {
-        lru.recordTouch(TextureCacheKey(id, TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR))
-        lru.recordTouch(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA))
-        lru.recordTouch(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL))
-        lru.recordTouch(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR))
+        for (variant in ASSET_KEY_VARIANTS) {
+            lru.recordTouch(LruEntryKey.Asset(TextureCacheKey(id, variant.colorSpace, variant.usage, variant.allowCompactRgb565)))
+        }
+        if (hasAnyMediaResident(id)) {
+            lru.recordTouch(LruEntryKey.Media(id))
+        }
     }
 
     fun updateMediaFrame(id: UUID, frameData: MediaFrame, backgroundColorArgb: Int, clearFirst: Boolean): Boolean {
         if (!frameData.isValid) return false
+        val maxDim = backend.maxMediaDimension().coerceIn(1, ObjectMediaPlayback.MAX_TEXTURE_SIZE)
+        val targetW = frameData.textureWidth.coerceIn(1, maxDim)
+        val targetH = frameData.textureHeight.coerceIn(1, maxDim)
         val targetColorSpaces = activeMediaColorSpaces()
         val size = mediaSizes[id]
+        val mediaKey = LruEntryKey.Media(id)
+        val hadExisting = hasAnyMediaResident(id)
         val needsRecreate =
             size == null ||
-                size.first != frameData.textureWidth ||
-                size.second != frameData.textureHeight ||
+                size.first != targetW ||
+                size.second != targetH ||
                 clearFirst ||
-                targetColorSpaces.any { !mediaTextures.containsKey(MediaTextureKey(id, it)) }
+                targetColorSpaces.any { cs ->
+                    val existing = mediaTextures[MediaTextureKey(id, cs)]
+                    existing == null || backend.mediaTextureExceedsCap(existing)
+                }
         if (needsRecreate) {
+            var oldTotalBytes = 0L
+            for (cs in TextureColorSpace.entries) {
+                oldTotalBytes += mediaBytes[MediaTextureKey(id, cs)] ?: 0L
+            }
+            val estimatedNewTotalBytes = targetW.toLong() * targetH.toLong() * 4L * targetColorSpaces.size
+            if (hadExisting) {
+                // Protect the entry being replaced from self-eviction during budget enforcement.
+                lru.recordTouch(mediaKey)
+            }
+            evictFor((estimatedNewTotalBytes - oldTotalBytes).coerceAtLeast(0L), protectedMediaId = id)
             val created = ArrayList<Pair<MediaTextureKey, T>>(targetColorSpaces.size)
             try {
                 for (cs in targetColorSpaces) {
                     val replacement = backend.createMediaTexture(
-                        frameData.textureWidth,
-                        frameData.textureHeight,
+                        targetW,
+                        targetH,
                         backgroundColorArgb,
                         cs,
                     )
@@ -817,18 +955,42 @@ class SharedTextureCacheCoordinator<T : Any>(
                 }
                 throw err
             }
-            val memPerVariant = frameData.textureWidth.toLong() * frameData.textureHeight * 4L
-            for ((key, replacement) in created) {
+            var newTotalBytes = 0L
+            val variantBytes = LongArray(created.size)
+            for (i in created.indices) {
+                val bytes = backend.estimateMediaBytes(
+                    created[i].second,
+                    targetW,
+                    targetH,
+                ).coerceAtLeast(0L)
+                variantBytes[i] = bytes
+                newTotalBytes += bytes
+            }
+            if (newTotalBytes > estimatedNewTotalBytes) {
+                evictFor(newTotalBytes - estimatedNewTotalBytes, protectedMediaId = id)
+            }
+            for (i in created.indices) {
+                val (key, replacement) = created[i]
+                val bytes = variantBytes[i]
                 mediaTextures[key]?.let { existing ->
                     backend.destroyReplacedMedia(id, existing, replacement)
                 }
-                mediaBytesUsed -= mediaBytes.remove(key) ?: 0L
+                val prevBytes = mediaBytes.remove(key) ?: 0L
+                mediaBytesUsed = (mediaBytesUsed - prevBytes + bytes).coerceAtLeast(0L)
                 mediaTextures[key] = replacement
-                mediaBytes[key] = memPerVariant
-                mediaBytesUsed += memPerVariant
+                val _ = residentMediaKeys.add(key)
+                mediaBytes[key] = bytes
             }
             val _ = residentFullIds.add(id)
-            mediaSizes[id] = frameData.textureWidth to frameData.textureHeight
+            mediaSizes[id] = targetW to targetH
+            if (hadExisting) {
+                lru.recordResize(mediaKey, newTotalBytes)
+            } else {
+                lru.recordInsert(mediaKey, newTotalBytes, markUsedThisFrame = true)
+            }
+        } else {
+            lru.recordTouch(mediaKey)
+            evictFor(0L, protectedMediaId = id)
         }
         for (cs in targetColorSpaces) {
             val tex = mediaTextures[MediaTextureKey(id, cs)] ?: return false
@@ -841,37 +1003,93 @@ class SharedTextureCacheCoordinator<T : Any>(
     fun pruneMediaTextures(
         nowMs: Long,
         forceAll: Boolean = false,
+        protectedIds: Set<UUID>? = null,
     ) {
         val stale: Collection<UUID> = if (forceAll) {
             if (mediaTextures.isEmpty()) return
-            mediaTextures.keys.mapTo(LinkedHashSet()) { it.id }
+            val allIds = mediaTextures.keys.mapTo(LinkedHashSet()) { it.id }
+            if (protectedIds.isNullOrEmpty()) {
+                allIds
+            } else {
+                allIds.filter { it !in protectedIds }
+            }
         } else {
             if (mediaLastUsed.isEmpty()) return
             var candidates: MutableList<UUID>? = null
             for ((id, lastUsedMs) in mediaLastUsed) {
-                if (nowMs - lastUsedMs > ObjectMediaPlayback.MAX_INACTIVE_MS) {
+                if ((protectedIds == null || id !in protectedIds) &&
+                    nowMs - lastUsedMs > ObjectMediaPlayback.MAX_INACTIVE_MS
+                ) {
                     if (candidates == null) candidates = ArrayList()
                     candidates += id
                 }
             }
             candidates ?: return
         }
-        val activeIds = if (!forceAll) collectActiveTextureIds?.invoke() else null
+        val activeIds = if (!forceAll && protectedIds == null) collectActiveTextureIds?.invoke() else null
         for (id in stale) {
             if (activeIds != null && id in activeIds) {
                 mediaLastUsed[id] = nowMs
                 continue
             }
-            for (cs in TextureColorSpace.entries) {
-                val key = MediaTextureKey(id, cs)
-                mediaTextures.remove(key)?.let { backend.destroyPrunedMedia(id, it) }
-                mediaBytesUsed -= mediaBytes.remove(key) ?: 0L
+            evictMedia(id, removeFromLru = true)
+        }
+    }
+
+    /**
+     * Evict any resident media texture (regardless of active/visible status) whose dimensions
+     * exceed the backend's current cap (`backend.mediaTextureExceedsCap`). Called when a runtime
+     * device tier downgrade lowers the effective media texture dimension cap.
+     */
+    fun evictOversizedMediaTextures() {
+        if (mediaTextures.isEmpty()) return
+        var oversized: MutableSet<UUID>? = null
+        for ((key, texture) in mediaTextures) {
+            if (backend.mediaTextureExceedsCap(texture)) {
+                if (oversized == null) oversized = LinkedHashSet()
+                val _ = oversized.add(key.id)
             }
-            if (!hasAnyFullNonMediaResident(id)) {
-                val _ = residentFullIds.remove(id)
+        }
+        if (oversized == null) return
+        for (id in oversized) {
+            evictMedia(id, removeFromLru = true)
+        }
+    }
+
+    private fun evictMedia(id: UUID, removeFromLru: Boolean) {
+        if (removeFromLru) {
+            lru.remove(LruEntryKey.Media(id))
+        }
+        for (cs in TextureColorSpace.entries) {
+            val key = MediaTextureKey(id, cs)
+            mediaTextures.remove(key)?.let { backend.destroyPrunedMedia(id, it) }
+            val _ = residentMediaKeys.remove(key)
+            mediaBytesUsed = (mediaBytesUsed - (mediaBytes.remove(key) ?: 0L)).coerceAtLeast(0L)
+        }
+        if (!hasAnyFullNonMediaResident(id)) {
+            val _ = residentFullIds.remove(id)
+        }
+        val _ = mediaSizes.remove(id)
+        val _ = mediaLastUsed.remove(id)
+    }
+
+    private fun handleLruEviction(victim: LruEntryKey) {
+        when (victim) {
+            is LruEntryKey.Asset -> {
+                val key = victim.key
+                textures.remove(key)?.let { backend.destroyEvictedTexture(key.id, it) }
+                val _ = residentFullKeys.remove(key)
+                if (!hasAnyMediaResident(key.id) && !hasAnyFullNonMediaResident(key.id)) {
+                    val _ = residentFullIds.remove(key.id)
+                }
+                if (!hasAnyNonMediaResident(key.id)) {
+                    val _ = queuedHints.remove(key.id)
+                }
             }
-            val _ = mediaSizes.remove(id)
-            val _ = mediaLastUsed.remove(id)
+
+            is LruEntryKey.Media -> {
+                evictMedia(victim.id, removeFromLru = false)
+            }
         }
     }
 
@@ -879,11 +1097,14 @@ class SharedTextureCacheCoordinator<T : Any>(
      * Reclaim GPU texture memory according to [tier]:
      * - [MemoryTrimTier.MODERATE]: evict down to 75% of [budgetBytes]
      * - [MemoryTrimTier.NORMAL]: evict down to 50% of [budgetBytes]
-     * - [MemoryTrimTier.AGGRESSIVE]: evict down to 0 bytes (preserving active-frame entries only
-     *   when [protectActiveFrame] is true)
+     * - [MemoryTrimTier.AGGRESSIVE]: evict down to 0 bytes (preserving active-frame entries and
+     *   currently bound media textures in [collectActiveTextureIds] only when [protectActiveFrame]
+     *   is true; all unbound media textures are pruned immediately regardless of
+     *   [ObjectMediaPlayback.MAX_INACTIVE_MS])
      *
-     * Always invokes [TextureCacheBackend.destroyEvictedTexture] for every evicted texture and
-     * prunes stale media textures.
+     * Evaluates combined world + media texture bytes against the trim target, always invokes
+     * [TextureCacheBackend.destroyEvictedTexture] for evicted world textures and
+     * [TextureCacheBackend.destroyPrunedMedia] for evicted or stale media textures.
      */
     fun trimMemory(
         tier: MemoryTrimTier,
@@ -896,39 +1117,62 @@ class SharedTextureCacheCoordinator<T : Any>(
             MemoryTrimTier.AGGRESSIVE -> 0L
         }
         val allowEvictUsedThisFrame = tier == MemoryTrimTier.AGGRESSIVE && !protectActiveFrame
-        if (lru.bytesUsed > targetBytes) {
-            val activeIds = if (protectActiveFrame && !allowEvictUsedThisFrame) {
-                collectActiveTextureIds?.invoke()
-            } else {
-                null
+        var activeIds: Set<UUID>? = null
+        var activeIdsCollected = false
+        fun resolveActiveIds(): Set<UUID>? {
+            if (!activeIdsCollected) {
+                activeIdsCollected = true
+                if (protectActiveFrame && !allowEvictUsedThisFrame) {
+                    activeIds = collectActiveTextureIds?.invoke()
+                }
             }
-            val isProtected: ((TextureCacheKey) -> Boolean)? =
-                activeIds?.takeIf { it.isNotEmpty() }?.let { ids -> { key -> key.id in ids } }
+            return activeIds
+        }
+        val nowMs = clockMs()
+        if (tier == MemoryTrimTier.AGGRESSIVE) {
+            if (mediaTextures.isNotEmpty()) {
+                if (allowEvictUsedThisFrame) {
+                    pruneMediaTextures(nowMs = nowMs, forceAll = true, protectedIds = null)
+                } else {
+                    val resolvedActiveIds = resolveActiveIds()
+                    if (resolvedActiveIds != null) {
+                        pruneMediaTextures(nowMs = nowMs, forceAll = true, protectedIds = resolvedActiveIds)
+                    } else {
+                        pruneMediaTextures(nowMs = nowMs, forceAll = false)
+                    }
+                }
+            }
+        } else {
+            pruneMediaTextures(nowMs = nowMs, forceAll = false)
+        }
+        if (lru.bytesUsed > targetBytes) {
+            val resolvedActiveIds = resolveActiveIds()
+            val isProtected: ((LruEntryKey) -> Boolean)? =
+                resolvedActiveIds?.takeIf { it.isNotEmpty() }?.let { ids -> { key -> key.id in ids } }
             lru.evictToBudget(
                 targetBytes = targetBytes,
                 allowEvictUsedThisFrame = allowEvictUsedThisFrame,
                 isProtected = isProtected,
-            ) { victim ->
-                textures.remove(victim)?.let { backend.destroyEvictedTexture(victim.id, it) }
-                val _ = residentFullKeys.remove(victim)
-                if (!hasAnyMediaResident(victim.id) && !hasAnyFullNonMediaResident(victim.id)) {
-                    val _ = residentFullIds.remove(victim.id)
-                }
-                if (!hasAnyNonMediaResident(victim.id)) {
-                    val _ = queuedHints.remove(victim.id)
-                }
+                onEvict = ::handleLruEviction,
+            )
+            if (tier != MemoryTrimTier.AGGRESSIVE && resolvedActiveIds != null && lru.bytesUsed > targetBytes) {
+                evictMediaToBudget(
+                    targetTotalBytes = targetBytes,
+                    incomingBytes = 0L,
+                    activeIds = resolvedActiveIds,
+                )
             }
         }
-        pruneMediaTextures(
-            nowMs = clockMs(),
-            forceAll = tier == MemoryTrimTier.AGGRESSIVE && !protectActiveFrame,
-        )
     }
 
-    private fun hasAnyFullNonMediaResident(id: UUID): Boolean = residentFullKeys.contains(TextureCacheKey(id, TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR)) ||
-        residentFullKeys.contains(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA)) ||
-        residentFullKeys.contains(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL)) ||
-        residentFullKeys.contains(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR))
+    private fun hasAnyFullNonMediaResident(id: UUID): Boolean {
+        for (variant in ASSET_KEY_VARIANTS) {
+            if (residentFullKeys.contains(TextureCacheKey(id, variant.colorSpace, variant.usage, variant.allowCompactRgb565))) {
+                return true
+            }
+        }
+        return false
+    }
 
     /**
      * Update [budgetBytes] and immediately evict non-active resident GPU textures down to the new
@@ -947,33 +1191,93 @@ class SharedTextureCacheCoordinator<T : Any>(
         evictFor(0L)
     }
 
-    private fun hasAnyNonMediaResident(id: UUID): Boolean = textures.containsKey(TextureCacheKey(id, TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR)) ||
-        textures.containsKey(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA)) ||
-        textures.containsKey(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL)) ||
-        textures.containsKey(TextureCacheKey(id, TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR))
+    private fun hasAnyNonMediaResident(id: UUID): Boolean {
+        for (variant in ASSET_KEY_VARIANTS) {
+            if (textures.containsKey(TextureCacheKey(id, variant.colorSpace, variant.usage, variant.allowCompactRgb565))) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun pruneCompletedHints(id: UUID) {
-        val hintMap = queuedHints[id] ?: return
-        if (hintMap.keys.all { hintKey -> isResidentFull(id, hintKey.colorSpace, hintKey.usage) }) {
+        val hints = queuedHints[id] ?: return
+        if (hints.all { hintKey -> isResidentFull(id, hintKey.colorSpace, hintKey.usage, hintKey.allowCompactRgb565) }) {
             val _ = queuedHints.remove(id)
         }
     }
 
-    private fun evictFor(incomingBytes: Long) {
+    private fun evictFor(incomingBytes: Long, protectedMediaId: UUID? = null) {
         if (lru.bytesUsed + incomingBytes <= budgetBytes) return
         val activeIds = collectActiveTextureIds?.invoke()
-        val isProtected: ((TextureCacheKey) -> Boolean)? =
-            activeIds?.takeIf { it.isNotEmpty() }?.let { ids -> { key -> key.id in ids } }
-        lru.evictFor(incomingBytes, budgetBytes, isProtected = isProtected) { victim ->
-            textures.remove(victim)?.let { backend.destroyEvictedTexture(victim.id, it) }
-            val _ = residentFullKeys.remove(victim)
-            if (!hasAnyMediaResident(victim.id) && !hasAnyFullNonMediaResident(victim.id)) {
-                val _ = residentFullIds.remove(victim.id)
+        val isProtected: ((LruEntryKey) -> Boolean)? =
+            if (activeIds.isNullOrEmpty() && protectedMediaId == null) {
+                null
+            } else {
+                { key ->
+                    (activeIds != null && key.id in activeIds) ||
+                        (protectedMediaId != null && key is LruEntryKey.Media && key.id == protectedMediaId)
+                }
             }
-            if (!hasAnyNonMediaResident(victim.id)) {
-                val _ = queuedHints.remove(victim.id)
-            }
+        lru.evictFor(incomingBytes, budgetBytes, isProtected = isProtected, onEvict = ::handleLruEviction)
+        if (activeIds != null && lru.bytesUsed + incomingBytes > budgetBytes) {
+            evictMediaToBudget(
+                targetTotalBytes = budgetBytes,
+                incomingBytes = incomingBytes,
+                activeIds = activeIds,
+                protectedMediaId = protectedMediaId,
+            )
         }
+    }
+
+    private fun evictMediaToBudget(
+        targetTotalBytes: Long,
+        incomingBytes: Long,
+        activeIds: Set<UUID>?,
+        protectedMediaId: UUID? = null,
+    ) {
+        if (lru.bytesUsed + incomingBytes <= targetTotalBytes) return
+        if (mediaTextures.isEmpty()) return
+        val candidates = mediaTextures.keys
+            .mapTo(LinkedHashSet()) { it.id }
+            .asSequence()
+            .filter { id -> id != protectedMediaId && (activeIds == null || id !in activeIds) }
+            .sortedBy { id -> mediaLastUsed[id] ?: Long.MIN_VALUE }
+            .toList()
+        for (id in candidates) {
+            if (lru.bytesUsed + incomingBytes <= targetTotalBytes) break
+            evictMedia(id, removeFromLru = true)
+        }
+    }
+
+    /**
+     * Evict all resident GPU variants of [id] (across color spaces, usages, and RGB565 flags)
+     * on the owning render or GL thread.
+     */
+    fun evictTexture(id: UUID): Boolean {
+        val matchingKeys = textures.keys.filter { it.id == id }
+        val _ = queuedHints.remove(id)
+        if (matchingKeys.isEmpty()) return false
+        for (key in matchingKeys) {
+            evictResident(key)
+        }
+        return true
+    }
+
+    /**
+     * Evict all resident GPU allocations belonging to synthetic Local Texture UUIDs
+     * (called on disconnect, region change, or explicit local texture reset).
+     */
+    fun evictLocalTextures(): Int {
+        val localKeys = textures.keys.filter { LocalTextureRegistry.isLocalTextureId(it.id) }
+        val localHintIds = queuedHints.keys.filter { LocalTextureRegistry.isLocalTextureId(it) }
+        for (id in localHintIds) {
+            val _ = queuedHints.remove(id)
+        }
+        for (key in localKeys) {
+            evictResident(key)
+        }
+        return localKeys.size
     }
 
     fun flushCachedTextures() {
@@ -988,7 +1292,9 @@ class SharedTextureCacheCoordinator<T : Any>(
                 it.remove()
             }
         }
-        lru.clear()
+        for ((key, _) in evicted) {
+            lru.remove(LruEntryKey.Asset(key))
+        }
         for ((key, texture) in evicted) {
             backend.destroyEvictedTexture(key.id, texture)
         }
@@ -1004,6 +1310,7 @@ class SharedTextureCacheCoordinator<T : Any>(
         lru.clear()
         for (t in mediaTextures.values) backend.destroyOnTeardown(t)
         mediaTextures.clear()
+        residentMediaKeys.clear()
         mediaSizes.clear()
         mediaBytes.clear()
         mediaLastUsed.clear()
@@ -1013,7 +1320,49 @@ class SharedTextureCacheCoordinator<T : Any>(
     companion object {
         const val DEFAULT_MAX_PRELOAD_UPLOADS_PER_FRAME = 4
         const val DEFAULT_MAX_UPLOAD_BYTES_PER_FRAME = 4L * 1024L * 1024L
+
+        /**
+         * Validate that [frame]'s dirty rectangle fits inside a GPU media texture of dimensions
+         * [textureWidth] x [textureHeight] (which may be clamped to hardware or tier limits) and
+         * that [frame.rgba] contains at least `dirtyWidth * dirtyHeight * 4` bytes.
+         */
+        internal fun mediaSubRectFitsTexture(
+            textureWidth: Int,
+            textureHeight: Int,
+            frame: MediaFrame,
+        ): Boolean = textureWidth > 0 &&
+            textureHeight > 0 &&
+            frame.dirtyX >= 0 &&
+            frame.dirtyY >= 0 &&
+            frame.dirtyWidth > 0 &&
+            frame.dirtyHeight > 0 &&
+            frame.dirtyX.toLong() + frame.dirtyWidth.toLong() <= textureWidth.toLong() &&
+            frame.dirtyY.toLong() + frame.dirtyHeight.toLong() <= textureHeight.toLong() &&
+            frame.rgba.size.toLong() >= frame.dirtyWidth.toLong() * frame.dirtyHeight.toLong() * 4L
+
         private val MEDIA_COLOR_SPACES_SRGB_AND_LINEAR = listOf(TextureColorSpace.SRGB, TextureColorSpace.LINEAR)
+        private val MEDIA_COLOR_SPACES_SRGB_ONLY = listOf(TextureColorSpace.SRGB)
         private val MEDIA_COLOR_SPACES_LINEAR_ONLY = listOf(TextureColorSpace.LINEAR)
+
+        private data class AssetKeyVariant(
+            val colorSpace: TextureColorSpace,
+            val usage: TextureUsage,
+            val allowCompactRgb565: Boolean,
+        )
+
+        private val ASSET_KEY_VARIANTS = listOf(
+            AssetKeyVariant(TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.SRGB, TextureUsage.SRGB_COLOR, allowCompactRgb565 = true),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LINEAR_DATA, allowCompactRgb565 = true),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL, allowCompactRgb565 = true),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LUMINANCE_BUMP_BRIGHTNESS, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LUMINANCE_BUMP_BRIGHTNESS, allowCompactRgb565 = true),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LUMINANCE_BUMP_DARKNESS, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.LUMINANCE_BUMP_DARKNESS, allowCompactRgb565 = true),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR, allowCompactRgb565 = false),
+            AssetKeyVariant(TextureColorSpace.LINEAR, TextureUsage.SRGB_COLOR, allowCompactRgb565 = true),
+        )
     }
 }

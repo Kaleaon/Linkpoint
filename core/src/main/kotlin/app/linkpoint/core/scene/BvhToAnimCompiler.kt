@@ -17,6 +17,12 @@ data class BvhCompileOptions(
     val emoteName: String = "",
 )
 
+/** Compiled [KeyframeAnim] paired with the parsed BVH motion frame count. */
+data class BvhCompileResult(
+    val anim: KeyframeAnim,
+    val frameCount: Int,
+)
+
 /**
  * Pure-Kotlin Biovision Hierarchy (`.bvh`) to Second Life binary `.anim` v1.0 compiler.
  *
@@ -30,13 +36,19 @@ object BvhToAnimCompiler {
     const val MAX_SL_DURATION_SECONDS = 60.5f
     private const val INCHES_TO_METERS = 0.0254f
     private const val DEG_TO_RAD = (PI / 180.0).toFloat()
+    private const val POSITION_EPSILON = 1e-4f
+    private const val ROTATION_DOT_EPSILON = 1e-6f
 
     private val POSER_TO_SL_BONE = mapOf(
         "hip" to "mPelvis",
+        "hips" to "mPelvis",
         "pelvis" to "mPelvis",
         "abdomen" to "mTorso",
+        "waist" to "mTorso",
         "torso" to "mTorso",
+        "spine" to "mTorso",
         "chest" to "mChest",
+        "spine1" to "mChest",
         "neck" to "mNeck",
         "head" to "mHead",
         "lcollar" to "mCollarLeft",
@@ -126,7 +138,13 @@ object BvhToAnimCompiler {
     fun compileToKeyframeAnim(
         bvhBytes: ByteArray,
         options: BvhCompileOptions = BvhCompileOptions(),
-    ): KeyframeAnim {
+    ): KeyframeAnim = compileWithMetadata(bvhBytes, options).anim
+
+    /** Parses a `.bvh` text payload into a [BvhCompileResult] containing both [KeyframeAnim] and parsed frame count. */
+    fun compileWithMetadata(
+        bvhBytes: ByteArray,
+        options: BvhCompileOptions = BvhCompileOptions(),
+    ): BvhCompileResult {
         require(bvhBytes.isNotEmpty()) { "BVH payload is empty." }
         val text = bvhBytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
         val lines = text.lines()
@@ -240,8 +258,12 @@ object BvhToAnimCompiler {
                 "BVH motion frame ${frames.size} has ${parts.size} values; expected $totalChannels."
             }
             val row = FloatArray(totalChannels) { c ->
-                parts[c].toFloatOrNull()
+                val value = parts[c].toFloatOrNull()
                     ?: throw IllegalArgumentException("Non-numeric value '${parts[c]}' in BVH frame ${frames.size}.")
+                require(value.isFinite()) {
+                    "Non-finite value '${parts[c]}' in BVH frame ${frames.size}."
+                }
+                value
             }
             frames += row
         }
@@ -259,6 +281,7 @@ object BvhToAnimCompiler {
 
         val priority = options.basePriority.coerceIn(0, 6)
         val tracks = ArrayList<KeyframeAnim.JointTrack>(joints.size)
+        var fallbackRootTrack: KeyframeAnim.JointTrack? = null
 
         for (joint in joints) {
             val hasRot = joint.channels.any { it == Channel.XROT || it == Channel.YROT || it == Channel.ZROT }
@@ -290,29 +313,54 @@ object BvhToAnimCompiler {
                 }
             }
 
-            // Omit all-zero position tracks on non-root joints to keep .anim compact.
-            val hasNonZeroPos = posKeys.any {
-                abs(it.position.x) > 1e-4f || abs(it.position.y) > 1e-4f || abs(it.position.z) > 1e-4f
+            if (fallbackRootTrack == null && (joint.isRoot || joint === joints.first())) {
+                fallbackRootTrack = KeyframeAnim.JointTrack(
+                    name = joint.slName,
+                    priority = priority,
+                    rotations = rotKeys,
+                    positions = if (rotKeys.isEmpty()) posKeys else emptyList(),
+                )
             }
-            val finalPosKeys = if (hasPos && (joint.isRoot || hasNonZeroPos)) {
+
+            // Omit rotation tracks that stay within tolerance of frame 0 (or identity for single-frame poses).
+            val hasActiveRot = hasRot && rotKeys.isNotEmpty() && if (effectiveFrames == 1) {
+                !quatsClose(rotKeys[0].rotation, Quat.IDENTITY)
+            } else {
+                val baseRot = rotKeys[0].rotation
+                rotKeys.any { !quatsClose(it.rotation, baseRot) }
+            }
+            val finalRotKeys = if (hasActiveRot) rotKeys else emptyList()
+
+            // Omit all-zero position tracks on every joint, including the root joint.
+            val hasNonZeroPos = posKeys.any {
+                abs(it.position.x) > POSITION_EPSILON ||
+                    abs(it.position.y) > POSITION_EPSILON ||
+                    abs(it.position.z) > POSITION_EPSILON
+            }
+            val finalPosKeys = if (hasPos && hasNonZeroPos) {
                 posKeys
             } else {
                 emptyList()
             }
 
-            if (rotKeys.isNotEmpty() || finalPosKeys.isNotEmpty()) {
+            if (finalRotKeys.isNotEmpty() || finalPosKeys.isNotEmpty()) {
                 tracks += KeyframeAnim.JointTrack(
                     name = joint.slName,
                     priority = priority,
-                    rotations = rotKeys,
+                    rotations = finalRotKeys,
                     positions = finalPosKeys,
                 )
             }
         }
 
+        // Retain the root joint track if stripping removed every joint in a fully static BVH.
+        if (tracks.isEmpty()) {
+            fallbackRootTrack?.let { tracks += it }
+        }
+
         val loopIn = options.loopInPoint.coerceIn(0f, duration)
         val loopOut = (options.loopOutPoint ?: duration).coerceIn(loopIn, duration)
-        return KeyframeAnim(
+        val anim = KeyframeAnim(
             version = 1,
             subVersion = 0,
             basePriority = priority,
@@ -326,6 +374,12 @@ object BvhToAnimCompiler {
             handPose = options.handPose,
             joints = tracks,
         )
+        return BvhCompileResult(anim = anim, frameCount = effectiveFrames)
+    }
+
+    private fun quatsClose(a: Quat, b: Quat): Boolean {
+        val dot = abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w)
+        return dot >= 1f - ROTATION_DOT_EPSILON
     }
 
     private fun mapBoneName(rawName: String): String = POSER_TO_SL_BONE[rawName.lowercase()] ?: rawName

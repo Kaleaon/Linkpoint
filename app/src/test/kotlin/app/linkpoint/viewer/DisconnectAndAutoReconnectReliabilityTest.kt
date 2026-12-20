@@ -470,6 +470,105 @@ class DisconnectAndAutoReconnectReliabilityTest {
             .substringAfter("private fun clearSessionTransientState(")
             .substringBefore("fun logout()")
         assertTrue(clearTransientFn.contains("clearSessionNotifications()"))
+
+        // Verify terminal disconnect and reconnect-abort paths clear voice continuity while active retries preserve it.
+        val notAutoReconnectBranch = disconnectedBranch
+            .split("if (!willAutoReconnect) {")
+            .last()
+            .split("uiSoundPolicy.resetCooldowns()")
+            .first()
+        val clearVoicePos = notAutoReconnectBranch.split("session.clearVoiceContinuity()").first().length
+        val directReplyPos = notAutoReconnectBranch.split("failTrackedDirectRepliesAfter").first().length
+        assertTrue(
+            "DISCONNECTED !willAutoReconnect branch must call session.clearVoiceContinuity() before async notification cleanup",
+            "session.clearVoiceContinuity()" in notAutoReconnectBranch && clearVoicePos < directReplyPos,
+        )
+        assertTrue(
+            "ViewerNotice.Disconnected(kicked = true) must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in kickBlock,
+        )
+
+        val abortFn = hostSrc
+            .split("private fun abortInFlightLindenLoginAndConnection(")
+            .last()
+            .split("fun cancelLogin()")
+            .first()
+        assertTrue(
+            "abortInFlightLindenLoginAndConnection() must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in abortFn,
+        )
+
+        val cancelLoginFn = hostSrc
+            .split("fun cancelLogin() {")
+            .last()
+            .split("fun clearRetainedChat()")
+            .first()
+        assertTrue(
+            "cancelLogin() must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in cancelLoginFn,
+        )
+
+        val reconnectFn = hostSrc
+            .split("private fun scheduleAutoReconnect()")
+            .last()
+            .split("fun handleNotificationDeepLink(")
+            .first()
+        val onNeedsMfaBlock = reconnectFn
+            .split("onNeedsMfa = {")
+            .last()
+            .split("onPermanentFailure = {")
+            .first()
+        val onPermanentFailureBlock = reconnectFn
+            .split("onPermanentFailure = {")
+            .last()
+            .split("onTimeoutCleanup = {")
+            .first()
+        val onTimeoutCleanupBlock = reconnectFn
+            .split("onTimeoutCleanup = {")
+            .last()
+            .split("onExhausted = {")
+            .first()
+        val onExhaustedBlock = reconnectFn
+            .split("onExhausted = {")
+            .last()
+        assertTrue(
+            "scheduleAutoReconnect onNeedsMfa must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in onNeedsMfaBlock,
+        )
+        assertTrue(
+            "scheduleAutoReconnect onPermanentFailure must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in onPermanentFailureBlock,
+        )
+        assertFalse(
+            "scheduleAutoReconnect onTimeoutCleanup must preserve voice continuity while retries remain",
+            "session.clearVoiceContinuity()" in onTimeoutCleanupBlock,
+        )
+        assertTrue(
+            "scheduleAutoReconnect onExhausted must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in onExhaustedBlock,
+        )
+
+        val setAutoReconnectFn = hostSrc
+            .split("fun setAutoReconnect(on: Boolean) {")
+            .last()
+            .split("fun setKeepWifiOn(")
+            .first()
+        val abortReconnectBranch = setAutoReconnectFn
+            .split("if (wasAutoReconnectActive && session.state.value != ConnectionState.CONNECTED) {")
+            .last()
+            .split("} else {")
+            .first()
+        val disconnectedAutoReconnectBranch = setAutoReconnectFn
+            .split("} else {")
+            .last()
+        assertTrue(
+            "setAutoReconnect(false) abort-reconnect branch must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in abortReconnectBranch,
+        )
+        assertTrue(
+            "setAutoReconnect(false) disconnected branch must call session.clearVoiceContinuity()",
+            "session.clearVoiceContinuity()" in disconnectedAutoReconnectBranch,
+        )
     }
 
     @Test
@@ -824,6 +923,310 @@ class DisconnectAndAutoReconnectReliabilityTest {
     }
 
     @Test
+    fun controllerCancelMidAttemptRunsNonCancellableCleanupCancelsLoginJobAndReleasesWakeLock() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val controller = AutoReconnectController(
+                scope = scope,
+                networkMonitor = monitor,
+                baseDelayMs = 1L,
+                maxDelayMs = 1L,
+            )
+            val userWantsConnected = MutableStateFlow(true)
+            val connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+            val loginUi = MutableStateFlow<LoginUi>(LoginUi.Idle)
+            val cleanupCount = AtomicInteger(0)
+            val cancelSessionCount = AtomicInteger(0)
+            val cleanupCompleted = CompletableDeferred<Unit>()
+            val attemptStarted = CompletableDeferred<Unit>()
+            val attemptFinished = CompletableDeferred<Unit>()
+            var activeLoginJob: Job? = null
+            var detachedLoginJob: Job? = null
+
+            var wakeHeld = false
+            var wakeReleaseCount = 0
+            val lockManager = PowerAndWifiLockManager(
+                wifiLockFactory = { null },
+                wakeLockFactory = {
+                    object : WakeLockHandle {
+                        override val isHeld: Boolean get() = wakeHeld
+                        override fun acquire(timeoutMs: Long) {
+                            wakeHeld = true
+                        }
+
+                        override fun release() {
+                            wakeHeld = false
+                            wakeReleaseCount++
+                        }
+                    }
+                },
+            )
+
+            val started = controller.start(
+                shouldContinue = { userWantsConnected.value && connectionState.value != ConnectionState.CONNECTED },
+                attemptReconnect = {
+                    try {
+                        lockManager.withWakeLock("auto_reconnect_attempt") {
+                            loginUi.value = LoginUi.Working
+                            connectionState.value = ConnectionState.CONNECTING
+                            val launched = scope.launch {
+                                CompletableDeferred<Unit>().await()
+                            }
+                            activeLoginJob = launched
+                            detachedLoginJob = launched
+                            attemptStarted.complete(Unit)
+                            awaitReconnectAttempt(
+                                userWantsConnected = userWantsConnected,
+                                connectionState = connectionState,
+                                loginUiState = loginUi,
+                                onNeedsMfa = {},
+                                onTimeoutCleanup = {
+                                    cleanupCount.incrementAndGet()
+                                    val _ = cleanupCancelledReconnectAttempt(
+                                        attemptLoginJob = launched,
+                                        currentLoginJob = { activeLoginJob },
+                                        clearLoginJobIfSame = { target ->
+                                            if (activeLoginJob === target) {
+                                                activeLoginJob = null
+                                            }
+                                        },
+                                        connectionState = { connectionState.value },
+                                        cancelSessionConnection = {
+                                            cancelSessionCount.incrementAndGet()
+                                            connectionState.value = ConnectionState.DISCONNECTED
+                                        },
+                                        resetLoginUi = {
+                                            loginUi.value = LoginUi.Idle
+                                        },
+                                    )
+                                    cleanupCompleted.complete(Unit)
+                                },
+                                timeoutMs = 45_000L,
+                            )
+                        }
+                    } finally {
+                        // cleanupCompleted fires inside onTimeoutCleanup, before
+                        // awaitReconnectAttempt rethrows and withWakeLock's
+                        // finally releases the wake lock. Barrier on the whole
+                        // attempt unwinding so the release assertions below are
+                        // deterministic (and happens-after the release writes).
+                        attemptFinished.complete(Unit)
+                    }
+                },
+            )
+            assertTrue(started)
+
+            withTimeout(2_000L) { attemptStarted.await() }
+            withTimeout(2_000L) { userWantsConnected.subscriptionCount.first { it > 0 } }
+            assertTrue("Detached login job should be active before cancel", detachedLoginJob?.isActive == true)
+
+            controller.cancel()
+
+            withTimeout(2_000L) { cleanupCompleted.await() }
+            withTimeout(2_000L) { attemptFinished.await() }
+            detachedLoginJob?.join()
+
+            assertEquals("onTimeoutCleanup must run once on controller.cancel()", 1, cleanupCount.get())
+            assertEquals("session.cancelConnection must run once on controller.cancel()", 1, cancelSessionCount.get())
+            assertTrue("Detached loginJob must be cancelled on controller.cancel()", detachedLoginJob?.isCancelled == true)
+            assertEquals("activeLoginJob reference must be cleared", null, activeLoginJob)
+            assertEquals(ConnectionState.DISCONNECTED, connectionState.value)
+            assertEquals(LoginUi.Idle, loginUi.value)
+            assertFalse("Partial wake lock must be released on controller.cancel()", lockManager.isWakeLockHeld)
+            assertEquals(1, wakeReleaseCount)
+            assertEquals(AutoReconnectState.Idle, controller.state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun controllerCancelAfterConnectedSkipsCleanupAndPreservesLiveSession() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val controller = AutoReconnectController(
+                scope = scope,
+                networkMonitor = monitor,
+                baseDelayMs = 1L,
+                maxDelayMs = 1L,
+            )
+            val userWantsConnected = MutableStateFlow(true)
+            val connectionState = MutableStateFlow(ConnectionState.CONNECTING)
+            val loginUi = MutableStateFlow<LoginUi>(LoginUi.Idle)
+            val cleanupCount = AtomicInteger(0)
+            val attemptEntered = CompletableDeferred<Unit>()
+            val attemptFinished = CompletableDeferred<Unit>()
+
+            val started = controller.start(
+                shouldContinue = { userWantsConnected.value },
+                attemptReconnect = {
+                    attemptEntered.complete(Unit)
+                    try {
+                        awaitReconnectAttempt(
+                            userWantsConnected = userWantsConnected,
+                            connectionState = connectionState,
+                            loginUiState = loginUi,
+                            onNeedsMfa = {},
+                            onTimeoutCleanup = {
+                                cleanupCount.incrementAndGet()
+                                connectionState.value = ConnectionState.DISCONNECTED
+                            },
+                            timeoutMs = 45_000L,
+                        )
+                    } finally {
+                        attemptFinished.complete(Unit)
+                    }
+                },
+            )
+            assertTrue(started)
+
+            withTimeout(2_000L) { attemptEntered.await() }
+            withTimeout(2_000L) { connectionState.subscriptionCount.first { it > 0 } }
+
+            // Simulate session.state.collect observing CONNECTED and immediately cancelling controller.
+            connectionState.value = ConnectionState.CONNECTED
+            controller.cancel()
+
+            withTimeout(2_000L) { attemptFinished.await() }
+
+            assertEquals("Cancellation after CONNECTED must not run onTimeoutCleanup", 0, cleanupCount.get())
+            assertEquals("Live CONNECTED session must remain intact", ConnectionState.CONNECTED, connectionState.value)
+            assertEquals(AutoReconnectState.Idle, controller.state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleReconnectCleanupDoesNotClobberNewerManualLoginJobOrWorkingUi() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val reconnectJob = scope.launch { CompletableDeferred<Unit>().await() }
+            val manualLoginJob = scope.launch { CompletableDeferred<Unit>().await() }
+            var activeLoginJob: Job? = manualLoginJob
+            val connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+            val loginUi = MutableStateFlow<LoginUi>(LoginUi.Working)
+            val cancelSessionCount = AtomicInteger(0)
+
+            val performedFullCleanup = cleanupCancelledReconnectAttempt(
+                attemptLoginJob = reconnectJob,
+                currentLoginJob = { activeLoginJob },
+                clearLoginJobIfSame = { target ->
+                    if (activeLoginJob === target) {
+                        activeLoginJob = null
+                    }
+                },
+                connectionState = { connectionState.value },
+                cancelSessionConnection = {
+                    cancelSessionCount.incrementAndGet()
+                },
+                resetLoginUi = {
+                    loginUi.value = LoginUi.Idle
+                },
+            )
+            reconnectJob.join()
+
+            assertFalse("Stale reconnect cleanup must not reset state when a newer manual login is active", performedFullCleanup)
+            assertTrue("Old reconnect loginJob must still be cancelled", reconnectJob.isCancelled)
+            assertTrue("Newer manual loginJob must remain active", manualLoginJob.isActive)
+            assertEquals("activeLoginJob must still point to the manual loginJob", manualLoginJob, activeLoginJob)
+            assertEquals("session.cancelConnection must not run for a newer manual login", 0, cancelSessionCount.get())
+            assertEquals("LoginUi.Working for the manual login must not be overwritten", LoginUi.Working, loginUi.value)
+
+            manualLoginJob.cancel()
+            manualLoginJob.join()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun kickUserSessionFlagSuppressesAutoReconnectBeforeNoticeDelivery() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            assertTrue(
+                "Session kick flag alone must mark disconnect as kicked before notices.collect runs",
+                isKickDisconnect(
+                    hostLastDisconnectWasKick = false,
+                    sessionLastDisconnectWasKick = true,
+                ),
+            )
+            assertTrue(
+                "Host kick flag alone must mark disconnect as kicked",
+                isKickDisconnect(
+                    hostLastDisconnectWasKick = true,
+                    sessionLastDisconnectWasKick = false,
+                ),
+            )
+            assertFalse(
+                "Non-kick disconnect must not be marked as kicked",
+                isKickDisconnect(
+                    hostLastDisconnectWasKick = false,
+                    sessionLastDisconnectWasKick = false,
+                ),
+            )
+
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val controller = AutoReconnectController(
+                scope = scope,
+                networkMonitor = monitor,
+                baseDelayMs = 1L,
+                maxDelayMs = 1L,
+            )
+            val sessionKickFlag = AtomicBoolean(false)
+            val hostKickFlag = AtomicBoolean(false)
+            val userWantsConnected = AtomicBoolean(true)
+            val stateFlow = MutableStateFlow(ConnectionState.CONNECTED)
+            val disconnectHandled = CompletableDeferred<Unit>()
+            val stopServiceCount = AtomicInteger(0)
+            val reconnectAttempts = AtomicInteger(0)
+
+            val stateJob = scope.launch {
+                stateFlow.collect { st ->
+                    if (st == ConnectionState.DISCONNECTED) {
+                        val kickedDisconnect = isKickDisconnect(
+                            hostLastDisconnectWasKick = hostKickFlag.get(),
+                            sessionLastDisconnectWasKick = sessionKickFlag.get(),
+                        )
+                        val canStartAutoReconnect = userWantsConnected.get() && !kickedDisconnect
+                        if (!canStartAutoReconnect) {
+                            stopServiceCount.incrementAndGet()
+                        } else {
+                            val _ = controller.start(
+                                shouldContinue = { userWantsConnected.get() },
+                                attemptReconnect = {
+                                    reconnectAttempts.incrementAndGet()
+                                    ReconnectAttemptResult.ABORT
+                                },
+                            )
+                        }
+                        disconnectHandled.complete(Unit)
+                    }
+                }
+            }
+
+            withTimeout(2_000L) { stateFlow.subscriptionCount.first { it > 0 } }
+
+            // Incoming.KickUser sets session.lastDisconnectWasKick synchronously before teardown()
+            // transitions state to DISCONNECTED, while notices.collect has not yet run.
+            sessionKickFlag.set(true)
+            stateFlow.value = ConnectionState.DISCONNECTED
+
+            withTimeout(2_000L) { disconnectHandled.await() }
+
+            assertEquals("KickUser must suppress auto-reconnect even before notice delivery", AutoReconnectState.Idle, controller.state.value)
+            assertEquals("No reconnect attempt may start after KickUser", 0, reconnectAttempts.get())
+            assertEquals("ViewerService must stop immediately on KickUser disconnect", 1, stopServiceCount.get())
+
+            stateJob.cancel()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun awaitReconnectAttemptAbortsOnNeedsMfaAndCleansUpOnHungSocketTimeout() = runBlocking {
         val mfaCallbacks = AtomicInteger(0)
         val mfaCleanups = AtomicInteger(0)
@@ -856,5 +1259,121 @@ class DisconnectAndAutoReconnectReliabilityTest {
         assertEquals(ReconnectAttemptResult.RETRY, hungResult)
         assertEquals(1, hungCleanups.get())
         assertEquals(ConnectionState.DISCONNECTED, hungConnectionState.value)
+    }
+
+    @Test
+    fun shouldClearSessionAudioAndSnoozesOnLoginPreservesOnlySameSessionAutoReconnect() {
+        assertFalse(
+            "Same-grid same-account auto-reconnect must preserve metered audio override and until-relog snoozes",
+            shouldClearSessionAudioAndSnoozesOnLogin(
+                isAutoReconnect = true,
+                sessionChanged = false,
+            ),
+        )
+        assertTrue(
+            "Auto-reconnect that resolves to a different grid or account must clear session audio and snoozes",
+            shouldClearSessionAudioAndSnoozesOnLogin(
+                isAutoReconnect = true,
+                sessionChanged = true,
+            ),
+        )
+        assertTrue(
+            "Manual relog to the same grid and account must clear session audio and snoozes",
+            shouldClearSessionAudioAndSnoozesOnLogin(
+                isAutoReconnect = false,
+                sessionChanged = false,
+            ),
+        )
+        assertTrue(
+            "Manual login to a different grid or account must clear session audio and snoozes",
+            shouldClearSessionAudioAndSnoozesOnLogin(
+                isAutoReconnect = false,
+                sessionChanged = true,
+            ),
+        )
+    }
+
+    @Test
+    fun terminalReconnectCallbacksClearMeteredAudioAndGroupSnoozesWhileTransientRetryPreservesThem() = runBlocking {
+        var meteredAudioOverride = true
+        var untilRelogSnoozes = setOf("group-1")
+
+        fun clearTransientAudioAndSnoozes() {
+            meteredAudioOverride = false
+            untilRelogSnoozes = emptySet()
+        }
+
+        // 1. Transient failure (RETRY) must preserve both metered audio override and until-relog group snoozes.
+        val retryResult = awaitReconnectAttempt(
+            userWantsConnected = MutableStateFlow(true),
+            connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+            loginUiState = MutableStateFlow<LoginUi>(LoginUi.Failed("Temporary network error", code = "network")),
+            onNeedsMfa = ::clearTransientAudioAndSnoozes,
+            onPermanentFailure = { clearTransientAudioAndSnoozes() },
+            onTimeoutCleanup = {},
+            timeoutMs = 5_000L,
+        )
+        assertEquals(ReconnectAttemptResult.RETRY, retryResult)
+        assertTrue("Transient reconnect retry must preserve metered audio override", meteredAudioOverride)
+        assertEquals("Transient reconnect retry must preserve until-relog group snoozes", setOf("group-1"), untilRelogSnoozes)
+
+        // 2. Permanent login failure (e.g. bad credentials) must clear both states.
+        val permanentResult = awaitReconnectAttempt(
+            userWantsConnected = MutableStateFlow(true),
+            connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+            loginUiState = MutableStateFlow<LoginUi>(LoginUi.Failed("Invalid credentials", code = "bad_credentials")),
+            onNeedsMfa = ::clearTransientAudioAndSnoozes,
+            onPermanentFailure = { clearTransientAudioAndSnoozes() },
+            onTimeoutCleanup = {},
+            timeoutMs = 5_000L,
+        )
+        assertEquals(ReconnectAttemptResult.ABORT, permanentResult)
+        assertFalse("Permanent reconnect failure must clear metered audio override", meteredAudioOverride)
+        assertTrue("Permanent reconnect failure must clear until-relog group snoozes", untilRelogSnoozes.isEmpty())
+
+        // 3. MFA challenge during auto-reconnect must clear both states.
+        meteredAudioOverride = true
+        untilRelogSnoozes = setOf("group-2")
+        val mfaResult = awaitReconnectAttempt(
+            userWantsConnected = MutableStateFlow(true),
+            connectionState = MutableStateFlow(ConnectionState.DISCONNECTED),
+            loginUiState = MutableStateFlow<LoginUi>(LoginUi.NeedsMfa("MFA required")),
+            onNeedsMfa = ::clearTransientAudioAndSnoozes,
+            onPermanentFailure = { clearTransientAudioAndSnoozes() },
+            onTimeoutCleanup = {},
+            timeoutMs = 5_000L,
+        )
+        assertEquals(ReconnectAttemptResult.ABORT, mfaResult)
+        assertFalse("MFA abort during auto-reconnect must clear metered audio override", meteredAudioOverride)
+        assertTrue("MFA abort during auto-reconnect must clear until-relog group snoozes", untilRelogSnoozes.isEmpty())
+
+        // 4. Exhausted auto-reconnect loop must clear both states via onExhausted.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            meteredAudioOverride = true
+            untilRelogSnoozes = setOf("group-3")
+            val exhaustedSignal = CompletableDeferred<Unit>()
+            val controller = AutoReconnectController(
+                scope = scope,
+                networkMonitor = BasicNetworkMonitor(initialOnline = true),
+                baseDelayMs = 1L,
+                maxDelayMs = 1L,
+                maxAttempts = 1,
+            )
+            val started = controller.start(
+                shouldContinue = { true },
+                attemptReconnect = { ReconnectAttemptResult.RETRY },
+                onExhausted = {
+                    clearTransientAudioAndSnoozes()
+                    exhaustedSignal.complete(Unit)
+                },
+            )
+            assertTrue(started)
+            withTimeout(5_000L) { exhaustedSignal.await() }
+            assertFalse("Exhausted auto-reconnect must clear metered audio override", meteredAudioOverride)
+            assertTrue("Exhausted auto-reconnect must clear until-relog group snoozes", untilRelogSnoozes.isEmpty())
+        } finally {
+            scope.cancel()
+        }
     }
 }

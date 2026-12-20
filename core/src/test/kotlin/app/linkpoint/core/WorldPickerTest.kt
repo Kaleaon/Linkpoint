@@ -692,4 +692,62 @@ class WorldPickerTest {
         assertEquals(502L, landHit!!.obj.localId)
         assertEquals(false, landHit.isAvatar)
     }
+
+    @Test
+    fun pickUsesRiggedHalfExtentsProviderForLargePosedAnimeshAndScaleAwareFallbackWhenAbsent() {
+        val meshId = UUID(0xAA10L, 1L)
+        // Small prim scale (1m) whose posed skeleton extends to 5.0m along +X (well beyond 3.6m).
+        val posedAnimesh = SimObject(
+            localId = 701L,
+            fullId = UUID(0xAA10L, 701L),
+            pcode = PCode.PRIM,
+            position = Vec3(128f, 140f, 25f),
+            scale = Vec3(1f, 1f, 1f),
+            sculpt = SculptInfo(meshId, type = 5),
+            isAnimesh = true,
+        )
+        val store = sceneOf(posedAnimesh)
+        // Ray passes 4.5m to the +X side of root (outside hardcoded 1.5m/1.8m box, inside posed 5.2m half-extent).
+        val wingRay = Ray3(origin = Vec3(132.5f, 130f, 25f), dir = Vec3(0f, 1f, 0f))
+
+        // Without posed bounds on a 1m prim, the ray at +4.5m misses the 1.5m fallback OBB.
+        val missedWithoutPose = WorldPicker.pick(
+            ray = wingRay,
+            scene = store,
+            geometryProvider = { _, _ -> null },
+            isRiggedProvider = { it.localId == 701L },
+        )
+        assertNull("1m rigged prim without posed bounds must not match at +4.5m", missedWithoutPose)
+
+        // With posed bounds supplied via riggedHalfExtentsProvider, the ray hits the outer limb.
+        val hitWithPose = WorldPicker.pick(
+            ray = wingRay,
+            scene = store,
+            geometryProvider = { _, _ -> null },
+            isRiggedProvider = { it.localId == 701L },
+            riggedHalfExtentsProvider = { obj -> if (obj.localId == 701L) Vec3(5.2f, 2.0f, 2.4f) else null },
+        )
+        assertNotNull("Rigged Animesh must be hit beyond 3.6m when posed bounds are supplied", hitWithPose)
+        assertEquals(701L, hitWithPose!!.obj.localId)
+
+        // Scale-aware fallback: large 8m rigged Animesh with no posed bounds yet still hits at +4.5m (8 * 0.6 = 4.8m).
+        val largeAnimesh = SimObject(
+            localId = 702L,
+            fullId = UUID(0xAA10L, 702L),
+            pcode = PCode.PRIM,
+            position = Vec3(128f, 140f, 25f),
+            scale = Vec3(8f, 4f, 4f),
+            sculpt = SculptInfo(meshId, type = 5),
+            isAnimesh = true,
+        )
+        val hitScaleFallback = WorldPicker.pick(
+            ray = wingRay,
+            scene = sceneOf(largeAnimesh),
+            geometryProvider = { _, _ -> null },
+            isRiggedProvider = { it.localId == 702L },
+            riggedHalfExtentsProvider = { null },
+        )
+        assertNotNull("Scale-aware fallback OBB must cover large rigged Animesh before pose arrives", hitScaleFallback)
+        assertEquals(702L, hitScaleFallback!!.obj.localId)
+    }
 }

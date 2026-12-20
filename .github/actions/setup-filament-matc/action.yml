@@ -1,9 +1,9 @@
-name: Set up Filament matc and verify materials
+name: Set up Filament matc
 description: >-
   Resolves the pinned Filament version from gradle/libs.versions.toml and
   tools/ci/filament_matc.sha256, caches and verifies the Linux matc toolchain
-  via tools/ci/setup_filament_matc.sh, compiles .mat shaders, and checks
-  app/src/main/assets/materials for uncommitted diffs or untracked files.
+  via tools/ci/setup_filament_matc.sh, and exports MATC to GITHUB_ENV for
+  Gradle build-time material compilation.
 
 runs:
   using: composite
@@ -25,16 +25,6 @@ runs:
       shell: bash
       run: ./tools/ci/setup_filament_matc.sh
 
-    - name: Compile Filament materials and verify .filamat freshness
+    - name: Export MATC to GITHUB_ENV
       shell: bash
-      env:
-        MATC: ${{ steps.filament-matc.outputs.dir }}/filament/bin/matc
-      run: |
-        set -euo pipefail
-        ./tools/compile_materials.sh
-        git diff --exit-code -- app/src/main/assets/materials
-        if [ -n "$(git status --porcelain -- app/src/main/assets/materials)" ]; then
-          echo "ERROR: Untracked or modified files detected in app/src/main/assets/materials after matc compilation." >&2
-          git status --short -- app/src/main/assets/materials >&2
-          exit 1
-        fi
+      run: echo "MATC=${{ steps.filament-matc.outputs.dir }}/filament/bin/matc" >> "$GITHUB_ENV"

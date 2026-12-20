@@ -129,11 +129,10 @@ class RiggedDrawRecordSkinSplitTest {
         assertSame(AvatarBodyMesh.SKIN, drawn.riggedSkin)
         assertNull("Fully GPU-skinned record must not retain cpuSkinningFaces", drawn.cpuSkinningFaces)
 
-        repeat(6) {
+        repeat(20) {
             System.gc()
             System.runFinalization()
             if (decodedRef?.get() == null && faceRef?.get() == null) return@repeat
-            Thread.sleep(10)
         }
 
         assertNull("LlMesh.Decoded must be eligible for GC while GPU-skinned draw record is live", decodedRef?.get())

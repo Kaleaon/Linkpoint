@@ -2,6 +2,7 @@ package app.linkpoint.viewer.ui
 
 import app.linkpoint.viewer.theme.ColorContrast
 import app.linkpoint.viewer.theme.LayoutPacks
+import app.linkpoint.viewer.theme.LookResolver
 import app.linkpoint.viewer.theme.PaletteFamily
 import app.linkpoint.viewer.theme.Palettes
 import app.linkpoint.viewer.theme.buildLinkpointColorScheme
@@ -23,7 +24,7 @@ class SettingsThemeStyleTest {
             } else {
                 assertEquals("Graphics & Quality", formatted)
             }
-            assertEquals(layout.look.gap, SettingsThemeStyle.listSpacing(layout))
+            assertEquals(LookResolver.densityTokensFor(layout).listSpacing, SettingsThemeStyle.listSpacing(layout))
         }
 
         for (palette in Palettes.ALL) {

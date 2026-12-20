@@ -1,13 +1,17 @@
 package app.linkpoint.viewer.ui.components
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -15,13 +19,23 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.ColorContrast
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.ResolvedLook
+import app.linkpoint.viewer.theme.ShadowPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -48,17 +62,13 @@ val LocalSnackbarHostState = staticCompositionLocalOf<SnackbarHostState?> { null
 internal fun resolveUndoSnackbarTimeoutMs(
     baseTimeoutMs: Long = UNDO_SNACKBAR_TIMEOUT_MS,
     composeAccessibilityManager: ComposeAccessibilityManager? = null,
-): Long {
-    val safeBase = baseTimeoutMs.coerceAtLeast(0L)
-    val recommended =
-        composeAccessibilityManager?.calculateRecommendedTimeoutMillis(
-            originalTimeoutMillis = safeBase,
-            containsIcons = false,
-            containsText = true,
-            containsControls = true,
-        ) ?: safeBase
-    return recommended.coerceAtLeast(safeBase)
-}
+): Long = resolveAccessibleTimeoutMs(
+    baseTimeoutMs = baseTimeoutMs,
+    accessibilityManager = composeAccessibilityManager,
+    containsIcons = false,
+    containsText = true,
+    containsControls = true,
+)
 
 /**
  * Associates mounted [LinkpointSnackbarHost] instances with their live accessibility timeout
@@ -67,14 +77,15 @@ internal fun resolveUndoSnackbarTimeoutMs(
  */
 internal object UndoSnackbarTimeoutRegistry {
     private val lock = Any()
-    private val resolvers = WeakHashMap<SnackbarHostState, (Long) -> Long>()
+    private val resolvers = WeakHashMap<SnackbarHostState, MutableList<(Long) -> Long>>()
 
     fun register(
         hostState: SnackbarHostState,
         resolver: (Long) -> Long,
     ) {
         synchronized(lock) {
-            resolvers[hostState] = resolver
+            val stack = resolvers.getOrPut(hostState) { mutableListOf() }
+            stack.add(resolver)
         }
     }
 
@@ -83,7 +94,9 @@ internal object UndoSnackbarTimeoutRegistry {
         resolver: (Long) -> Long,
     ) {
         synchronized(lock) {
-            if (resolvers[hostState] === resolver) {
+            val stack = resolvers[hostState] ?: return
+            stack.removeAll { it === resolver }
+            if (stack.isEmpty()) {
                 resolvers.remove(hostState)
             }
         }
@@ -93,7 +106,7 @@ internal object UndoSnackbarTimeoutRegistry {
         hostState: SnackbarHostState,
         baseTimeoutMs: Long,
     ): Long {
-        val resolver = synchronized(lock) { resolvers[hostState] }
+        val resolver = synchronized(lock) { resolvers[hostState]?.lastOrNull() }
         return resolver?.invoke(baseTimeoutMs) ?: baseTimeoutMs
     }
 }
@@ -156,10 +169,61 @@ suspend fun showUndoSnackbar(
     }
 }
 
+@Immutable
+internal data class LinkpointSnackbarStyle(
+    val shape: Shape,
+    val containerColor: Color,
+    val contentColor: Color,
+    val actionContentColor: Color,
+    val border: BorderStroke?,
+    val elevation: Dp,
+)
+
+internal fun resolveLinkpointSnackbarStyle(
+    look: ResolvedLook,
+    colorScheme: ColorScheme,
+): LinkpointSnackbarStyle {
+    val containerColor = colorScheme.inverseSurface
+    val contentColor = ColorContrast.ensureMinContrast(
+        colorScheme.inverseOnSurface,
+        containerColor,
+        ColorContrast.WCAG_AA_TEXT,
+    )
+    val actionContentColor = ColorContrast.ensureMinContrast(
+        colorScheme.inversePrimary,
+        containerColor,
+        ColorContrast.WCAG_AA_TEXT,
+    )
+    val baseBorder = look.panelBorder ?: look.cardBorder
+    val border = baseBorder?.let { stroke ->
+        val rawColor = (stroke.brush as? SolidColor)?.value ?: colorScheme.outlineVariant
+        val safeColor = ColorContrast.ensureMinContrast(
+            rawColor,
+            containerColor,
+            ColorContrast.WCAG_AA_CHROME,
+        )
+        BorderStroke(stroke.width, safeColor)
+    }
+    val elevation = when (look.shadowPolicy) {
+        ShadowPolicy.NONE -> 0.dp
+        ShadowPolicy.BEVEL -> look.cardElevation
+        ShadowPolicy.ELEVATED -> look.cardElevation.coerceAtLeast(6.dp)
+    }
+    return LinkpointSnackbarStyle(
+        shape = look.panelShape,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        actionContentColor = actionContentColor,
+        border = border,
+        elevation = elevation,
+    )
+}
+
 /**
- * Linkpoint [SnackbarHost] whose action and optional dismiss buttons enforce a minimum 48dp
- * touch target size for thumb-zone ergonomics across mobile shells, and which bridges
- * [LocalAccessibilityManager] into [showUndoSnackbar].
+ * Linkpoint [SnackbarHost] whose container adopts [LocalLinkpointLook] shape, border, elevation,
+ * and [app.linkpoint.viewer.theme.SurfaceTreatment], whose action and optional dismiss buttons
+ * enforce a minimum 48dp touch target size for thumb-zone ergonomics across mobile shells, and
+ * which bridges [LocalAccessibilityManager] into [showUndoSnackbar].
  */
 @Composable
 fun LinkpointSnackbarHost(
@@ -180,58 +244,82 @@ fun LinkpointSnackbarHost(
         }
     }
 
+    val look = LocalLinkpointLook.current
+    val cs = MaterialTheme.colorScheme
+    val style = resolveLinkpointSnackbarStyle(look, cs)
+
     SnackbarHost(
         hostState = hostState,
         modifier = modifier,
     ) { data ->
         val actionLabel = data.visuals.actionLabel
-        Snackbar(
-            modifier = Modifier.padding(12.dp),
-            action =
-            if (actionLabel != null) {
-                {
+        val hasTrailingControls = actionLabel != null || data.visuals.withDismissAction
+        ThemedSurface(
+            role = ThemedSurfaceRole.PANEL,
+            shape = style.shape,
+            containerColor = style.containerColor,
+            contentColor = style.contentColor,
+            border = style.border,
+            useDefaultBorder = style.border != null,
+            tonalElevation = style.elevation,
+            shadowElevation = style.elevation,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+                .testTag("linkpoint_snackbar_surface"),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 16.dp,
+                        end = if (hasTrailingControls) 8.dp else 16.dp,
+                        top = 4.dp,
+                        bottom = 4.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = data.visuals.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = style.contentColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 10.dp),
+                )
+                if (actionLabel != null) {
                     ThemedButton(
                         onClick = { data.performAction() },
                         variant = ThemedButtonVariant.TEXT,
                         colors = ButtonDefaults.textButtonColors(
-                            contentColor = MaterialTheme.colorScheme.inversePrimary,
+                            contentColor = style.actionContentColor,
                         ),
-                        modifier =
-                        Modifier
+                        modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("undo_snackbar_action"),
                     ) {
                         Text(
                             text = actionLabel,
-                            color = MaterialTheme.colorScheme.inversePrimary,
+                            color = style.actionContentColor,
                         )
                     }
                 }
-            } else {
-                null
-            },
-            dismissAction =
-            if (data.visuals.withDismissAction) {
-                {
+                if (data.visuals.withDismissAction) {
                     ThemedIconButton(
                         onClick = { data.dismiss() },
-                        modifier =
-                        Modifier
+                        modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .testTag("undo_snackbar_dismiss"),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
                             contentDescription = stringResource(R.string.shell_notification_center_dismiss),
-                            tint = MaterialTheme.colorScheme.inverseOnSurface,
+                            tint = style.contentColor,
                         )
                     }
                 }
-            } else {
-                null
-            },
-        ) {
-            Text(data.visuals.message)
+            }
         }
     }
 }

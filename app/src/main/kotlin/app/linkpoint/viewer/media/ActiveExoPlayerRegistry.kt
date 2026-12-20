@@ -20,6 +20,8 @@ internal interface ManagedExoPlayer {
 
     fun stopPlayback()
 
+    fun releaseForCacheReset()
+
     fun matchesPlayer(player: Any): Boolean = false
 }
 
@@ -53,6 +55,30 @@ internal class ActiveExoPlayerRegistry(
     fun unregisterPlayer(player: Any) {
         synchronized(lock) {
             val _ = entries.removeAll { !it.isAlive || it.matchesPlayer(player) }
+        }
+    }
+
+    internal fun consumeRegisteredPlayer(player: Any): Boolean = synchronized(lock) {
+        val removed = entries.removeAll { it.matchesPlayer(player) }
+        pruneDeadLocked()
+        removed
+    }
+
+    /**
+     * Stops, clears media items, releases, and unregisters all active [MediaPlayerRole.VIDEO_OVERLAY]
+     * players synchronously on the current (Android main) thread before a streaming cache reset.
+     */
+    fun releaseVideoOverlaysForCacheReset() {
+        val toRelease = synchronized(lock) {
+            pruneDeadLocked()
+            val overlays = entries.filter { it.role == MediaPlayerRole.VIDEO_OVERLAY }
+            if (overlays.isNotEmpty()) {
+                val _ = entries.removeAll { it.role == MediaPlayerRole.VIDEO_OVERLAY }
+            }
+            overlays
+        }
+        for (entry in toRelease) {
+            val _ = runCatching { entry.releaseForCacheReset() }
         }
     }
 

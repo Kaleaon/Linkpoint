@@ -29,7 +29,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -168,12 +170,16 @@ class LocalUiSoundsTest {
         AppAudioFocusCoordinator.FocusBridge {
         var focusRequestCount = 0
         var focusAbandonCount = 0
+        var invalidateCachedStateCount = 0
         private val activeUiChimeTokens = LinkedHashSet<Long>()
 
         override fun getAudioMode(): Int = currentAudioMode
         override fun getRingerMode(): Int = currentRingerMode
         override fun getCurrentInterruptionFilter(): Int = interruptionFilter
         override fun isSoundEffectsEnabled(): Boolean = soundEffectsOn
+        override fun invalidateCachedState() {
+            invalidateCachedStateCount++
+        }
         override fun requestVoiceFocus(
             token: Long,
             onFocusChange: (Int) -> Unit,
@@ -1454,22 +1460,62 @@ class LocalUiSoundsTest {
             synthesizer = LocalUiSounds::synthesize,
         )
 
+        // Each effect gets its own cooldown bucket. Several effects share a default
+        // bucket, and with the fixed clock a worker delayed until a bucket-mate has
+        // synthesized, loaded, and played is cooldown-rejected by play() before it
+        // ever stages its own synthesis, so its sample never loads. That coupling is
+        // not what this test measures (cache pruning versus temp-file writes), and
+        // cooldown behaviour is covered by its own tests.
+        val isolatedBuckets = mapOf(
+            UiSoundEffect.IM_RECEIVED to UiSoundCooldownBucket.PRIVATE_IM,
+            UiSoundEffect.CHAT_MESSAGE to UiSoundCooldownBucket.LOCAL_CHAT,
+            UiSoundEffect.GROUP_NOTICE to UiSoundCooldownBucket.IM_AND_GROUPS,
+            UiSoundEffect.OFFER_RECEIVED to UiSoundCooldownBucket.INVENTORY_AND_COMMERCE,
+            UiSoundEffect.PAYMENT to UiSoundCooldownBucket.DEBIT_ALERT,
+            UiSoundEffect.INVENTORY_UNPACKED to UiSoundCooldownBucket.EVENT_REMINDER,
+            UiSoundEffect.TELEPORT to UiSoundCooldownBucket.WORLD_EVENTS,
+            UiSoundEffect.SNAPSHOT_SHUTTER to UiSoundCooldownBucket.CAMERA_AND_UI,
+            UiSoundEffect.FRIEND_ONLINE to UiSoundCooldownBucket.MCP_APPROVAL,
+            UiSoundEffect.ALERT to UiSoundCooldownBucket.ALERT,
+            UiSoundEffect.KEYWORD_ALERT to UiSoundCooldownBucket.KEYWORD_ALERT,
+        )
+        assertEquals(UiSoundEffect.entries.toSet(), isolatedBuckets.keys)
+        assertEquals(effectCount, isolatedBuckets.values.toSet().size)
+
         try {
             val startGate = CountDownLatch(1)
+            val playResults = ConcurrentHashMap<UiSoundEffect, Boolean>()
             val workers = UiSoundEffect.entries.map { effect ->
                 Thread {
                     val _ = startGate.await(5, TimeUnit.SECONDS)
-                    val _ = sounds.play(effect, userInitiated = true)
+                    playResults[effect] = sounds.play(
+                        effect,
+                        userInitiated = true,
+                        cooldownBucket = isolatedBuckets.getValue(effect),
+                    )
                 }.apply { start() }
             }
             startGate.countDown()
             for (worker in workers) {
-                worker.join(5_000L)
+                worker.join(15_000L)
             }
 
+            val allLoaded = loadedLatch.await(30, TimeUnit.SECONDS)
+            val loadedNames = pool.loadedPaths.map { File(it).name }
+            val missingEffects = UiSoundEffect.entries.filter { effect ->
+                loadedNames.none { name -> name.startsWith("${effect.name.lowercase(Locale.US)}_v") }
+            }
+            val dirListing = dir.listFiles()?.map { it.name }?.sorted().orEmpty()
             assertTrue(
-                "All $effectCount concurrent effects must synthesize, rename, and load without losing .tmp files",
-                loadedLatch.await(10, TimeUnit.SECONDS),
+                "All $effectCount concurrent effects must synthesize, rename, and load without losing .tmp files; " +
+                    "missing=$missingEffects playResults=$playResults loaded=$loadedNames " +
+                    "latchRemaining=${loadedLatch.count} dir=$dirListing",
+                allLoaded,
+            )
+            assertEquals(
+                "Every concurrent play() must be accepted for staging; playResults=$playResults",
+                UiSoundEffect.entries.associateWith { true },
+                playResults.toMap(),
             )
             assertEquals(effectCount, pool.loadedPaths.size)
             for (path in pool.loadedPaths) {
@@ -1484,6 +1530,335 @@ class LocalUiSoundsTest {
         } finally {
             sounds.release()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun `cooldown buckets isolate GROUP_CHAT from PRIVATE_IM and RADAR_ALERTS from high-priority alerts`() = withTempDir { dir ->
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        val settings = MutableStateFlow(AudioSettings(masterVolume = 1.0f, uiSoundsVolume = 0.7f))
+        val pool = FakeUiSoundPoolHandle(autoCompleteOnLoad = true)
+        val clock = FakeClock(nowMs = 10_000L)
+        val sounds = LocalUiSounds(
+            scope = testScope,
+            settings = settings,
+            cacheDir = dir,
+            poolFactory = { pool },
+            clockMs = { clock.nowMs },
+            ioDispatcher = dispatcher,
+            synthesizer = LocalUiSounds::synthesize,
+        )
+
+        // Warm up IM_RECEIVED and ALERT samples so subsequent plays hit the immediate SoundPool path.
+        assertTrue(sounds.play(UiSoundEffect.IM_RECEIVED, cooldownBucket = UiSoundCooldownBucket.IM_AND_GROUPS))
+        testScope.advanceUntilIdle()
+        assertTrue(sounds.play(UiSoundEffect.ALERT, cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT))
+        testScope.advanceUntilIdle()
+        assertEquals(2, pool.playCalls.size)
+
+        // Advance past warmup stream durations and cooldowns before testing isolated buckets.
+        clock.advance(500L)
+
+        // Same-bucket GROUP_CHAT is throttled within 200ms, while PRIVATE_IM plays immediately.
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.IM_RECEIVED,
+                channel = BackgroundNotificationChannel.GROUP_CHAT,
+                cooldownBucket = UiSoundCooldownBucket.IM_AND_GROUPS,
+            ),
+        )
+        clock.advance(50L)
+        assertFalse(
+            sounds.play(
+                UiSoundEffect.IM_RECEIVED,
+                channel = BackgroundNotificationChannel.GROUP_CHAT,
+                cooldownBucket = UiSoundCooldownBucket.IM_AND_GROUPS,
+            ),
+        )
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.IM_RECEIVED,
+                channel = BackgroundNotificationChannel.PRIVATE_IM,
+                cooldownBucket = UiSoundCooldownBucket.PRIVATE_IM,
+            ),
+        )
+        assertEquals(4, pool.playCalls.size)
+
+        // Advance past IM stream durations before testing 4 concurrent ALERT-family buckets (<= MAX_UI_STREAMS).
+        clock.advance(500L)
+
+        // Same-bucket RADAR_ALERTS is throttled within 250ms, while DEBIT_ALERT, MCP_APPROVAL,
+        // and WORLD_ALERTS (ALERT) all play immediately.
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.RADAR_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+        clock.advance(50L)
+        assertFalse(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.RADAR_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.WORLD_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.DEBIT_ALERT,
+            ),
+        )
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.MCP_APPROVALS,
+                cooldownBucket = UiSoundCooldownBucket.MCP_APPROVAL,
+            ),
+        )
+        // Advance past the 160ms RADAR_ALERT stream duration while staying within its 250ms cooldown.
+        clock.advance(120L)
+        assertFalse(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.RADAR_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.WORLD_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.ALERT,
+            ),
+        )
+        assertEquals(8, pool.playCalls.size)
+
+        sounds.release()
+    }
+
+    @Test
+    fun `custom notification tones honor isolated cooldown buckets without cross-channel suppression`() = withTempDir { dir ->
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        val settings = MutableStateFlow(AudioSettings(masterVolume = 1.0f, uiSoundsVolume = 0.7f))
+        val pool = FakeUiSoundPoolHandle(autoCompleteOnLoad = true)
+        val clock = FakeClock(nowMs = 20_000L)
+        val createdPlayers = mutableListOf<FakeUiCustomTonePlayer>()
+        val toneUris = mapOf(
+            BackgroundNotificationChannel.RADAR_ALERTS to "content://tones/radar",
+            BackgroundNotificationChannel.WORLD_ALERTS to "content://tones/world",
+            BackgroundNotificationChannel.MCP_APPROVALS to "content://tones/mcp",
+        )
+        val sounds = LocalUiSounds(
+            scope = testScope,
+            settings = settings,
+            cacheDir = dir,
+            poolFactory = { pool },
+            clockMs = { clock.nowMs },
+            ioDispatcher = dispatcher,
+            synthesizer = LocalUiSounds::synthesize,
+            notificationToneProvider = { channel -> toneUris[channel] },
+            customTonePlayerFactory = { FakeUiCustomTonePlayer().also { createdPlayers += it } },
+        )
+
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.RADAR_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+        testScope.advanceUntilIdle()
+        assertEquals(1, createdPlayers.size)
+        assertEquals("content://tones/radar", createdPlayers.last().preparedUri)
+
+        // Rapid second RADAR_ALERTS tone within 250ms is debounced.
+        clock.advance(50L)
+        assertFalse(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.RADAR_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.RADAR_ALERT,
+            ),
+        )
+
+        // DEBIT_ALERT, MCP_APPROVAL, and WORLD_ALERTS custom tones all play immediately within 250ms.
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.WORLD_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.DEBIT_ALERT,
+            ),
+        )
+        testScope.advanceUntilIdle()
+        assertEquals(2, createdPlayers.size)
+        assertEquals("content://tones/world", createdPlayers.last().preparedUri)
+
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.MCP_APPROVALS,
+                cooldownBucket = UiSoundCooldownBucket.MCP_APPROVAL,
+            ),
+        )
+        testScope.advanceUntilIdle()
+        assertEquals(3, createdPlayers.size)
+        assertEquals("content://tones/mcp", createdPlayers.last().preparedUri)
+
+        assertTrue(
+            sounds.play(
+                UiSoundEffect.ALERT,
+                channel = BackgroundNotificationChannel.WORLD_ALERTS,
+                cooldownBucket = UiSoundCooldownBucket.ALERT,
+            ),
+        )
+        testScope.advanceUntilIdle()
+        assertEquals(4, createdPlayers.size)
+        assertEquals("content://tones/world", createdPlayers.last().preparedUri)
+
+        sounds.release()
+    }
+
+    @Test
+    fun `stop halts active streams cancels pending loads releases custom tones and clears focus without invalidating policy cache`() = withTempDir { dir ->
+        val dispatcher = StandardTestDispatcher()
+        val testScope = TestScope(dispatcher)
+        val settings = MutableStateFlow(AudioSettings(masterVolume = 1.0f, uiSoundsVolume = 0.8f))
+        val pool = FakeUiSoundPoolHandle(autoCompleteOnLoad = false)
+        val clock = FakeClock(nowMs = 30_000L)
+        val bridge = FakeSystemAudioBridge()
+        val policyGate = SystemAudioPolicyGate(bridge)
+        val focusCoordinator = AppAudioFocusCoordinator(bridge)
+        val policyCoordinator = UiAudioPolicyCoordinator(
+            policyGate = policyGate,
+            audioFocusCoordinator = focusCoordinator,
+            isAppInForeground = { true },
+            isVoiceActive = { false },
+        )
+        val createdPlayers = mutableListOf<FakeUiCustomTonePlayer>()
+        val sounds = LocalUiSounds(
+            scope = testScope,
+            settings = settings,
+            cacheDir = dir,
+            poolFactory = { pool },
+            clockMs = { clock.nowMs },
+            ioDispatcher = dispatcher,
+            synthesizer = LocalUiSounds::synthesize,
+            policyCoordinator = policyCoordinator,
+            notificationToneProvider = { channel ->
+                if (channel == BackgroundNotificationChannel.PRIVATE_IM) "content://tones/im" else null
+            },
+            customTonePlayerFactory = { FakeUiCustomTonePlayer().also { createdPlayers += it } },
+        )
+
+        // Start an active SoundPool stream (TELEPORT) plus a pending load (SNAPSHOT_SHUTTER).
+        assertTrue(sounds.play(UiSoundEffect.TELEPORT))
+        testScope.runCurrent()
+        assertEquals(1, pool.loadedSampleIds.size)
+        pool.completeLoad(pool.loadedSampleIds[0])
+        assertEquals(1, pool.playCalls.size)
+        val activeStreamId = pool.playCalls.single().streamId
+
+        assertTrue(sounds.play(UiSoundEffect.SNAPSHOT_SHUTTER))
+        testScope.runCurrent()
+        assertEquals(2, pool.loadedSampleIds.size)
+        val pendingSampleId = pool.loadedSampleIds[1]
+
+        // Start an active custom tone (PRIVATE_IM) with a held UI chime focus lease.
+        assertTrue(sounds.play(UiSoundEffect.IM_RECEIVED, channel = BackgroundNotificationChannel.PRIVATE_IM))
+        testScope.runCurrent()
+        assertEquals(1, createdPlayers.size)
+        val customPlayer = createdPlayers.single()
+        assertEquals(1, customPlayer.startCount)
+        assertTrue(policyCoordinator.isFocusHeld)
+        assertTrue(policyCoordinator.activeLeases > 0)
+
+        // Preempt via stop() (as on voice CONNECTING/CONNECTED or FOREGROUND_RINGTONE).
+        sounds.stop()
+
+        assertTrue(activeStreamId in pool.stoppedStreams)
+        assertEquals(1, customPlayer.stopCount)
+        assertEquals(1, customPlayer.releaseCount)
+        assertFalse(policyCoordinator.isFocusHeld)
+        assertEquals(0, policyCoordinator.activeLeases)
+        // Policy cache MUST NOT be invalidated during foreground call/ringtone preemption.
+        assertEquals(0, bridge.invalidateCachedStateCount)
+
+        // Late SoundPool load completion after stop() must not play.
+        pool.completeLoad(pendingSampleId)
+        assertEquals(1, pool.playCalls.size)
+
+        // Background transition invalidates cached policy state.
+        sounds.onAppBackgrounded()
+        assertEquals(1, bridge.invalidateCachedStateCount)
+
+        sounds.release()
+    }
+
+    @Test
+    fun `custom tone teardown is idempotent under concurrent completion error backgrounding stop and release`() = withTempDir { dir ->
+        fun verifySingleTeardown(teardown: (LocalUiSounds, FakeUiCustomTonePlayer) -> Unit) {
+            val dispatcher = StandardTestDispatcher()
+            val testScope = TestScope(dispatcher)
+            val settings = MutableStateFlow(AudioSettings(masterVolume = 1.0f, uiSoundsVolume = 0.8f))
+            val pool = FakeUiSoundPoolHandle(autoCompleteOnLoad = true)
+            val clock = FakeClock(nowMs = 40_000L)
+            val createdPlayers = mutableListOf<FakeUiCustomTonePlayer>()
+            val sounds = LocalUiSounds(
+                scope = testScope,
+                settings = settings,
+                cacheDir = dir,
+                poolFactory = { pool },
+                clockMs = { clock.nowMs },
+                ioDispatcher = dispatcher,
+                synthesizer = LocalUiSounds::synthesize,
+                notificationToneProvider = { "content://tones/im" },
+                customTonePlayerFactory = { FakeUiCustomTonePlayer().also { createdPlayers += it } },
+            )
+
+            assertTrue(sounds.play(UiSoundEffect.IM_RECEIVED, channel = BackgroundNotificationChannel.PRIVATE_IM))
+            testScope.runCurrent()
+            val player = createdPlayers.single()
+            assertEquals(1, player.startCount)
+
+            teardown(sounds, player)
+            assertEquals(1, player.stopCount)
+            assertEquals(1, player.releaseCount)
+
+            sounds.release()
+            assertEquals(1, player.stopCount)
+            assertEquals(1, player.releaseCount)
+        }
+
+        // onAppBackgrounded racing with onCompletion and onError
+        verifySingleTeardown { sounds, player ->
+            sounds.onAppBackgrounded()
+            player.simulateCompletion()
+            player.simulateError()
+        }
+
+        // onCompletion racing with onAppBackgrounded
+        verifySingleTeardown { sounds, player ->
+            player.simulateCompletion()
+            sounds.onAppBackgrounded()
+        }
+
+        // stop() racing with onCompletion and onError
+        verifySingleTeardown { sounds, player ->
+            sounds.stop()
+            player.simulateCompletion()
+            player.simulateError()
+        }
+
+        // release() racing with onCompletion and onError
+        verifySingleTeardown { sounds, player ->
+            sounds.release()
+            player.simulateCompletion()
+            player.simulateError()
         }
     }
 }

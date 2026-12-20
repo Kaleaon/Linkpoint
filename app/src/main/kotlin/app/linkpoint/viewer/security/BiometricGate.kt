@@ -39,12 +39,22 @@ sealed interface GateDecision {
 
     /**
      * Gate is active, but the device has no enrolled biometric or device credential available.
-     * Callers fall back cleanly instead of dead-ending the user on an unenrolled device.
+     * Payment callers fall back cleanly instead of dead-ending the user on an unenrolled
+     * device; saved-credential callers must fail closed (see [blocksCredentialRelease]) so
+     * removing every fingerprint/screen lock never silently downgrades the unlock gate.
      */
     data class FallbackUnavailable(val capability: BiometricCapability) : GateDecision
 
     val shouldProceedWithoutPrompt: Boolean
         get() = this !is RequirePrompt
+
+    /**
+     * True when a saved credential must not be released without a successful prompt:
+     * either a prompt is required, or the gate is enabled but authentication is
+     * unavailable. Only [AllowDirectly] (gate disabled / nothing stored) releases.
+     */
+    val blocksCredentialRelease: Boolean
+        get() = this !is AllowDirectly
 }
 
 /** Result delivered by [BiometricGate.authenticate]. */
@@ -53,6 +63,19 @@ sealed interface BiometricAuthResult {
     data object Cancelled : BiometricAuthResult
     data class Failed(val errorCode: Int, val message: String) : BiometricAuthResult
     data class NotAvailable(val capability: BiometricCapability) : BiometricAuthResult
+}
+
+/**
+ * Localized reason category for a failed biometric prompt. The raw vendor
+ * errString in [BiometricAuthResult.Failed.message] is unlocalized system
+ * text: it stays available for diagnostics, but user-facing banners map
+ * the error code to one of these categories and show localized copy.
+ */
+enum class BiometricUnlockFailureReason {
+    LOCKOUT,
+    TIMEOUT,
+    HARDWARE_UNAVAILABLE,
+    GENERIC,
 }
 
 /**
@@ -134,6 +157,24 @@ object BiometricGatePolicy {
     fun isCancellationErrorCode(errorCode: Int): Boolean = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
         errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
         errorCode == BiometricPrompt.ERROR_CANCELED
+
+    /** Maps a prompt error code to its localized [BiometricUnlockFailureReason]. */
+    fun failureReasonFor(errorCode: Int?): BiometricUnlockFailureReason = when (errorCode) {
+        BiometricPrompt.ERROR_LOCKOUT,
+        BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+        -> BiometricUnlockFailureReason.LOCKOUT
+
+        BiometricPrompt.ERROR_TIMEOUT -> BiometricUnlockFailureReason.TIMEOUT
+
+        BiometricPrompt.ERROR_HW_UNAVAILABLE,
+        BiometricPrompt.ERROR_HW_NOT_PRESENT,
+        BiometricPrompt.ERROR_NO_BIOMETRICS,
+        BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL,
+        BiometricPrompt.ERROR_SECURITY_UPDATE_REQUIRED,
+        -> BiometricUnlockFailureReason.HARDWARE_UNAVAILABLE
+
+        else -> BiometricUnlockFailureReason.GENERIC
+    }
 }
 
 /**

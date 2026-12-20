@@ -5,11 +5,11 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.core.content.edit
 import java.security.KeyStore
-import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.io.encoding.Base64
 
 /**
  * Credentials (the MFA hash) encrypted with an AES-GCM key held in the Android Keystore.
@@ -34,7 +34,7 @@ class SecretStore internal constructor(
     fun get(key: String): String {
         val stored = sp.getString(key, null) ?: return ""
         return try {
-            val blob = Base64.getDecoder().decode(stored)
+            val blob = Base64.Default.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(stored)
             val c = Cipher.getInstance(TRANSFORMATION)
             c.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, blob, 0, IV))
             String(c.doFinal(blob, IV, blob.size - IV), Charsets.UTF_8)
@@ -54,7 +54,7 @@ class SecretStore internal constructor(
             val c = Cipher.getInstance(TRANSFORMATION)
             c.init(Cipher.ENCRYPT_MODE, secretKey())
             val blob = c.iv + c.doFinal(value.toByteArray(Charsets.UTF_8))
-            sp.edit { putString(key, Base64.getEncoder().encodeToString(blob)) }
+            sp.edit { putString(key, Base64.Default.encode(blob)) }
         } catch (_: Exception) {
             invalidateCachedKey()
             remove(key)

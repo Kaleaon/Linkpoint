@@ -12,10 +12,11 @@ import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -307,11 +308,18 @@ class HttpResponseCapTest {
                 )
                 val soundId = UUID.randomUUID()
                 fetcher.request(soundId)
-                var failure: Throwable? = null
-                repeat(100) {
-                    failure = fetcher.failure(soundId)
-                    if (failure != null) return@repeat
-                    delay(20)
+                // fetch() joins the in-flight download and suspends on its result
+                // Deferred, so the oversized-stream failure itself is the wakeup
+                // instead of polling failure(). Same 2_000ms ceiling the
+                // 100x20ms loop had, now labelled.
+                val failure = try {
+                    withTimeout(2_000L) { fetcher.fetch(soundId).exceptionOrNull() }
+                } catch (e: TimeoutCancellationException) {
+                    throw AssertionError(
+                        "oversized sound stream did not fail for $soundId " +
+                            "(ready=${fetcher.isReady(soundId)}, failure=${fetcher.failure(soundId)})",
+                        e,
+                    )
                 }
                 assertNull(fetcher.peek(soundId))
                 assertNotNull("Expected SoundFetcher to fail on oversized stream", failure)

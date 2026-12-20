@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.webkit.RenderProcessGoneDetail
@@ -16,8 +15,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -37,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -60,6 +60,11 @@ import app.linkpoint.core.tools.SlurlParser
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.data.GridWebViewStorageManager
+import app.linkpoint.viewer.locale.WebViewLocaleGuard
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.AccessibleModalOverlayHost
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
@@ -70,6 +75,8 @@ import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.applyThemedWebViewSurface
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.crystal.CrystalLoader
@@ -79,10 +86,10 @@ import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 import java.net.URI
 
-enum class GridSplashTab(val label: String) {
-    SPLASH("Splash"),
-    DESTINATIONS("Destinations"),
-    INFO("Grid Info"),
+enum class GridSplashTab(val label: String, @param:StringRes val labelRes: Int) {
+    SPLASH("Splash", labelRes = R.string.enum_grid_splash_tab_splash),
+    DESTINATIONS("Destinations", labelRes = R.string.enum_grid_splash_tab_destinations),
+    INFO("Grid Info", labelRes = R.string.enum_grid_splash_tab_info),
 }
 
 /** Returns the first candidate URL that is a valid public `https://` URL without userinfo, or empty string. */
@@ -106,7 +113,7 @@ internal fun shouldBlockSplashSubresource(
     if (sanitized.isEmpty()) return true
     val host = runCatching { URI(sanitized).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: return true
     return try {
-        val _ = endpointPolicy.resolveAndValidate(host)
+        val _ = endpointPolicy.resolveAndValidate(host, allowTrustedGridPrivateProxy = true)
         false
     } catch (e: CancellationException) {
         throw e
@@ -148,6 +155,7 @@ internal fun rememberGridLiveInfoState(
     host: ViewerHost,
     grid: Grid,
 ): GridLiveInfoState {
+    val context = LocalContext.current
     var liveInfo by remember(grid.key) { mutableStateOf<GridLiveInfo?>(null) }
     var infoError by remember(grid.key) { mutableStateOf<String?>(null) }
     var loadingInfo by remember(grid.key) { mutableStateOf(false) }
@@ -168,7 +176,8 @@ internal fun rememberGridLiveInfoState(
             throw e
         } catch (e: Exception) {
             liveInfo = null
-            infoError = e.message?.takeIf { it.isNotBlank() } ?: "Could not load live grid status."
+            infoError = e.message?.takeIf { it.isNotBlank() }
+                ?: context.getString(R.string.shell_grid_splash_live_status_load_failed)
         } finally {
             loadingInfo = false
         }
@@ -216,14 +225,16 @@ fun GridSplashPanel(
 
     ThemedToolPanel(
         title = grid.label,
-        subtitle = liveInfo?.statusDescription ?: if (infoError != null) "Live status unavailable" else "Live Grid Splash & Destinations",
+        subtitle = liveInfo?.statusDescription ?: stringResource(
+            if (infoError != null) R.string.shell_grid_splash_live_status_unavailable else R.string.shell_grid_splash_subtitle,
+        ),
         modifier = modifier.testTag("grid_splash_panel"),
         headerActions = {
             ThemedIconButton(
                 onClick = liveState.onRefresh,
                 modifier = Modifier.testTag("grid_splash_refresh").minimumInteractiveComponentSize(),
             ) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Refresh grid info", modifier = Modifier.size(18.dp))
+                Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.shell_grid_splash_refresh_info_cd), modifier = Modifier.size(18.dp))
             }
         },
     ) {
@@ -235,7 +246,7 @@ fun GridSplashPanel(
             verticalSpacing = 6.dp,
         ) {
             ThemedHudChip(
-                label = GridSplashTab.SPLASH.label,
+                label = stringResource(GridSplashTab.SPLASH.labelRes),
                 icon = Icons.Filled.Public,
                 active = activeTab == GridSplashTab.SPLASH,
                 selected = activeTab == GridSplashTab.SPLASH,
@@ -244,7 +255,7 @@ fun GridSplashPanel(
                 modifier = Modifier.testTag("grid_splash_tab_splash"),
             )
             ThemedHudChip(
-                label = GridSplashTab.DESTINATIONS.label,
+                label = stringResource(GridSplashTab.DESTINATIONS.labelRes),
                 icon = Icons.Filled.Explore,
                 active = activeTab == GridSplashTab.DESTINATIONS,
                 selected = activeTab == GridSplashTab.DESTINATIONS,
@@ -253,7 +264,7 @@ fun GridSplashPanel(
                 modifier = Modifier.testTag("grid_splash_tab_destinations"),
             )
             ThemedHudChip(
-                label = GridSplashTab.INFO.label,
+                label = stringResource(GridSplashTab.INFO.labelRes),
                 icon = Icons.Filled.Info,
                 active = activeTab == GridSplashTab.INFO,
                 selected = activeTab == GridSplashTab.INFO,
@@ -409,6 +420,7 @@ fun GridSplashPanel(
             stringResource(R.string.shell_grid_destinations_webview_cd, grid.label)
         }
         val webController = rememberSlurlWebViewController()
+        val appLanguageTag by host.appLanguageTag.collectAsState()
         AccessibleModalOverlayHost(
             paneTitle = dialogTitle,
             onDismiss = { openWebDialogTab = null },
@@ -447,6 +459,7 @@ fun GridSplashPanel(
                     webViewStorage = host.webViewStorage,
                     controller = webController,
                     contentDescription = webViewDescription,
+                    appLanguageTag = appLanguageTag,
                     onSlurlSelected = { dest ->
                         onSelectDestination(dest)
                         dismissOverlay()
@@ -524,7 +537,7 @@ internal fun GridInfoDetails(
         if (error != null && !loading) {
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = cs.errorContainer.copy(alpha = 0.35f),
+                color = cs.subtleContainerTint(ContainerTone.ERROR),
                 border = BorderStroke(1.dp, cs.error.copy(alpha = 0.45f)),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -572,7 +585,7 @@ internal fun GridInfoDetails(
             for (incident in info.activeIncidents) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = cs.errorContainer.copy(alpha = 0.35f),
+                    color = cs.subtleContainerTint(ContainerTone.ERROR),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -586,7 +599,7 @@ internal fun GridInfoDetails(
         }
 
         if (showEndpoints) {
-            ThemedSectionTitle("Endpoints")
+            ThemedSectionTitle(stringResource(R.string.shell_grid_splash_endpoints))
             val splashUrl = LoginClient.sanitizeOptionalHttpUrl(info?.welcomeUrl.orEmpty())
                 .ifBlank { LoginClient.sanitizeOptionalHttpUrl(grid.splashUrl) }
             val destinationsUrl = LoginClient.sanitizeOptionalHttpUrl(grid.destinationsUrl)
@@ -597,16 +610,16 @@ internal fun GridInfoDetails(
             val passwordUrl = LoginClient.sanitizeOptionalHttpUrl(info?.passwordUrl.orEmpty())
                 .ifBlank { LoginClient.sanitizeOptionalHttpUrl(grid.passwordUrl) }
 
-            InfoKeyValue("Login URI", grid.loginUrl)
+            InfoKeyValue(stringResource(R.string.shell_grid_splash_endpoint_login_uri), grid.loginUrl)
             if (splashUrl.isNotEmpty()) {
-                InfoLinkRow("Splash URL", splashUrl, modifier = Modifier.testTag("grid_info_splash_link"))
+                InfoLinkRow(stringResource(R.string.shell_grid_splash_endpoint_splash_url), splashUrl, modifier = Modifier.testTag("grid_info_splash_link"))
             } else {
-                InfoKeyValue("Splash URL", "—")
+                InfoKeyValue(stringResource(R.string.shell_grid_splash_endpoint_splash_url), "—")
             }
             if (destinationsUrl.isNotEmpty()) {
-                InfoLinkRow("Destinations", destinationsUrl, modifier = Modifier.testTag("grid_info_destinations_link"))
+                InfoLinkRow(stringResource(R.string.shell_grid_splash_endpoint_destinations), destinationsUrl, modifier = Modifier.testTag("grid_info_destinations_link"))
             } else {
-                InfoKeyValue("Destinations", "—")
+                InfoKeyValue(stringResource(R.string.shell_grid_splash_endpoint_destinations), "—")
             }
             if (helpUrl.isNotEmpty()) {
                 InfoLinkRow(
@@ -669,7 +682,7 @@ internal fun InfoLinkRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
             .clip(MaterialTheme.shapes.small)
-            .clickable(role = Role.Button) {
+            .audioClickable(role = Role.Button) {
                 val _ = runCatching { uriHandler.openUri(safeUrl) }
             }
             .padding(vertical = 6.dp),
@@ -817,10 +830,11 @@ internal fun SlurlWebViewErrorFallback(
                                 )
                             }.onFailure { err ->
                                 browserLaunchError = when (err) {
-                                    is ActivityNotFoundException -> "No browser app is available to open this link."
+                                    is ActivityNotFoundException ->
+                                        context.getString(R.string.world_shared_media_error_no_browser)
 
                                     else -> err.message?.takeIf { it.isNotBlank() }
-                                        ?: "Could not open link in an external browser."
+                                        ?: context.getString(R.string.shell_grid_splash_open_link_failed)
                                 }
                             }
                         }
@@ -836,7 +850,7 @@ internal fun SlurlWebViewErrorFallback(
                 Spacer(Modifier.height(10.dp))
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                    color = MaterialTheme.colorScheme.opaqueContainerColors(ContainerTone.ERROR).container,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -855,8 +869,8 @@ internal fun SlurlWebViewErrorFallback(
                         )
                         ThemedButton(
                             onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("Grid Link", url))
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText(context.getString(R.string.shell_grid_splash_link_clipboard_label), url))
                                 linkCopied = true
                             },
                             modifier = Modifier
@@ -866,7 +880,7 @@ internal fun SlurlWebViewErrorFallback(
                         ) {
                             Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (linkCopied) "Link Copied" else "Copy Link")
+                            Text(stringResource(if (linkCopied) R.string.shell_action_link_copied else R.string.shell_action_copy_link))
                         }
                     }
                 }
@@ -886,20 +900,24 @@ internal fun SlurlWebView(
     webViewStorage: GridWebViewStorageManager? = null,
     controller: SlurlWebViewController = rememberSlurlWebViewController(),
     contentDescription: String? = null,
+    appLanguageTag: String = "",
 ) {
+    val context = LocalContext.current
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val isDark = !LocalLinkpoint.current.isLight
     val latestCallback by rememberUpdatedState(onSlurlSelected)
     val resolvedContentDescription = contentDescription?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.shell_slurl_webview_default_cd)
     var lastLoaded by remember(gridCacheKey) { mutableStateOf("") }
-    var retryCount by remember(reloadKey, url, gridCacheKey) { mutableIntStateOf(0) }
-    var crashOrErrorMessage by remember(reloadKey, url, retryCount, gridCacheKey) { mutableStateOf<String?>(null) }
-    var webViewRef by remember(reloadKey, url, retryCount, gridCacheKey) { mutableStateOf<WebView?>(null) }
+    var retryCount by remember(reloadKey, url, gridCacheKey, appLanguageTag) { mutableIntStateOf(0) }
+    var crashOrErrorMessage by remember(reloadKey, url, retryCount, gridCacheKey, appLanguageTag) { mutableStateOf<String?>(null) }
+    var webViewRef by remember(reloadKey, url, retryCount, gridCacheKey, appLanguageTag) { mutableStateOf<WebView?>(null) }
 
     BackHandler(enabled = controller.canGoBack) {
         controller.goBack()
     }
 
-    DisposableEffect(controller, reloadKey, url, retryCount, gridCacheKey) {
+    DisposableEffect(controller, reloadKey, url, retryCount, gridCacheKey, appLanguageTag) {
         controller.onGoBack = {
             webViewRef?.let { wv ->
                 if (wv.canGoBack()) {
@@ -925,7 +943,7 @@ internal fun SlurlWebView(
         }
     }
 
-    DisposableEffect(reloadKey, url, retryCount, gridCacheKey) {
+    DisposableEffect(reloadKey, url, retryCount, gridCacheKey, appLanguageTag) {
         onDispose {
             webViewRef?.let { wv ->
                 val _ = runCatching {
@@ -945,7 +963,8 @@ internal fun SlurlWebView(
 
     if (crashOrErrorMessage != null) {
         SlurlWebViewErrorFallback(
-            errorMessage = crashOrErrorMessage ?: "Web preview unavailable",
+            errorMessage = crashOrErrorMessage
+                ?: stringResource(R.string.shell_slurl_webview_preview_unavailable),
             url = url,
             onReload = {
                 lastLoaded = ""
@@ -974,7 +993,7 @@ internal fun SlurlWebView(
                     .testTag("slurl_webview_loading_banner"),
             )
         }
-        key(reloadKey, url, retryCount, gridCacheKey) {
+        key(reloadKey, url, retryCount, gridCacheKey, appLanguageTag) {
             AndroidView(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -982,9 +1001,10 @@ internal fun SlurlWebView(
                     .semantics { this.contentDescription = resolvedContentDescription }
                     .testTag("slurl_webview_android_view"),
                 factory = { ctx ->
-                    WebView(ctx).apply {
+                    WebViewLocaleGuard.createWebView(ctx).apply {
                         webViewRef = this
                         this.contentDescription = resolvedContentDescription
+                        applyThemedWebViewSurface(this, surfaceColor, isDark)
                         val _ = webViewStorage?.attachWebView(this, gridCacheKey)
                         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                         settings.javaScriptEnabled = true
@@ -1036,7 +1056,9 @@ internal fun SlurlWebView(
                                 if (request?.isForMainFrame == true) {
                                     controller.onError()
                                     val desc = error?.description?.toString().orEmpty()
-                                    crashOrErrorMessage = desc.ifBlank { "Unable to load web preview" }
+                                    crashOrErrorMessage = desc.ifBlank {
+                                        context.getString(R.string.shell_slurl_webview_preview_load_failed)
+                                    }
                                 }
                             }
 
@@ -1047,7 +1069,10 @@ internal fun SlurlWebView(
                             ) {
                                 if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 200) >= 400) {
                                     controller.onError()
-                                    crashOrErrorMessage = "Page returned HTTP ${errorResponse?.statusCode}"
+                                    crashOrErrorMessage = context.getString(
+                                        R.string.shell_slurl_webview_http_error,
+                                        errorResponse?.statusCode ?: 0,
+                                    )
                                 }
                             }
 
@@ -1062,7 +1087,8 @@ internal fun SlurlWebView(
                                 }
                                 if (webViewRef === view) webViewRef = null
                                 controller.onError()
-                                crashOrErrorMessage = "Web preview renderer closed — tap Reload or Open in Browser."
+                                crashOrErrorMessage =
+                                    context.getString(R.string.shell_slurl_webview_renderer_closed)
                                 return true
                             }
                         }
@@ -1070,10 +1096,15 @@ internal fun SlurlWebView(
                 },
                 update = { webView ->
                     webView.contentDescription = resolvedContentDescription
-                    val loadKey = "$reloadKey|$url|$retryCount|$gridCacheKey"
+                    applyThemedWebViewSurface(webView, surfaceColor, isDark)
+                    val loadKey = "$reloadKey|$url|$retryCount|$gridCacheKey|$appLanguageTag"
                     if (lastLoaded != loadKey && !shouldBlockSplashNavigation(url)) {
                         lastLoaded = loadKey
-                        webView.loadUrl(url)
+                        val headers = WebViewLocaleGuard.acceptLanguageHeaders(
+                            context = webView.context,
+                            explicitLanguageTag = appLanguageTag.takeIf { it.isNotBlank() },
+                        )
+                        webView.loadUrl(url, headers)
                     }
                 },
             )

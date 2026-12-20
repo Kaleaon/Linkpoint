@@ -178,8 +178,27 @@ object LocalSimPhysics {
             val supportRefZ = if (state.seatedOnLocalId != 0L) state.standZ else state.z
             val supportRefHalfH = if (state.seatedOnLocalId != 0L) STANDING_HALF_HEIGHT else state.halfHeight
             val supportHeight = computeSupportHeight(baseX, baseY, supportRefZ, supportRefHalfH, terrainHeight, colliders)
+            val ceilingHeight = computeCeilingHeight(baseX, baseY, supportHeight + VERTICAL_OVERLAP_EPSILON, 0f, colliders)
             val minStandZ = supportHeight + STANDING_HALF_HEIGHT
-            val baseZ = max(state.standZ, minStandZ).coerceAtMost(MAX_ALTITUDE)
+            val canStand = supportHeight + 2f * STANDING_HALF_HEIGHT <= ceilingHeight
+            val canCrouch = supportHeight + 2f * CROUCH_HALF_HEIGHT <= ceilingHeight
+            val crouchingAfterStand: Boolean
+            val baseZ: Float
+            val groundedAfterStand: Boolean
+            if (canStand) {
+                crouchingAfterStand = false
+                val ceilingZ = max(minStandZ, ceilingHeight - STANDING_HALF_HEIGHT)
+                baseZ = max(state.standZ, minStandZ).coerceAtMost(ceilingZ).coerceAtMost(MAX_ALTITUDE)
+                groundedAfterStand = baseZ <= minStandZ + 0.01f
+            } else if (canCrouch) {
+                crouchingAfterStand = true
+                baseZ = (supportHeight + CROUCH_HALF_HEIGHT).coerceAtMost(MAX_ALTITUDE)
+                groundedAfterStand = true
+            } else {
+                crouchingAfterStand = true
+                baseZ = min(minStandZ, max(supportHeight, ceilingHeight - CROUCH_HALF_HEIGHT)).coerceAtMost(MAX_ALTITUDE)
+                groundedAfterStand = true
+            }
             return state.copy(
                 x = baseX,
                 y = baseY,
@@ -189,8 +208,8 @@ object LocalSimPhysics {
                 vz = 0f,
                 angularVelZ = 0f,
                 flying = false,
-                grounded = baseZ <= minStandZ + 0.01f,
-                crouching = false,
+                grounded = groundedAfterStand,
+                crouching = crouchingAfterStand,
                 seatedOnLocalId = 0L,
                 sittingOnGround = false,
                 standX = baseX,
@@ -274,9 +293,11 @@ object LocalSimPhysics {
         val worldDirX = normForward * cosY - normStrafe * sinY
         val worldDirY = normForward * sinY + normStrafe * cosY
 
+        val prevHalfH = state.halfHeight
         var grounded = state.grounded
         var crouching = state.crouching
         var vz = state.vz
+        var wantCrouch = false
 
         if (flying) {
             grounded = false
@@ -284,14 +305,21 @@ object LocalSimPhysics {
             vz = up * FLY_VERTICAL_SPEED
         } else {
             val wantJump = (flags and (AgentControl.UP_POS or AgentControl.NUDGE_UP_POS)) != 0L
-            val wantCrouch = (flags and (AgentControl.UP_NEG or AgentControl.NUDGE_UP_NEG)) != 0L
+            wantCrouch = (flags and (AgentControl.UP_NEG or AgentControl.NUDGE_UP_NEG)) != 0L
             if (grounded) {
-                if (wantJump) {
+                val mustStayCrouched = if (state.crouching && !wantCrouch) {
+                    val currentSupport = computeSupportHeight(state.x, state.y, state.z, prevHalfH, terrainHeight, colliders)
+                    val currentCeiling = computeCeilingHeight(state.x, state.y, state.z, prevHalfH, colliders)
+                    currentSupport + 2f * STANDING_HALF_HEIGHT > currentCeiling
+                } else {
+                    false
+                }
+                if (wantJump && !mustStayCrouched) {
                     vz = JUMP_VELOCITY
                     grounded = false
                     crouching = false
                 } else {
-                    crouching = wantCrouch
+                    crouching = wantCrouch || mustStayCrouched
                     vz = 0f
                 }
             } else {
@@ -309,8 +337,7 @@ object LocalSimPhysics {
         var vx = worldDirX * speed
         var vy = worldDirY * speed
 
-        val halfH = if (crouching) CROUCH_HALF_HEIGHT else STANDING_HALF_HEIGHT
-        val prevHalfH = state.halfHeight
+        var halfH = if (crouching) CROUCH_HALF_HEIGHT else STANDING_HALF_HEIGHT
 
         // 6. Horizontal integration with axis-sliding AABB prim collision resolution.
         var x = state.x + vx * dt
@@ -345,14 +372,24 @@ object LocalSimPhysics {
             vy = 0f
         }
 
-        // 7. Vertical integration, prim-top support, and terrain landing.
+        // 7. Vertical integration, prim-top support, ceiling clamping, and terrain landing.
         val supportHeight = computeSupportHeight(x, y, state.z, prevHalfH, terrainHeight, colliders)
+        val ceilingHeight = computeCeilingHeight(x, y, state.z, prevHalfH, colliders)
+        if (!flying && grounded && !wantCrouch && (state.crouching || crouching)) {
+            crouching = supportHeight + 2f * STANDING_HALF_HEIGHT > ceilingHeight
+            halfH = if (crouching) CROUCH_HALF_HEIGHT else STANDING_HALF_HEIGHT
+        }
         val floorZ = supportHeight + halfH
+        val ceilingZ = max(floorZ, ceilingHeight - halfH)
         var z: Float
         if (flying) {
-            z = (state.z + vz * dt).coerceIn(floorZ, MAX_ALTITUDE)
+            val nextZ = state.z + vz * dt
+            z = nextZ.coerceIn(floorZ, ceilingZ)
             if (z <= floorZ && vz < 0f) vz = 0f
-            if (z >= MAX_ALTITUDE && vz > 0f) vz = 0f
+            if (nextZ >= ceilingZ && vz > 0f) {
+                z = ceilingZ
+                vz = 0f
+            }
             grounded = false
         } else if (grounded) {
             // Check if the avatar walked off an elevated prim top.
@@ -375,6 +412,10 @@ object LocalSimPhysics {
                 z = floorZ
                 vz = 0f
                 grounded = true
+            } else if (vz > 0f && nextZ >= ceilingZ) {
+                z = ceilingZ
+                vz = 0f
+                grounded = false
             } else if (nextZ > MAX_ALTITUDE) {
                 z = MAX_ALTITUDE
                 vz = 0f
@@ -435,11 +476,31 @@ object LocalSimPhysics {
     ): Float {
         var support = terrainHeight
         val feetZ = currentZ - currentHalfH
-        for (c in colliders) {
+        for (i in colliders.indices) {
+            val c = colliders[i]
             if (horizontalOverlaps(x, y, c) && feetZ >= c.maxZ - VERTICAL_OVERLAP_EPSILON) {
                 support = max(support, c.maxZ)
             }
         }
         return support
+    }
+
+    /** Lowest overhead ceiling surface (bottom face of any prim currently above the avatar's head), or [MAX_ALTITUDE]. */
+    private fun computeCeilingHeight(
+        x: Float,
+        y: Float,
+        currentZ: Float,
+        currentHalfH: Float,
+        colliders: List<PrimCollider>,
+    ): Float {
+        var ceiling = MAX_ALTITUDE
+        val headZ = currentZ + currentHalfH
+        for (i in colliders.indices) {
+            val c = colliders[i]
+            if (horizontalOverlaps(x, y, c) && headZ <= c.minZ + VERTICAL_OVERLAP_EPSILON) {
+                ceiling = min(ceiling, c.minZ)
+            }
+        }
+        return ceiling
     }
 }

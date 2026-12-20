@@ -1,22 +1,87 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Context
+import androidx.annotation.StringRes
 import app.linkpoint.core.env.EnvironmentSettingsKind
 import app.linkpoint.core.env.ParsedEnvironmentSettings
+import app.linkpoint.core.inventory.NotecardParser
+import app.linkpoint.core.model.BulkInventoryResult
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventorySortOrder
 import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.OutfitActionResult
 import app.linkpoint.core.model.OutfitLinkDiff
+import app.linkpoint.core.model.PreparedInventoryQuery
 import app.linkpoint.core.model.SaveOutfitResult
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.PriorityQueue
 import java.util.UUID
 import app.linkpoint.core.model.computeOutfitLinkDiff as coreComputeOutfitLinkDiff
+
+/** Typed, `@StringRes`-backed reasons why an inventory folder or item cannot be shared. */
+enum class InventoryShareBlockedReason(
+    @param:StringRes val messageResId: Int,
+) {
+    LIBRARY_FOLDER(R.string.inventory_share_blocked_library_folder),
+    SYSTEM_FOLDER(R.string.inventory_share_blocked_system_folder),
+    TRASH_FOLDER(R.string.inventory_share_blocked_trash_folder),
+    CURRENT_OUTFIT_FOLDER(R.string.inventory_share_blocked_current_outfit_folder),
+    FOLDER_CONTAINS_LINKS(R.string.inventory_share_blocked_folder_contains_links),
+    FOLDER_CONTAINS_NON_TRANSFERABLE(R.string.inventory_share_blocked_folder_contains_non_transferable),
+    FOLDER_CANNOT_BE_SHARED(R.string.inventory_share_blocked_folder_generic),
+    LIBRARY_ITEM(R.string.inventory_share_blocked_library_item),
+    CURRENT_OUTFIT_ITEM(R.string.inventory_share_blocked_current_outfit_item),
+    TRASH_ITEM(R.string.inventory_share_blocked_trash_item),
+    LINK_ITEM(R.string.inventory_share_blocked_link_item),
+    NON_TRANSFERABLE_ITEM(R.string.inventory_share_blocked_non_transferable_item),
+    ITEM_CANNOT_BE_SHARED(R.string.inventory_share_blocked_item_generic),
+    RLVA_RESTRICTED(R.string.inventory_share_blocked_rlva),
+}
+
+/** Typed user-facing outfit action feedback that can be tested on JVM or resolved via Android [Context]. */
+sealed interface OutfitActionFeedback {
+    data class Text(val message: String) : OutfitActionFeedback
+
+    data class Resource(
+        @param:StringRes val resId: Int,
+        val formatArgs: List<Any> = emptyList(),
+    ) : OutfitActionFeedback
+
+    fun resolve(context: Context): String = when (this) {
+        is Text -> message
+
+        is Resource -> if (formatArgs.isEmpty()) {
+            context.getString(resId)
+        } else {
+            context.getString(resId, *formatArgs.toTypedArray())
+        }
+    }
+}
+
+/**
+ * Pure routed outcome for an [OutfitActionResult], pairing the resolved [feedback]
+ * with [isError] (`!result.isSuccess`) so callers can dispatch to notice vs. error banners.
+ */
+data class OutfitActionOutcome(
+    val feedback: OutfitActionFeedback,
+    val isError: Boolean,
+)
+
+/**
+ * Resolved user-facing message paired with [isError] (`!result.isSuccess`) for UI dispatch.
+ */
+data class FormattedOutfitActionOutcome(
+    val message: String,
+    val isError: Boolean,
+)
 
 sealed interface InventoryTarget {
     val id: UUID
@@ -48,19 +113,30 @@ enum class InventoryPrimaryTapDecision {
     OPEN_ACTION_SHEET,
 }
 
-enum class InventoryViewMode(val label: String) {
-    ALL("All"),
-    RECENT("Recent"),
+enum class InventoryViewMode(val label: String, @param:StringRes val labelRes: Int) {
+    ALL("All", labelRes = R.string.enum_inventory_view_mode_all),
+    RECENT("Recent", labelRes = R.string.enum_inventory_view_mode_recent),
+}
+
+enum class InventoryLayoutMode(val prefValue: String) {
+    LIST("list"),
+    GRID("grid"),
+    ;
+
+    companion object {
+        fun fromPrefValue(value: String?): InventoryLayoutMode = entries.firstOrNull { it.prefValue.equals(value, ignoreCase = true) } ?: LIST
+    }
 }
 
 enum class RecentTimeWindow(
     val label: String,
     val durationSeconds: Long?,
+    @param:StringRes val labelRes: Int,
 ) {
-    SINCE_LOGIN("Since login", null),
-    LAST_24H("24h", 86_400L),
-    LAST_7D("7d", 7L * 86_400L),
-    LAST_30D("30d", 30L * 86_400L),
+    SINCE_LOGIN("Since login", null, labelRes = R.string.enum_recent_time_window_since_login),
+    LAST_24H("24h", 86_400L, labelRes = R.string.enum_recent_time_window_last_24h),
+    LAST_7D("7d", 7L * 86_400L, labelRes = R.string.enum_recent_time_window_last_7d),
+    LAST_30D("30d", 30L * 86_400L, labelRes = R.string.enum_recent_time_window_last_30d),
     ;
 
     fun cutoffEpochSec(nowEpochSec: Long, loginEpochSec: Long?): Int {
@@ -87,15 +163,16 @@ enum class InventoryTab {
 enum class InventoryAssetFilter(
     val label: String,
     val assetTypes: Set<Int>,
+    @param:StringRes val labelRes: Int,
 ) {
-    ALL("All", emptySet()),
-    CLOTHING("Clothing", setOf(InventoryActionLogic.ASSET_CLOTHING, InventoryActionLogic.ASSET_BODY_PART)),
-    OBJECTS("Objects", setOf(InventoryActionLogic.ASSET_OBJECT, InventoryActionLogic.ASSET_MESH)),
-    LANDMARKS("Landmarks", setOf(InventoryActionLogic.ASSET_LANDMARK)),
-    NOTECARDS("Notecards", setOf(InventoryActionLogic.ASSET_NOTECARD)),
-    TEXTURES("Textures", setOf(InventoryActionLogic.ASSET_TEXTURE)),
-    ANIMATIONS("Animations", setOf(InventoryActionLogic.ASSET_ANIMATION, InventoryActionLogic.ASSET_GESTURE)),
-    SETTINGS("Settings", setOf(InventoryActionLogic.ASSET_SETTINGS)),
+    ALL("All", emptySet(), labelRes = R.string.enum_inventory_asset_filter_all),
+    CLOTHING("Clothing", setOf(InventoryActionLogic.ASSET_CLOTHING, InventoryActionLogic.ASSET_BODY_PART), labelRes = R.string.enum_inventory_asset_filter_clothing),
+    OBJECTS("Objects", setOf(InventoryActionLogic.ASSET_OBJECT, InventoryActionLogic.ASSET_MESH), labelRes = R.string.enum_inventory_asset_filter_objects),
+    LANDMARKS("Landmarks", setOf(InventoryActionLogic.ASSET_LANDMARK), labelRes = R.string.enum_inventory_asset_filter_landmarks),
+    NOTECARDS("Notecards", setOf(InventoryActionLogic.ASSET_NOTECARD), labelRes = R.string.enum_inventory_asset_filter_notecards),
+    TEXTURES("Textures", setOf(InventoryActionLogic.ASSET_TEXTURE), labelRes = R.string.enum_inventory_asset_filter_textures),
+    ANIMATIONS("Animations", setOf(InventoryActionLogic.ASSET_ANIMATION, InventoryActionLogic.ASSET_GESTURE), labelRes = R.string.enum_inventory_asset_filter_animations),
+    SETTINGS("Settings", setOf(InventoryActionLogic.ASSET_SETTINGS), labelRes = R.string.enum_inventory_asset_filter_settings),
 }
 
 enum class InventoryPermissionFilter {
@@ -184,7 +261,11 @@ data class InventoryActionCapabilities(
     val hasUnloadedShareSubtree: Boolean = false,
     val canViewProperties: Boolean = false,
     val canUseItemActions: Boolean = false,
+    val canRez: Boolean = false,
     val canFindOriginal: Boolean = false,
+    val canFindAllLinks: Boolean = false,
+    val canReplaceLinks: Boolean = false,
+    val canCleanupBrokenLinks: Boolean = false,
 )
 
 /**
@@ -421,54 +502,259 @@ object InventoryActionLogic {
         return wornWearables.values.asSequence().flatten().firstOrNull { it.itemId == targetId || it.itemId == item.id }
     }
 
+    /** Returns true when either a session-level outfit mutation or a folder outfit swap is in progress. */
+    fun isOutfitMutationBusy(
+        isSessionOutfitMutationBusy: Boolean,
+        activeOutfitOperationFolderId: UUID?,
+    ): Boolean = isSessionOutfitMutationBusy || activeOutfitOperationFolderId != null
+
+    /**
+     * Shared UI guard for outfit and attachment mutation controls.
+     * Returns true only when the session is connected, no outfit mutation is in flight,
+     * and the target is not a mandatory body part.
+     */
+    fun canMutateOutfit(
+        isConnected: Boolean,
+        isOutfitMutationBusy: Boolean,
+        isMandatory: Boolean = false,
+    ): Boolean = isConnected && !isOutfitMutationBusy && !isMandatory
+
+    /** Shared UI guard for taking off a worn wearable, blocking mandatory body parts even when connected and idle. */
+    fun canTakeOffWearable(
+        isConnected: Boolean,
+        isOutfitMutationBusy: Boolean,
+        isMandatory: Boolean,
+    ): Boolean = canMutateOutfit(
+        isConnected = isConnected,
+        isOutfitMutationBusy = isOutfitMutationBusy,
+        isMandatory = isMandatory,
+    )
+
+    /** Standard alpha for enabled (`1f`) vs. disabled (`0.5f`) outfit action rows. */
+    fun outfitActionAlpha(enabled: Boolean): Float = if (enabled) 1f else 0.5f
+
     /** Encodes an SL attachment point ID with the `0x80` Add flag when [add] is true. */
     fun encodeAttachmentPoint(attachmentPt: Int, add: Boolean): Int {
         val basePoint = attachmentPt and 0x7F
         return if (add) basePoint or ATTACHMENT_ADD_FLAG else basePoint
     }
 
-    /** Formats a typed [OutfitActionResult] into a clear user-facing status message. */
-    fun formatOutfitActionResult(
+    /** Resolves a typed [OutfitActionResult] into a localized-resource or verbatim [OutfitActionFeedback]. */
+    fun resolveOutfitActionResult(
         result: OutfitActionResult,
-        successMessage: (OutfitActionResult.Success) -> String,
-    ): String = when (result) {
-        is OutfitActionResult.Success -> successMessage(result)
+        successFeedback: (OutfitActionResult.Success) -> OutfitActionFeedback,
+    ): OutfitActionFeedback = when (result) {
+        is OutfitActionResult.Success -> successFeedback(result)
 
-        OutfitActionResult.NotConnected -> "Not connected to Second Life. Connect first to make outfit changes."
+        OutfitActionResult.NotConnected -> OutfitActionFeedback.Resource(R.string.outfits_action_not_connected)
 
         is OutfitActionResult.BlockedByRlva -> result.reason?.takeIf { it.isNotBlank() }
-            ?: "Action is restricted by RLVa."
+            ?.let(OutfitActionFeedback::Text)
+            ?: OutfitActionFeedback.Resource(R.string.outfits_action_blocked_by_rlva)
 
-        is OutfitActionResult.MandatoryBodyPart -> {
-            val label = result.wearableType?.label ?: "body part"
-            "Cannot remove required $label without a replacement."
-        }
+        is OutfitActionResult.MandatoryBodyPart -> result.wearableType?.let { wt ->
+            OutfitActionFeedback.Resource(
+                R.string.outfits_action_mandatory_body_part,
+                listOf(wt.label),
+            )
+        } ?: OutfitActionFeedback.Resource(R.string.outfits_action_mandatory_body_part_generic)
 
         is OutfitActionResult.UnsupportedItem -> result.detail?.takeIf { it.isNotBlank() }
-            ?: "This item type cannot be worn, attached, or rezzed."
+            ?.let(OutfitActionFeedback::Text)
+            ?: OutfitActionFeedback.Resource(R.string.outfits_action_unsupported_item)
 
         is OutfitActionResult.NotWorn -> result.detail?.takeIf { it.isNotBlank() }
-            ?: "Item is not currently worn."
+            ?.let(OutfitActionFeedback::Text)
+            ?: OutfitActionFeedback.Resource(R.string.outfits_action_not_worn)
 
-        is OutfitActionResult.Failed -> result.reason.ifBlank { "Outfit action failed." }
+        is OutfitActionResult.Failed -> result.reason.takeIf { it.isNotBlank() }
+            ?.let(OutfitActionFeedback::Text)
+            ?: OutfitActionFeedback.Resource(R.string.outfits_action_failed)
+    }
+
+    /**
+     * Pure outcome-routing helper pairing [resolveOutfitActionResult] with `isError = !result.isSuccess`,
+     * substituting [fallbackErrorFeedback] if a failure resolves to blank text.
+     */
+    fun routeOutfitActionResult(
+        result: OutfitActionResult,
+        fallbackErrorFeedback: OutfitActionFeedback? = null,
+        successFeedback: (OutfitActionResult.Success) -> OutfitActionFeedback,
+    ): OutfitActionOutcome {
+        val isError = !result.isSuccess
+        val resolved = resolveOutfitActionResult(result, successFeedback)
+        val effectiveFeedback = if (
+            isError &&
+            fallbackErrorFeedback != null &&
+            resolved is OutfitActionFeedback.Text &&
+            resolved.message.isBlank()
+        ) {
+            fallbackErrorFeedback
+        } else {
+            resolved
+        }
+        return OutfitActionOutcome(
+            feedback = effectiveFeedback,
+            isError = isError,
+        )
+    }
+
+    /**
+     * Applies [fallbackErrorMessage] when [isError] is true and [rawMessage] is blank.
+     */
+    fun resolveOutfitActionMessage(
+        rawMessage: String,
+        isError: Boolean,
+        fallbackErrorMessage: String? = null,
+    ): String = if (isError && rawMessage.isBlank() && !fallbackErrorMessage.isNullOrBlank()) {
+        fallbackErrorMessage
+    } else {
+        rawMessage
+    }
+
+    /** Formats a typed [OutfitActionResult] into a localized user-facing status message. */
+    fun formatOutfitActionResult(
+        context: Context,
+        result: OutfitActionResult,
+        successMessage: (OutfitActionResult.Success) -> String,
+    ): String = resolveOutfitActionResult(result) { ok ->
+        OutfitActionFeedback.Text(successMessage(ok))
+    }.resolve(context)
+
+    /**
+     * Formats a typed [OutfitActionResult] into a [FormattedOutfitActionOutcome] with
+     * `isError = !result.isSuccess`, falling back to [fallbackErrorMessage] when a failure
+     * formats to a blank string.
+     */
+    fun formatOutfitActionOutcome(
+        context: Context,
+        result: OutfitActionResult,
+        fallbackErrorMessage: String? = null,
+        successMessage: (OutfitActionResult.Success) -> String,
+    ): FormattedOutfitActionOutcome {
+        val outcome = routeOutfitActionResult(
+            result = result,
+            fallbackErrorFeedback = fallbackErrorMessage?.takeIf { it.isNotBlank() }?.let(OutfitActionFeedback::Text),
+            successFeedback = { ok -> OutfitActionFeedback.Text(successMessage(ok)) },
+        )
+        val message = resolveOutfitActionMessage(
+            rawMessage = outcome.feedback.resolve(context),
+            isError = outcome.isError,
+            fallbackErrorMessage = fallbackErrorMessage,
+        )
+        return FormattedOutfitActionOutcome(
+            message = message,
+            isError = outcome.isError,
+        )
+    }
+
+    /** Dispatches [outcome] to [onError] when [FormattedOutfitActionOutcome.isError] is true, or [onNotice] otherwise. */
+    fun dispatchOutfitActionOutcome(
+        outcome: FormattedOutfitActionOutcome,
+        onNotice: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (outcome.isError) {
+            onError(outcome.message)
+        } else {
+            onNotice(outcome.message)
+        }
+    }
+
+    /**
+     * Resolves user-facing failure details for a [BulkInventoryResult] into deduplicated [OutfitActionFeedback] items.
+     *
+     * Maps typed [BulkInventoryResult.outfitFailures] through [resolveOutfitActionResult] so localized resources are
+     * used when available, and falls back to non-blank [BulkInventoryResult.errors] when no outfit failures are present.
+     */
+    fun resolveBulkFailureDetails(result: BulkInventoryResult): List<OutfitActionFeedback> {
+        val outfitFailures = result.outfitFailures.filterNot { it.isSuccess }
+        if (outfitFailures.isNotEmpty()) {
+            return outfitFailures
+                .map { failure ->
+                    resolveOutfitActionResult(failure) { ok ->
+                        OutfitActionFeedback.Text(ok.toUserMessage())
+                    }
+                }
+                .distinct()
+        }
+        return result.errors
+            .filter { it.isNotBlank() }
+            .distinct()
+            .map(OutfitActionFeedback::Text)
+    }
+
+    /**
+     * Formats user-facing failure details for a [BulkInventoryResult] using localized string resources when typed
+     * [BulkInventoryResult.outfitFailures] are present, falling back to [BulkInventoryResult.errors] otherwise.
+     */
+    fun formatBulkFailureDetails(
+        context: Context,
+        result: BulkInventoryResult,
+    ): List<String> {
+        val outfitFailures = result.outfitFailures.filterNot { it.isSuccess }
+        if (outfitFailures.isNotEmpty()) {
+            return outfitFailures
+                .map { failure ->
+                    formatOutfitActionResult(context, failure) { ok -> ok.toUserMessage() }
+                }
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
+        return result.errors
+            .filter { it.isNotBlank() }
+            .distinct()
     }
 
     /** Formats a typed [SaveOutfitResult] into a clear user-facing status message. */
-    fun formatSaveOutfitResult(result: SaveOutfitResult): String = when (result) {
+    fun formatSaveOutfitResult(result: SaveOutfitResult): UiText = when (result) {
         is SaveOutfitResult.Success -> {
-            val count = result.linkedItemCount
-            val itemWord = if (count == 1) "item" else "items"
-            "Saved outfit \"${result.outfitName}\" ($count $itemWord)"
+            val saved = UiText.PluralResource(
+                R.plurals.social_inventory_saved_outfit,
+                result.linkedItemCount,
+                result.outfitName,
+                result.linkedItemCount,
+            )
+            if (result.skippedBrokenLinkCount > 0) {
+                UiText.StringResource(
+                    R.string.social_inventory_saved_outfit_with_note,
+                    saved,
+                    UiText.PluralResource(
+                        R.plurals.core_notice_broken_outfit_links_skipped,
+                        result.skippedBrokenLinkCount,
+                        result.skippedBrokenLinkCount,
+                    ),
+                )
+            } else {
+                saved
+            }
         }
 
         is SaveOutfitResult.PartialFailure -> {
-            val detail = result.reason?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-            "Warning: saved \"${result.outfitName}\" with ${result.linkedItemCount} linked and ${result.failedItemCount} failed; active outfit unchanged$detail"
+            val detail = result.reason?.takeIf { it.isNotBlank() }
+            if (detail != null) {
+                UiText.PluralResource(
+                    R.plurals.social_inventory_saved_outfit_partial_detail,
+                    result.linkedItemCount,
+                    result.outfitName,
+                    result.linkedItemCount,
+                    result.failedItemCount,
+                    detail,
+                )
+            } else {
+                UiText.PluralResource(
+                    R.plurals.social_inventory_saved_outfit_partial,
+                    result.linkedItemCount,
+                    result.outfitName,
+                    result.linkedItemCount,
+                    result.failedItemCount,
+                )
+            }
         }
 
-        is SaveOutfitResult.Failed -> result.reason.ifBlank { "Could not save outfit." }
+        is SaveOutfitResult.Failed -> result.toUiText()
 
-        SaveOutfitResult.NotConnected -> "Not connected to Second Life. Connect first to save an outfit."
+        SaveOutfitResult.NotConnected -> UiText.StringResource(R.string.social_inventory_save_outfit_not_connected)
     }
 
     /**
@@ -489,8 +775,10 @@ object InventoryActionLogic {
 
     /**
      * Gate notecard saving:
+     * - Requires an active simulator connection ([isConnected]).
+     * - Requires the UTF-8 body byte count ([byteCount]) to stay within [maxBytes] (Second Life's 65,536-byte limit).
      * - New notecards require a non-blank title.
-     * - Existing notecards require actual edits (`body != initialBody`).
+     * - Existing notecards require actual edits (`body != initialBody` or `attachmentsChanged`).
      * - Disabled while a save is already in progress.
      */
     fun canSaveNotecard(
@@ -499,7 +787,14 @@ object InventoryActionLogic {
         body: String,
         initialBody: String,
         saving: Boolean,
-    ): Boolean = !saving && if (isCreate) title.isNotBlank() else body != initialBody
+        attachmentsChanged: Boolean = false,
+        byteCount: Int = 0,
+        maxBytes: Int = NotecardParser.MAX_NOTECARD_BODY_BYTES,
+        isConnected: Boolean = true,
+    ): Boolean = !saving &&
+        isConnected &&
+        byteCount <= maxBytes &&
+        if (isCreate) title.isNotBlank() else (body != initialBody || attachmentsChanged)
 
     /** Formats a Second Life permission bitmask as `Copy · Modify · Transfer` / `No ...`. */
     fun permissionMaskSummary(mask: Long): String {
@@ -544,7 +839,7 @@ object InventoryActionLogic {
         if (!isAttachableObject(state, item)) return false
         val targetId = state.linkTargetId(item)
         if (item.id in wornAttachmentIds || targetId in wornAttachmentIds) return true
-        val cofId = state.folders.values.firstOrNull { it.typeDefault == 46 }?.id ?: return false
+        val cofId = state.currentOutfitFolderId() ?: return false
         return state.items[cofId].orEmpty().any { cofItem ->
             cofItem.id == item.id ||
                 cofItem.id == targetId ||
@@ -591,48 +886,55 @@ object InventoryActionLogic {
         return emptyList()
     }
 
-    private val CASE_INSENSITIVE_FOLDER_NAME_COMPARATOR: Comparator<InventoryFolder> =
-        Comparator { a, b -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name) }
-
-    private val CASE_INSENSITIVE_ITEM_NAME_COMPARATOR: Comparator<InventoryItem> =
-        Comparator { a, b -> compareCaseInsensitive(a.name, b.name) }
-
-    private val REVERSED_CASE_INSENSITIVE_ITEM_NAME_COMPARATOR: Comparator<InventoryItem> =
-        Comparator { a, b -> compareCaseInsensitive(b.name, a.name) }
-
-    private fun compareCaseInsensitive(a: String, b: String): Int {
-        val n1 = a.length
-        val n2 = b.length
-        val min = if (n1 < n2) n1 else n2
-        for (i in 0 until min) {
-            val c1 = a[i]
-            val c2 = b[i]
-            if (c1 != c2) {
-                val code1 = c1.code
-                val code2 = c2.code
-                if (code1 < 128 && code2 < 128) {
-                    val l1 = if (code1 in 65..90) code1 + 32 else code1
-                    val l2 = if (code2 in 65..90) code2 + 32 else code2
-                    if (l1 != l2) return l1 - l2
-                } else {
-                    val u1 = Character.toUpperCase(c1)
-                    val u2 = Character.toUpperCase(c2)
-                    if (u1 != u2) {
-                        val l1 = Character.toLowerCase(u1)
-                        val l2 = Character.toLowerCase(u2)
-                        if (l1 != l2) return l1 - l2
-                    }
-                }
-            }
+    /**
+     * Allocates a single-sort-pass locale-collated [Comparator] for [InventoryFolder] names
+     * (`Collator.SECONDARY`, tie-broken deterministically by folder UUID).
+     */
+    fun folderNameComparator(
+        locale: Locale = Locale.getDefault(),
+    ): Comparator<InventoryFolder> {
+        val nameComparator = LocaleFormatters.stringComparator(locale = locale)
+        return Comparator { a, b ->
+            val cmp = nameComparator.compare(a.name, b.name)
+            if (cmp != 0) cmp else a.id.compareTo(b.id)
         }
-        return n1 - n2
     }
 
-    private val NEWEST_FIRST_ITEM_COMPARATOR: Comparator<InventoryItem> =
-        Comparator { a, b ->
-            val byDate = b.creationDate.compareTo(a.creationDate)
-            if (byDate != 0) byDate else String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name)
+    /**
+     * Allocates a single-sort-pass locale-collated [Comparator] for [InventoryItem] names
+     * (`Collator.SECONDARY`, tie-broken deterministically by item UUID).
+     */
+    fun itemNameComparator(
+        locale: Locale = Locale.getDefault(),
+        descending: Boolean = false,
+    ): Comparator<InventoryItem> {
+        val nameComparator = LocaleFormatters.stringComparator(locale = locale, descending = descending)
+        return Comparator { a, b ->
+            val cmp = nameComparator.compare(a.name, b.name)
+            if (cmp != 0) {
+                cmp
+            } else if (descending) {
+                b.id.compareTo(a.id)
+            } else {
+                a.id.compareTo(b.id)
+            }
         }
+    }
+
+    private fun newestFirstItemComparator(
+        locale: Locale = Locale.getDefault(),
+    ): Comparator<InventoryItem> {
+        val nameComparator = LocaleFormatters.stringComparator(locale = locale)
+        return Comparator { a, b ->
+            val byDate = b.creationDate.compareTo(a.creationDate)
+            if (byDate != 0) {
+                byDate
+            } else {
+                val byName = nameComparator.compare(a.name, b.name)
+                if (byName != 0) byName else a.id.compareTo(b.id)
+            }
+        }
+    }
 
     /** True when the UI is in direct-folder browse mode (ALL or LIBRARY tab, blank query, and no active filters). */
     fun isBrowseMode(
@@ -645,10 +947,14 @@ object InventoryActionLogic {
         selectedAssetTypes.isEmpty()
 
     /**
-     * Returns direct child folders of [folderId] sorted case-insensitively without triggering a
+     * Returns direct child folders of [folderId] sorted by locale collation without triggering a
      * full-tree `childrenByParent` index rebuild on [state].
      */
-    fun directChildren(state: InventoryState, folderId: UUID): List<InventoryFolder> {
+    fun directChildren(
+        state: InventoryState,
+        folderId: UUID,
+        locale: Locale = Locale.getDefault(),
+    ): List<InventoryFolder> {
         val result = ArrayList<InventoryFolder>()
         for (folder in state.folders.values) {
             if (folder.parentId == folderId) {
@@ -656,18 +962,19 @@ object InventoryActionLogic {
             }
         }
         if (result.size > 1) {
-            result.sortWith(CASE_INSENSITIVE_FOLDER_NAME_COMPARATOR)
+            result.sortWith(folderNameComparator(locale = locale))
         }
         return result
     }
 
-    /** Sorts [items] using zero-allocation case-insensitive comparison. */
+    /** Sorts [items] using per-pass locale collation (`Collator.SECONDARY`). */
     fun sortItemsByOrder(
         items: List<InventoryItem>,
         sortOrder: InventorySortOrder,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> = when (sortOrder) {
-        InventorySortOrder.NAME_ASC -> items.sortedWith(CASE_INSENSITIVE_ITEM_NAME_COMPARATOR)
-        InventorySortOrder.NEWEST_FIRST -> items.sortedWith(NEWEST_FIRST_ITEM_COMPARATOR)
+        InventorySortOrder.NAME_ASC -> items.sortedWith(itemNameComparator(locale = locale))
+        InventorySortOrder.NEWEST_FIRST -> items.sortedWith(newestFirstItemComparator(locale = locale))
     }
 
     /** Coalescing delay for off-main-thread inventory queries during typing or background crawling. */
@@ -694,6 +1001,7 @@ object InventoryActionLogic {
         sortOrder: InventorySortOrder? = null,
         knownNames: Map<UUID, String> = emptyMap(),
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        locale: Locale = Locale.getDefault(),
     ): InventoryVisibleEntries = withContext(dispatcher) {
         resolveVisibleEntries(
             state = state,
@@ -706,6 +1014,7 @@ object InventoryActionLogic {
             minCreationDateSec = minCreationDateSec,
             sortOrder = sortOrder,
             knownNames = knownNames,
+            locale = locale,
         )
     }
 
@@ -720,12 +1029,12 @@ object InventoryActionLogic {
 
     /**
      * Projects loaded inventory items matching [assetType], deduplicated by [InventoryItem.id]
-     * and sorted case-insensitively by name without flattening [items] or allocating lowercase
-     * sort keys.
+     * and sorted by locale collation without flattening [items].
      */
     fun projectItemsByAssetType(
         items: Map<UUID, List<InventoryItem>>,
         assetType: Int,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> {
         if (items.isEmpty()) return emptyList()
         val seen = HashSet<UUID>()
@@ -738,7 +1047,7 @@ object InventoryActionLogic {
             }
         }
         if (matches.size > 1) {
-            matches.sortWith(CASE_INSENSITIVE_ITEM_NAME_COMPARATOR)
+            matches.sortWith(itemNameComparator(locale = locale))
         }
         return matches
     }
@@ -748,23 +1057,25 @@ object InventoryActionLogic {
         items: Map<UUID, List<InventoryItem>>,
         assetType: Int,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> = withContext(dispatcher) {
-        projectItemsByAssetType(items = items, assetType = assetType)
+        projectItemsByAssetType(items = items, assetType = assetType, locale = locale)
     }
 
     /**
-     * Selects up to [limit] inventory items ordered first by [CASE_INSENSITIVE_ITEM_NAME_COMPARATOR]
+     * Selects up to [limit] inventory items ordered first by [itemNameComparator]
      * using a bounded max-heap of size [limit], avoiding full-inventory flattening and sorting.
      */
     fun selectTopAttachableItems(
         items: Map<UUID, List<InventoryItem>>,
         limit: Int = 100,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> {
         if (limit <= 0 || items.isEmpty()) return emptyList()
-        val heap = PriorityQueue(limit, REVERSED_CASE_INSENSITIVE_ITEM_NAME_COMPARATOR)
+        val itemComparator = itemNameComparator(locale = locale)
+        val heap = PriorityQueue(limit, itemComparator.reversed())
         var heapSize = 0
         var worst: InventoryItem? = null
-        var worstFirstAsciiLower = -1
         for (folderItems in items.values) {
             val folderSize = folderItems.size
             for (i in 0 until folderSize) {
@@ -773,26 +1084,14 @@ object InventoryActionLogic {
                     val _ = heap.add(item)
                     heapSize++
                     if (heapSize == limit) {
-                        val root = heap.peek()
-                        worst = root
-                        worstFirstAsciiLower = firstAsciiLowerCode(root?.name)
+                        worst = heap.peek()
                     }
                 } else {
                     val currentWorst = worst ?: continue
-                    val itemName = item.name
-                    if (worstFirstAsciiLower >= 0 && itemName.isNotEmpty()) {
-                        val c0 = itemName[0].code
-                        if (c0 < 128) {
-                            val itemLower0 = if (c0 in 65..90) c0 + 32 else c0
-                            if (itemLower0 > worstFirstAsciiLower) continue
-                        }
-                    }
-                    if (compareCaseInsensitive(itemName, currentWorst.name) < 0) {
+                    if (itemComparator.compare(item, currentWorst) < 0) {
                         val _ = heap.poll()
                         val _ = heap.add(item)
-                        val root = heap.peek()
-                        worst = root
-                        worstFirstAsciiLower = firstAsciiLowerCode(root?.name)
+                        worst = heap.peek()
                     }
                 }
             }
@@ -801,16 +1100,9 @@ object InventoryActionLogic {
         val result = ArrayList<InventoryItem>(heapSize)
         val _ = result.addAll(heap)
         if (result.size > 1) {
-            result.sortWith(CASE_INSENSITIVE_ITEM_NAME_COMPARATOR)
+            result.sortWith(itemComparator)
         }
         return result
-    }
-
-    private fun firstAsciiLowerCode(name: String?): Int {
-        if (name.isNullOrEmpty()) return -1
-        val c0 = name[0].code
-        if (c0 >= 128) return -1
-        return if (c0 in 65..90) c0 + 32 else c0
     }
 
     /** Runs [selectTopAttachableItems] off the main thread on [dispatcher] (defaults to [Dispatchers.Default]). */
@@ -818,8 +1110,9 @@ object InventoryActionLogic {
         items: Map<UUID, List<InventoryItem>>,
         limit: Int = 100,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> = withContext(dispatcher) {
-        selectTopAttachableItems(items = items, limit = limit)
+        selectTopAttachableItems(items = items, limit = limit, locale = locale)
     }
 
     /**
@@ -921,7 +1214,7 @@ object InventoryActionLogic {
         query: String,
         filter: InventoryFilterState,
         knownNames: Map<UUID, String> = emptyMap(),
-    ): Boolean = matchesFilters(state, item, query, filter, emptySet(), knownNames)
+    ): Boolean = matchesFilters(state, item, PreparedInventoryQuery.from(query), filter, emptySet(), knownNames)
 
     /**
      * Returns true when [item] matches [query], [filter], and optional [selectedAssetTypes],
@@ -934,10 +1227,22 @@ object InventoryActionLogic {
         filter: InventoryFilterState,
         selectedAssetTypes: Set<Int>,
         knownNames: Map<UUID, String> = emptyMap(),
+    ): Boolean = matchesFilters(state, item, PreparedInventoryQuery.from(query), filter, selectedAssetTypes, knownNames)
+
+    /**
+     * Returns true when [item] matches [preparedQuery], [filter], and optional [selectedAssetTypes],
+     * resolving `AT_LINK` targets at most once per item and reusing the pre-validated query.
+     */
+    fun matchesFilters(
+        state: InventoryState,
+        item: InventoryItem,
+        preparedQuery: PreparedInventoryQuery,
+        filter: InventoryFilterState,
+        selectedAssetTypes: Set<Int> = emptySet(),
+        knownNames: Map<UUID, String> = emptyMap(),
     ): Boolean {
         val resolved = state.resolveItem(item)
-        val trimmed = query.trim()
-        if (trimmed.isNotEmpty() && !state.matchesSearchQuery(item, trimmed, knownNames, resolved)) {
+        if (preparedQuery.isNotEmpty && !state.matchesSearchQuery(item, preparedQuery, knownNames, resolved)) {
             return false
         }
         val needsAssetType = filter.assetFilter != InventoryAssetFilter.ALL || selectedAssetTypes.isNotEmpty()
@@ -957,7 +1262,14 @@ object InventoryActionLogic {
             if (!typeMatches) return false
             if (selectedAssetTypes.isNotEmpty() && effType !in selectedAssetTypes) return false
         }
-        for (perm in filter.permissionFilters) {
+        return matchesPermissionFilters(resolved, filter.permissionFilters)
+    }
+
+    private fun matchesPermissionFilters(
+        resolved: InventoryItem,
+        permissionFilters: Set<InventoryPermissionFilter>,
+    ): Boolean {
+        for (perm in permissionFilters) {
             val ok =
                 when (perm) {
                     InventoryPermissionFilter.TRANSFERABLE -> resolved.canOwnerTransfer
@@ -969,6 +1281,16 @@ object InventoryActionLogic {
         return true
     }
 
+    private fun combinedAssetTypes(
+        assetFilter: InventoryAssetFilter,
+        selectedAssetTypes: Set<Int>,
+    ): Set<Int>? = when {
+        assetFilter == InventoryAssetFilter.ALL && selectedAssetTypes.isEmpty() -> null
+        assetFilter == InventoryAssetFilter.ALL -> selectedAssetTypes
+        selectedAssetTypes.isEmpty() -> assetFilter.assetTypes
+        else -> assetFilter.assetTypes intersect selectedAssetTypes
+    }
+
     /**
      * Collects all loaded inventory items whose effective asset type (unwrapping `AT_LINK`) is
      * [ASSET_SETTINGS], filtered by optional [query] on name or description and sorted by name.
@@ -977,6 +1299,7 @@ object InventoryActionLogic {
         state: InventoryState,
         query: String = "",
         excludeTrash: Boolean = true,
+        locale: Locale = Locale.getDefault(),
     ): List<InventoryItem> {
         val trimmed = query.trim()
         return state
@@ -990,7 +1313,23 @@ object InventoryActionLogic {
                     item.description.contains(trimmed, ignoreCase = true) ||
                     resolved.description.contains(trimmed, ignoreCase = true)
             }
-            .sortedBy { it.name.lowercase() }
+            .sortedWith(itemNameComparator(locale = locale))
+    }
+
+    /** Runs [collectSettingsItems] off the main thread on [dispatcher] (defaults to [Dispatchers.Default]). */
+    suspend fun collectSettingsItemsOffMainThread(
+        state: InventoryState,
+        query: String = "",
+        excludeTrash: Boolean = true,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        locale: Locale = Locale.getDefault(),
+    ): List<InventoryItem> = withContext(dispatcher) {
+        collectSettingsItems(
+            state = state,
+            query = query,
+            excludeTrash = excludeTrash,
+            locale = locale,
+        )
     }
 
     /**
@@ -1031,6 +1370,7 @@ object InventoryActionLogic {
         assetFilter: InventoryAssetFilter? = null,
         includeTrash: Boolean = false,
         knownNames: Map<UUID, String> = emptyMap(),
+        locale: Locale = Locale.getDefault(),
     ): InventoryVisibleEntries {
         val trimmed = query.trim()
         val unloadedCount = state.unloadedFolderCount
@@ -1043,12 +1383,16 @@ object InventoryActionLogic {
             return InventoryVisibleEntries(
                 isGlobalSearch = false,
                 folders = emptyList(),
-                items = state.recentItems(
-                    minCreationDateSec = minCreationDateSec,
-                    assetTypes = effectiveAssetTypes,
-                    query = trimmed,
+                items = sortItemsByOrder(
+                    state.recentItems(
+                        minCreationDateSec = minCreationDateSec,
+                        assetTypes = effectiveAssetTypes,
+                        query = trimmed,
+                        sortOrder = sortOrder,
+                        knownNames = knownNames,
+                    ),
                     sortOrder = sortOrder,
-                    knownNames = knownNames,
+                    locale = locale,
                 ),
                 isRecentView = true,
                 unloadedFolderCount = unloadedCount,
@@ -1057,11 +1401,15 @@ object InventoryActionLogic {
         return if (trimmed.isEmpty()) {
             InventoryVisibleEntries(
                 isGlobalSearch = false,
-                folders = if (effectiveAssetTypes.isEmpty()) state.children(currentFolderId) else emptyList(),
-                items = state.filterAndSortItems(
-                    source = state.items[currentFolderId].orEmpty(),
-                    assetTypes = effectiveAssetTypes,
+                folders = if (effectiveAssetTypes.isEmpty()) directChildren(state, currentFolderId, locale) else emptyList(),
+                items = sortItemsByOrder(
+                    state.filterAndSortItems(
+                        source = state.items[currentFolderId].orEmpty(),
+                        assetTypes = effectiveAssetTypes,
+                        sortOrder = sortOrder,
+                    ),
                     sortOrder = sortOrder,
+                    locale = locale,
                 ),
                 isRecentView = false,
                 unloadedFolderCount = unloadedCount,
@@ -1071,15 +1419,20 @@ object InventoryActionLogic {
                 isGlobalSearch = true,
                 folders = if (effectiveAssetTypes.isEmpty()) {
                     state.searchFolders(trimmed, includeTrash = includeTrash)
+                        .sortedWith(folderNameComparator(locale = locale))
                 } else {
                     emptyList()
                 },
-                items = state.searchItems(
-                    query = trimmed,
-                    assetTypes = effectiveAssetTypes.ifEmpty { null },
-                    includeTrash = includeTrash,
+                items = sortItemsByOrder(
+                    state.searchItems(
+                        query = trimmed,
+                        assetTypes = effectiveAssetTypes.ifEmpty { null },
+                        includeTrash = includeTrash,
+                        sortOrder = sortOrder,
+                        knownNames = knownNames,
+                    ),
                     sortOrder = sortOrder,
-                    knownNames = knownNames,
+                    locale = locale,
                 ),
                 isRecentView = false,
                 unloadedFolderCount = unloadedCount,
@@ -1102,46 +1455,94 @@ object InventoryActionLogic {
         minCreationDateSec: Int = 0,
         sortOrder: InventorySortOrder? = null,
         knownNames: Map<UUID, String> = emptyMap(),
+        locale: Locale = Locale.getDefault(),
+    ): InventoryVisibleEntries = resolveVisibleEntriesInternal(
+        state = state,
+        currentFolderId = currentFolderId,
+        query = query,
+        filter = filter,
+        wornWearables = wornWearables,
+        wornAttachmentIds = wornAttachmentIds,
+        selectedAssetTypes = selectedAssetTypes,
+        minCreationDateSec = minCreationDateSec,
+        sortOrder = sortOrder,
+        knownNames = knownNames,
+        onSort = null,
+        locale = locale,
+    )
+
+    internal fun resolveVisibleEntriesInternal(
+        state: InventoryState,
+        currentFolderId: UUID,
+        query: String,
+        filter: InventoryFilterState,
+        wornWearables: Map<WearableType, List<WornWearable>> = emptyMap(),
+        wornAttachmentIds: Set<UUID> = emptySet(),
+        selectedAssetTypes: Set<Int> = emptySet(),
+        minCreationDateSec: Int = 0,
+        sortOrder: InventorySortOrder? = null,
+        knownNames: Map<UUID, String> = emptyMap(),
+        onSort: ((Int) -> Unit)? = null,
+        locale: Locale = Locale.getDefault(),
     ): InventoryVisibleEntries {
-        val trimmed = query.trim()
+        val preparedQuery = PreparedInventoryQuery.from(query)
+        val trimmed = preparedQuery.trimmed
         val unloadedCount = state.unloadedFolderCount
         val hasExtraTypeFilter = selectedAssetTypes.isNotEmpty()
         val hasAnyItemFilter = filter.hasActiveItemFilter || hasExtraTypeFilter
 
-        fun List<InventoryItem>.sortedByOrder(defaultOrder: InventorySortOrder): List<InventoryItem> = sortItemsByOrder(this, sortOrder ?: defaultOrder)
+        fun List<InventoryItem>.sortedByOrder(defaultOrder: InventorySortOrder): List<InventoryItem> {
+            onSort?.invoke(size)
+            return sortItemsByOrder(this, sortOrder ?: defaultOrder, locale = locale)
+        }
 
         return when (filter.tab) {
             InventoryTab.ALL -> {
-                if (trimmed.isEmpty() && !hasAnyItemFilter) {
+                if (preparedQuery.isEmpty && !hasAnyItemFilter) {
                     InventoryVisibleEntries(
                         isGlobalSearch = false,
-                        folders = state.children(currentFolderId),
+                        folders = directChildren(state, currentFolderId, locale),
                         items = state.items[currentFolderId].orEmpty().sortedByOrder(InventorySortOrder.NAME_ASC),
                         isRecentView = false,
                         unloadedFolderCount = unloadedCount,
                     )
                 } else {
                     val matchedFolders =
-                        if (trimmed.isNotEmpty() && !hasAnyItemFilter) {
+                        if (preparedQuery.isNotEmpty && !hasAnyItemFilter) {
                             state.searchFolders(trimmed, includeTrash = filter.includeTrash)
+                                .sortedWith(folderNameComparator(locale = locale))
                         } else {
                             emptyList()
                         }
-                    val sourceItems =
-                        if (trimmed.isNotEmpty()) {
-                            state.searchItems(
-                                query = trimmed,
-                                assetTypes = filter.assetFilter.assetTypes.ifEmpty { null },
-                                includeTrash = filter.includeTrash,
-                                knownNames = knownNames,
-                            )
-                        } else {
-                            state.allLoadedItems(excludeTrash = !filter.includeTrash)
-                        }
+                    val activeSortOrder = sortOrder ?: InventorySortOrder.NAME_ASC
                     val matchedItems =
-                        sourceItems
-                            .filter { matchesFilters(state, it, trimmed, filter, selectedAssetTypes, knownNames) }
-                            .sortedByOrder(InventorySortOrder.NAME_ASC)
+                        if (preparedQuery.isNotEmpty) {
+                            val effectiveTypes = combinedAssetTypes(filter.assetFilter, selectedAssetTypes)
+                            if (effectiveTypes != null && effectiveTypes.isEmpty()) {
+                                emptyList()
+                            } else {
+                                val searched = state.searchItems(
+                                    preparedQuery = preparedQuery,
+                                    assetTypes = effectiveTypes,
+                                    includeTrash = filter.includeTrash,
+                                    sortOrder = activeSortOrder,
+                                    knownNames = knownNames,
+                                )
+                                val filteredSearched = if (filter.permissionFilters.isEmpty()) {
+                                    searched
+                                } else {
+                                    searched.filter { item ->
+                                        matchesPermissionFilters(state.resolveItem(item), filter.permissionFilters)
+                                    }
+                                }
+                                sortItemsByOrder(filteredSearched, activeSortOrder, locale = locale)
+                            }
+                        } else {
+                            state
+                                .allLoadedItems(excludeTrash = !filter.includeTrash)
+                                .filter { matchesFilters(state, it, preparedQuery, filter, selectedAssetTypes, knownNames) }
+                                .sortedByOrder(InventorySortOrder.NAME_ASC)
+                        }
                     InventoryVisibleEntries(
                         isGlobalSearch = true,
                         folders = matchedFolders,
@@ -1159,7 +1560,7 @@ object InventoryActionLogic {
                         .filter {
                             !it.isLink &&
                                 (minCreationDateSec <= 0 || it.creationDate >= minCreationDateSec) &&
-                                matchesFilters(state, it, trimmed, filter, selectedAssetTypes, knownNames)
+                                matchesFilters(state, it, preparedQuery, filter, selectedAssetTypes, knownNames)
                         }
                         .sortedByOrder(InventorySortOrder.NEWEST_FIRST)
                 InventoryVisibleEntries(
@@ -1203,7 +1604,7 @@ object InventoryActionLogic {
                 }
                 val filteredWorn =
                     wornList
-                        .filter { matchesFilters(state, it, trimmed, filter, selectedAssetTypes, knownNames) }
+                        .filter { matchesFilters(state, it, preparedQuery, filter, selectedAssetTypes, knownNames) }
                         .sortedByOrder(InventorySortOrder.NAME_ASC)
                 InventoryVisibleEntries(
                     isGlobalSearch = true,
@@ -1227,7 +1628,7 @@ object InventoryActionLogic {
                 } else {
                     val inboxFolders =
                         if (!hasAnyItemFilter) {
-                            state.children(inboxId).filter { f ->
+                            directChildren(state, inboxId, locale).filter { f ->
                                 trimmed.isEmpty() || f.name.contains(trimmed, ignoreCase = true)
                             }
                         } else {
@@ -1236,7 +1637,7 @@ object InventoryActionLogic {
                     val inboxItems =
                         state.items[inboxId]
                             .orEmpty()
-                            .filter { matchesFilters(state, it, trimmed, filter, selectedAssetTypes, knownNames) }
+                            .filter { matchesFilters(state, it, preparedQuery, filter, selectedAssetTypes, knownNames) }
                             .sortedByOrder(InventorySortOrder.NEWEST_FIRST)
                     InventoryVisibleEntries(
                         isGlobalSearch = false,
@@ -1259,25 +1660,26 @@ object InventoryActionLogic {
                     )
                 } else {
                     val libraryUnloadedCount = unloadedLibraryFolderCount(state)
-                    if (trimmed.isEmpty() && !hasAnyItemFilter) {
+                    if (preparedQuery.isEmpty && !hasAnyItemFilter) {
                         InventoryVisibleEntries(
                             isGlobalSearch = false,
-                            folders = state.children(currentFolderId),
+                            folders = directChildren(state, currentFolderId, locale),
                             items = state.items[currentFolderId].orEmpty().sortedByOrder(InventorySortOrder.NAME_ASC),
                             isRecentView = false,
                             unloadedFolderCount = libraryUnloadedCount,
                         )
                     } else {
                         val matchedFolders =
-                            if (trimmed.isNotEmpty() && !hasAnyItemFilter) {
+                            if (preparedQuery.isNotEmpty && !hasAnyItemFilter) {
                                 state.searchLibraryFolders(trimmed)
+                                    .sortedWith(folderNameComparator(locale = locale))
                             } else {
                                 emptyList()
                             }
                         val matchedItems =
                             state
                                 .allLoadedLibraryItems()
-                                .filter { matchesFilters(state, it, trimmed, filter, selectedAssetTypes, knownNames) }
+                                .filter { matchesFilters(state, it, preparedQuery, filter, selectedAssetTypes, knownNames) }
                                 .sortedByOrder(InventorySortOrder.NAME_ASC)
                         InventoryVisibleEntries(
                             isGlobalSearch = true,
@@ -1326,6 +1728,25 @@ object InventoryActionLogic {
     }
 
     /**
+     * Returns `true` when [folder] can be worn, added to, or removed from the avatar's outfit.
+     *
+     * Excludes the Trash root folder, any folder inside Trash, and Current Outfit (or any
+     * descendant of Current Outfit), while allowing both personal folders and read-only Library
+     * folders.
+     */
+    fun canWearFolder(
+        state: InventoryState,
+        folder: InventoryFolder,
+    ): Boolean {
+        val trashId = state.trashFolderId()
+        val isTrashRoot = folder.typeDefault == FOLDER_TYPE_TRASH || (trashId != null && folder.id == trashId)
+        val isCurrentOutfit = folder.typeDefault == 46 || state.isCurrentOutfitFolder(folder.id)
+        return !isTrashRoot &&
+            !state.isFolderInTrash(folder.id) &&
+            !isCurrentOutfit
+    }
+
+    /**
      * Computes which organization, sharing, and properties actions are permitted for [target]:
      * - Protected system folders (`typeDefault != -1 && typeDefault != 47`, or `rootId`) can NEVER
      *   be renamed, moved, deleted, or shared.
@@ -1340,6 +1761,8 @@ object InventoryActionLogic {
     fun capabilitiesFor(
         state: InventoryState,
         target: InventoryTarget,
+        rlvaAllowsRez: Boolean = true,
+        rlvaAllowsShare: Boolean = true,
     ): InventoryActionCapabilities {
         val trashId = state.trashFolderId()
         val lostAndFoundId = state.lostAndFoundFolderId()
@@ -1396,7 +1819,8 @@ object InventoryActionLogic {
                         if (hasUnshareableDescendant) break
                     }
                 }
-                val canShareFolder = !protected && !inTrash && !isTrashRoot && !inCurrentOutfit && !hasUnshareableDescendant
+                val canShareFolder =
+                    rlvaAllowsShare && !protected && !inTrash && !isTrashRoot && !inCurrentOutfit && !hasUnshareableDescendant
                 InventoryActionCapabilities(
                     isProtectedSystemFolder = protected,
                     isTrashRootFolder = isTrashRoot,
@@ -1416,11 +1840,17 @@ object InventoryActionLogic {
                     hasUnloadedShareSubtree = canShareFolder && hasUnloadedDescendant,
                     canViewProperties = false,
                     canUseItemActions = false,
+                    canFindAllLinks = !isTrashRoot && !isLostAndFoundRoot && !inTrash && !inCurrentOutfit && folder.id != state.rootId,
+                    canReplaceLinks = false,
+                    canCleanupBrokenLinks = !isTrashRoot && !isLostAndFoundRoot && !inTrash && !inCurrentOutfit,
                 )
             }
 
             is InventoryTarget.Item -> {
                 val item = target.item
+                val isFolderLink = item.assetType == ASSET_LINK_FOLDER
+                val effType = state.effectiveAssetType(item)
+                val isRezzableType = effType == ASSET_OBJECT || effType == ASSET_MESH
                 if (state.isLibraryItem(item)) {
                     return InventoryActionCapabilities(
                         isProtectedSystemFolder = false,
@@ -1438,13 +1868,17 @@ object InventoryActionLogic {
                         requiresNoCopyTransferConfirm = false,
                         canViewProperties = true,
                         canUseItemActions = true,
+                        canRez = isRezzableType && rlvaAllowsRez,
                         canFindOriginal = item.isLink,
+                        canFindAllLinks = true,
+                        canReplaceLinks = !isFolderLink,
+                        canCleanupBrokenLinks = false,
                     )
                 }
                 val inTrash = state.isItemInTrash(item)
-                val resolvedInTrash = state.isItemInTrash(state.resolveItem(item))
+                val inTrashOrTargetInTrash = state.isItemOrTargetInTrash(item)
                 val inCurrentOutfit = state.isItemInCurrentOutfit(item)
-                val transferable = !inCurrentOutfit && !inTrash && !item.isLink && item.canOwnerTransfer
+                val transferable = rlvaAllowsShare && !inCurrentOutfit && !inTrash && !item.isLink && item.canOwnerTransfer
                 InventoryActionCapabilities(
                     isProtectedSystemFolder = false,
                     isTrashRootFolder = false,
@@ -1460,8 +1894,12 @@ object InventoryActionLogic {
                     canShare = transferable,
                     requiresNoCopyTransferConfirm = transferable && !item.canOwnerCopy,
                     canViewProperties = true,
-                    canUseItemActions = !inTrash && !resolvedInTrash,
+                    canUseItemActions = !inTrashOrTargetInTrash,
+                    canRez = !inTrashOrTargetInTrash && isRezzableType && rlvaAllowsRez,
                     canFindOriginal = item.isLink,
+                    canFindAllLinks = true,
+                    canReplaceLinks = !isFolderLink,
+                    canCleanupBrokenLinks = false,
                 )
             }
         }
@@ -1493,7 +1931,7 @@ object InventoryActionLogic {
                 )
             } else {
                 val missingFolderId = item.assetId
-                if (missingFolderId != null && missingFolderId != ZERO_UUID && !isCrawlComplete && state.folders.isEmpty()) {
+                if (missingFolderId != null && missingFolderId != ZERO_UUID && !isCrawlComplete) {
                     FindOriginalResolution.NotYetLoaded(targetId = missingFolderId, isFolder = true)
                 } else {
                     FindOriginalResolution.Broken(targetId = missingFolderId, isFolder = true)
@@ -1631,6 +2069,7 @@ object InventoryActionLogic {
         targets: List<InventoryTarget>,
         wornWearables: Map<WearableType, List<WornWearable>> = emptyMap(),
         wornAttachmentIds: Set<UUID> = emptySet(),
+        rlvaAllowsShare: Boolean = true,
     ): InventoryBulkCapabilities {
         if (targets.isEmpty()) return InventoryBulkCapabilities()
 
@@ -1640,13 +2079,13 @@ object InventoryActionLogic {
         var canDeletePermanently = true
         var canWearOrAdd = true
         var canDetach = true
-        var canShare = true
+        var canShare = rlvaAllowsShare
         var requiresNoCopy = false
         var hasUnloadedShareSubtree = false
         var hasProtected = false
 
         for (target in targets) {
-            val caps = capabilitiesFor(state, target)
+            val caps = capabilitiesFor(state, target, rlvaAllowsShare = rlvaAllowsShare)
             if (caps.isProtectedSystemFolder || caps.isTrashRootFolder) {
                 hasProtected = true
             }
@@ -1677,8 +2116,7 @@ object InventoryActionLogic {
 
                 is InventoryTarget.Item -> {
                     val item = target.item
-                    val inTrash = state.isItemInTrash(item)
-                    if (inTrash || !isWearableOrAttachable(state, item)) {
+                    if (state.isItemOrTargetInTrash(item) || !isWearableOrAttachable(state, item)) {
                         canWearOrAdd = false
                     }
                     val worn = findWornWearable(state, item, wornWearables)
@@ -1707,13 +2145,15 @@ object InventoryActionLogic {
     }
 
     /**
-     * Returns a user-facing explanation when [target] cannot be shared from [state], or `null`
-     * when sharing is currently permitted.
+     * Returns a typed, `@StringRes`-backed explanation when [target] cannot be shared from [state],
+     * or `null` when sharing is currently permitted.
      */
     fun shareValidationError(
         state: InventoryState,
         target: InventoryTarget,
-    ): String? {
+        rlvaAllowsShare: Boolean = true,
+    ): InventoryShareBlockedReason? {
+        if (!rlvaAllowsShare) return InventoryShareBlockedReason.RLVA_RESTRICTED
         val trashId = state.trashFolderId()
         return when (target) {
             is InventoryTarget.Folder -> {
@@ -1721,25 +2161,25 @@ object InventoryActionLogic {
                 val isTrashRoot = folder.typeDefault == FOLDER_TYPE_TRASH || (trashId != null && folder.id == trashId)
                 when {
                     state.isLibraryFolder(folder.id) ->
-                        "Library folders cannot be shared directly."
+                        InventoryShareBlockedReason.LIBRARY_FOLDER
 
                     state.isProtectedFolder(folder.id) || isProtectedForBulkDelete(state, folder) ->
-                        "System folders cannot be shared."
+                        InventoryShareBlockedReason.SYSTEM_FOLDER
 
                     isTrashRoot || state.isFolderInTrash(folder.id) ->
-                        "Move this folder out of Trash before sharing it."
+                        InventoryShareBlockedReason.TRASH_FOLDER
 
                     state.isCurrentOutfitFolder(folder.id) ->
-                        "Current Outfit folders cannot be shared."
+                        InventoryShareBlockedReason.CURRENT_OUTFIT_FOLDER
 
                     else -> {
                         for (fid in state.subtreeFolderIds(folder.id)) {
                             for (item in state.items[fid].orEmpty()) {
                                 if (item.isLink) {
-                                    return "Folders containing inventory links cannot be shared directly."
+                                    return InventoryShareBlockedReason.FOLDER_CONTAINS_LINKS
                                 }
                                 if (!item.canOwnerTransfer) {
-                                    return "Folders containing non-transferable items cannot be shared."
+                                    return InventoryShareBlockedReason.FOLDER_CONTAINS_NON_TRANSFERABLE
                                 }
                             }
                         }
@@ -1751,11 +2191,11 @@ object InventoryActionLogic {
             is InventoryTarget.Item -> {
                 val item = target.item
                 when {
-                    state.isLibraryItem(item) -> "Library items cannot be shared directly. Copy the item to your inventory first."
-                    state.isItemInCurrentOutfit(item) -> "Items in Current Outfit cannot be shared directly."
-                    state.isItemInTrash(item) -> "Move this item out of Trash before sharing it."
-                    item.isLink -> "Inventory links cannot be shared directly."
-                    !item.canOwnerTransfer -> "This item is not transferable."
+                    state.isLibraryItem(item) -> InventoryShareBlockedReason.LIBRARY_ITEM
+                    state.isItemInCurrentOutfit(item) -> InventoryShareBlockedReason.CURRENT_OUTFIT_ITEM
+                    state.isItemInTrash(item) -> InventoryShareBlockedReason.TRASH_ITEM
+                    item.isLink -> InventoryShareBlockedReason.LINK_ITEM
+                    !item.canOwnerTransfer -> InventoryShareBlockedReason.NON_TRANSFERABLE_ITEM
                     else -> null
                 }
             }
@@ -1763,15 +2203,46 @@ object InventoryActionLogic {
     }
 
     /**
-     * Returns the first user-facing blocking reason when [targets] cannot be bulk-shared from
+     * Returns a user-facing explanation when [item] cannot be attached to a group notice from
+     * [state], or `null` when attaching is permitted.
+     *
+     * Second Life group notices require both owner Copy and owner Transfer permissions and do not
+     * support inventory links, Library items, Trash items, or Current Outfit items.
+     */
+    fun groupNoticeAttachmentValidationError(
+        state: InventoryState,
+        item: InventoryItem,
+    ): String? = when {
+        state.isLibraryItem(item) ->
+            "Library items cannot be attached to group notices. Copy the item to your inventory first."
+
+        state.isItemInCurrentOutfit(item) ->
+            "Items in Current Outfit cannot be attached to group notices."
+
+        state.isItemInTrash(item) ->
+            "Move this item out of Trash before attaching it to a group notice."
+
+        item.isLink ->
+            "Inventory links cannot be attached to group notices."
+
+        !item.canOwnerCopy || !item.canOwnerTransfer ->
+            "Group notice attachments require Copy and Transfer permissions."
+
+        else -> null
+    }
+
+    /**
+     * Returns the first typed blocking reason when [targets] cannot be bulk-shared from
      * [state], or `null` when all selected targets are shareable.
      */
     fun bulkShareValidationError(
         state: InventoryState,
         targets: List<InventoryTarget>,
-    ): String? {
+        rlvaAllowsShare: Boolean = true,
+    ): InventoryShareBlockedReason? {
+        if (!rlvaAllowsShare) return InventoryShareBlockedReason.RLVA_RESTRICTED
         for (target in targets) {
-            val reason = shareValidationError(state, target)
+            val reason = shareValidationError(state, target, rlvaAllowsShare = rlvaAllowsShare)
             if (reason != null) return reason
         }
         return null
@@ -1801,14 +2272,29 @@ object InventoryActionLogic {
         actionPastTense: String,
         succeeded: Int,
         failed: Int,
-    ): String {
-        val noun = if (succeeded == 1) "item" else "items"
-        return when {
-            failed == 0 && succeeded > 0 -> "$actionPastTense $succeeded $noun."
-            succeeded > 0 && failed > 0 -> "$actionPastTense $succeeded $noun ($failed failed)."
-            failed > 0 -> "Failed for $failed ${if (failed == 1) "item" else "items"}."
-            else -> "No items were changed."
-        }
+    ): UiText = when {
+        failed == 0 && succeeded > 0 -> UiText.PluralResource(
+            R.plurals.social_inventory_bulk_succeeded,
+            succeeded,
+            actionPastTense,
+            succeeded,
+        )
+
+        succeeded > 0 && failed > 0 -> UiText.PluralResource(
+            R.plurals.social_inventory_bulk_partial,
+            succeeded,
+            actionPastTense,
+            succeeded,
+            failed,
+        )
+
+        failed > 0 -> UiText.PluralResource(
+            R.plurals.social_inventory_bulk_failed,
+            failed,
+            failed,
+        )
+
+        else -> UiText.StringResource(R.string.social_inventory_bulk_none_changed)
     }
 
     /**
@@ -1921,6 +2407,7 @@ object InventoryActionLogic {
         wornAttachmentIds: Set<UUID>,
     ): SavedOutfitItemActionState {
         val resolved = state.resolveItem(item)
+        val isTargetInTrash = state.isItemOrTargetInTrash(item, resolved)
         val resolvedName = resolved.name.ifBlank { item.name }
         val typeLabel = resolveOutfitContentLabel(state, item)
         val wornWearable = findWornWearable(state, item, wornWearables)
@@ -1942,19 +2429,22 @@ object InventoryActionLogic {
             else -> false
         }
         val canTakeOffOrDetach = isWorn && !isMandatoryBodyPart && (isWearableItem || isAttachmentItem)
-        val canAdd = (isWearableItem || isAttachmentItem) && supportsLayering
-        val canWearReplace = (isWearableItem || isAttachmentItem) && (!isWorn || supportsLayering)
+        val canAdd = !isTargetInTrash && (isWearableItem || isAttachmentItem) && supportsLayering
+        val canWearReplace = !isTargetInTrash && (isWearableItem || isAttachmentItem) && (!isWorn || supportsLayering)
         val primaryAction = when {
             !isWearableItem && !isAttachmentItem -> SavedOutfitItemPrimaryAction.NONE
             isWorn && isAttachmentItem -> SavedOutfitItemPrimaryAction.DETACH
             isWorn -> SavedOutfitItemPrimaryAction.TAKE_OFF
+            isTargetInTrash -> SavedOutfitItemPrimaryAction.NONE
             supportsLayering -> SavedOutfitItemPrimaryAction.ADD
             else -> SavedOutfitItemPrimaryAction.WEAR
         }
+        val canEditWearable = isWearableItem && wornWearable != null
         return SavedOutfitItemActionState(
             resolvedName = resolvedName,
             typeLabel = typeLabel,
             isWorn = isWorn,
+            isTargetInTrash = isTargetInTrash,
             isAttachment = isAttachmentItem,
             isWearable = isWearableItem,
             isMandatoryBodyPart = isMandatoryBodyPart,
@@ -1964,6 +2454,8 @@ object InventoryActionLogic {
             canWearReplace = canWearReplace,
             canTakeOffOrDetach = canTakeOffOrDetach,
             canRemoveFromOutfit = item.assetType == ASSET_LINK,
+            canEditWearable = canEditWearable,
+            wornWearable = wornWearable,
         )
     }
 }
@@ -1989,7 +2481,10 @@ data class SavedOutfitItemActionState(
     val canWearReplace: Boolean,
     val canTakeOffOrDetach: Boolean,
     val canRemoveFromOutfit: Boolean,
+    val isTargetInTrash: Boolean = false,
+    val canEditWearable: Boolean = false,
+    val wornWearable: WornWearable? = null,
 ) {
     val hasOverflowActions: Boolean
-        get() = canAdd || canWearReplace || isWorn || canRemoveFromOutfit
+        get() = canAdd || canWearReplace || isWorn || canEditWearable || canRemoveFromOutfit
 }

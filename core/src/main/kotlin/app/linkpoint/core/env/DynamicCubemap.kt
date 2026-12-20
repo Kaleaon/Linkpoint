@@ -248,7 +248,7 @@ object DynamicCubemap {
     /** Mip levels for a cubemap of edge [size] (`log2(size) + 1`; 7 for the 64px default) — the probe-mip max level is `levelsFor() - 1` (design §6, PBR glint; session 249). */
     fun levelsFor(size: Int = BASE_SIZE): Int {
         require(size >= 1 && size and (size - 1) == 0) { "cubemap size must be a power of two >= 1, got $size" }
-        return 31 - Integer.numberOfLeadingZeros(size) + 1
+        return 31 - size.countLeadingZeroBits() + 1
     }
 
     /** Edge length in texels of mip [level] for a cubemap of base edge [baseSize] (minimum 1). */

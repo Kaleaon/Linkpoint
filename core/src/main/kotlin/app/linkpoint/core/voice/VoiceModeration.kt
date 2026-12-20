@@ -1,6 +1,7 @@
 package app.linkpoint.core.voice
 
 import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.model.ParcelFlags
 import java.util.UUID
 
 /**
@@ -49,12 +50,12 @@ import java.util.UUID
  */
 object VoiceModeration {
 
-    // Parcel flags — indra/llinventory/llparcelflags.h @ cf586871.
+    // Parcel flags — canonical source in ParcelFlags (indra/llinventory/llparcelflags.h @ cf586871).
     /** Allow residents to use voice chat on this parcel. */
-    const val PARCEL_FLAG_ALLOW_VOICE_CHAT: Int = 1 shl 29
+    const val PARCEL_FLAG_ALLOW_VOICE_CHAT: Int = ParcelFlags.ALLOW_VOICE_CHAT.toInt()
 
     /** This parcel uses the estate (region) voice channel, not its own. */
-    const val PARCEL_FLAG_USE_ESTATE_VOICE_CHAN: Int = 1 shl 30
+    const val PARCEL_FLAG_USE_ESTATE_VOICE_CHAN: Int = ParcelFlags.USE_ESTATE_VOICE_CHAN.toInt()
 
     // Group powers — indra/newview/roles_constants.h @ cf586871.
 
@@ -103,14 +104,14 @@ object VoiceModeration {
                 groupId: UUID?,
                 isGroupOwned: Boolean,
             ): ParcelView? {
-                val flags = parcelFlags ?: return null
+                val flags = parcelFlags?.toLong()?.and(0xFFFFFFFFL) ?: return null
                 return ParcelView(
                     localId = localId,
                     ownerId = ownerId,
                     groupId = groupId,
                     isGroupOwned = isGroupOwned,
-                    voiceRestricted = flags and PARCEL_FLAG_USE_ESTATE_VOICE_CHAN == 0,
-                    allowsVoice = flags and PARCEL_FLAG_ALLOW_VOICE_CHAT != 0,
+                    voiceRestricted = (flags and ParcelFlags.USE_ESTATE_VOICE_CHAN) == 0L,
+                    allowsVoice = (flags and ParcelFlags.ALLOW_VOICE_CHAT) != 0L,
                 )
             }
         }

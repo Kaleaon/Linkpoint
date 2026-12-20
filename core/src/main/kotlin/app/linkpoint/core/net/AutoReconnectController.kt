@@ -86,17 +86,18 @@ class AutoReconnectController(
         synchronized(lock) {
             if (job?.isActive == true) return false
             job = scope.launch {
+                val self = coroutineContext[Job]
                 try {
                     for (attempt in 1..maxAttempts) {
                         if (!shouldContinue()) {
-                            _state.value = AutoReconnectState.Idle
+                            val _ = publishTerminalState(self, AutoReconnectState.Idle)
                             return@launch
                         }
                         if (!networkMonitor.isOnline.value) {
                             _state.value = AutoReconnectState.WaitingForNetwork(attempt, maxAttempts)
                             networkMonitor.isOnline.first { it }
                             if (!shouldContinue()) {
-                                _state.value = AutoReconnectState.Idle
+                                val _ = publishTerminalState(self, AutoReconnectState.Idle)
                                 return@launch
                             }
                         }
@@ -107,14 +108,14 @@ class AutoReconnectController(
                             _state.value = AutoReconnectState.Scheduled(attempt, maxAttempts, backoffMs)
                             awaitDelayOrNetworkChange(backoffMs, startGen, startWakeGen)
                             if (!shouldContinue()) {
-                                _state.value = AutoReconnectState.Idle
+                                val _ = publishTerminalState(self, AutoReconnectState.Idle)
                                 return@launch
                             }
                             if (!networkMonitor.isOnline.value) {
                                 _state.value = AutoReconnectState.WaitingForNetwork(attempt, maxAttempts)
                                 networkMonitor.isOnline.first { it }
                                 if (!shouldContinue()) {
-                                    _state.value = AutoReconnectState.Idle
+                                    val _ = publishTerminalState(self, AutoReconnectState.Idle)
                                     return@launch
                                 }
                             }
@@ -125,22 +126,46 @@ class AutoReconnectController(
                             ReconnectAttemptResult.CONNECTED,
                             ReconnectAttemptResult.ABORT,
                             -> {
-                                _state.value = AutoReconnectState.Idle
+                                val _ = publishTerminalState(self, AutoReconnectState.Idle)
                                 return@launch
                             }
 
                             ReconnectAttemptResult.RETRY -> Unit
                         }
                     }
-                    _state.value = AutoReconnectState.Exhausted(maxAttempts)
-                    onExhausted(maxAttempts)
+                    if (publishTerminalState(self, AutoReconnectState.Exhausted(maxAttempts))) {
+                        onExhausted(maxAttempts)
+                    }
                 } catch (e: CancellationException) {
-                    _state.value = AutoReconnectState.Idle
+                    // Only reset state if this job is still the registered one (or
+                    // cancel() already cleared it): a successor started after
+                    // cancel() must not have its Scheduled/Attempting state
+                    // clobbered by this job's late cancellation handler.
+                    synchronized(lock) {
+                        if (job == null || job === self) {
+                            job = null
+                            _state.value = AutoReconnectState.Idle
+                        }
+                    }
                     throw e
                 }
             }
             return true
         }
+    }
+
+    /**
+     * Publishes a terminal [state] and unregisters the finishing job atomically under
+     * [lock]. Observers that see Idle/Exhausted can therefore [start] a new loop
+     * immediately: without this, the state was published while the old job was still
+     * completing, so a prompt restart saw `job.isActive == true`, returned false,
+     * and the new loop silently never ran.
+     */
+    private fun publishTerminalState(self: Job?, state: AutoReconnectState): Boolean = synchronized(lock) {
+        if (job !== self) return false
+        job = null
+        _state.value = state
+        true
     }
 
     /** Cancels any active reconnect loop and resets state to [AutoReconnectState.Idle]. */

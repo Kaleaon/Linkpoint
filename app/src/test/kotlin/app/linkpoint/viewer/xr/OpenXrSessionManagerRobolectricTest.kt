@@ -17,7 +17,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.shadows.ShadowSensor
+import org.robolectric.shadows.SensorBuilder
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = TestLinkpointApp::class)
@@ -38,7 +38,7 @@ class OpenXrSessionManagerRobolectricTest {
     fun `falls back to Stereo + Hardware IMU when rotation sensor is present without OpenXR runtime`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        shadowOf(sensorManager).addSensor(ShadowSensor.newInstance(Sensor.TYPE_GAME_ROTATION_VECTOR))
+        shadowOf(sensorManager).addSensor(SensorBuilder.newBuilder().setType(Sensor.TYPE_GAME_ROTATION_VECTOR).build())
 
         val status = OpenXrSessionManager(context).status.value
 

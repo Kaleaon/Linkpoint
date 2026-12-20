@@ -69,4 +69,32 @@ class GlowFaceMaterialTest {
             assertTrue("$name: additive precedes the emissive assignment", additive in 0 until assignment)
         }
     }
+
+    @Test fun unlitMaterialsAddLinearEmissiveAndGlowBeforeLinearToSrgbAndPremultiply() {
+        val unlitMaterials = listOf(
+            "prim.mat" to mat("prim.mat"),
+            "prim_mask.mat" to mat("prim_mask.mat"),
+            "prim_blend.mat" to mat("prim_blend.mat"),
+            "prim_blend_2pass.mat" to mat("prim_blend_2pass.mat"),
+        )
+        for ((name, src) in unlitMaterials) {
+            val khrIdx = src.indexOf("vec2 euv = khrUv(uv, materialParams.uKhrEmissiveXform, materialParams.uKhrEmissiveRotation);")
+            val sampleIdx = src.indexOf("vec3 emissiveTex = texture(materialParams_uEmissiveMap, euv).rgb;")
+            val srgbIdx = src.indexOf("emissiveTex = srgbToLinear(emissiveTex);")
+            val finalIdx = src.indexOf("vec3 finalColor = c.rgb * light + c.rgb * materialParams.uGlow + emissive;")
+            val toSrgbIdx = src.indexOf("linearToSrgb(", startIndex = finalIdx.coerceAtLeast(0))
+            val baseColorIdx = src.indexOf("material.baseColor =", startIndex = finalIdx.coerceAtLeast(0))
+
+            assertTrue("$name: must transform emissive UV with khrUv", khrIdx >= 0)
+            assertTrue("$name: must sample uEmissiveMap after khrUv", sampleIdx > khrIdx)
+            assertTrue("$name: must decode sRGB emissiveTex when uUseEmissiveMap > 1.5", srgbIdx > sampleIdx)
+            assertTrue("$name: must add linear uGlow and emissive to finalColor", finalIdx > srgbIdx)
+            assertTrue("$name: finalColor must precede linearToSrgb", toSrgbIdx > finalIdx)
+            assertTrue("$name: linearToSrgb must precede material.baseColor assignment", baseColorIdx > toSrgbIdx)
+            if (name.startsWith("prim_blend")) {
+                val premultIdx = src.indexOf("material.baseColor = vec4(outColor * c.a, c.a);")
+                assertTrue("$name: must premultiply alpha after linearToSrgb", premultIdx > toSrgbIdx)
+            }
+        }
+    }
 }

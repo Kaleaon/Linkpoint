@@ -6,6 +6,7 @@ import app.linkpoint.core.login.XmlRpc
 import app.linkpoint.core.scene.ColladaToGltfConverter
 import app.linkpoint.core.scene.MeshUploadEncoder
 import app.linkpoint.core.util.XmlSupport
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,6 +19,7 @@ import org.xml.sax.InputSource
 import org.xml.sax.SAXParseException
 import org.xml.sax.helpers.DefaultHandler
 import java.io.StringReader
+import kotlin.io.encoding.Base64
 
 class XmlSupportTest {
 
@@ -296,5 +298,32 @@ class XmlSupportTest {
         assertThrows(IllegalArgumentException::class.java) {
             Llsd.parseXml(nestedSkipped(Llsd.MAX_DEPTH + 1))
         }
+    }
+
+    @Test
+    fun llsdAndXmlRpcDecodeMultiLineAndUnpaddedMimeBase64() {
+        val raw = ByteArray(64) { i -> (i * 3 + 7).toByte() }
+        val encoded = Base64.Default.encode(raw)
+        val multiLinePadded = encoded.chunked(16).joinToString("\r\n  ")
+        val multiLineUnpadded = encoded.trimEnd('=').chunked(16).joinToString("\n ")
+
+        val roundTripped = Llsd.parseXml(Llsd.toXml(raw)) as ByteArray
+        assertArrayEquals(raw, roundTripped)
+
+        val llsdPadded = Llsd.parseXml("<llsd><binary encoding=\"base64\">\n  $multiLinePadded\n</binary></llsd>") as ByteArray
+        assertArrayEquals(raw, llsdPadded)
+
+        val llsdUnpadded = Llsd.parseXml("<llsd><binary encoding=\"base64\">$multiLineUnpadded</binary></llsd>") as ByteArray
+        assertArrayEquals(raw, llsdUnpadded)
+
+        val xmlRpcPadded = XmlRpc.parseResponse(
+            "<methodResponse><params><param><value><base64>\n$multiLinePadded\n</base64></value></param></params></methodResponse>",
+        ) as ByteArray
+        assertArrayEquals(raw, xmlRpcPadded)
+
+        val xmlRpcUnpadded = XmlRpc.parseResponse(
+            "<methodResponse><params><param><value><base64>$multiLineUnpadded</base64></value></param></params></methodResponse>",
+        ) as ByteArray
+        assertArrayEquals(raw, xmlRpcUnpadded)
     }
 }

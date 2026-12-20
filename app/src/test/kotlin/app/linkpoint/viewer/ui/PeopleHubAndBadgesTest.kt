@@ -106,7 +106,7 @@ class PeopleHubAndBadgesTest {
             listOf("CHAT", "PEOPLE", "MAP", "WORLD", "MORE"),
             NavDestination.entries.map { it.toTelemetryTabName() }.distinct(),
         )
-        assertEquals(listOf("FRIENDS", "NEARBY", "GROUPS", "CONTACTS"), PeopleHubTab.entries.map { it.name })
+        assertEquals(listOf("FRIENDS", "NEARBY", "GROUPS", "RECENT", "CONTACTS"), PeopleHubTab.entries.map { it.name })
         assertTrue(SplitCockpitPane.entries.any { it.name == "PEOPLE" })
         assertFalse(SplitCockpitPane.entries.any { it.name == "RADAR" })
         val moreSrc = File(uiDir(), "ui/MoreScreens.kt").readText()

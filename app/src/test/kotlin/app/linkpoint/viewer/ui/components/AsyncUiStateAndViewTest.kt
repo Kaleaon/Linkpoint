@@ -167,8 +167,6 @@ class AsyncUiStateAndViewTest {
             "profile_picks_load_failed",
             "profile_classifieds_load_failed",
             "profile_notes_load_failed",
-            "voice_moderation_mute_all_failed",
-            "voice_moderation_unmute_all_failed",
             "voice_call_start_failed",
             "inventory_attach_failed",
             "inventory_takeoff_failed",
@@ -199,7 +197,10 @@ class AsyncUiStateAndViewTest {
         assertTrue(profileExtras.contains("catch (e: CancellationException)"))
         assertFalse("Legacy picksLoaded cache should be removed", profileExtras.contains("picksLoaded"))
         assertFalse("Legacy classifiedsLoaded cache should be removed", profileExtras.contains("classifiedsLoaded"))
-        assertFalse("Legacy notesLoaded cache should be removed", profileExtras.contains("notesLoaded"))
+        assertFalse(
+            "Legacy notesLoaded cache should be removed",
+            Regex("""\bnotesLoaded\b""").containsMatchIn(profileExtras),
+        )
 
         val voiceUi = resolveAppFile("src/main/kotlin/app/linkpoint/viewer/ui/VoiceUi.kt").readText()
         assertTrue(voiceUi.contains("LinkpointInlineStatusBanner("))

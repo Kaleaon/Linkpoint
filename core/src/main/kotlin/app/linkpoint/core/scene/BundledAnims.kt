@@ -1,17 +1,21 @@
 package app.linkpoint.core.scene
 
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * Static manifest of bundled Second Life built-in binary `.anim` assets packaged under
- * `core/src/main/resources/avatar/anims/`.
+ * Static manifest of bundled Second Life built-in binary `.anim` assets, packed into the
+ * single resource `core/src/main/resources/avatar/anims.pack` (regenerate with
+ * `tools/avatar/pack_bundled_anims.py`) so the 27 individual files do not count against
+ * the 999-file minimal import-build budget (docs/IMPORT-BUILD.md).
  *
  * Built-in animation UUIDs are decoded locally via [AnimDecoder.decode] so avatars playing
  * standard Second Life locomotion, posture, typing, and presence animations blend through
  * [AnimationPlayer] with zero `ViewerAsset` HTTP 404 requests.
  */
 object BundledAnims {
-    private const val RESOURCE_PREFIX = "/avatar/anims/"
+    private const val PACK_RESOURCE_PATH = "/avatar/anims.pack"
+    private const val PACK_MAGIC = "LINKPOINT-ANIMS-PACK-1"
 
     /** Maps canonical built-in Second Life animation UUIDs to bundled `.anim` filenames. */
     val MANIFEST: Map<UUID, String> = mapOf(
@@ -58,13 +62,56 @@ object BundledAnims {
 
     fun contains(id: UUID): Boolean = id in MANIFEST
 
-    fun resourcePath(id: UUID): String? = MANIFEST[id]?.let { RESOURCE_PREFIX + it }
+    /** Raw `.anim` bytes by bundled filename, parsed and SHA-256-verified once from the pack. */
+    private val packEntries: Map<String, ByteArray> by lazy { loadPack() }
 
     /** Loads and decodes a bundled built-in animation via [AnimDecoder.decode], or `null` if unknown. */
     fun decode(id: UUID): KeyframeAnim? {
-        val path = resourcePath(id) ?: return null
-        val stream = BundledAnims::class.java.getResourceAsStream(path) ?: return null
-        val bytes = stream.use { it.readBytes() }
+        val fileName = MANIFEST[id] ?: return null
+        val bytes = packEntries[fileName] ?: return null
         return AnimDecoder.decode(bytes)
+    }
+
+    /**
+     * Parses pack format v1: a [PACK_MAGIC] line, then per entry (sorted by filename) a
+     * `<filename> <byte-length> <sha256-hex>` header line, the raw `.anim` bytes, and one
+     * LF separator. Fails closed with an empty map on any structural or digest mismatch.
+     */
+    private fun loadPack(): Map<String, ByteArray> {
+        val stream = BundledAnims::class.java.getResourceAsStream(PACK_RESOURCE_PATH) ?: return emptyMap()
+        val blob = stream.use { it.readBytes() }
+        var pos = 0
+
+        fun readLine(): String? {
+            var newline = -1
+            for (i in pos until blob.size) {
+                if (blob[i] == '\n'.code.toByte()) {
+                    newline = i
+                    break
+                }
+            }
+            if (newline < 0) return null
+            val line = String(blob, pos, newline - pos, Charsets.US_ASCII)
+            pos = newline + 1
+            return line
+        }
+
+        if (readLine() != PACK_MAGIC) return emptyMap()
+        val entries = mutableMapOf<String, ByteArray>()
+        while (pos < blob.size) {
+            val header = readLine()?.split(" ") ?: return emptyMap()
+            if (header.size != 3) return emptyMap()
+            val (fileName, lengthText, expectedDigest) = header
+            val length = lengthText.toIntOrNull() ?: return emptyMap()
+            val end = pos + length
+            if (length < 0 || end >= blob.size || blob[end] != '\n'.code.toByte()) return emptyMap()
+            val data = blob.copyOfRange(pos, end)
+            val digest = MessageDigest.getInstance("SHA-256").digest(data)
+                .joinToString("") { "%02x".format(it) }
+            if (digest != expectedDigest) return emptyMap()
+            entries[fileName] = data
+            pos = end + 1
+        }
+        return entries
     }
 }

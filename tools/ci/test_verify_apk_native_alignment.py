@@ -343,8 +343,8 @@ class VerifyApkNativeAlignmentTest(unittest.TestCase):
             1,
         )
 
-    def test_default_max_apk_bytes_matches_175_mib_ceiling(self) -> None:
-        self.assertEqual(verifier.DEFAULT_MAX_APK_BYTES, 183_500_800)
+    def test_default_max_apk_bytes_matches_210_mib_ceiling(self) -> None:
+        self.assertEqual(verifier.DEFAULT_MAX_APK_BYTES, 220_200_960)
 
     def test_passes_when_apk_size_is_under_and_at_max_apk_bytes(self) -> None:
         tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -421,7 +421,7 @@ class VerifyApkNativeAlignmentTest(unittest.TestCase):
             expected_abis=("arm64-v8a", "armeabi-v7a"),
             zipalign_override=fake_zipalign,
             runner=fake_runner,  # type: ignore[arg-type]
-            max_apk_bytes=183500800,
+            max_apk_bytes=220200960,
         )
 
         self.assertFalse(result.ok)
@@ -431,7 +431,7 @@ class VerifyApkNativeAlignmentTest(unittest.TestCase):
             msg=result.errors,
         )
         self.assertEqual(
-            verifier.main(["--zipalign", str(fake_zipalign), "--max-apk-bytes", "183500800", str(empty_apk)]),
+            verifier.main(["--zipalign", str(fake_zipalign), "--max-apk-bytes", "220200960", str(empty_apk)]),
             1,
         )
 
@@ -447,7 +447,7 @@ class VerifyApkNativeAlignmentTest(unittest.TestCase):
         fake_zipalign = create_stub_executable(tmpdir / "zipalign")
         _, fake_runner = self._make_passing_runner()
 
-        for invalid_value in (0, -1, -183500800):
+        for invalid_value in (0, -1, -220200960):
             with self.assertRaises(ValueError):
                 verifier.verify_apk(
                     apk,

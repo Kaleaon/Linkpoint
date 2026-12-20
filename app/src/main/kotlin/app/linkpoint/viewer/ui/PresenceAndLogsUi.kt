@@ -8,8 +8,6 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +27,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
@@ -36,10 +36,13 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DoNotDisturbOn
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwitchAccount
@@ -49,7 +52,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -69,9 +71,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,27 +96,39 @@ import app.linkpoint.viewer.data.ChatLogStore
 import app.linkpoint.viewer.data.ChatLogWindow
 import app.linkpoint.viewer.data.SafDocumentWriter
 import app.linkpoint.viewer.data.SavedAccountProfile
+import app.linkpoint.viewer.localizedLabel
 import app.linkpoint.viewer.security.BiometricAuthResult
 import app.linkpoint.viewer.security.BiometricGate
 import app.linkpoint.viewer.security.BiometricGatePolicy
 import app.linkpoint.viewer.security.GateDecision
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalLinkpointLayout
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ConfirmDestructiveDialog
 import app.linkpoint.viewer.ui.components.EntityActionButtonStyle
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
+import app.linkpoint.viewer.ui.components.OverflowMenuAction
 import app.linkpoint.viewer.ui.components.ThemedBottomSheet
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedEntityActionButton
+import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
+import app.linkpoint.viewer.ui.components.ThemedOverflowActionMenu
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
+import app.linkpoint.viewer.ui.components.ThemedSwitch
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.linkpointExpandableState
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.themedEnabledState
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +164,8 @@ fun PresenceStatusChip(
     modifier: Modifier = Modifier,
 ) {
     val presence by host.session.presenceConfig.collectAsState()
+    val onlineAutoResponseActive =
+        presence.status == PresenceStatus.ONLINE && presence.hasActiveOnlineAutoResponse()
     val cs = MaterialTheme.colorScheme
     val layout = LocalLinkpointLayout.current
     val shape = MaterialTheme.shapes.small
@@ -166,7 +188,13 @@ fun PresenceStatusChip(
             cs.error,
         )
     }
-
+    val statusLabel = presence.status.localizedLabel()
+    val autoResponseActiveState = stringResource(R.string.social_presence_auto_response_active_state)
+    val clickLabel = if (onlineAutoResponseActive) {
+        stringResource(R.string.social_presence_status_chip_action_auto_response, statusLabel)
+    } else {
+        stringResource(R.string.social_presence_status_chip_action, statusLabel)
+    }
     Surface(
         shape = shape,
         color = container,
@@ -175,9 +203,14 @@ fun PresenceStatusChip(
         modifier
             .defaultMinSize(minHeight = 48.dp)
             .clip(shape)
-            .clickable(
+            .semantics {
+                if (onlineAutoResponseActive) {
+                    stateDescription = autoResponseActiveState
+                }
+            }
+            .audioClickable(
                 role = Role.Button,
-                onClickLabel = "Presence status ${presence.status.label}. Tap to change.",
+                onClickLabel = clickLabel,
                 onClick = onClick,
             ).testTag("presence_status_chip"),
     ) {
@@ -193,19 +226,147 @@ fun PresenceStatusChip(
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                text = presence.status.label,
+                text = statusLabel,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = content,
                 maxLines = 1,
+            )
+            if (onlineAutoResponseActive) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Reply,
+                    contentDescription = null,
+                    tint = content,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .testTag("presence_status_auto_response_badge"),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Anchored quick status popover triggered by [PresenceStatusChip] for one-tap Online/Away/Busy
+ * switching, live Standalone Auto-Response toggling, and navigating to [PresenceSettingsDialog].
+ */
+@Composable
+fun PresenceQuickStatusMenu(
+    host: ViewerHost,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val presence by host.session.presenceConfig.collectAsState()
+    val cs = MaterialTheme.colorScheme
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        PresenceStatusChip(
+            host = host,
+            onClick = { menuExpanded = true },
+        )
+        ThemedDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            modifier = Modifier.testTag("presence_quick_status_menu"),
+        ) {
+            Column(modifier = Modifier.selectableGroup()) {
+                PresenceStatus.entries.forEach { st ->
+                    val isSelected = presence.status == st
+                    ThemedDropdownMenuItem(
+                        text = {
+                            Text(
+                                text = st.localizedLabel(),
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = st.icon(),
+                                contentDescription = null,
+                                tint = if (isSelected) cs.primary else cs.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        trailingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    tint = cs.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            host.setPresenceStatus(st)
+                            menuExpanded = false
+                        },
+                        modifier = Modifier
+                            .semantics {
+                                role = Role.RadioButton
+                                selected = isSelected
+                            }
+                            .testTag("presence_popover_status_${st.name.lowercase()}"),
+                    )
+                }
+            }
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedDropdownMenuItem(
+                text = { Text(stringResource(R.string.social_presence_standalone_auto_response_title)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Reply,
+                        contentDescription = null,
+                        tint = if (presence.autoResponseEnabled) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    ThemedSwitch(
+                        checked = presence.autoResponseEnabled,
+                        onCheckedChange = null,
+                    )
+                },
+                onClick = {
+                    host.setAutoResponseEnabled(!presence.autoResponseEnabled)
+                },
+                modifier = Modifier
+                    .semantics {
+                        role = Role.Switch
+                        toggleableState = ToggleableState(presence.autoResponseEnabled)
+                    }
+                    .testTag("presence_popover_auto_response_toggle"),
+            )
+            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedDropdownMenuItem(
+                text = { Text(stringResource(R.string.social_presence_auto_response_settings)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onOpenSettings()
+                },
+                modifier = Modifier
+                    .semantics { role = Role.Button }
+                    .testTag("presence_popover_open_settings"),
             )
         }
     }
 }
 
 /**
- * Inline Presence & Auto-Response dialog (Online / Away / Busy, custom Away & Busy auto-reply
- * messages, and Busy teleport auto-decline).
+ * Save-guarded Auto-Response & Auto-Away settings dialog (Away & Busy rules, inactivity auto-away,
+ * and granular Online IM auto-responses). All controls commit atomically on Save, and unsaved edits
+ * prompt for discard confirmation before dismissing.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -218,6 +379,10 @@ fun PresenceSettingsDialog(
     var awayDraft by remember(presence.awayMessage) { mutableStateOf(presence.awayMessage) }
     var busyDraft by remember(presence.busyMessage) { mutableStateOf(presence.busyMessage) }
     var autoDeclineTp by remember(presence.busyAutoDeclineTp) { mutableStateOf(presence.busyAutoDeclineTp) }
+    var autoAcceptFriendTp by remember(presence.autoAcceptFriendTp) { mutableStateOf(presence.autoAcceptFriendTp) }
+    var busyExemptFriendsFromTpDecline by remember(presence.busyExemptFriendsFromTpDecline) {
+        mutableStateOf(presence.busyExemptFriendsFromTpDecline)
+    }
     var autoDeclineInventory by remember(presence.busyAutoDeclineInventory) {
         mutableStateOf(presence.busyAutoDeclineInventory)
     }
@@ -245,6 +410,45 @@ fun PresenceSettingsDialog(
     var autoResponseMutedDraft by remember(presence.autoResponseMutedMessage) {
         mutableStateOf(presence.autoResponseMutedMessage)
     }
+    val defaultAwayMessage = stringResource(R.string.social_presence_default_away_message)
+    val defaultBusyMessage = stringResource(R.string.social_presence_default_busy_message)
+    var awayBusyMessagesExpanded by remember {
+        mutableStateOf(
+            (
+                presence.awayMessage != PresenceConfig.DEFAULT_AWAY_MESSAGE &&
+                    presence.awayMessage != defaultAwayMessage
+                ) ||
+                (
+                    presence.busyMessage != PresenceConfig.DEFAULT_BUSY_MESSAGE &&
+                        presence.busyMessage != defaultBusyMessage
+                    ),
+        )
+    }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
+
+    val isDirty =
+        awayDraft != presence.awayMessage ||
+            busyDraft != presence.busyMessage ||
+            autoDeclineTp != presence.busyAutoDeclineTp ||
+            autoAcceptFriendTp != presence.autoAcceptFriendTp ||
+            busyExemptFriendsFromTpDecline != presence.busyExemptFriendsFromTpDecline ||
+            autoDeclineInventory != presence.busyAutoDeclineInventory ||
+            autoAwayTimeoutSeconds != presence.normalizedAutoAwayTimeoutSeconds() ||
+            autoAwayOnBackground != presence.autoAwayOnBackground ||
+            autoResponseEnabled != presence.autoResponseEnabled ||
+            autoResponseDraft != presence.autoResponseMessage ||
+            autoResponseNonFriendsEnabled != presence.autoResponseNonFriendsEnabled ||
+            autoResponseNonFriendsDraft != presence.autoResponseNonFriendsMessage ||
+            autoResponseMutedEnabled != presence.autoResponseMutedEnabled ||
+            autoResponseMutedDraft != presence.autoResponseMutedMessage
+
+    val requestDismiss: () -> Unit = {
+        if (isDirty) {
+            showDiscardConfirm = true
+        } else {
+            onDismiss()
+        }
+    }
 
     DisposableEffect(host.worldInput) {
         onDispose { host.worldInput.textInputFocused = false }
@@ -253,6 +457,8 @@ fun PresenceSettingsDialog(
     ThemedDialog(
         title = stringResource(R.string.social_presence_and_logs_presence_auto_response),
         onDismissRequest = onDismiss,
+        canDismiss = !isDirty,
+        onDismissBlocked = { showDiscardConfirm = true },
         modifier = Modifier.testTag("presence_settings_dialog"),
         scrollableBody = false,
         confirmButton = {
@@ -271,9 +477,12 @@ fun PresenceSettingsDialog(
                         autoResponseNonFriendsMessage = autoResponseNonFriendsDraft,
                         autoResponseMutedEnabled = autoResponseMutedEnabled,
                         autoResponseMutedMessage = autoResponseMutedDraft,
+                        autoAcceptFriendTp = autoAcceptFriendTp,
+                        busyExemptFriendsFromTpDecline = busyExemptFriendsFromTpDecline,
                     )
                     onDismiss()
                 },
+                enabled = isDirty,
                 modifier =
                 Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -284,8 +493,11 @@ fun PresenceSettingsDialog(
         },
         dismissButton = {
             ThemedButton(
-                onClick = onDismiss,
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                onClick = requestDismiss,
+                modifier =
+                Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("presence_settings_close"),
                 variant = ThemedButtonVariant.TEXT,
             ) {
                 Text(stringResource(R.string.social_info_close))
@@ -299,69 +511,124 @@ fun PresenceSettingsDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            ThemedSectionTitle("Current Status")
-            FlowRow(
-                modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PresenceStatus.entries.forEach { st ->
-                    ThemedHudChip(
-                        label = st.label,
-                        icon = st.icon(),
-                        selected = presence.status == st,
-                        role = Role.RadioButton,
-                        onClick = { host.setPresenceStatus(st) },
-                        modifier = Modifier.testTag("presence_select_${st.name.lowercase()}"),
-                    )
-                }
-            }
+            ThemedSectionTitle(stringResource(R.string.social_presence_away_busy_rules_section))
             Text(
                 text = stringResource(R.string.social_presence_and_logs_away_and_busy_trigger_simulator),
                 style = MaterialTheme.typography.bodySmall,
                 color = cs.onSurfaceVariant,
             )
-            ThemedTextField(
-                value = awayDraft,
-                onValueChange = { awayDraft = it },
-                label = { Text(stringResource(R.string.social_presence_and_logs_away_auto_reply)) },
-                maxLines = 3,
-                modifier =
-                Modifier
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = cs.surfaceContainerLow,
+                modifier = Modifier
                     .fillMaxWidth()
-                    .worldTextInputFocus(host.worldInput)
-                    .testTag("presence_away_message_input"),
-            )
-            ThemedTextField(
-                value = busyDraft,
-                onValueChange = { busyDraft = it },
-                label = { Text(stringResource(R.string.social_presence_and_logs_busy_auto_reply)) },
-                maxLines = 3,
-                modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .worldTextInputFocus(host.worldInput)
-                    .testTag("presence_busy_message_input"),
-            )
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .audioClickable(
+                        role = Role.Button,
+                        onClickLabel = if (awayBusyMessagesExpanded) {
+                            stringResource(R.string.social_presence_collapse_away_busy_messages)
+                        } else {
+                            stringResource(R.string.social_presence_expand_away_busy_messages)
+                        },
+                        onClick = { awayBusyMessagesExpanded = !awayBusyMessagesExpanded },
+                    )
+                    .linkpointExpandableState(
+                        expanded = awayBusyMessagesExpanded,
+                        expandedStateLabel = stringResource(R.string.a11y_state_expanded),
+                        collapsedStateLabel = stringResource(R.string.a11y_state_collapsed),
+                    )
+                    .testTag("presence_away_busy_messages_toggle"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.social_presence_custom_away_busy_replies_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = cs.onSurface,
+                        )
+                        if (!awayBusyMessagesExpanded) {
+                            Text(
+                                text = stringResource(R.string.social_presence_custom_away_busy_replies_summary),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (awayBusyMessagesExpanded) {
+                            Icons.Filled.ExpandLess
+                        } else {
+                            Icons.Filled.ExpandMore
+                        },
+                        contentDescription = null,
+                        tint = cs.onSurfaceVariant,
+                    )
+                }
+            }
+            if (awayBusyMessagesExpanded) {
+                ThemedTextField(
+                    value = awayDraft,
+                    onValueChange = { awayDraft = it },
+                    label = { Text(stringResource(R.string.social_presence_and_logs_away_auto_reply)) },
+                    maxLines = 3,
+                    modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .worldTextInputFocus(host.worldInput)
+                        .testTag("presence_away_message_input"),
+                )
+                ThemedTextField(
+                    value = busyDraft,
+                    onValueChange = { busyDraft = it },
+                    label = { Text(stringResource(R.string.social_presence_and_logs_busy_auto_reply)) },
+                    maxLines = 3,
+                    modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .worldTextInputFocus(host.worldInput)
+                        .testTag("presence_busy_message_input"),
+                )
+            }
             ThemedSwitchRow(
-                title = "Auto-decline teleports when Busy",
-                summary = "Automatically refuses incoming teleport offers while Busy",
+                title = stringResource(R.string.social_presence_busy_decline_tp_title),
+                summary = stringResource(R.string.social_presence_busy_decline_tp_summary),
                 checked = autoDeclineTp,
                 onCheckedChange = { autoDeclineTp = it },
                 modifier = Modifier.testTag("presence_busy_decline_tp_switch"),
             )
             ThemedSwitchRow(
-                title = "Auto-decline inventory offers when Busy",
-                summary = "Automatically refuses live inventory offers while Busy",
+                title = stringResource(R.string.social_presence_auto_accept_friend_tp_title),
+                summary = stringResource(R.string.social_presence_auto_accept_friend_tp_summary),
+                checked = autoAcceptFriendTp,
+                onCheckedChange = { autoAcceptFriendTp = it },
+                modifier = Modifier.testTag("presence_auto_accept_friend_tp_switch"),
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.social_presence_busy_exempt_friends_tp_title),
+                summary = stringResource(R.string.social_presence_busy_exempt_friends_tp_summary),
+                checked = busyExemptFriendsFromTpDecline,
+                onCheckedChange = { busyExemptFriendsFromTpDecline = it },
+                modifier = Modifier.testTag("presence_busy_exempt_friends_tp_switch"),
+            )
+            ThemedSwitchRow(
+                title = stringResource(R.string.social_presence_busy_decline_inventory_title),
+                summary = stringResource(R.string.social_presence_busy_decline_inventory_summary),
                 checked = autoDeclineInventory,
                 onCheckedChange = { autoDeclineInventory = it },
                 modifier = Modifier.testTag("presence_busy_decline_inventory_switch"),
             )
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-            ThemedSectionTitle("Auto-Away on Inactivity")
+            ThemedSectionTitle(stringResource(R.string.social_presence_auto_away_section))
             FlowRow(
                 modifier =
                 Modifier
@@ -371,7 +638,11 @@ fun PresenceSettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 PresenceConfig.AUTO_AWAY_TIMEOUT_PRESETS_SECONDS.forEach { seconds ->
-                    val label = if (seconds == 0) "Off" else "${seconds / 60}m"
+                    val label = if (seconds == 0) {
+                        stringResource(R.string.social_presence_auto_away_off)
+                    } else {
+                        stringResource(R.string.social_presence_auto_away_minutes, seconds / 60)
+                    }
                     ThemedHudChip(
                         label = label,
                         icon = Icons.Filled.Schedule,
@@ -383,17 +654,17 @@ fun PresenceSettingsDialog(
                 }
             }
             ThemedSwitchRow(
-                title = "Auto-away when app is backgrounded",
-                summary = "Immediately mark Away when switching apps and restore Online on return",
+                title = stringResource(R.string.social_presence_auto_away_background_title),
+                summary = stringResource(R.string.social_presence_auto_away_background_summary),
                 checked = autoAwayOnBackground,
                 onCheckedChange = { autoAwayOnBackground = it },
                 modifier = Modifier.testTag("presence_auto_away_background_switch"),
             )
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-            ThemedSectionTitle("Granular IM Auto-Response")
+            ThemedSectionTitle(stringResource(R.string.social_presence_granular_auto_response_section))
             ThemedSwitchRow(
-                title = "Standalone Auto-Response",
-                summary = "Reply automatically to live IMs while staying Online",
+                title = stringResource(R.string.social_presence_standalone_auto_response_title),
+                summary = stringResource(R.string.social_presence_standalone_auto_response_summary),
                 checked = autoResponseEnabled,
                 onCheckedChange = { autoResponseEnabled = it },
                 modifier = Modifier.testTag("presence_auto_response_switch"),
@@ -402,7 +673,7 @@ fun PresenceSettingsDialog(
                 ThemedTextField(
                     value = autoResponseDraft,
                     onValueChange = { autoResponseDraft = it },
-                    label = { Text("Standalone auto-reply") },
+                    label = { Text(stringResource(R.string.social_presence_standalone_auto_reply_label)) },
                     maxLines = 3,
                     modifier =
                     Modifier
@@ -412,8 +683,8 @@ fun PresenceSettingsDialog(
                 )
             }
             ThemedSwitchRow(
-                title = "Auto-Response to Non-Friends",
-                summary = "Reply automatically to live IMs from residents not on your friends list",
+                title = stringResource(R.string.social_presence_non_friends_auto_response_title),
+                summary = stringResource(R.string.social_presence_non_friends_auto_response_summary),
                 checked = autoResponseNonFriendsEnabled,
                 onCheckedChange = { autoResponseNonFriendsEnabled = it },
                 modifier = Modifier.testTag("presence_auto_response_non_friends_switch"),
@@ -422,7 +693,7 @@ fun PresenceSettingsDialog(
                 ThemedTextField(
                     value = autoResponseNonFriendsDraft,
                     onValueChange = { autoResponseNonFriendsDraft = it },
-                    label = { Text("Non-friend auto-reply") },
+                    label = { Text(stringResource(R.string.social_presence_non_friends_auto_reply_label)) },
                     maxLines = 3,
                     modifier =
                     Modifier
@@ -432,8 +703,8 @@ fun PresenceSettingsDialog(
                 )
             }
             ThemedSwitchRow(
-                title = "Auto-Response to Muted Residents",
-                summary = "Send an auto-reply to live IMs from muted residents while keeping messages hidden",
+                title = stringResource(R.string.social_presence_muted_auto_response_title),
+                summary = stringResource(R.string.social_presence_muted_auto_response_summary),
                 checked = autoResponseMutedEnabled,
                 onCheckedChange = { autoResponseMutedEnabled = it },
                 modifier = Modifier.testTag("presence_auto_response_muted_switch"),
@@ -442,7 +713,7 @@ fun PresenceSettingsDialog(
                 ThemedTextField(
                     value = autoResponseMutedDraft,
                     onValueChange = { autoResponseMutedDraft = it },
-                    label = { Text("Muted resident auto-reply") },
+                    label = { Text(stringResource(R.string.social_presence_muted_auto_reply_label)) },
                     maxLines = 3,
                     modifier =
                     Modifier
@@ -452,6 +723,22 @@ fun PresenceSettingsDialog(
                 )
             }
         }
+    }
+
+    if (showDiscardConfirm) {
+        ConfirmDestructiveDialog(
+            title = stringResource(R.string.social_presence_discard_changes_title),
+            message = stringResource(R.string.social_presence_discard_changes_message),
+            confirmLabel = stringResource(R.string.social_presence_discard_changes_confirm),
+            dismissLabel = stringResource(R.string.social_presence_discard_changes_cancel),
+            onConfirm = {
+                showDiscardConfirm = false
+                onDismiss()
+            },
+            onDismiss = { showDiscardConfirm = false },
+            confirmTestTag = "presence_settings_discard_confirm",
+            dismissTestTag = "presence_settings_discard_cancel",
+        )
     }
 }
 
@@ -467,12 +754,15 @@ fun ChatLogHistorySheet(
     onOpenLocal: (() -> Unit)? = null,
     onOpenIm: ((peerId: UUID, peerName: String) -> Unit)? = null,
     onOpenGroup: ((groupId: UUID, groupName: String) -> Unit)? = null,
+    initialChannelKey: String = ChatLogStore.CHANNEL_ALL,
+    initialQuery: String = "",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
     val layout = LocalLinkpointLayout.current
     val logsEnabled by host.chatLogsEnabled.collectAsState()
+    val serverDmSyncEnabled by host.serverDmHistorySyncEnabled.collectAsState()
     val knownNames by host.session.knownNames.collectAsState()
     val friends by host.session.friends.collectAsState()
     val groups by host.session.groups.collectAsState()
@@ -487,31 +777,38 @@ fun ChatLogHistorySheet(
                 records = emptyList(),
                 totalStoredCount = 0,
                 totalMatchingCount = 0,
-                channels = listOf(ChatLogStore.CHANNEL_ALL to "All"),
+                channels = listOf(ChatLogStore.CHANNEL_ALL to context.getString(R.string.social_logs_channel_all)),
                 hasMore = false,
             ),
         )
     }
     var loading by remember { mutableStateOf(true) }
-    var searchQuery by remember { mutableStateOf("") }
-    var debouncedQuery by remember { mutableStateOf("") }
-    var selectedChannel by remember { mutableStateOf(ChatLogStore.CHANNEL_ALL) }
+    var searchQuery by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var debouncedQuery by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var selectedChannel by remember(initialChannelKey) { mutableStateOf(initialChannelKey) }
     var filtered by remember { mutableStateOf<List<ChatLogRecord>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     var reloadRevision by remember { mutableStateOf(0) }
 
     val channels = window.channels
+    val allChannelsLabel = stringResource(R.string.social_logs_channel_all_channels)
+    val allChannelChipLabel =
+        stringResource(R.string.social_logs_channel_all_count, window.totalStoredCount)
+    val authorYouLabel = stringResource(R.string.social_logs_author_you)
+    val authorIncomingLabel = stringResource(R.string.social_logs_author_incoming)
+    val authorOutgoingLabel = stringResource(R.string.social_logs_author_outgoing)
     val selectedChannelLabel =
-        remember(channels, selectedChannel) {
+        remember(channels, selectedChannel, allChannelsLabel) {
             if (selectedChannel == ChatLogStore.CHANNEL_ALL) {
-                "All Channels"
+                allChannelsLabel
             } else {
                 channels.firstOrNull { it.first == selectedChannel }?.second ?: selectedChannel
             }
         }
 
     LaunchedEffect(searchQuery) {
+        if (searchQuery == debouncedQuery) return@LaunchedEffect
         if (searchQuery.isEmpty()) {
             debouncedQuery = ""
         } else {
@@ -548,7 +845,7 @@ fun ChatLogHistorySheet(
                         SafDocumentWriter.writeStream(
                             context = context,
                             uri = uri,
-                            openErrorMessage = "Unable to open destination file.",
+                            openErrorMessage = context.getString(R.string.social_logs_export_open_failed),
                         ) { out ->
                             host.exportChatLogsToStream(
                                 output = out,
@@ -560,8 +857,15 @@ fun ChatLogHistorySheet(
                     }
                 statusMessage =
                     result.fold(
-                        onSuccess = { exportedCount -> "Saved $exportedCount log lines." },
-                        onFailure = { "Export failed: ${it.message ?: "unknown error"}" },
+                        onSuccess = { exportedCount ->
+                            context.resources.getQuantityString(R.plurals.social_logs_status_saved_lines, exportedCount, exportedCount)
+                        },
+                        onFailure = {
+                            context.getString(
+                                R.string.social_logs_status_export_failed,
+                                it.message ?: context.getString(R.string.social_logs_unknown_error),
+                            )
+                        },
                     )
             }
         }
@@ -617,7 +921,9 @@ fun ChatLogHistorySheet(
                                 .activeAccountLabel()
                                 .replace(Regex("[^A-Za-z0-9._-]"), "_")
                                 .ifBlank { "linkpoint" }
-                        exportLauncher.launch("linkpoint_chat_$safeName.txt")
+                        val _ = exportLauncher.safeLaunch("linkpoint_chat_$safeName.txt") {
+                            statusMessage = context.getString(R.string.picker_file_unavailable)
+                        }
                     },
                     enabled = window.totalMatchingCount > 0,
                     modifier =
@@ -625,7 +931,7 @@ fun ChatLogHistorySheet(
                         .minimumInteractiveComponentSize()
                         .testTag("chat_logs_save_button"),
                 ) {
-                    Icon(Icons.Filled.Download, contentDescription = "Save logs as text file")
+                    Icon(Icons.Filled.Download, contentDescription = stringResource(R.string.social_logs_save_text_cd))
                 }
                 ThemedIconButton(
                     onClick = {
@@ -666,18 +972,23 @@ fun ChatLogHistorySheet(
                                         buildChatLogShareIntent(
                                             context = context,
                                             uri = uri,
-                                            subject = "Linkpoint Chat Log — ${host.activeAccountLabel()}",
+                                            subject = context.getString(
+                                                R.string.social_logs_share_subject,
+                                                host.activeAccountLabel(),
+                                            ),
                                         )
                                     val _ =
                                         runCatching {
                                             context.startActivity(chooser)
                                         }.onFailure { error ->
                                             if (error is CancellationException) throw error
-                                            statusMessage = "Share unavailable on this device."
+                                            statusMessage = context.getString(R.string.shell_logs_share_unavailable)
                                         }
                                 },
                                 onFailure = {
-                                    statusMessage = "Share failed: ${it.message ?: "unknown error"}"
+                                    val errDetail = it.message?.takeIf { m -> m.isNotBlank() }
+                                        ?: context.getString(R.string.shell_dest_unknown_error)
+                                    statusMessage = context.getString(R.string.shell_logs_share_failed, errDetail)
                                 },
                             )
                         }
@@ -688,7 +999,7 @@ fun ChatLogHistorySheet(
                         .minimumInteractiveComponentSize()
                         .testTag("chat_logs_share_button"),
                 ) {
-                    Icon(Icons.Filled.Share, contentDescription = "Share chat logs")
+                    Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.offline_hub_chat_export_share_cd))
                 }
                 ThemedIconButton(
                     onClick = { confirmClear = true },
@@ -698,16 +1009,24 @@ fun ChatLogHistorySheet(
                         .minimumInteractiveComponentSize()
                         .testTag("chat_logs_clear_button"),
                 ) {
-                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Clear chat logs", tint = cs.error)
+                    Icon(Icons.Filled.DeleteOutline, contentDescription = stringResource(R.string.social_logs_clear_cd), tint = cs.error)
                 }
             }
 
             ThemedSwitchRow(
-                title = "Record Local Chat, IMs & Group Chat",
-                summary = "Saved privately on this device per resident account",
+                title = stringResource(R.string.social_logs_record_title),
+                summary = stringResource(R.string.social_logs_record_summary),
                 checked = logsEnabled,
                 onCheckedChange = { host.setChatLogsEnabled(it) },
                 modifier = Modifier.testTag("chat_logs_enable_switch"),
+            )
+
+            ThemedSwitchRow(
+                title = stringResource(R.string.social_logs_sync_dm_title),
+                summary = stringResource(R.string.social_logs_sync_dm_summary),
+                checked = serverDmSyncEnabled,
+                onCheckedChange = { host.setServerDmHistorySyncEnabled(it) },
+                modifier = Modifier.testTag("server_dm_history_sync_switch"),
             )
 
             ThemedTextField(
@@ -719,7 +1038,7 @@ fun ChatLogHistorySheet(
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
                         ThemedIconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Filled.Clear, contentDescription = "Clear log search")
+                            Icon(Icons.Filled.Clear, contentDescription = stringResource(R.string.social_logs_clear_search_cd))
                         }
                     }
                 },
@@ -732,16 +1051,17 @@ fun ChatLogHistorySheet(
             )
 
             if (channels.size > 1) {
-                Row(
-                    modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                val partitionedChannels = partitionChatLogChannelIndices(
+                    channels = channels,
+                    selectedChannel = selectedChannel,
+                )
+                ThemedFlowActionRow(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalSpacing = 6.dp,
                 ) {
-                    for ((key, label) in channels) {
-                        val chipLabel = if (key == ChatLogStore.CHANNEL_ALL) "All (${window.totalStoredCount})" else label
+                    for (channelIndex in partitionedChannels.inline) {
+                        val (key, label) = channels[channelIndex]
+                        val chipLabel = if (key == ChatLogStore.CHANNEL_ALL) allChannelChipLabel else label
                         ThemedHudChip(
                             label = chipLabel,
                             selected = selectedChannel == key,
@@ -751,6 +1071,29 @@ fun ChatLogHistorySheet(
                                 displayLimit = initialDisplayLimit
                             },
                             modifier = Modifier.testTag("chat_logs_filter_$key"),
+                        )
+                    }
+                    if (partitionedChannels.overflow.isNotEmpty()) {
+                        val overflowActions = partitionedChannels.overflow.map { channelIndex ->
+                            val (key, label) = channels[channelIndex]
+                            val chipLabel = if (key == ChatLogStore.CHANNEL_ALL) allChannelChipLabel else label
+                            OverflowMenuAction(
+                                label = chipLabel,
+                                testTag = "chat_logs_filter_overflow_$key",
+                                onClick = {
+                                    selectedChannel = key
+                                    displayLimit = initialDisplayLimit
+                                },
+                            )
+                        }
+                        ThemedOverflowActionMenu(
+                            actions = overflowActions,
+                            contentDescription = stringResource(
+                                R.string.chat_logs_channels_more_cd,
+                                overflowActions.size,
+                            ),
+                            triggerTestTag = "chat_logs_channels_overflow_button",
+                            menuTestTag = "chat_logs_channels_overflow_menu",
                         )
                     }
                 }
@@ -778,7 +1121,7 @@ fun ChatLogHistorySheet(
                     ) {
                         LinkpointLoadingState(
                             layout = LinkpointLoadingLayout.Block,
-                            label = "Loading chat logs…",
+                            label = stringResource(R.string.social_chat_logs_loading),
                         )
                     }
                 }
@@ -794,9 +1137,9 @@ fun ChatLogHistorySheet(
                         Text(
                             text =
                             if (window.totalStoredCount == 0) {
-                                "No saved chat transcripts yet for this account."
+                                stringResource(R.string.social_logs_no_saved_transcripts)
                             } else {
-                                "No log entries match your current filter."
+                                stringResource(R.string.social_logs_no_matching_entries)
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = cs.onSurfaceVariant,
@@ -842,8 +1185,9 @@ fun ChatLogHistorySheet(
                                 Modifier
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 48.dp)
+                                    .themedEnabledState(canNavigate)
                                     .clip(MaterialTheme.shapes.medium)
-                                    .clickable(
+                                    .audioClickable(
                                         enabled = canNavigate,
                                         role = Role.Button,
                                         onClickLabel = openLabel,
@@ -867,7 +1211,7 @@ fun ChatLogHistorySheet(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        val authorshipPrefix = if (entry.outgoing) "You" else "Incoming"
+                                        val authorshipPrefix = if (entry.outgoing) authorYouLabel else authorIncomingLabel
                                         Text(
                                             text = "$authorshipPrefix · ${entry.senderName}",
                                             style = MaterialTheme.typography.labelMedium,
@@ -882,7 +1226,7 @@ fun ChatLogHistorySheet(
                                                     properties =
                                                     AccessibleControlsDefaults.buildStatusSemantics(
                                                         label = entry.senderName,
-                                                        state = if (entry.outgoing) "Outgoing" else "Incoming",
+                                                        state = if (entry.outgoing) authorOutgoingLabel else authorIncomingLabel,
                                                     ),
                                                 ),
                                         )
@@ -917,7 +1261,13 @@ fun ChatLogHistorySheet(
                                         variant = ThemedButtonVariant.TEXT,
                                         modifier = Modifier.testTag("chat_logs_load_more_button"),
                                     ) {
-                                        Text("Load older entries (${window.totalMatchingCount - filtered.size} more)")
+                                        Text(
+                                            pluralStringResource(
+                                                R.plurals.social_logs_load_older_entries,
+                                                window.totalMatchingCount - filtered.size,
+                                                window.totalMatchingCount - filtered.size,
+                                            ),
+                                        )
                                     }
                                 }
                             }
@@ -949,12 +1299,12 @@ fun ChatLogHistorySheet(
                                     records = emptyList(),
                                     totalStoredCount = 0,
                                     totalMatchingCount = 0,
-                                    channels = listOf(ChatLogStore.CHANNEL_ALL to "All"),
+                                    channels = listOf(ChatLogStore.CHANNEL_ALL to context.getString(R.string.social_logs_channel_all)),
                                     hasMore = false,
                                 )
                             filtered = emptyList()
                             reloadRevision++
-                            statusMessage = "Cleared saved logs."
+                            statusMessage = context.getString(R.string.shell_logs_cleared)
                         }
                     },
                 ) { Text(stringResource(R.string.social_presence_and_logs_clear)) }
@@ -1026,7 +1376,7 @@ fun AltAccountSwitcherDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                ThemedSectionTitle("Presence Status")
+                ThemedSectionTitle(stringResource(R.string.social_presence_status_section))
                 ThemedButton(
                     onClick = {
                         onDismiss()
@@ -1050,7 +1400,7 @@ fun AltAccountSwitcherDialog(
             ) {
                 PresenceStatus.entries.forEach { st ->
                     ThemedHudChip(
-                        label = st.label,
+                        label = st.localizedLabel(),
                         icon = st.icon(),
                         selected = presence.status == st,
                         role = Role.RadioButton,
@@ -1061,7 +1411,7 @@ fun AltAccountSwitcherDialog(
             }
 
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-            ThemedSectionTitle("Saved Accounts")
+            ThemedSectionTitle(stringResource(R.string.shell_login_saved_accounts))
 
             biometricSwitchError?.let { errText ->
                 Text(
@@ -1197,7 +1547,7 @@ private fun SavedAccountRow(
     val cs = MaterialTheme.colorScheme
     Surface(
         shape = cardShape,
-        color = if (isActive) cs.primaryContainer.copy(alpha = 0.45f) else cs.surfaceContainerHigh.copy(alpha = 0.7f),
+        color = if (isActive) cs.subtleContainerTint(ContainerTone.PRIMARY) else cs.surfaceContainerHigh.copy(alpha = 0.7f),
         border = BorderStroke(borderWidth, if (isActive) cs.primary else cs.outlineVariant.copy(alpha = 0.5f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1222,7 +1572,11 @@ private fun SavedAccountRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = if (isActive) "$gridLabel · Active" else gridLabel,
+                        text = if (isActive) {
+                            stringResource(R.string.social_accounts_grid_active, gridLabel)
+                        } else {
+                            gridLabel
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isActive) cs.primary else cs.onSurfaceVariant,
                         maxLines = 1,
@@ -1231,7 +1585,7 @@ private fun SavedAccountRow(
                     if (hasSavedPassword) {
                         Icon(
                             imageVector = Icons.Filled.Key,
-                            contentDescription = "Saved password",
+                            contentDescription = stringResource(R.string.social_accounts_saved_password_cd),
                             tint = cs.primary,
                             modifier = Modifier.size(12.dp),
                         )
@@ -1257,7 +1611,7 @@ private fun SavedAccountRow(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
-                    contentDescription = "Remove ${profile.residentName}",
+                    contentDescription = stringResource(R.string.social_accounts_remove_resident_cd, profile.residentName),
                     tint = cs.onSurfaceVariant,
                 )
             }
@@ -1269,21 +1623,63 @@ internal fun buildChatLogShareIntent(
     context: Context,
     uri: Uri,
     subject: String,
-    chooserTitle: CharSequence = "Share chat logs",
+    chooserTitle: CharSequence? = null,
     addNewTaskFlag: Boolean = context !is Activity,
 ): Intent {
+    val resolvedChooserTitle =
+        chooserTitle ?: context.getString(R.string.social_logs_share_chooser_title)
     val shareIntent =
         Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, subject)
             putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newUri(context.contentResolver, chooserTitle, uri)
+            clipData = ClipData.newUri(context.contentResolver, resolvedChooserTitle, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-    return Intent.createChooser(shareIntent, chooserTitle).apply {
+    return Intent.createChooser(shareIntent, resolvedChooserTitle).apply {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         if (addNewTaskFlag) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
+}
+
+internal const val CHAT_LOG_CHANNELS_MAX_INLINE = 6
+
+/**
+ * Splits [ChatLogHistorySheet] channel entries into bounded inline chips (capped at [maxInline])
+ * and overflow entries for [ThemedOverflowActionMenu], always keeping both
+ * [ChatLogStore.CHANNEL_ALL] and [selectedChannel] visible inline when present.
+ */
+internal fun partitionChatLogChannelIndices(
+    channels: List<Pair<String, String>>,
+    selectedChannel: String,
+    maxInline: Int = CHAT_LOG_CHANNELS_MAX_INLINE,
+): PartitionedSwitcherIndices {
+    val totalCount = channels.size
+    if (totalCount <= 0) {
+        return PartitionedSwitcherIndices(inline = emptyList(), overflow = emptyList())
+    }
+    val allIndices = (0 until totalCount).toList()
+    if (maxInline <= 0 || totalCount <= maxInline) {
+        return PartitionedSwitcherIndices(inline = allIndices, overflow = emptyList())
+    }
+    val allChannelIndex = channels.indexOfFirst { it.first == ChatLogStore.CHANNEL_ALL }.takeIf { it >= 0 }
+    val selectedIndex = channels.indexOfFirst { it.first == selectedChannel }.takeIf { it >= 0 }
+    val pinned = buildList {
+        if (allChannelIndex != null) add(allChannelIndex)
+        if (selectedIndex != null && selectedIndex != allChannelIndex) add(selectedIndex)
+    }
+    val inline = allIndices.take(maxInline).toMutableList()
+    for (pinnedIdx in pinned) {
+        if (pinnedIdx !in inline) {
+            val replacePos = inline.indexOfLast { it !in pinned }
+            if (replacePos >= 0) {
+                inline[replacePos] = pinnedIdx
+            }
+        }
+    }
+    val inlineSet = inline.toSet()
+    val overflow = allIndices.filterNot { it in inlineSet }
+    return PartitionedSwitcherIndices(inline = inline, overflow = overflow)
 }

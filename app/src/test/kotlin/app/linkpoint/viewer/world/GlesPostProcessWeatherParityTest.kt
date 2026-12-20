@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.diagnostics.RenderDebugFilter
 import app.linkpoint.core.env.AuroraAtmosphere
 import app.linkpoint.core.env.DynamicSH
@@ -11,18 +12,21 @@ import app.linkpoint.core.env.WeatherPreset
 import app.linkpoint.core.scene.CameraPose
 import app.linkpoint.core.scene.CinematicLook
 import app.linkpoint.core.scene.CinematicLookSettings
+import app.linkpoint.core.scene.DofFocusMode
 import app.linkpoint.core.scene.PhotoLookFilter
 import app.linkpoint.core.scene.StudioBackdropMode
 import app.linkpoint.core.scene.ToneMapperCurve
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.ui.PhototoolsCapabilityMode
 import app.linkpoint.viewer.ui.resolvePhototoolsBackendCapability
+import app.linkpoint.viewer.world.gles.GLES_GOD_RAYS_MIN_STRENGTH
 import app.linkpoint.viewer.world.gles.GlesPostBloomPass
 import app.linkpoint.viewer.world.gles.GlesShaderCatalog
 import app.linkpoint.viewer.world.gles.GlesShaderProgramId
 import app.linkpoint.viewer.world.gles.modulateSunLightForLightning
 import app.linkpoint.viewer.world.gles.resolveEffectiveGlesRenderFilter
 import app.linkpoint.viewer.world.gles.resolveGlesClearColor
+import app.linkpoint.viewer.world.gles.shouldDrawGlesGodRays
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -106,11 +110,100 @@ class GlesPostProcessWeatherParityTest {
         assertEquals(0.1f, uniforms.cameraNear, 1e-4f)
         assertEquals(1000f, uniforms.cameraFar, 1e-4f)
 
-        // Tone mapper curve mapping for all four curves.
+        // Tone mapper curve mapping for all eight curves.
         assertEquals(GlesPostBloomPass.TONE_MAPPER_NEUTRAL, GlesPostBloomPass.toneMapperId(ToneMapperCurve.NEUTRAL))
         assertEquals(GlesPostBloomPass.TONE_MAPPER_ACES, GlesPostBloomPass.toneMapperId(ToneMapperCurve.ACES))
         assertEquals(GlesPostBloomPass.TONE_MAPPER_FILMIC, GlesPostBloomPass.toneMapperId(ToneMapperCurve.FILMIC))
         assertEquals(GlesPostBloomPass.TONE_MAPPER_LINEAR, GlesPostBloomPass.toneMapperId(ToneMapperCurve.LINEAR))
+        assertEquals(GlesPostBloomPass.TONE_MAPPER_AGX, GlesPostBloomPass.toneMapperId(ToneMapperCurve.AGX))
+        assertEquals(GlesPostBloomPass.TONE_MAPPER_AGX_PUNCHY, GlesPostBloomPass.toneMapperId(ToneMapperCurve.AGX_PUNCHY))
+        assertEquals(GlesPostBloomPass.TONE_MAPPER_AGX_GOLDEN, GlesPostBloomPass.toneMapperId(ToneMapperCurve.AGX_GOLDEN))
+        assertEquals(GlesPostBloomPass.TONE_MAPPER_PBR_NEUTRAL, GlesPostBloomPass.toneMapperId(ToneMapperCurve.PBR_NEUTRAL))
+    }
+
+    @Test
+    fun postBloomUniformsTrackAutoFocusFreezeLockedAndRespectGuards() {
+        val aurora = sampleAuroraFrame(bloomEnabled = false)
+
+        // AUTO mode uses live camera target distance on GLES3.
+        val autoGrade = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusMode = DofFocusMode.AUTO,
+                dofFocusDistanceMeters = 4.0f,
+            ),
+        )
+        val autoUniforms = GlesPostBloomPass.resolveUniforms(
+            frame = aurora,
+            grade = autoGrade,
+            isEs3 = true,
+            depthTexAvailable = true,
+            batterySaverEnabled = false,
+            cameraTargetDistanceMeters = 3.4f,
+        )
+        assertTrue(autoUniforms.dofActive)
+        assertEquals(3.4f, autoUniforms.dofFocusDistanceMeters, 1e-4f)
+
+        // LOCKED mode keeps frozen distance regardless of camera target distance.
+        val lockedGrade = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusMode = DofFocusMode.LOCKED,
+                dofFocusDistanceMeters = 3.4f,
+            ),
+        )
+        val lockedUniforms = GlesPostBloomPass.resolveUniforms(
+            frame = aurora,
+            grade = lockedGrade,
+            isEs3 = true,
+            depthTexAvailable = true,
+            batterySaverEnabled = false,
+            cameraTargetDistanceMeters = 14.0f,
+        )
+        assertTrue(lockedUniforms.dofActive)
+        assertEquals(3.4f, lockedUniforms.dofFocusDistanceMeters, 1e-4f)
+
+        // MANUAL mode keeps explicit manual slider distance.
+        val manualGrade = CinematicLook.resolve(
+            CinematicLookSettings(
+                dofEnabled = true,
+                dofFocusMode = DofFocusMode.MANUAL,
+                dofFocusDistanceMeters = 9.0f,
+            ),
+        )
+        val manualUniforms = GlesPostBloomPass.resolveUniforms(
+            frame = aurora,
+            grade = manualGrade,
+            isEs3 = true,
+            depthTexAvailable = true,
+            batterySaverEnabled = false,
+            cameraTargetDistanceMeters = 2.0f,
+        )
+        assertTrue(manualUniforms.dofActive)
+        assertEquals(9.0f, manualUniforms.dofFocusDistanceMeters, 1e-4f)
+
+        // Battery saver and GLES2 fallback remain no-ops (dofActive = false, ignores live target).
+        val batterySaverUniforms = GlesPostBloomPass.resolveUniforms(
+            frame = aurora,
+            grade = autoGrade,
+            isEs3 = true,
+            depthTexAvailable = true,
+            batterySaverEnabled = true,
+            cameraTargetDistanceMeters = 12.0f,
+        )
+        assertFalse(batterySaverUniforms.dofActive)
+        assertEquals(autoGrade.dofFocusDistanceMeters, batterySaverUniforms.dofFocusDistanceMeters, 1e-4f)
+
+        val gles2Uniforms = GlesPostBloomPass.resolveUniforms(
+            frame = aurora,
+            grade = autoGrade,
+            isEs3 = false,
+            depthTexAvailable = false,
+            batterySaverEnabled = false,
+            cameraTargetDistanceMeters = 12.0f,
+        )
+        assertFalse(gles2Uniforms.dofActive)
+        assertEquals(autoGrade.dofFocusDistanceMeters, gles2Uniforms.dofFocusDistanceMeters, 1e-4f)
     }
 
     @Test
@@ -291,17 +384,17 @@ class GlesPostProcessWeatherParityTest {
         for (useEs3 in listOf(true, false)) {
             val label = if (useEs3) "ES3" else "ES2"
             val postBloom = GlesShaderCatalog.shaderPair(GlesShaderProgramId.POST_BLOOM, useEs3 = useEs3)
-            assertTrue(
-                "$label POST_BLOOM must include applyToneMap",
-                postBloom.fragmentSource.contains("applyToneMap("),
-            )
-            assertTrue(
-                "$label POST_BLOOM must include applyCinematicGrade",
-                postBloom.fragmentSource.contains("applyCinematicGrade("),
-            )
-            assertTrue("$label POST_BLOOM must include computeCoc", postBloom.fragmentSource.contains("computeCoc("))
-            assertTrue("$label POST_BLOOM must include filmicCurve", postBloom.fragmentSource.contains("filmicCurve("))
-            assertTrue("$label POST_BLOOM must include neutralTone", postBloom.fragmentSource.contains("neutralTone("))
+            for (fn in listOf(
+                "applyToneMap(",
+                "applyCinematicGrade(",
+                "computeCoc(",
+                "filmicCurve(",
+                "neutralTone(",
+                "agxTone(",
+                "pbrNeutralTone(",
+            )) {
+                assertTrue("$label POST_BLOOM must include $fn", postBloom.fragmentSource.contains(fn))
+            }
 
             val weather = GlesShaderCatalog.shaderPair(GlesShaderProgramId.WEATHER_PRECIP, useEs3 = useEs3)
             assertTrue("$label WEATHER_PRECIP VS must read aSeed", weather.vertexSource.contains("aSeed"))
@@ -450,5 +543,192 @@ class GlesPostProcessWeatherParityTest {
                 0.04,
             )
         }
+    }
+
+    @Test
+    fun glesGodRaysGateAllowsMonoAndDisablesCubemapStereoBackdropIsolationLowStrengthAndBlockedPost() {
+        // Mono pass with sky visible, valid god-ray strength, and optional post enabled.
+        assertTrue(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+                allowOptionalPostFx = true,
+                gpuOverloaded = false,
+            ),
+        )
+
+        // 360-degree cubemap capture and side-by-side stereo passes disable screen-space overlays.
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = false,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.HIGH_END,
+                allowOptionalPostFx = true,
+                gpuOverloaded = false,
+            ),
+        )
+
+        // Sky hidden, studio backdrop override, god-rays toggle off, or avatar/object isolation disable god rays.
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = false,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = true,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = false,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = 42L,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+
+        // Threshold boundary: strength at or below 0.004f (or NaN) disables god rays; just above enables them.
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = GLES_GOD_RAYS_MIN_STRENGTH,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = Float.NaN,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertTrue(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = GLES_GOD_RAYS_MIN_STRENGTH + 0.0001f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+
+        // Optional post-processing gates: Battery Saver, CONSTRAINED tier, governor budget, GPU overload.
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = true,
+                deviceTier = DeviceTier.STANDARD,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.CONSTRAINED,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+                allowOptionalPostFx = false,
+            ),
+        )
+        assertFalse(
+            shouldDrawGlesGodRays(
+                allowScreenSpaceOverlays = true,
+                showSky = true,
+                studioOverride = false,
+                showGodRays = true,
+                isolatedLocalId = null,
+                godRaysStrength = 0.25f,
+                batterySaverEnabled = false,
+                deviceTier = DeviceTier.STANDARD,
+                gpuOverloaded = true,
+            ),
+        )
     }
 }

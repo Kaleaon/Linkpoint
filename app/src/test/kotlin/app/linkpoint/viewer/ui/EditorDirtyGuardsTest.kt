@@ -56,10 +56,78 @@ class EditorDirtyGuardsTest {
         assertFalse(NotecardEditorLogic.hasUnsavedEdits(createMode, "  New Notecard  ", ""))
         assertTrue(NotecardEditorLogic.hasUnsavedEdits(createMode, "Custom Title", ""))
         assertTrue(NotecardEditorLogic.hasUnsavedEdits(createMode, "New Notecard", "Draft line"))
+        assertTrue(NotecardEditorLogic.hasUnsavedEdits(createMode, "New Notecard", "", attachmentsChanged = true))
 
-        // Edit mode: clean when body matches initialText, dirty otherwise.
+        // Edit mode: clean when body matches initialText and attachments are unchanged, dirty otherwise.
         assertFalse(NotecardEditorLogic.hasUnsavedEdits(editMode, "Test Item", "Hello world"))
         assertTrue(NotecardEditorLogic.hasUnsavedEdits(editMode, "Test Item", "Hello world!"))
+        assertTrue(NotecardEditorLogic.hasUnsavedEdits(editMode, "Test Item", "Hello world", attachmentsChanged = true))
+
+        // Save gate: adding or removing attachments enables Save in Edit mode.
+        assertFalse(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world",
+                initialBody = "Hello world",
+                saving = false,
+                attachmentsChanged = false,
+            ),
+        )
+        assertTrue(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world",
+                initialBody = "Hello world",
+                saving = false,
+                attachmentsChanged = true,
+            ),
+        )
+        assertFalse(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world",
+                initialBody = "Hello world",
+                saving = true,
+                attachmentsChanged = true,
+            ),
+        )
+        // Size ceiling and connection guards.
+        assertTrue(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world!",
+                initialBody = "Hello world",
+                saving = false,
+                byteCount = 65_536,
+                isConnected = true,
+            ),
+        )
+        assertFalse(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world!",
+                initialBody = "Hello world",
+                saving = false,
+                byteCount = 65_537,
+                isConnected = true,
+            ),
+        )
+        assertFalse(
+            InventoryActionLogic.canSaveNotecard(
+                isCreate = false,
+                title = "Test Item",
+                body = "Hello world!",
+                initialBody = "Hello world",
+                saving = false,
+                byteCount = 12,
+                isConnected = false,
+            ),
+        )
 
         // Dismiss action: saving always blocks; dirty prompts; clean dismisses immediately.
         assertEquals(
@@ -237,16 +305,25 @@ class EditorDirtyGuardsTest {
         assertTrue(controller.state.value.hasAnyDirty)
         assertTrue(dirtyFlags.last())
 
-        // Snapshot + Revert + Undo restores exact prior state and dirty flag.
-        val snapshot = controller.state.value.snapshot()
+        // Slot snapshot + Revert + Undo restores SHAPE prior state and dirty flag.
+        val preRevertState = controller.state.value
+        val preRevertWearable = preRevertState.activeWearableFor(WearableType.SHAPE)
+        val preRevertParams = preRevertState.params.copyOf()
+        val wasShapeDirty = preRevertState.hasDirtyLayerInSlot(WearableType.SHAPE)
         val _ = controller.onRevert()
         assertFalse(controller.state.value.hasAnyDirty)
         assertEquals(baselineHeightByte, controller.state.value.params[VisualParams.IDX_HEIGHT])
         assertFalse(dirtyFlags.last())
 
-        controller.restoreStateSnapshot(snapshot)
-        assertTrue(controller.state.value.hasAnyDirty)
-        assertEquals(editedParams[VisualParams.IDX_HEIGHT], controller.state.value.params[VisualParams.IDX_HEIGHT])
+        val restoredAfterRevert = controller.restoreSlotSnapshot(
+            slot = WearableType.SHAPE,
+            previousWearable = preRevertWearable,
+            previousParams = preRevertParams,
+            wasSlotDirty = wasShapeDirty,
+        )
+        assertTrue(restoredAfterRevert.hasAnyDirty)
+        assertTrue(restoredAfterRevert.isSlotDirty(WearableType.SHAPE))
+        assertEquals(editedParams[VisualParams.IDX_HEIGHT], restoredAfterRevert.params[VisualParams.IDX_HEIGHT])
         assertTrue(dirtyFlags.last())
 
         // Discard slot + Undo via restoreSlotSnapshot restores wearable, params, and dirty flag.
@@ -298,12 +375,12 @@ class EditorDirtyGuardsTest {
         val outfitsSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt")
         val hostSrc = readAppSource("src/main/kotlin/app/linkpoint/viewer/ViewerHost.kt")
 
-        // Requirement 1: NotecardEditorDialog dirty guard & embedded item preservation notice
+        // Requirement 1: NotecardEditorDialog dirty guard & interactive embedded attachments section
         assertTrue(notecardSrc.contains("NotecardEditorLogic.hasUnsavedEdits"))
         assertTrue(notecardSrc.contains("ConfirmDestructiveDialog("))
         assertTrue(notecardSrc.contains("\"notecard_discard_confirm\""))
-        assertTrue(notecardSrc.contains("embeddedItemsBlock = mode.embeddedItemsBlock"))
-        assertTrue(notecardSrc.contains("\"notecard_editor_embedded_items_notice\""))
+        assertTrue(notecardSrc.contains("NotecardParser.serializeEmbeddedItems"))
+        assertTrue(notecardSrc.contains("\"notecard_editor_attachments_section\""))
 
         // Requirement 2: InventoryPropertiesSheet dirty guard + swipe confirmValueChange
         assertTrue(dialogsSrc.contains("InventoryPropertiesEditorLogic.isDirty"))
@@ -315,21 +392,31 @@ class EditorDirtyGuardsTest {
         val revertFn = studioSrc.substringAfter("fun handleRevert()").substringBefore("fun handleResetNeutral()")
         assertTrue("handleRevert must show undo snackbar", revertFn.contains("showUndoSnackbar("))
         val sheetFn = studioSrc.substringAfter("fun BodyShapeStudioSheet(")
-        assertTrue("BodyShapeStudioSheet must check editorState.hasAnyDirty", sheetFn.contains("editorState.hasAnyDirty"))
+        assertTrue(
+            "BodyShapeStudioSheet must scope close guard to SHAPE and revert only shape edits",
+            listOf("host.appearanceDraft.state.value.hasDirtyLayerInSlot(WearableType.SHAPE)", "host.appearanceDraft.onRevert()")
+                .all { sheetFn.contains(it) },
+        )
         assertTrue("BodyShapeStudioSheet must show ConfirmDestructiveDialog", sheetFn.contains("ConfirmDestructiveDialog("))
         assertTrue("BodyShapeStudioSheet must revert scene preview on discard", sheetFn.contains("applyShapePreviewToScene("))
 
         // Requirement 4: Hoisted shape state in ViewerHost + AppearanceEditorTab discard undo + no DisposableEffect bug
         assertTrue(hostSrc.contains("val appearanceDraft = AppearanceDraftController("))
         assertTrue(hostSrc.contains("setSessionEditingDirty = session::setAppearanceEditingDirty"))
-        assertTrue(outfitsSrc.contains("host.appearanceDraft.state.collectAsState()"))
-        assertTrue(studioSrc.contains("host.appearanceDraft.state.collectAsState()"))
+        assertTrue(
+            listOf(outfitsSrc, studioSrc)
+                .all { it.contains("host.appearanceDraft.state.collectAsState()") },
+        )
         assertFalse(
             "AppearanceEditorTab must not rely on DisposableEffect to clear appearanceEditingDirty",
             outfitsSrc.contains("setAppearanceEditingDirty"),
         )
         val discardFn = outfitsSrc.substringAfter("fun discardCurrentSlot()").substringBefore("val groupedSliders")
-        assertTrue("discardCurrentSlot must show undo snackbar", discardFn.contains("showUndoSnackbar("))
-        assertTrue("discardCurrentSlot must restore via restoreSlotSnapshot", discardFn.contains("restoreSlotSnapshot("))
+        assertTrue("discardCurrentSlot must delegate to discardAppearanceEditorSlot", discardFn.contains("discardAppearanceEditorSlot("))
+        val discardHelper = outfitsSrc.substringAfter("private fun discardAppearanceEditorSlot(")
+        assertTrue(
+            "discardAppearanceEditorSlot must show undo snackbar and restore via restoreSlotSnapshot",
+            listOf("showUndoSnackbar(", "restoreSlotSnapshot(").all { discardHelper.contains(it) },
+        )
     }
 }

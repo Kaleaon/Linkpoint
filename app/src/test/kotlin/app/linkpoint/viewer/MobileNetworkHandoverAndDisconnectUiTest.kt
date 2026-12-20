@@ -115,6 +115,24 @@ class MobileNetworkHandoverAndDisconnectUiTest {
     }
 
     @Test
+    fun kickedDisconnectBannerIsAcknowledgeOnly() {
+        val kicked = disconnectBannerActions(kicked = true, hasRetainedChat = true)
+        assertFalse(kicked.showReconnect)
+        assertFalse(kicked.showDismiss)
+        assertTrue(kicked.showAcknowledge)
+        assertFalse(kicked.showViewChat)
+
+        val dropped = disconnectBannerActions(kicked = false, hasRetainedChat = true)
+        assertTrue(dropped.showReconnect)
+        assertTrue(dropped.showDismiss)
+        assertFalse(dropped.showAcknowledge)
+        assertTrue(dropped.showViewChat)
+        assertFalse(disconnectBannerActions(kicked = false, hasRetainedChat = false).showViewChat)
+        assertFalse(DisconnectNotice(reason = "x").kicked)
+        assertTrue(DisconnectNotice(reason = "x", kicked = true).kicked)
+    }
+
+    @Test
     fun shellsAndScreensExposeRecoveryBannersCancelAndReconnectControls() {
         val rootDir =
             listOf(File("."), File("..")).first {

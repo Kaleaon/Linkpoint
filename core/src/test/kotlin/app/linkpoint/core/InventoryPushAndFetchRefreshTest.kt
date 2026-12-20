@@ -3,7 +3,11 @@ package app.linkpoint.core
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.InventoryFolder
+import app.linkpoint.core.model.ObjectInspectInfo
+import app.linkpoint.core.model.ObjectPermissionsLogic
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.TaskInventoryItem
+import app.linkpoint.core.model.TaskInventoryLoadState
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
@@ -13,6 +17,7 @@ import app.linkpoint.core.net.Msg
 import app.linkpoint.core.net.Outgoing
 import app.linkpoint.core.net.WireReader
 import app.linkpoint.core.net.WireWriter
+import app.linkpoint.core.scene.SimObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -436,11 +441,11 @@ class InventoryPushAndFetchRefreshTest {
                 objectsId in it.loaded
             }
 
-            // 2. buyObject marks destination folder stale
-            session.fetchInventoryFolder(objectsId)
-            assertTrue(objectsId in session.inventory.value.loaded)
+            // 2. buyObject (Copy) marks destination folder (Received Items) stale
+            session.fetchInventoryFolder(receivedId)
+            assertTrue(receivedId in session.inventory.value.loaded)
             session.buyObject(localId = 1002L, saleType = 2, salePrice = 0, objectName = "Free Chair")
-            assertFalse("buyObject should invalidate Objects folder", objectsId in session.inventory.value.loaded)
+            assertFalse("buyObject(Copy) should invalidate Received Items folder", receivedId in session.inventory.value.loaded)
 
             // 3. copyTaskInventoryToFolder marks target folder stale
             assertTrue(notecardsId in session.inventory.value.loaded)
@@ -1026,5 +1031,237 @@ class InventoryPushAndFetchRefreshTest {
             scope.cancel()
             sim.close()
         }
+    }
+
+    @Test
+    fun copyTaskInventoryToFolderInvalidatesSourceTaskInventoryCacheAndMarksDestFolderStale(): Unit = runBlocking {
+        val sim = FakeSim()
+        val seedUrl = "http://fake.local/seed"
+        val fetchCapUrl = "http://fake.local/fetch-descendents"
+        val http = object : Http {
+            override suspend fun get(
+                url: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ) = HttpResponse(404, ByteArray(0))
+
+            override suspend fun post(
+                url: String,
+                body: ByteArray,
+                contentType: String,
+                headers: Map<String, String>,
+                timeoutMs: Int,
+                maxResponseBytes: Int,
+            ): HttpResponse {
+                if (url == seedUrl) {
+                    return HttpResponse(200, Llsd.toXml(mapOf("FetchInventoryDescendents2" to fetchCapUrl)).toByteArray())
+                }
+                val req = Llsd.parseXml(body) as Map<*, *>
+                val folderReq = (req["folders"] as List<*>).first() as Map<*, *>
+                val fid = folderReq["folder_id"] as UUID
+                return HttpResponse(
+                    200,
+                    Llsd.toXml(
+                        mapOf(
+                            "folders" to listOf(
+                                mapOf(
+                                    "folder_id" to fid,
+                                    "version" to 2,
+                                    "descendents" to 0,
+                                    "categories" to emptyList<Any>(),
+                                    "items" to emptyList<Any>(),
+                                ),
+                            ),
+                        ),
+                    ).toByteArray(),
+                )
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val session = ViewerSession(http, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            session.connect(buildLogin(sim, seedUrl))
+            val _ = session.region.awaitState(what = "region") { it != null }
+            val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2") {
+                "FetchInventoryDescendents2" in it
+            }
+
+            session.fetchInventoryFolder(notecardsId)
+            assertTrue(notecardsId in session.inventory.value.loaded)
+
+            val sourceLocalId = 2042L
+            val sourceFullId = UUID.randomUUID()
+            session.scene.putForTest(SimObject(localId = sourceLocalId, fullId = sourceFullId, ownerId = sim.agent))
+
+            session.requestTaskInventory(sourceLocalId)
+            val _ = session.taskInventoryStates.awaitState(what = "task inventory loading") {
+                it[sourceFullId] == TaskInventoryLoadState.Loading
+            }
+            sim.inject(
+                Outgoing(
+                    Msg.ReplyTaskInventory,
+                    WireWriter()
+                        .uuid(sourceFullId)
+                        .s16(1)
+                        .str1("")
+                        .toByteArray(),
+                    true,
+                ),
+            )
+            val _ = session.taskInventoryStates.awaitState(what = "task inventory loaded") {
+                it[sourceFullId] is TaskInventoryLoadState.Loaded
+            }
+            assertTrue(sourceFullId in session.taskInventories.value)
+            assertTrue(sourceFullId in session.taskInventoryStates.value)
+
+            session.copyTaskInventoryToFolder(
+                localId = sourceLocalId,
+                folderId = notecardsId,
+                itemId = UUID.randomUUID(),
+            )
+
+            assertFalse(
+                "copyTaskInventoryToFolder must remove source object from taskInventories",
+                sourceFullId in session.taskInventories.value,
+            )
+            assertFalse(
+                "copyTaskInventoryToFolder must remove source object from taskInventoryStates",
+                sourceFullId in session.taskInventoryStates.value,
+            )
+            assertFalse(
+                "copyTaskInventoryToFolder must still mark destination folder stale",
+                notecardsId in session.inventory.value.loaded,
+            )
+        } finally {
+            session.logout()
+            scope.cancel()
+            sim.close()
+        }
+    }
+
+    @Test
+    fun evaluateTaskItemCopyEligibilityValidatesOwnershipCopyMaskAndMissingProperties() {
+        val agentId = UUID.randomUUID()
+        val otherId = UUID.randomUUID()
+        val groupId = UUID.randomUUID()
+        val objectId = UUID.randomUUID()
+
+        val copyableItem = TaskInventoryItem(
+            itemId = UUID.randomUUID(),
+            parentId = objectId,
+            assetId = UUID.randomUUID(),
+            name = "Copyable Notecard",
+            description = "",
+            assetType = 7,
+            invType = 7,
+            ownerMask = ObjectPermissionsLogic.PERM_COPY,
+            ownerId = agentId,
+        )
+        val noCopyItem = copyableItem.copy(
+            name = "No-Copy Gacha Item",
+            ownerMask = ObjectPermissionsLogic.PERM_TRANSFER,
+        )
+        val ownedProps = ObjectInspectInfo(
+            objectId = objectId,
+            ownerId = agentId,
+            ownerMask = ObjectPermissionsLogic.PERM_ALL,
+        )
+        val otherOwnerProps = ObjectInspectInfo(
+            objectId = objectId,
+            ownerId = otherId,
+            ownerMask = ObjectPermissionsLogic.PERM_ALL,
+        )
+        val unloadedProps = ObjectInspectInfo(objectId = objectId)
+        val groupOwnedModProps = ObjectInspectInfo(
+            objectId = objectId,
+            ownerId = null,
+            groupId = groupId,
+            groupMask = ObjectPermissionsLogic.PERM_MODIFY,
+        )
+
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.ELIGIBLE,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = ownedProps,
+                objectOwnerId = agentId,
+                item = copyableItem,
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.ELIGIBLE,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = null,
+                objectOwnerId = null,
+                item = copyableItem.copy(ownerId = null),
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.ELIGIBLE,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = unloadedProps,
+                objectOwnerId = null,
+                item = copyableItem.copy(ownerId = null),
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.NOT_OWNER,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = otherOwnerProps,
+                objectOwnerId = otherId,
+                item = copyableItem,
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.NOT_OWNER,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = null,
+                objectOwnerId = otherId,
+                item = copyableItem.copy(ownerId = null),
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.NOT_OWNER,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = ownedProps,
+                objectOwnerId = agentId,
+                item = copyableItem.copy(ownerId = otherId),
+                agentId = agentId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.ELIGIBLE,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = groupOwnedModProps,
+                objectOwnerId = null,
+                item = copyableItem.copy(ownerId = null),
+                agentId = agentId,
+                activeGroupId = groupId,
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.NOT_OWNER,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = groupOwnedModProps,
+                objectOwnerId = null,
+                item = copyableItem.copy(ownerId = null),
+                agentId = agentId,
+                activeGroupId = UUID.randomUUID(),
+            ),
+        )
+        assertEquals(
+            ObjectPermissionsLogic.TaskItemCopyEligibility.NO_COPY_PERMISSION,
+            ObjectPermissionsLogic.evaluateTaskItemCopyEligibility(
+                objectProperties = ownedProps,
+                objectOwnerId = agentId,
+                item = noCopyItem,
+                agentId = agentId,
+            ),
+        )
     }
 }

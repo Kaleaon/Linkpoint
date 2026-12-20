@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Flag
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,15 +46,22 @@ import app.linkpoint.core.scene.Vec3
 import app.linkpoint.viewer.BuildConfig
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.ui.components.ConfirmDiscardChangesDialog
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
+import app.linkpoint.viewer.ui.components.audioClickable
+import app.linkpoint.viewer.ui.components.linkpointExpandableSemantics
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
+import app.linkpoint.viewer.ui.components.themedEnabledState
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -101,15 +107,36 @@ fun ReportAbuseDialog(
     val scope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
     val hasScreenshotCap = remember(host.session) { host.session.hasAbuseReportScreenshotCapability() }
+    val targetKey = remember(target) {
+        "${target.abuserId}|${target.objectId}|${target.regionId}|${target.abuserName}|${target.objectName}"
+    }
 
-    var selectedCategory by remember(target) { mutableStateOf<AbuseReportCategory?>(null) }
-    var categoryMenuOpen by remember(target) { mutableStateOf(false) }
-    var summary by remember(target) { mutableStateOf("") }
-    var details by remember(target) { mutableStateOf("") }
-    var attachScreenshot by remember(target, hasScreenshotCap) { mutableStateOf(hasScreenshotCap) }
-    var isSubmitting by remember(target) { mutableStateOf(false) }
-    var submittedResult by remember(target) { mutableStateOf<AbuseReportResult?>(null) }
-    var errorMessage by remember(target) { mutableStateOf<String?>(null) }
+    var selectedCategory by rememberSaveable(targetKey) { mutableStateOf<AbuseReportCategory?>(null) }
+    var categoryMenuOpen by remember(targetKey) { mutableStateOf(false) }
+    var summary by rememberSaveable(targetKey) { mutableStateOf("") }
+    var details by rememberSaveable(targetKey) { mutableStateOf("") }
+    var attachScreenshot by rememberSaveable(targetKey, hasScreenshotCap) { mutableStateOf(hasScreenshotCap) }
+    var isSubmitting by remember(targetKey) { mutableStateOf(false) }
+    var submittedResult by remember(targetKey) { mutableStateOf<AbuseReportResult?>(null) }
+    var errorMessage by remember(targetKey) { mutableStateOf<String?>(null) }
+    val submitFailedMsg = stringResource(R.string.report_abuse_error_submit_failed)
+    var showDiscardConfirm by remember(targetKey) { mutableStateOf(false) }
+
+    val hasUnsavedDraft = submittedResult == null && (
+        selectedCategory != null ||
+            summary.isNotEmpty() ||
+            details.isNotEmpty() ||
+            attachScreenshot != hasScreenshotCap
+        )
+    val requestDismiss: () -> Unit = {
+        if (!isSubmitting) {
+            if (hasUnsavedDraft) {
+                showDiscardConfirm = true
+            } else {
+                onDismiss()
+            }
+        }
+    }
 
     DisposableEffect(host.worldInput) {
         onDispose { host.worldInput.textInputFocused = false }
@@ -147,7 +174,12 @@ fun ReportAbuseDialog(
         title = stringResource(R.string.report_abuse_title),
         subtitle = stringResource(R.string.report_abuse_subtitle),
         onDismissRequest = onDismiss,
-        canDismiss = !isSubmitting,
+        canDismiss = !isSubmitting && !hasUnsavedDraft,
+        onDismissBlocked = {
+            if (!isSubmitting && hasUnsavedDraft) {
+                showDiscardConfirm = true
+            }
+        },
         accentColor = cs.error,
         maxWidth = 540.dp,
         maxHeight = 680.dp,
@@ -196,6 +228,7 @@ fun ReportAbuseDialog(
             // Category selector
             ThemedSectionTitle(stringResource(R.string.report_abuse_category_label))
             Box(modifier = Modifier.fillMaxWidth()) {
+                val canSelectCategory = !isSubmitting && submittedResult == null
                 Surface(
                     color = cs.surfaceContainerHigh,
                     shape = MaterialTheme.shapes.small,
@@ -206,8 +239,13 @@ fun ReportAbuseDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)
-                        .clickable(
-                            enabled = !isSubmitting && submittedResult == null,
+                        .themedEnabledState(canSelectCategory)
+                        .linkpointExpandableSemantics(
+                            expanded = categoryMenuOpen,
+                            role = Role.DropdownList,
+                        )
+                        .audioClickable(
+                            enabled = canSelectCategory,
                             role = Role.DropdownList,
                         ) { categoryMenuOpen = true }
                         .testTag("report_abuse_category_selector"),
@@ -220,7 +258,7 @@ fun ReportAbuseDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = selectedCategory?.label
+                            text = selectedCategory?.let { stringResource(it.labelRes()) }
                                 ?: stringResource(R.string.report_abuse_category_placeholder),
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (selectedCategory != null) cs.onSurface else cs.onSurfaceVariant,
@@ -235,7 +273,7 @@ fun ReportAbuseDialog(
                         )
                     }
                 }
-                DropdownMenu(
+                ThemedDropdownMenu(
                     expanded = categoryMenuOpen,
                     onDismissRequest = { categoryMenuOpen = false },
                     modifier = Modifier
@@ -246,7 +284,7 @@ fun ReportAbuseDialog(
                         ThemedDropdownMenuItem(
                             text = {
                                 Text(
-                                    text = cat.label,
+                                    text = stringResource(cat.labelRes()),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             },
@@ -321,8 +359,9 @@ fun ReportAbuseDialog(
             }
 
             submittedResult?.let { res ->
+                val successColors = cs.opaqueContainerColors(ContainerTone.PRIMARY)
                 Surface(
-                    color = cs.primaryContainer.copy(alpha = 0.55f),
+                    color = successColors.container,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -338,13 +377,13 @@ fun ReportAbuseDialog(
                         Icon(
                             imageVector = Icons.Filled.CheckCircle,
                             contentDescription = null,
-                            tint = cs.primary,
+                            tint = successColors.content,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = res.message,
                             style = MaterialTheme.typography.bodySmall,
-                            color = cs.onPrimaryContainer,
+                            color = successColors.content,
                             modifier = Modifier.linkpointPoliteStatus(),
                         )
                     }
@@ -373,7 +412,7 @@ fun ReportAbuseDialog(
                 }
             } else {
                 ThemedButton(
-                    onClick = onDismiss,
+                    onClick = requestDismiss,
                     enabled = !isSubmitting,
                     variant = ThemedButtonVariant.TEXT,
                     modifier = Modifier
@@ -422,7 +461,7 @@ fun ReportAbuseDialog(
                             result.onSuccess { res ->
                                 submittedResult = res
                             }.onFailure { err ->
-                                errorMessage = err.message ?: "Failed to submit abuse report."
+                                errorMessage = err.message ?: submitFailedMsg
                             }
                         }
                     },
@@ -445,6 +484,18 @@ fun ReportAbuseDialog(
                 }
             }
         }
+    }
+
+    if (showDiscardConfirm && !isSubmitting) {
+        ConfirmDiscardChangesDialog(
+            onDiscard = {
+                showDiscardConfirm = false
+                onDismiss()
+            },
+            onKeepEditing = { showDiscardConfirm = false },
+            discardTestTag = "report_abuse_discard_confirm",
+            keepEditingTestTag = "report_abuse_discard_keep_editing",
+        )
     }
 }
 

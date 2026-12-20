@@ -45,7 +45,7 @@ import org.robolectric.annotation.Config
  *   is under [SEGMENTED_SUBVIEW_PANEL_SCROLL_THRESHOLD_DP] (360.dp), even on wide windows.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class FriendsHeaderAndSegmentedBarRobolectricTest {
 
     @get:Rule

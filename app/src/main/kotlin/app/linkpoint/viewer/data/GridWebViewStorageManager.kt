@@ -16,7 +16,10 @@ import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.cache.GridCacheKey
 import app.linkpoint.core.cache.PurgeResult
 import app.linkpoint.core.login.Grid
-import org.json.JSONObject
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
@@ -845,6 +848,27 @@ class GridWebViewStorageManager internal constructor(
             )
         }.getOrDefault(WebViewStorageSnapshot())
 
+        private val prefStoreJson = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        @Serializable
+        private data class PrefStoreRootDto(
+            val profile: PrefStoreProfileDto? = null,
+        )
+
+        @Serializable
+        private data class PrefStoreProfileDto(
+            val list: List<JsonElement> = emptyList(),
+        )
+
+        @Serializable
+        private data class PrefStoreProfileEntryDto(
+            val name: String = "",
+            val path: String = "",
+        )
+
         /**
          * Best-effort parser for Chromium Android WebView's `pref_store` profile registry
          * (`{"profile":{"list":[{"name":"grid_agni","path":"Profile 1"},...]}}`). Returns an
@@ -854,15 +878,16 @@ class GridWebViewStorageManager internal constructor(
             if (!prefStoreFile.isFile) return@runCatching emptyMap()
             val len = prefStoreFile.length()
             if (len <= 0L || len > MAX_PREF_STORE_BYTES) return@runCatching emptyMap()
-            val json = JSONObject(prefStoreFile.readText())
-            val profileObj = json.optJSONObject("profile") ?: return@runCatching emptyMap()
-            val list = profileObj.optJSONArray("list") ?: return@runCatching emptyMap()
+            val root = prefStoreJson.decodeFromString(PrefStoreRootDto.serializer(), prefStoreFile.readText())
+            val list = root.profile?.list ?: return@runCatching emptyMap()
             val mapping = LinkedHashMap<String, String>()
-            for (i in 0 until list.length()) {
-                val entry = list.optJSONObject(i) ?: continue
-                val name = entry.optString("name", "")
-                val path = entry.optString("path", "")
-                val gridKey = gridKeyFromProfileName(name) ?: continue
+            for (elem in list) {
+                if (elem !is JsonObject) continue
+                val entry = runCatching {
+                    prefStoreJson.decodeFromJsonElement(PrefStoreProfileEntryDto.serializer(), elem)
+                }.getOrNull() ?: continue
+                val gridKey = gridKeyFromProfileName(entry.name) ?: continue
+                val path = entry.path
                 if (path.isNotBlank() && '/' !in path && '\\' !in path && path != "." && path != "..") {
                     mapping[path] = gridKey
                 }

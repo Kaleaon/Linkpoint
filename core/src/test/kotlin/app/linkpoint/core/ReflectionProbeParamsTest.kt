@@ -268,4 +268,69 @@ class ReflectionProbeParamsTest {
         }
         assertEquals(1f, smoother.currentAmbiance, 1e-3f)
     }
+
+    @Test fun evaluatorHysteresisPreventsRapidTogglingAtProbeBoundaries() {
+        val scene = SceneStore()
+        // Two equal-sized adjacent rooms meeting at x = 10: Room A [0, 10], Room B [10, 20].
+        val roomA = SimObject(
+            localId = 101L,
+            position = Vec3(5f, 0f, 3f),
+            scale = Vec3(10f, 10f, 6f),
+            reflectionProbe = ReflectionProbeParams(ambiance = 0.1f, isBox = true),
+        )
+        val roomB = SimObject(
+            localId = 102L,
+            position = Vec3(15f, 0f, 3f),
+            scale = Vec3(10f, 10f, 6f),
+            reflectionProbe = ReflectionProbeParams(ambiance = 0.2f, isBox = true),
+        )
+        // Nested smaller booth inside Room B: [13, 17].
+        val innerBooth = SimObject(
+            localId = 103L,
+            position = Vec3(15f, 0f, 3f),
+            scale = Vec3(4f, 4f, 4f),
+            reflectionProbe = ReflectionProbeParams(ambiance = 0.0f, isBox = true),
+        )
+        scene.putForTest(roomA)
+        scene.putForTest(roomB)
+        scene.putForTest(innerBooth)
+
+        val margin = ReflectionProbeEvaluator.DEFAULT_HYSTERESIS_METERS // 0.25m
+
+        // 1. Inside Room A -> selects Room A.
+        var active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 9.5f, 0f, 3f, includeMirrors = false, previousProbeLocalId = null, hysteresisMeters = margin)
+        assertEquals(101L, active?.localId)
+
+        // 2. Jittering across doorway x = 10.0 (±0.15m) stays locked to Room A without oscillating.
+        for (x in floatArrayOf(10.05f, 9.95f, 10.15f, 9.90f, 10.20f)) {
+            active = ReflectionProbeEvaluator.findEnclosingProbe(scene, x, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+            assertEquals("Should stay in Room A at x=$x", 101L, active?.localId)
+        }
+
+        // 3. Stepping past the 0.25m hysteresis band switches cleanly to Room B.
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 10.30f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertEquals(102L, active?.localId)
+
+        // 4. Jittering back into Room A within 0.25m stays locked to Room B.
+        for (x in floatArrayOf(9.95f, 10.05f, 9.85f)) {
+            active = ReflectionProbeEvaluator.findEnclosingProbe(scene, x, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+            assertEquals("Should stay in Room B at x=$x", 102L, active?.localId)
+        }
+
+        // 5. Entering strictly smaller nested booth switches immediately to innerBooth.
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 13.05f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertEquals(103L, active?.localId)
+
+        // 6. Jittering just outside innerBooth (within 0.25m) stays in innerBooth; moving past margin returns to Room B.
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 12.90f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertEquals(103L, active?.localId)
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 12.70f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertEquals(102L, active?.localId)
+
+        // 7. Exiting Room B to outdoors (x > 20): stays in Room B within 0.25m, exits to null past 20.25m.
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 20.15f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertEquals(102L, active?.localId)
+        active = ReflectionProbeEvaluator.findEnclosingProbe(scene, 20.30f, 0f, 3f, includeMirrors = false, previousProbeLocalId = active?.localId, hysteresisMeters = margin)
+        assertNull(active)
+    }
 }

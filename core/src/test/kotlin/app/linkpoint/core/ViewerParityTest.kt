@@ -926,6 +926,9 @@ class ViewerParityTest {
     @Test
     fun concurrentMediaMapMutationsRemainThreadSafe(): Unit = runBlocking {
         FakeSim("MediaSim", 1000, 1001).use { sim ->
+            // Channel-backed EventQueue: the poll suspends until cancelled at
+            // logout/scope shutdown instead of sleeping and returning HTTP 499.
+            val eventQueue = ScriptedEventQueue()
             val http = FakeHttp { url, body ->
                 when {
                     url.endsWith("/seed") -> HttpResponse(
@@ -956,10 +959,7 @@ class ViewerParityTest {
                         HttpResponse(200, Llsd.toXml(resp).toByteArray())
                     }
 
-                    url.endsWith("/eq") -> {
-                        Thread.sleep(30)
-                        HttpResponse(499, ByteArray(0))
-                    }
+                    url.endsWith("/eq") -> eventQueue.pollResponse()
 
                     else -> HttpResponse(404, ByteArray(0))
                 }

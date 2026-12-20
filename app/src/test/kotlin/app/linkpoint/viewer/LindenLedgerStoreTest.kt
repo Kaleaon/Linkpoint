@@ -169,6 +169,38 @@ class LindenLedgerStoreTest {
     }
 
     @Test
+    fun blankClearGridNeverPurgesDefaultGridHistory() {
+        val root = tempFolder.newFolder("linden_ledger_blank_clear")
+        val defaultAccount = canonicalAccount("default", 'd')
+        val agniAccount = canonicalAccount("agni", 'e')
+        val store = LindenLedgerStore(root)
+        val record = LindenLedgerRecord(
+            recordKey = "run_blank_1",
+            direction = PaymentDirection.OUTGOING,
+            status = PaymentStatus.CONFIRMED,
+            targetId = null,
+            targetName = "Vendor",
+            isResident = false,
+            amount = 10,
+            timestampMs = 1_700_000_000_000L,
+        )
+        val _ = store.upsert(defaultAccount, record)
+        val _ = store.upsert(agniAccount, record)
+
+        // Blank names no grid; it must not resolve to the default
+        // grid's directory and delete its accounts' history.
+        store.clearGrid("")
+        store.clearGrid("   ")
+        assertEquals(1, store.loadAll(defaultAccount).size)
+        assertEquals(1, store.loadAll(agniAccount).size)
+
+        // Naming the default grid explicitly still purges only it.
+        store.clearGrid("default")
+        assertTrue(store.loadAll(defaultAccount).isEmpty())
+        assertEquals(1, store.loadAll(agniAccount).size)
+    }
+
+    @Test
     fun exportsValidUtf8CsvWithExpectedColumnsAndEscaping() {
         val notices = listOf(
             PaymentNotice(

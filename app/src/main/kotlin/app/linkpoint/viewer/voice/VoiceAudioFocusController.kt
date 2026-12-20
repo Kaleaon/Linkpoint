@@ -24,6 +24,7 @@ enum class VoiceAudioRouteKind {
     SPEAKER,
     EARPIECE,
     BLUETOOTH,
+    HEARING_AID,
     WIRED_HEADSET,
     USB_HEADSET,
 }
@@ -34,9 +35,10 @@ data class VoiceAudioRoute(
     val kind: VoiceAudioRouteKind,
     val productName: String? = null,
 ) {
-    /** True when audio is routed to an external headset/earbuds where head-tracked spatial voice is safe. */
+    /** True when audio is routed to an external headset/earbuds/hearing aid where head-tracked spatial voice is safe. */
     val isHeadset: Boolean
         get() = kind == VoiceAudioRouteKind.BLUETOOTH ||
+            kind == VoiceAudioRouteKind.HEARING_AID ||
             kind == VoiceAudioRouteKind.WIRED_HEADSET ||
             kind == VoiceAudioRouteKind.USB_HEADSET
 }
@@ -119,8 +121,23 @@ class VoiceAudioFocusController internal constructor(
     private var observedHeadsetDeviceTypes: Set<Int>? = null
 
     @Volatile
+    private var telecomManaged: Boolean = false
+
+    @Volatile
+    private var telecomRouteSelector: ((Int) -> Boolean)? = null
+
+    @Volatile
+    private var telecomResumeRequester: (() -> Boolean)? = null
+
+    @Volatile
+    private var rawFocusActive: Boolean = false
+
+    @Volatile
     var isFocusMuted: Boolean = false
         private set
+
+    val isTelecomManaged: Boolean
+        get() = telecomManaged
 
     @Volatile
     var isFocusDucked: Boolean = false
@@ -141,11 +158,97 @@ class VoiceAudioFocusController internal constructor(
         get() = acquired.get()
 
     /**
+     * Marks whether Android Telecom currently owns communication audio mode, focus, and endpoint
+     * routing for the active voice call.
+     *
+     * When transitioning into Telecom ownership while raw AudioManager focus is held, raw focus
+     * and listeners are released cleanly without disrupting the active lease.
+     */
+    fun setTelecomManaged(managed: Boolean) {
+        if (telecomManaged == managed) return
+        telecomManaged = managed
+        if (managed) {
+            if (rawFocusActive) {
+                releaseRawAudioManagerResources(externalLoss = false)
+            }
+            if (acquired.get()) {
+                val _ = runCatching { bridge.setTelecomVoiceActive(true) }
+            }
+        } else {
+            val _ = runCatching { bridge.setTelecomVoiceActive(false) }
+            if (acquired.get() && !rawFocusActive) {
+                val wasFocusMuted = isFocusMuted
+                val granted = acquireRawAudioManagerResources()
+                if (granted && wasFocusMuted) {
+                    onFocusRestored()
+                }
+            }
+        }
+    }
+
+    /** Registers the Telecom endpoint-selection delegate used while [isTelecomManaged] is true. */
+    fun setTelecomRouteSelector(selector: ((Int) -> Boolean)?) {
+        telecomRouteSelector = selector
+    }
+
+    /** Registers the Telecom call-resume delegate used while [isTelecomManaged] is true. */
+    fun setTelecomResumeRequester(requester: (() -> Boolean)?) {
+        telecomResumeRequester = requester
+    }
+
+    /**
+     * Projects Telecom `CallControlScope` endpoints into [routingState] while Telecom owns routing.
+     */
+    fun updateTelecomRoutingState(
+        availableRoutes: List<VoiceAudioRoute>,
+        activeRoute: VoiceAudioRoute?,
+    ) {
+        if (!telecomManaged) return
+        activeCommunicationDeviceType = activeRoute?.deviceType
+        _routingState.value = VoiceAudioRoutingState(
+            availableRoutes = availableRoutes,
+            activeRoute = activeRoute,
+            userPreferredDeviceType = userPreferredDeviceType,
+            defaultHandheldSpeaker = defaultHandheldSpeaker,
+        )
+    }
+
+    /**
+     * Applies Telecom call hold (`onSetInactive`) and resume (`onSetActive`) transitions without
+     * abandoning voice audio focus permanently.
+     */
+    fun onTelecomHoldChanged(held: Boolean) {
+        isFocusDucked = false
+        if (held) {
+            isFocusMuted = true
+            val _ = runCatching { bridge.setTelecomVoiceHeld(true) }
+            onFocusSuspended()
+        } else {
+            isFocusMuted = false
+            val _ = runCatching { bridge.setTelecomVoiceHeld(false) }
+            onFocusRestored()
+        }
+    }
+
+    /**
      * Acquire voice communication audio focus, set audio mode, and configure headset/speaker routing.
+     * When Android Telecom owns the active call, delegates OS focus/mode/routing to Telecom while
+     * coordinating app-local audio lanes via [AppAudioFocusCoordinator].
      * Idempotent when already acquired. Returns `true` when focus is held.
      */
     fun acquire(): Boolean {
         if (!acquired.compareAndSet(false, true)) return !isFocusMuted
+        if (telecomManaged) {
+            isFocusMuted = false
+            isFocusDucked = false
+            routingSuspended = false
+            val _ = runCatching { bridge.setTelecomVoiceActive(true) }
+            return true
+        }
+        return acquireRawAudioManagerResources()
+    }
+
+    private fun acquireRawAudioManagerResources(): Boolean {
         previousAudioMode = bridge.getMode()
         if (sdkInt < Build.VERSION_CODES.S) {
             previousSpeakerphoneOn = bridge.isSpeakerphoneOn()
@@ -157,9 +260,11 @@ class VoiceAudioFocusController internal constructor(
             isFocusMuted = true
             isFocusDucked = false
             routingSuspended = false
+            rawFocusActive = false
             acquired.set(false)
             return false
         }
+        rawFocusActive = true
         isFocusMuted = false
         isFocusDucked = false
         routingSuspended = false
@@ -169,7 +274,7 @@ class VoiceAudioFocusController internal constructor(
         if (sdkInt >= Build.VERSION_CODES.S) {
             val _ = runCatching {
                 bridge.registerCommunicationDeviceListener { type ->
-                    if (acquired.get() && !isFocusMuted) {
+                    if (acquired.get() && rawFocusActive && !isFocusMuted) {
                         activeCommunicationDeviceType = type
                         publishRoutingState(
                             devices = runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList()),
@@ -197,6 +302,15 @@ class VoiceAudioFocusController internal constructor(
      * suspended by a transient loss. Restores `MODE_IN_COMMUNICATION` and routing when focus is granted.
      */
     fun reacquire(): Boolean {
+        if (telecomManaged) {
+            if (!acquired.get()) {
+                return acquire()
+            }
+            if (isFocusMuted) {
+                val _ = runCatching { telecomResumeRequester?.invoke() }
+            }
+            return !isFocusMuted
+        }
         if (!acquired.get()) {
             return acquire()
         }
@@ -207,6 +321,7 @@ class VoiceAudioFocusController internal constructor(
         if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             return false
         }
+        rawFocusActive = true
         isFocusMuted = false
         isFocusDucked = false
         routingSuspended = false
@@ -221,6 +336,7 @@ class VoiceAudioFocusController internal constructor(
 
     /** Refreshes the list of available routes in [routingState] without altering active audio focus. */
     fun refreshAvailableRoutes() {
+        if (telecomManaged) return
         val devices = if (sdkInt >= Build.VERSION_CODES.S) {
             runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
         } else {
@@ -234,6 +350,7 @@ class VoiceAudioFocusController internal constructor(
         defaultHandheldSpeaker = speakerDefault
         val current = _routingState.value
         _routingState.value = current.copy(defaultHandheldSpeaker = speakerDefault)
+        if (telecomManaged) return
         if (acquired.get() && userPreferredDeviceType == null) {
             val active = activeCommunicationDeviceType
             if (active == null ||
@@ -256,6 +373,13 @@ class VoiceAudioFocusController internal constructor(
     @SuppressLint("InlinedApi")
     fun selectRoute(deviceType: Int): Boolean {
         if (routeKindForDeviceType(deviceType) == null) return false
+        if (telecomManaged) {
+            val applied = runCatching { telecomRouteSelector?.invoke(deviceType) ?: false }.getOrDefault(false)
+            if (applied) {
+                userPreferredDeviceType = deviceType
+            }
+            return applied
+        }
         if (!acquired.get()) {
             val devices = if (sdkInt >= Build.VERSION_CODES.S) {
                 runCatching { bridge.getAvailableCommunicationDeviceDescriptors() }.getOrDefault(emptyList())
@@ -409,11 +533,8 @@ class VoiceAudioFocusController internal constructor(
         publishRoutingState(devices = emptyList(), activeType = null)
     }
 
-    private fun releaseInternal(externalLoss: Boolean) {
-        if (!acquired.compareAndSet(true, false)) return
-        isFocusDucked = false
-        userPreferredDeviceType = null
-        observedHeadsetDeviceTypes = null
+    private fun releaseRawAudioManagerResources(externalLoss: Boolean) {
+        rawFocusActive = false
         val _ = runCatching { bridge.unregisterAudioBecomingNoisyReceiver() }
         val _ = runCatching { bridge.unregisterAudioDeviceCallback() }
         if (sdkInt >= Build.VERSION_CODES.S) {
@@ -428,6 +549,23 @@ class VoiceAudioFocusController internal constructor(
         }
         routingSuspended = false
         val _ = runCatching { bridge.abandonAudioFocus(externalLoss = externalLoss) }
+    }
+
+    private fun releaseInternal(externalLoss: Boolean) {
+        if (!acquired.compareAndSet(true, false)) return
+        isFocusDucked = false
+        userPreferredDeviceType = null
+        observedHeadsetDeviceTypes = null
+        if (rawFocusActive) {
+            releaseRawAudioManagerResources(externalLoss = externalLoss)
+        } else {
+            routingSuspended = false
+            activeCommunicationDeviceType = null
+            publishRoutingState(devices = emptyList(), activeType = null)
+        }
+        if (telecomManaged) {
+            val _ = runCatching { bridge.setTelecomVoiceActive(false) }
+        }
     }
 
     private fun setAudioMode(mode: Int) {
@@ -609,7 +747,7 @@ class VoiceAudioFocusController internal constructor(
     }
 
     internal fun refreshCommunicationRouting() {
-        if (!acquired.get() || isFocusMuted || sdkInt < Build.VERSION_CODES.S) return
+        if (telecomManaged || !acquired.get() || isFocusMuted || sdkInt < Build.VERSION_CODES.S) return
         val devices = queryCommunicationDescriptors()
         val types = devices.map { it.type }
         val availableTypeSet = types.toSet()
@@ -647,7 +785,7 @@ class VoiceAudioFocusController internal constructor(
     }
 
     internal fun refreshLegacyRouting() {
-        if (!acquired.get() || isFocusMuted || sdkInt >= Build.VERSION_CODES.S) return
+        if (telecomManaged || !acquired.get() || isFocusMuted || sdkInt >= Build.VERSION_CODES.S) return
         val devices = queryOutputDescriptors()
         val outputs = devices.map { it.type }
         val hasBtSco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO in outputs && bridge.isBluetoothScoAvailableOffCall()
@@ -739,6 +877,8 @@ class VoiceAudioFocusController internal constructor(
         fun requestAudioFocus(onFocusChange: (Int) -> Unit): Int
         fun abandonAudioFocus()
         fun abandonAudioFocus(externalLoss: Boolean) = abandonAudioFocus()
+        fun setTelecomVoiceActive(active: Boolean) = Unit
+        fun setTelecomVoiceHeld(held: Boolean) = Unit
         fun getAvailableCommunicationDeviceTypes(): List<Int>
         fun getAvailableCommunicationDeviceDescriptors(): List<AudioDeviceDescriptor> = getAvailableCommunicationDeviceTypes().map { AudioDeviceDescriptor(it) }
         fun setCommunicationDeviceByType(type: Int): Boolean
@@ -764,7 +904,7 @@ class VoiceAudioFocusController internal constructor(
         private val coordinator: AppAudioFocusCoordinator? = null,
     ) : AudioBridge {
         private val audioManager: AudioManager? =
-            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            appContext.getSystemService(AudioManager::class.java)
 
         private val focusLock = Any()
         private var focusRequest: AudioFocusRequest? = null
@@ -845,6 +985,14 @@ class VoiceAudioFocusController internal constructor(
                 existing
             } ?: return
             val _ = audioManager?.abandonAudioFocusRequest(req)
+        }
+
+        override fun setTelecomVoiceActive(active: Boolean) {
+            coordinator?.setTelecomVoiceActive(active)
+        }
+
+        override fun setTelecomVoiceHeld(held: Boolean) {
+            coordinator?.setTelecomVoiceHeld(held)
         }
 
         override fun getAvailableCommunicationDeviceTypes(): List<Int> = getAvailableCommunicationDeviceDescriptors().map { it.type }
@@ -1014,6 +1162,7 @@ class VoiceAudioFocusController internal constructor(
     companion object {
         @SuppressLint("InlinedApi")
         val COMMUNICATION_DEVICE_PRIORITY: List<Int> = listOf(
+            AudioDeviceInfo.TYPE_HEARING_AID,
             AudioDeviceInfo.TYPE_BLE_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -1025,6 +1174,7 @@ class VoiceAudioFocusController internal constructor(
 
         @SuppressLint("InlinedApi")
         private val COMMUNICATION_DEVICE_PRIORITY_SPEAKER_DEFAULT: List<Int> = listOf(
+            AudioDeviceInfo.TYPE_HEARING_AID,
             AudioDeviceInfo.TYPE_BLE_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -1038,6 +1188,7 @@ class VoiceAudioFocusController internal constructor(
         private val ROUTE_DISPLAY_ORDER: List<Int> = listOf(
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_HEARING_AID,
             AudioDeviceInfo.TYPE_BLE_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -1049,6 +1200,7 @@ class VoiceAudioFocusController internal constructor(
         fun routeKindForDeviceType(deviceType: Int): VoiceAudioRouteKind? = when (deviceType) {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> VoiceAudioRouteKind.SPEAKER
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> VoiceAudioRouteKind.EARPIECE
+            AudioDeviceInfo.TYPE_HEARING_AID -> VoiceAudioRouteKind.HEARING_AID
             AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> VoiceAudioRouteKind.BLUETOOTH
             AudioDeviceInfo.TYPE_USB_HEADSET -> VoiceAudioRouteKind.USB_HEADSET
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> VoiceAudioRouteKind.WIRED_HEADSET
@@ -1059,6 +1211,7 @@ class VoiceAudioFocusController internal constructor(
             if (deviceType == null) return false
             val kind = routeKindForDeviceType(deviceType) ?: return false
             return kind == VoiceAudioRouteKind.BLUETOOTH ||
+                kind == VoiceAudioRouteKind.HEARING_AID ||
                 kind == VoiceAudioRouteKind.WIRED_HEADSET ||
                 kind == VoiceAudioRouteKind.USB_HEADSET
         }

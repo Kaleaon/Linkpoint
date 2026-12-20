@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world.gles
 
+import app.linkpoint.core.scene.FrustumCuller
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.Quat
 import app.linkpoint.core.scene.WaterPrimRender
@@ -167,13 +168,18 @@ internal class GlesWaterPrimRenderer(
     }
 
     /**
-     * Collect translucent [GlesDrawItem] entries for all cached finite-box side walls so the caller
-     * can render them through `GlesShaderProgramId.PRIM_LIT` in a translucent pass.
+     * Collect translucent [GlesDrawItem] entries for visible cached finite-box side walls so the
+     * caller can render them through `GlesShaderProgramId.PRIM_LIT` in a translucent pass.
+     *
+     * When [frustumCuller] is non-null, off-screen walls are skipped per frame using their cached
+     * world-space [GlesMeshBuffer.boundsCenter] and [GlesMeshBuffer.boundsHalfExtents] with zero
+     * heap allocations.
      */
     fun collectWallDrawItems(
         whiteTextureId: Int,
         cameraPos: FloatArray,
         out: MutableList<GlesDrawItem<GlesMeshBuffer>>,
+        frustumCuller: FrustumCuller? = null,
     ) {
         out.clear()
         if (prims.isEmpty()) return
@@ -183,6 +189,20 @@ internal class GlesWaterPrimRenderer(
         for (pw in prims.values) {
             val wall = pw.wall ?: continue
             val center = wall.buffer.boundsCenter
+            if (frustumCuller != null) {
+                val half = wall.buffer.boundsHalfExtents
+                if (!frustumCuller.intersectsAabb(
+                        center.x - half.x,
+                        center.y - half.y,
+                        center.z - half.z,
+                        center.x + half.x,
+                        center.y + half.y,
+                        center.z + half.z,
+                    )
+                ) {
+                    continue
+                }
+            }
             val dx = center.x - cx
             val dy = center.y - cy
             val dz = center.z - cz
@@ -240,12 +260,34 @@ internal class GlesWaterPrimRenderer(
     companion object {
         const val MAX_ES2_VERTICES: Int = 65535
 
+        /** Vertical half-extent (meters) around `waterLevel` matching `WaterPrimRenderer.footprintBounds`. */
+        internal const val SURFACE_BOUNDS_HALF_Z_METERS: Float = 1f
+
         private val IDENTITY_MATRIX = floatArrayOf(
             1f, 0f, 0f, 0f,
             0f, 1f, 0f, 0f,
             0f, 0f, 1f, 0f,
             0f, 0f, 0f, 1f,
         )
+
+        /**
+         * Allocation-free per-frame frustum visibility test for a water prim surface using its
+         * cached XY [GlesMeshBuffer.boundsCenter]/[GlesMeshBuffer.boundsHalfExtents] lifted to
+         * `prim.waterLevel ± SURFACE_BOUNDS_HALF_Z_METERS`.
+         */
+        internal fun isSurfaceVisible(prim: GlesPrimWater, frustumCuller: FrustumCuller): Boolean {
+            val center = prim.surfaceBuffer.boundsCenter
+            val half = prim.surfaceBuffer.boundsHalfExtents
+            val halfZ = maxOf(half.z, SURFACE_BOUNDS_HALF_Z_METERS)
+            return frustumCuller.intersectsAabb(
+                center.x - half.x,
+                center.y - half.y,
+                prim.waterLevel - halfZ,
+                center.x + half.x,
+                center.y + half.y,
+                prim.waterLevel + halfZ,
+            )
+        }
 
         /** Pack a de-indexed world-space [WaterPrimRender.SurfaceGeometry] footprint into a [MeshFace]. */
         internal fun surfaceToMeshFace(geometry: WaterPrimRender.SurfaceGeometry): MeshFace = MeshFace(

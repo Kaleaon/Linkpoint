@@ -45,6 +45,7 @@ class BackgroundFramePrepWorker(
         val viewportHeightPx: Int = 0,
         val fovYDegrees: Float = SharedSceneCuller.DEFAULT_FOV_Y_DEGREES,
         val exemptLocalIds: Set<Long> = emptySet(),
+        val meshDecodeVersion: Long = 0L,
     ) {
         fun matches(
             sceneVersion: Long,
@@ -61,9 +62,11 @@ class BackgroundFramePrepWorker(
             viewportHeightPx: Int = 0,
             fovYDegrees: Float = SharedSceneCuller.DEFAULT_FOV_Y_DEGREES,
             exemptLocalIds: Set<Long> = emptySet(),
+            meshDecodeVersion: Long = 0L,
         ): Boolean {
             if (this.sceneVersion != sceneVersion) return false
             if (this.blacklistVersion != blacklistVersion) return false
+            if (this.meshDecodeVersion != meshDecodeVersion) return false
             if (this.drawDistanceMeters != drawDistanceMeters) return false
             if (this.isMouselook != isMouselook) return false
             if (this.filter != filter) return false
@@ -140,6 +143,8 @@ class BackgroundFramePrepWorker(
         fovYDegrees: Float = SharedSceneCuller.DEFAULT_FOV_Y_DEGREES,
         exemptLocalIds: Set<Long> = emptySet(),
         priorVisibleLocalIds: Set<Long> = emptySet(),
+        meshDecodeVersion: Long = 0L,
+        isHeadRiggedMesh: (UUID) -> Boolean = { false },
     ) {
         if (closed || !busy.compareAndSet(false, true)) return
         val versionAtStart = scene.structuralVersion
@@ -172,6 +177,7 @@ class BackgroundFramePrepWorker(
                             fovYDegrees = fovYDegrees,
                             exemptLocalIds = exemptCopy,
                             priorVisibleLocalIds = priorVisibleCopy,
+                            isHeadRiggedMesh = isHeadRiggedMesh,
                         )
                     if (!closed) {
                         latest =
@@ -189,6 +195,7 @@ class BackgroundFramePrepWorker(
                                 viewportHeightPx = viewportHeightPx,
                                 fovYDegrees = fovYDegrees,
                                 exemptLocalIds = exemptCopy,
+                                meshDecodeVersion = meshDecodeVersion,
                             )
                     }
                 } finally {
@@ -214,6 +221,7 @@ class BackgroundFramePrepWorker(
         viewportHeightPx: Int = 0,
         fovYDegrees: Float = SharedSceneCuller.DEFAULT_FOV_Y_DEGREES,
         exemptLocalIds: Set<Long> = emptySet(),
+        meshDecodeVersion: Long = 0L,
     ): SceneCullingResult? {
         val snap = latest ?: return null
         if (!snap.matches(
@@ -229,6 +237,7 @@ class BackgroundFramePrepWorker(
                 viewportHeightPx = viewportHeightPx,
                 fovYDegrees = fovYDegrees,
                 exemptLocalIds = exemptLocalIds,
+                meshDecodeVersion = meshDecodeVersion,
             )
         ) {
             return null

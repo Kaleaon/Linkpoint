@@ -551,4 +551,61 @@ class AndroidWebRtcVoiceEngineLeaseTest {
         lease3.release()
         assertEquals(listOf(true, false), muteCalls)
     }
+
+    @Test
+    fun permanentFocusLossRecoveryUnmutesSpeakerAndNotifiesRestoredAfterDeniedRetry() {
+        val bridge = RecordingAudioBridge(initialMode = AudioManager.MODE_NORMAL)
+        val muteCalls = mutableListOf<Boolean>()
+        val leaseManager = VoiceAudioLeaseManager(
+            setSpeakerMute = { muteCalls += it },
+        ) { onSuspended, onRestored, onLostPermanently ->
+            VoiceAudioFocusController(
+                bridge = bridge,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                onFocusSuspended = onSuspended,
+                onFocusRestored = onRestored,
+                onFocusLostPermanently = onLostPermanently,
+            )
+        }
+
+        var suspendedCount = 0
+        var restoredCount = 0
+        var lostPermanentlyCount = 0
+        val lease = leaseManager.acquireLease(
+            onFocusSuspended = { suspendedCount++ },
+            onFocusRestored = { restoredCount++ },
+            onFocusLostPermanently = { lostPermanentlyCount++ },
+        )
+        assertTrue(lease.isAcquired)
+        assertFalse(leaseManager.isSpeakerMuted)
+
+        // Permanent loss mutes speaker and releases focus.
+        bridge.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(lease.isAcquired)
+        assertTrue(lease.isFocusMuted)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(1, suspendedCount)
+        assertEquals(1, lostPermanentlyCount)
+        assertEquals(0, restoredCount)
+
+        // Resume attempt while another app holds exclusive focus fails safely.
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        assertFalse(lease.reacquire())
+        assertFalse(lease.isAcquired)
+        assertTrue(lease.isFocusMuted)
+        assertTrue(leaseManager.isSpeakerMuted)
+        assertEquals(0, restoredCount)
+
+        // Retry once external app releases focus restores focus, speaker, and callback.
+        bridge.nextFocusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        assertTrue(lease.reacquire())
+        assertTrue(lease.isAcquired)
+        assertFalse(lease.isFocusMuted)
+        assertFalse(leaseManager.isSpeakerMuted)
+        assertEquals(1, restoredCount)
+        assertEquals(listOf(true, false), muteCalls)
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, bridge.currentMode)
+
+        lease.release()
+    }
 }

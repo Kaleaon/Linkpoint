@@ -36,6 +36,28 @@ object MapTiles {
     /** True when a [MapBlockInfo] represents an allocated, reachable online simulator. */
     fun isBlockOnline(block: MapBlockInfo?): Boolean = block != null && block.name.isNotBlank() && block.access != 254 && block.access != 255
 
+    /**
+     * Destination health verdict from held map-block data only.
+     * UNKNOWN renders no badge: no held block, held data older
+     * than [REGION_HEALTH_FRESHNESS_MS], or water/nonexistent
+     * (access 255 / blank name) never fabricates a verdict.
+     * Capacity is never held, so FULL is never claimed from map
+     * data alone.
+     */
+    enum class RegionHealth { UNKNOWN, ONLINE, OFFLINE }
+
+    const val REGION_HEALTH_FRESHNESS_MS: Long = 120_000L
+
+    fun regionHealth(block: MapBlockInfo?, fetchedAtMs: Long, nowMs: Long): RegionHealth {
+        if (block == null || fetchedAtMs <= 0L) return RegionHealth.UNKNOWN
+        if (nowMs - fetchedAtMs > REGION_HEALTH_FRESHNESS_MS) return RegionHealth.UNKNOWN
+        if (block.access == 254) return RegionHealth.OFFLINE
+        return if (isBlockOnline(block)) RegionHealth.ONLINE else RegionHealth.UNKNOWN
+    }
+
+    /** True when [health] should render a destination badge. */
+    fun showsDestinationBadge(health: RegionHealth): Boolean = health != RegionHealth.UNKNOWN
+
     /** Build a 64-bit Second Life / OpenSim region handle from grid coordinates ([gridX], [gridY]). */
     fun regionHandle(gridX: Int, gridY: Int): Long = ((gridX.toLong() * 256L) shl 32) or ((gridY.toLong() * 256L) and 0xFFFFFFFFL)
 

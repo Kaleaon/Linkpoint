@@ -2,7 +2,9 @@ package app.linkpoint.viewer.update
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -60,6 +62,30 @@ class UpdateInfoTest {
     }
 
     @Test
+    fun `display version roll boundary keeps installed run from versionCode`() {
+        // Joe, Dec 19, 2026: n = run - 102; 2.0.999 (n=999, run 1101,
+        // versionCode 2101) rolls to 2.1.0 (n=1000, run 1102, code 2102),
+        // never 2.0.1000. Three-part names carry no run, so the versionCode
+        // fallback must land on the real run on both sides of the roll.
+        assertEquals(1101, installedRun("2.0.999", 2101))
+        assertEquals(1102, installedRun("2.1.0", 2102))
+        assertTrue(
+            isUpdateAvailable(
+                release("v2.0.0.1102"),
+                installedRun = installedRun("2.0.999", 2101),
+                skippedTag = "",
+            ),
+        )
+        assertFalse(
+            isUpdateAvailable(
+                release("v2.0.0.1102"),
+                installedRun = installedRun("2.1.0", 2102),
+                skippedTag = "",
+            ),
+        )
+    }
+
+    @Test
     fun `dev build is run zero`() {
         // Plain local defaults: versionName "2.0.0", versionCode 1.
         assertEquals(0, installedRun("2.0.0", 1))
@@ -69,9 +95,12 @@ class UpdateInfoTest {
 
     // ---- selectApkAsset -------------------------------------------------
 
-    private fun asset(name: String) = ReleaseAsset(
+    private fun asset(
+        name: String,
+        downloadUrl: String = "https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.15/$name",
+    ) = ReleaseAsset(
         name = name,
-        downloadUrl = "https://example.invalid/$name",
+        downloadUrl = downloadUrl,
         sizeBytes = 123L,
         sha256 = null,
     )
@@ -114,6 +143,51 @@ class UpdateInfoTest {
     fun `no apk asset yields null`() {
         assertNull(selectApkAsset(listOf(asset("notes.txt"))))
         assertNull(selectApkAsset(emptyList()))
+    }
+
+    @Test
+    fun `selectApkAsset skips Wear OS apks even when listed before phone apk`() {
+        val mixedAssets = listOf(
+            asset("Linkpoint-Wear-2.0.586.apk"),
+            asset("Linkpoint-Wear-2.0.586.apk.sha256"),
+            asset("Linkpoint-2.0.586-wear.apk"),
+            asset("wear-release.apk"),
+            asset("LINKPOINT-WEAR-2.0.586.APK"),
+            asset("Linkpoint-2.0.586.apk"),
+            asset("Linkpoint-2.0.586.apk.sha256"),
+        )
+        assertEquals("Linkpoint-2.0.586.apk", selectApkAsset(mixedAssets)?.name)
+        assertTrue(isWearApkAssetName("Linkpoint-Wear-2.0.586.apk"))
+        assertTrue(isWearApkAssetName("Linkpoint-2.0.586-wear.apk"))
+        assertTrue(isWearApkAssetName("wear-release.apk"))
+        assertFalse(isWearApkAssetName("Linkpoint-2.0.586.apk"))
+
+        val wearOnlyAssets = listOf(
+            asset("Linkpoint-Wear-2.0.586.apk"),
+            asset("Linkpoint-Wear-2.0.586.apk.sha256"),
+            asset("Linkpoint-2.0.586-wear.apk"),
+        )
+        assertNull(selectApkAsset(wearOnlyAssets))
+    }
+
+    @Test
+    fun `parseReleaseJson ignores Wear OS apk listed first and picks phone apk`() {
+        val json = """
+            {"tag_name":"v2.0.0.689","name":"Linkpoint 2.0.587","assets":[
+              {"name":"Linkpoint-Wear-2.0.587.apk","size":1234567,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.689/Linkpoint-Wear-2.0.587.apk"},
+              {"name":"Linkpoint-Wear-2.0.587.apk.sha256","size":96,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.689/Linkpoint-Wear-2.0.587.apk.sha256"},
+              {"name":"Linkpoint-2.0.587.apk","size":45927654,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.689/Linkpoint-2.0.587.apk"},
+              {"name":"Linkpoint-2.0.587.apk.sha256","size":91,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.689/Linkpoint-2.0.587.apk.sha256"}
+            ]}
+        """.trimIndent()
+        val info = parseReleaseJson(json)
+        assertNotNull(info)
+        assertEquals("Linkpoint-2.0.587.apk", info?.apk?.name)
+        assertEquals(45_927_654L, info?.apk?.sizeBytes)
     }
 
     // ---- isUpdateAvailable ----------------------------------------------
@@ -205,12 +279,13 @@ class UpdateInfoTest {
         val json = """
             {"tag_name":"v2.0.0.16","name":null,"assets":[
               {"name":"Linkpoint-2.0.0.16.apk","size":100,
-               "browser_download_url":"https://example.invalid/Linkpoint-2.0.0.16.apk"}
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.16/Linkpoint-2.0.0.16.apk"}
             ]}
         """.trimIndent()
         val info = parseReleaseJson(json)
         assertEquals(16, info?.run)
         assertNull(info?.name)
+        assertNotNull(info?.apk)
         assertNull(info?.apk?.sha256)
     }
 
@@ -219,13 +294,105 @@ class UpdateInfoTest {
         val json = """
             {"tag_name":"v2.0.0.15","name":"Linkpoint v2.0.0.15","assets":[
               {"name":"checksums.txt","size":96,
-               "browser_download_url":"https://example.invalid/checksums.txt"}
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.15/checksums.txt"}
             ]}
         """.trimIndent()
         val info = parseReleaseJson(json)
         assertEquals("v2.0.0.15", info?.tag)
         assertNull(info?.apk)
         assertFalse(isUpdateAvailable(info!!, installedRun = 0, skippedTag = ""))
+    }
+
+    @Test
+    fun `parseReleaseJson and selectApkAsset reject traversal names and untrusted URLs`() {
+        val badNames = listOf(
+            "../escaped.apk",
+            "sub/dir.apk",
+            "sub\\dir.apk",
+            ".hidden.apk",
+            "foo..bar.apk",
+            "evil\u0000.apk",
+            ".apk",
+            "",
+        )
+        for (bad in badNames) {
+            assertFalse("Expected unsafe name '$bad' to be rejected", isSafeApkAssetName(bad))
+            assertNull(
+                "Expected selectApkAsset to reject '$bad'",
+                selectApkAsset(
+                    listOf(
+                        asset(
+                            name = bad,
+                            downloadUrl = "https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.15/Linkpoint.apk",
+                        ),
+                    ),
+                ),
+            )
+        }
+
+        val badUrls = listOf(
+            "http://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.15/Linkpoint.apk",
+            "https://example.invalid/Linkpoint.apk",
+            "https://github.com.evil.example/Linkpoint.apk",
+            "https://github.com@evil.example/Linkpoint.apk",
+            "file:///tmp/Linkpoint.apk",
+        )
+        for (badUrl in badUrls) {
+            assertFalse("Expected URL '$badUrl' to be rejected", isAllowedUpdateDownloadUrl(badUrl))
+            assertNull(
+                "Expected selectApkAsset to reject URL '$badUrl'",
+                selectApkAsset(listOf(asset("Linkpoint-2.0.0.15.apk", downloadUrl = badUrl))),
+            )
+        }
+
+        val json = """
+            {"tag_name":"v2.0.0.20","name":"Linkpoint v2.0.0.20","assets":[
+              {"name":"../escaped.apk","size":100,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.20/Linkpoint.apk"},
+              {"name":"sub/dir.apk","size":100,
+               "browser_download_url":"https://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.20/Linkpoint.apk"},
+              {"name":"Linkpoint-http.apk","size":100,
+               "browser_download_url":"http://github.com/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.20/Linkpoint.apk"},
+              {"name":"Linkpoint-untrusted.apk","size":100,
+               "browser_download_url":"https://example.invalid/Linkpoint.apk"}
+            ]}
+        """.trimIndent()
+        val info = parseReleaseJson(json)
+        assertNotNull(info)
+        assertNull("All unsafe/untrusted assets must be filtered out", info?.apk)
+    }
+
+    @Test
+    fun `parseReleaseJson accepts all allowlisted GitHub download hosts`() {
+        for (host in ALLOWED_UPDATE_DOWNLOAD_HOSTS) {
+            val json = """
+                {"tag_name":"v2.0.0.21","name":"Linkpoint v2.0.0.21","assets":[
+                  {"name":"Linkpoint-2.0.0.21.apk","size":1234,
+                   "browser_download_url":"https://$host/Kaleaon/Linkpoint-Android/releases/download/v2.0.0.21/Linkpoint-2.0.0.21.apk"}
+                ]}
+            """.trimIndent()
+            val info = parseReleaseJson(json)
+            assertNotNull("Expected host $host to be accepted", info?.apk)
+            assertEquals("Linkpoint-2.0.0.21.apk", info?.apk?.name)
+        }
+    }
+
+    @Test
+    fun `resolveUpdateApkFile enforces canonical containment inside updatesDir`() {
+        val updatesDir = Files.createTempDirectory("linkpoint-containment-test").toFile()
+        try {
+            val valid = UpdateController.resolveUpdateApkFile(updatesDir, "Linkpoint-2.0.0.15.apk")
+            assertEquals(updatesDir.canonicalFile, valid.parentFile)
+            assertEquals("Linkpoint-2.0.0.15.apk", valid.name)
+
+            for (badName in listOf("../escaped.apk", "sub/dir.apk", "sub\\dir.apk", ".hidden.apk")) {
+                val _ = assertThrows(IllegalArgumentException::class.java) {
+                    val _ = UpdateController.resolveUpdateApkFile(updatesDir, badName)
+                }
+            }
+        } finally {
+            updatesDir.deleteRecursively()
+        }
     }
 
     @Test

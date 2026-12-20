@@ -37,7 +37,7 @@ object RenderMemoryBudget {
     internal const val RAM_CLASS_2GB_MAX_MB: Long = 2304L
     internal const val RAM_CLASS_3GB_MAX_MB: Long = 3328L
     internal const val RAM_CLASS_4GB_MAX_MB: Long = 4608L
-    private const val RAM_CLASS_6GB_MAX_MB: Long = 6656L
+    internal const val RAM_CLASS_6GB_MAX_MB: Long = 6656L
 
     /** Safe Java-heap-derived VRAM ceiling (40% of [maxJavaHeapBytes], floored at [MIN_VRAM_BUDGET_MB]). */
     internal fun heapVramCeilingMb(maxJavaHeapBytes: Long): Int = (maxJavaHeapBytes / BYTES_PER_MIB * 2L / 5L).toInt().coerceAtLeast(MIN_VRAM_BUDGET_MB)
@@ -56,7 +56,7 @@ object RenderMemoryBudget {
             ramMb <= RAM_CLASS_2GB_MAX_MB -> if (isLowRamDevice) 96 else 128
             ramMb <= RAM_CLASS_3GB_MAX_MB -> 192
             ramMb <= RAM_CLASS_4GB_MAX_MB -> 256
-            ramMb <= RAM_CLASS_6GB_MAX_MB -> 768
+            ramMb <= RAM_CLASS_6GB_MAX_MB -> 512
             else -> MAX_VRAM_BUDGET_MB
         }
         return if (isLowRamDevice) minOf(tierCap, 128) else tierCap

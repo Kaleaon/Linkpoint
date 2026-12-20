@@ -16,8 +16,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,7 +29,6 @@ import org.junit.Test
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -203,7 +203,9 @@ class InventoryBoundedCrawlAndEvictionTest {
             InventoryFolder(userFolderB, rootId, "Textures Archive", typeDefault = -1, version = 1),
         )
 
-        val fetchedIds = CopyOnWriteArrayList<UUID>()
+        // StateFlow so the crawl wait below wakes on each recorded fetch batch
+        // instead of polling the list; assertions read .value unchanged.
+        val fetchedIds = MutableStateFlow<List<UUID>>(emptyList())
 
         FakeSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -215,22 +217,33 @@ class InventoryBoundedCrawlAndEvictionTest {
                     skeleton = skeleton,
                     deviceTier = DeviceTier.CONSTRAINED,
                 ) { requestedIds ->
-                    fetchedIds.addAll(requestedIds)
+                    fetchedIds.update { it + requestedIds }
                     mapOf("folders" to requestedIds.map { fid -> llsdFolderRecord(fid) })
                 }
 
                 session.startInventoryCrawl(batchSize = 2, maxConcurrentBatches = 1, batchDelayMs = 0L)
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (
-                    (session.inventoryCrawlProgress.value.isCrawling || fetchedIds.size < 4) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    delay(10)
+                // State-driven terminal wait, same 5_000ms guard the deadline poll
+                // used: fetched>=4 cannot hold before the crawl starts, and
+                // isCrawling=false after that is only published when the crawl job
+                // breaks/finishes, so no extra fetch can land after this returns.
+                // That replaces the old delay(50) negative window, which could both
+                // false-pass (extra fetch not yet scheduled) and flake under load.
+                try {
+                    val _ = combine(session.inventoryCrawlProgress, fetchedIds) { progress, fetched ->
+                        progress to fetched
+                    }.awaitFirst(timeoutMs = 5_000L, what = "CONSTRAINED essential-only crawl to finish") { (progress, fetched) ->
+                        !progress.isCrawling && fetched.size >= 4
+                    }
+                } catch (e: AssertionError) {
+                    throw AssertionError(
+                        "CONSTRAINED essential-only crawl did not finish " +
+                            "(progress=${session.inventoryCrawlProgress.value}, fetched=${fetchedIds.value})",
+                        e,
+                    )
                 }
-                delay(50)
 
                 val essentialSet = setOf(receivedId, cofId, favId, landmarksId)
-                assertEquals(essentialSet, fetchedIds.toSet())
+                assertEquals(essentialSet, fetchedIds.value.toSet())
                 assertFalse("Unrelated folder A must not be auto-crawled on CONSTRAINED", userFolderA in session.inventory.value.loaded)
                 assertFalse("Unrelated folder B must not be auto-crawled on CONSTRAINED", userFolderB in session.inventory.value.loaded)
                 assertFalse("Trash must not be auto-crawled on CONSTRAINED", trashId in session.inventory.value.loaded)
@@ -256,7 +269,8 @@ class InventoryBoundedCrawlAndEvictionTest {
             folders.add(InventoryFolder(UUID(1, i.toLong()), rootId, "Folder_%02d".format(i), typeDefault = -1, version = 1))
         }
 
-        val fetchedCount = AtomicInteger(0)
+        // StateFlow so the crawl wait below wakes on each recorded fetch batch.
+        val fetchedCount = MutableStateFlow(0)
 
         FakeSim().use { sim ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -271,7 +285,7 @@ class InventoryBoundedCrawlAndEvictionTest {
                     inventoryMaxLoadedItems = 20,
                     inventoryMaxLoadedFolders = 50,
                 ) { requestedIds ->
-                    val _ = fetchedCount.addAndGet(requestedIds.size)
+                    fetchedCount.update { it + requestedIds.size }
                     val records = requestedIds.map { fid ->
                         val items = (1..5).map { idx ->
                             llsdItemRecord(
@@ -286,17 +300,26 @@ class InventoryBoundedCrawlAndEvictionTest {
                 }
 
                 session.startInventoryCrawl(batchSize = 2, maxConcurrentBatches = 1, batchDelayMs = 0L)
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (
-                    (fetchedCount.get() < 4 || session.inventoryCrawlProgress.value.isCrawling) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    delay(10)
+                // Same terminal-state wait as the CONSTRAINED test above: fetched>=4
+                // proves the crawl started, isCrawling=false after that is terminal,
+                // so the ceiling assertions see the final fetched count with no
+                // delay(50) negative window.
+                try {
+                    val _ = combine(session.inventoryCrawlProgress, fetchedCount) { progress, fetched ->
+                        progress to fetched
+                    }.awaitFirst(timeoutMs = 5_000L, what = "ceiling-limited crawl to finish") { (progress, fetched) ->
+                        !progress.isCrawling && fetched >= 4
+                    }
+                } catch (e: AssertionError) {
+                    throw AssertionError(
+                        "ceiling-limited crawl did not finish " +
+                            "(progress=${session.inventoryCrawlProgress.value}, fetched=${fetchedCount.value})",
+                        e,
+                    )
                 }
-                delay(50)
 
                 assertFalse(session.inventoryCrawlProgress.value.isCrawling)
-                assertTrue("Expected crawl to stop well before all 21 folders, fetched ${fetchedCount.get()}", fetchedCount.get() <= 6)
+                assertTrue("Expected crawl to stop well before all 21 folders, fetched ${fetchedCount.value}", fetchedCount.value <= 6)
                 assertTrue(
                     "Loaded item count must stay within ceiling (<= 20), was ${session.inventory.value.totalLoadedItemCount()}",
                     session.inventory.value.totalLoadedItemCount() <= 20,
@@ -523,14 +546,25 @@ class InventoryBoundedCrawlAndEvictionTest {
 
                 // Multi-wave crawl (batchSize = 2 -> 6 waves).
                 session.startInventoryCrawl(batchSize = 2, maxConcurrentBatches = 1, batchDelayMs = 0L)
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (
-                    (session.inventoryCrawlProgress.value.isCrawling || session.inventory.value.loaded.size < skeleton.size) &&
-                    System.currentTimeMillis() < deadline
-                ) {
-                    delay(10)
+                // Terminal-state wait on the two StateFlows the poll read, same
+                // 5_000ms guard: loaded==skeleton.size cannot hold before the crawl
+                // runs, and isCrawling=false after that is terminal, so landmark /
+                // itemById / known-ids assertions see settled state with no
+                // delay(50) negative window.
+                try {
+                    val _ = combine(session.inventoryCrawlProgress, session.inventory) { progress, inventory ->
+                        progress to inventory
+                    }.awaitFirst(timeoutMs = 5_000L, what = "multi-wave crawl to finish") { (progress, inventory) ->
+                        !progress.isCrawling && inventory.loaded.size >= skeleton.size
+                    }
+                } catch (e: AssertionError) {
+                    throw AssertionError(
+                        "multi-wave crawl did not finish " +
+                            "(progress=${session.inventoryCrawlProgress.value}, " +
+                            "loaded=${session.inventory.value.loaded.size}/${skeleton.size})",
+                        e,
+                    )
                 }
-                delay(50)
 
                 val inv = session.inventory.value
                 assertEquals(skeleton.size, inv.loaded.size)

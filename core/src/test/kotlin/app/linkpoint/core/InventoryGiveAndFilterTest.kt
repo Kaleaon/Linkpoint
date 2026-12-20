@@ -5,6 +5,10 @@ import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventorySortOrder
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.PreparedInventoryQuery
+import app.linkpoint.core.model.SessionNoticeReason
+import app.linkpoint.core.model.ViewerNotice
+import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.ImDialog
@@ -16,10 +20,16 @@ import app.linkpoint.core.net.PacketCodec
 import app.linkpoint.core.net.PacketFlags
 import app.linkpoint.core.net.WireWriter
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -681,5 +691,276 @@ class InventoryGiveAndFilterTest {
         assertFalse(state.matchesSearchQuery(zeroUuidItem, "0000", knownNames))
         assertTrue(state.searchItems(query = "0000", knownNames = knownNames).isEmpty())
         assertTrue(state.recentItems(minCreationDateSec = 1_765_000_000, query = "0000", knownNames = knownNames).isEmpty())
+    }
+
+    @Test
+    fun preparedInventoryQueryMatchesUuidBitsIdenticallyToToStringContains() {
+        val sampleUuids = listOf(
+            UUID.fromString("01234567-89ab-cdef-fedc-ba9876543210"),
+            UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+            UUID.fromString("12345678-1234-5678-9abc-def012345678"),
+            UUID.fromString("a0b1c2d3-e4f5-6789-0123-456789abcdef"),
+            UUID(Long.MIN_VALUE, Long.MAX_VALUE),
+            UUID(Long.MAX_VALUE, Long.MIN_VALUE),
+        )
+
+        // Queries that must be rejected by canMatchUuid (non-hex, >36 chars, invalid hyphen spacing)
+        val nonUuidQueries = listOf(
+            "",
+            "   ",
+            "jacket",
+            "01234567-89ab-cdef-fedc-ba98765432100", // 37 chars
+            "0123456789abc", // 13 hex chars without hyphen (max contiguous is 12)
+            "--",
+            "a-b-c", // hyphen spacing 2 != 5
+            "12-34-56", // hyphen spacing 3 != 5
+            "1234-567-89ab", // hyphen spacing 4 != 5
+            "1234-56789-a", // hyphen spacing 6 != 5
+            "123456789-a", // 9 hex chars before first hyphen (max is 8)
+            "a-1234567890123", // 13 hex chars after last hyphen (max is 12)
+            "01234567-89ab-cdef-fedc-ba987654321g",
+            "01234567_89ab",
+            "\u0660\u0661\u0662\u0663", // non-ASCII digits
+        )
+        for (q in nonUuidQueries) {
+            val prepared = PreparedInventoryQuery.from(q)
+            assertFalse("Expected canMatchUuid == false for '$q'", prepared.canMatchUuid)
+            for (uuid in sampleUuids) {
+                assertFalse("Expected matchesUuid == false for '$q' against $uuid", prepared.matchesUuid(uuid))
+                if (prepared.isNotEmpty) {
+                    assertFalse(
+                        "Expected canonical UUID string not to contain '$q'",
+                        uuid.toString().contains(prepared.trimmed, ignoreCase = true),
+                    )
+                }
+            }
+        }
+
+        // Queries that can match a UUID (full, uppercase, boundary hyphens, multi-hyphen, single hyphen)
+        val candidateQueries = mutableListOf(
+            "01234567-89ab-cdef-fedc-ba9876543210",
+            "  01234567-89AB-CDEF-FEDC-BA9876543210  ",
+            "01234567-",
+            "-89ab-",
+            "-cdef-fedc-",
+            "-ba9876543210",
+            "7-8",
+            "b-c",
+            "f-f",
+            "c-b",
+            "-",
+            "ba9876543210",
+            "ABCDEF",
+            "0123",
+            "1234-5678",
+            "1234-5678-9abc",
+            "ffff-ffff-ffff-ffff",
+            "0000",
+            "dead-beef",
+        )
+        // Also exhaustively check all boundary substrings around every hyphen and start/end of sample UUID #0
+        val refStr = sampleUuids[0].toString()
+        for (start in listOf(0, 7, 8, 9, 12, 13, 14, 17, 18, 19, 22, 23, 24, 34, 35)) {
+            for (len in listOf(1, 2, 4, 5, 6, 9, 10, 14)) {
+                if (start + len <= refStr.length) {
+                    candidateQueries.add(refStr.substring(start, start + len))
+                    candidateQueries.add(refStr.substring(start, start + len).uppercase())
+                }
+            }
+        }
+
+        for (q in candidateQueries) {
+            val prepared = PreparedInventoryQuery.from(q)
+            assertTrue("Expected canMatchUuid == true for '$q'", prepared.canMatchUuid)
+            for (uuid in sampleUuids) {
+                val expected = uuid.toString().contains(prepared.trimmed, ignoreCase = true)
+                val actual = prepared.matchesUuid(uuid)
+                assertEquals(
+                    "Mismatch for query='$q' against uuid=$uuid",
+                    expected,
+                    actual,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun matchesSearchQueryPreservesZeroUuidExclusionAndAtLinkSemanticsWithPreparedQuery() {
+        val invRoot = UUID.fromString("10000000-0000-0000-0000-000000000001")
+        val folder = UUID.fromString("10000000-0000-0000-0000-000000000002")
+        val targetId = UUID.fromString("a1b2c3d4-e5f6-7890-abcd-ef0123456789")
+        val targetAssetId = UUID.fromString("11223344-5566-7788-99aa-bbccddeeff00")
+        val creatorId = UUID.fromString("99887766-5544-3322-1100-aabbccddeeff")
+        val linkId = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val danglingLinkId = UUID.fromString("33333333-4444-5555-6666-777777777777")
+        val danglingTargetId = UUID.fromString("44444444-5555-6666-7777-888888888888")
+        val zeroUuid = UUID(0L, 0L)
+
+        val target = InventoryItem(
+            id = targetId,
+            parentId = folder,
+            name = "Silk Coat",
+            assetType = 5,
+            invType = 18,
+            description = "Tailored",
+            assetId = targetAssetId,
+            creatorId = creatorId,
+            creationDate = 1_765_000_200,
+        )
+        val link = InventoryItem(
+            id = linkId,
+            parentId = folder,
+            name = "Coat Link",
+            assetType = 24,
+            invType = 18,
+            description = "",
+            assetId = targetId,
+            creationDate = 1_765_000_210,
+        )
+        val danglingLink = InventoryItem(
+            id = danglingLinkId,
+            parentId = folder,
+            name = "Broken Link",
+            assetType = 24,
+            invType = 18,
+            description = "",
+            assetId = danglingTargetId,
+            creationDate = 1_765_000_220,
+        )
+        val zeroItem = InventoryItem(
+            id = zeroUuid,
+            parentId = folder,
+            name = "Blank",
+            assetType = 6,
+            invType = 6,
+            description = "",
+            assetId = zeroUuid,
+            creatorId = zeroUuid,
+            creationDate = 1_765_000_230,
+        )
+        val state = InventoryState(
+            rootId = invRoot,
+            folders = mapOf(
+                invRoot to InventoryFolder(invRoot, null, "My Inventory", 8, 1),
+                folder to InventoryFolder(folder, invRoot, "Items", 5, 1),
+            ),
+            items = mapOf(folder to listOf(target, link, danglingLink, zeroItem)),
+            loaded = setOf(invRoot, folder),
+        )
+        val knownNames = mapOf(creatorId to "Zara Tailor")
+
+        assertTrue(state.matchesSearchQuery(link, PreparedInventoryQuery.from("e5f6-7890"), knownNames))
+        assertTrue(state.matchesSearchQuery(link, PreparedInventoryQuery.from("5566-7788"), knownNames))
+        assertTrue(state.matchesSearchQuery(link, PreparedInventoryQuery.from("5544-3322"), knownNames))
+        assertTrue(state.matchesSearchQuery(link, PreparedInventoryQuery.from("zara"), knownNames))
+        assertTrue(state.matchesSearchQuery(danglingLink, PreparedInventoryQuery.from("5555-6666"), knownNames))
+        assertFalse(state.matchesSearchQuery(zeroItem, PreparedInventoryQuery.from("0000"), knownNames))
+        assertFalse(state.matchesSearchQuery(zeroItem, PreparedInventoryQuery.from("-"), knownNames))
+    }
+
+    @Test
+    fun shareAndGiveMethodsEnforceRlvaShareRestrictionAndPerResidentExceptions() = runBlocking {
+        val sim = GiveTestSim()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val userFolder = UUID.fromString("a0a0a0a0-0000-4000-8000-000000000099")
+        val giftItemId = UUID.fromString("b0000000-0000-4000-8000-000000000099")
+        val blockedRecipient = UUID.fromString("22222222-3333-4444-5555-666666666666")
+        val exemptRecipient = UUID.fromString("33333333-4444-5555-6666-777777777777")
+        val session = ViewerSession(noHttp, scope, endpointPolicy = EndpointPolicy.ALLOW_LOCAL)
+        try {
+            val login = LoginResult(
+                agentId = sim.agent.toString(),
+                sessionId = UUID.randomUUID().toString(),
+                secureSessionId = "",
+                circuitCode = 42,
+                simIp = "127.0.0.1",
+                simPort = sim.socket.localPort,
+                seedCapability = "",
+                firstName = "Giver",
+                lastName = "Tester",
+                regionX = 1000 * 256,
+                regionY = 1001 * 256,
+                message = "",
+                buddies = emptyList(),
+                inventoryRootId = invRoot.toString(),
+                inventorySkeleton = listOf(
+                    InventoryFolder(invRoot, null, "My Inventory", 8, 1),
+                    InventoryFolder(userFolder, invRoot, "Gift Box", -1, 1),
+                    InventoryFolder(trashFolder, invRoot, "Trash", 14, 1),
+                ),
+                mfaHash = null,
+                raw = emptyMap(),
+            )
+            session.connect(login)
+            sim.injectUpdateCreateInventoryItem(
+                itemId = giftItemId,
+                parentFolderId = userFolder,
+                name = "Transferable Scarf",
+                assetType = 5,
+                ownerMask = InventoryItem.PERM_COPY or InventoryItem.PERM_TRANSFER,
+            )
+            val _ = session.inventory.awaitState(what = "pushed gift item") { it.findItem(giftItemId) != null }
+            val giftItem = session.inventory.value.findItem(giftItemId)!!
+
+            session.setRlvaEnabled(true)
+            val controller = UUID.randomUUID()
+            val _ = session.rlva.processCommand(controller, "Collar", "@share=n,share:$exemptRecipient=add")
+
+            val noticesDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                session.notices.filterIsInstance<ViewerNotice.Error>().take(5).toList()
+            }
+            try {
+                // Blocked recipient fails across all share/give entry points with RlvaShareRestricted and no IM sent
+                assertThrows(IllegalStateException::class.java) {
+                    val _ = session.shareInventoryItem(giftItemId, blockedRecipient, "Blocked User")
+                }
+                assertThrows(IllegalStateException::class.java) {
+                    session.giveInventoryItem(giftItem, blockedRecipient)
+                }
+                assertThrows(IllegalStateException::class.java) {
+                    val _ = session.shareInventoryFolder(userFolder, blockedRecipient, "Blocked User")
+                }
+                var asyncFolderThrew = false
+                try {
+                    val _ = session.shareInventoryFolderAsync(userFolder, blockedRecipient, "Blocked User")
+                } catch (_: IllegalStateException) {
+                    asyncFolderThrew = true
+                }
+                assertTrue("Expected shareInventoryFolderAsync to fail under @share=n", asyncFolderThrew)
+
+                var bulkThrew = false
+                try {
+                    val _ = session.shareInventoryTargetsBulkAsync(
+                        folderIds = listOf(userFolder),
+                        itemIds = listOf(giftItemId),
+                        recipientId = blockedRecipient,
+                        recipientName = "Blocked User",
+                    )
+                } catch (_: IllegalStateException) {
+                    bulkThrew = true
+                }
+                assertTrue("Expected shareInventoryTargetsBulkAsync to fail under @share=n", bulkThrew)
+
+                assertTrue("No inventory offer IMs should be sent to blocked recipient", sim.imsReceived.isEmpty())
+                val emittedNotices = withTimeout(2_000L) { noticesDeferred.await() }
+                assertEquals(5, emittedNotices.count { it.typedReason == SessionNoticeReason.RlvaShareRestricted })
+
+                // Exempt recipient with @share:<uuid>=add succeeds
+                val offerId = session.shareInventoryItem(giftItemId, exemptRecipient, "Exempt User")
+                assertNotEquals(Messages.NULL_UUID, offerId)
+                val offerIm = sim.imsSignal.awaitValue(timeoutMs = 5_000L, what = "exempt inventory offer IM") {
+                    sim.imsReceived.firstOrNull {
+                        it.dialog == ImDialog.INVENTORY_OFFERED && it.sessionId == offerId
+                    }
+                }
+                assertEquals("Transferable Scarf", offerIm.message)
+            } finally {
+                noticesDeferred.cancel()
+            }
+        } finally {
+            val _ = runCatching { session.logout() }
+            scope.cancel()
+            sim.close()
+        }
     }
 }

@@ -1,10 +1,13 @@
 package app.linkpoint.core.tools
 
+import app.linkpoint.core.WornAttachmentTracker
 import app.linkpoint.core.model.InventoryFolder
 import app.linkpoint.core.model.InventoryItem
 import app.linkpoint.core.model.InventoryState
+import app.linkpoint.core.model.WearableType
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.floor
 
@@ -31,6 +34,14 @@ data class RlvaRestriction(
     val objectName: String,
     val behaviour: String,
     val option: String = "",
+)
+
+/** Pre-sit world position captured for RLVa `@standtp=n` return teleports. */
+data class RlvaStandOrigin(
+    val regionHandle: Long,
+    val localX: Float,
+    val localY: Float,
+    val localZ: Float,
 )
 
 /** Active RLVa `@setsphere` vision-sphere vignette state (matching Firestorm `RlvSphereEffect`). */
@@ -89,6 +100,11 @@ sealed class RlvaEffect {
         val subPath: String,
         val recursive: Boolean,
     ) : RlvaEffect()
+    data class ForceDetachAttachments(val pointName: String = "") : RlvaEffect()
+    data class ForceRemoveOutfit(val layerName: String = "") : RlvaEffect()
+    data class ForceDetachSelf(val objectId: UUID) : RlvaEffect()
+    data class QueryAttachments(val channel: Int, val pointName: String = "") : RlvaEffect()
+    data class QueryOutfit(val channel: Int, val layerName: String = "") : RlvaEffect()
 }
 
 /**
@@ -106,6 +122,7 @@ class RlvaEngine(
     private val byObject = ConcurrentHashMap<UUID, MutableSet<String>>()
     private val objectNames = ConcurrentHashMap<UUID, String>()
     private val sphereParamsByObject = ConcurrentHashMap<UUID, RlvaVisionSphereState>()
+    private val standOrigin = AtomicReference<RlvaStandOrigin?>(null)
 
     @Volatile private var trustedOwnerIds: Set<UUID> = emptySet()
 
@@ -299,7 +316,17 @@ class RlvaEngine(
 
                 "detach" -> {
                     if (param.equals("force", ignoreCase = true)) {
-                        effects += RlvaEffect.DetachSharedFolder(subPath = option, recursive = false)
+                        when {
+                            option.isEmpty() -> effects += RlvaEffect.ForceDetachAttachments()
+
+                            WornAttachmentTracker.isKnownPointName(option) -> {
+                                effects += RlvaEffect.ForceDetachAttachments(
+                                    pointName = WornAttachmentTracker.normalizePointName(option),
+                                )
+                            }
+
+                            else -> effects += RlvaEffect.DetachSharedFolder(subPath = option, recursive = false)
+                        }
                     } else {
                         applyRestriction(objectId, behaviour, option, param)
                     }
@@ -311,6 +338,52 @@ class RlvaEngine(
                     } else {
                         applyRestriction(objectId, "detach", option, param)
                     }
+                }
+
+                "remattach" -> {
+                    if (param.equals("force", ignoreCase = true)) {
+                        when {
+                            option.isEmpty() -> effects += RlvaEffect.ForceDetachAttachments()
+
+                            WornAttachmentTracker.isKnownPointName(option) -> {
+                                effects += RlvaEffect.ForceDetachAttachments(
+                                    pointName = WornAttachmentTracker.normalizePointName(option),
+                                )
+                            }
+                        }
+                    } else {
+                        applyRestriction(objectId, behaviour, option, param)
+                    }
+                }
+
+                "remoutfit" -> {
+                    if (param.equals("force", ignoreCase = true)) {
+                        if (option.isEmpty()) {
+                            effects += RlvaEffect.ForceRemoveOutfit()
+                        } else {
+                            val normLayer = option.trim().lowercase()
+                            if (WearableType.entries.any { it.rlvaName == normLayer }) {
+                                effects += RlvaEffect.ForceRemoveOutfit(layerName = normLayer)
+                            }
+                        }
+                    } else {
+                        applyRestriction(objectId, behaviour, option, param)
+                    }
+                }
+
+                "detachme" -> {
+                    if (param.equals("force", ignoreCase = true)) {
+                        effects += RlvaEffect.ForceDetachSelf(objectId = objectId)
+                    }
+                }
+
+                "getattach" -> param.toIntOrNull()?.takeIf { it > 0 }?.let { ch ->
+                    val normPoint = if (option.isEmpty()) "" else WornAttachmentTracker.normalizePointName(option)
+                    effects += RlvaEffect.QueryAttachments(channel = ch, pointName = normPoint)
+                }
+
+                "getoutfit" -> param.toIntOrNull()?.takeIf { it > 0 }?.let { ch ->
+                    effects += RlvaEffect.QueryOutfit(channel = ch, layerName = option.trim().lowercase())
                 }
 
                 "setsphere" -> {
@@ -426,6 +499,53 @@ class RlvaEngine(
         byObject.clear()
         objectNames.clear()
         sphereParamsByObject.clear()
+        standOrigin.set(null)
+    }
+
+    /**
+     * Record the avatar's pre-sit world position for `@standtp=n`.
+     * Preserves any already-stored origin so seat-to-seat switches keep the initial standing spot.
+     */
+    fun recordStandOrigin(
+        regionHandle: Long,
+        localX: Float,
+        localY: Float,
+        localZ: Float,
+    ) {
+        if (regionHandle == 0L) return
+        if (!localX.isFinite() || !localY.isFinite() || !localZ.isFinite()) return
+        val _ = standOrigin.compareAndSet(
+            null,
+            RlvaStandOrigin(
+                regionHandle = regionHandle,
+                localX = localX,
+                localY = localY,
+                localZ = localZ,
+            ),
+        )
+    }
+
+    /** Return the currently stored pre-sit origin, if any. */
+    fun currentStandOrigin(): RlvaStandOrigin? = standOrigin.get()
+
+    /** Clear any stored pre-sit origin without triggering a teleport. */
+    fun clearStandOrigin() {
+        standOrigin.set(null)
+    }
+
+    /**
+     * Atomically consume the stored pre-sit origin and return a [RlvaEffect.ForceTeleport]
+     * if and only if `@standtp=n` is currently active.
+     */
+    fun consumeStandTeleportEffect(): RlvaEffect.ForceTeleport? {
+        val origin = standOrigin.getAndSet(null) ?: return null
+        if (!requiresStandTeleport()) return null
+        return RlvaEffect.ForceTeleport(
+            regionHandle = origin.regionHandle,
+            localX = origin.localX,
+            localY = origin.localY,
+            localZ = origin.localZ,
+        )
     }
 
     /** True if [behaviour] is actively restricted by any object while RLVa is enabled. */
@@ -450,6 +570,7 @@ class RlvaEngine(
     fun canSit(): Boolean = !isRestricted("sit")
     fun canSitGround(): Boolean = !isRestricted("sitground")
     fun canUnsit(): Boolean = !isRestricted("unsit")
+    fun requiresStandTeleport(): Boolean = isRestricted("standtp")
     fun canAlwaysRun(): Boolean = !isRestricted("alwaysrun")
     fun canTempRun(): Boolean = !isRestricted("temprun")
     fun canTeleportLandmark(): Boolean = !isRestricted("tplm")
@@ -466,6 +587,52 @@ class RlvaEngine(
     fun canShowNames(): Boolean = !isRestricted("shownames") && !isRestricted("shownametags")
     fun canShowLocation(): Boolean = !isRestricted("showloc")
     fun canSetEnvironment(): Boolean = !isRestricted("setenv")
+    fun canUnlockCamera(): Boolean = !isRestricted("camunlock")
+    fun canRez(): Boolean = !isRestricted("rez")
+    fun canShare(recipientId: UUID? = null): Boolean = !isRestricted("share") || (recipientId != null && hasException("share", recipientId.toString()))
+
+    /**
+     * True if inventory sharing is unrestricted (`@share=n` inactive) or if at least one
+     * per-resident `@share:<uuid>=add` exception is active so the user can still choose an
+     * exempted recipient.
+     */
+    fun canShareWithAnyResident(): Boolean {
+        if (!isRestricted("share")) return true
+        for (set in byObject.values) {
+            for (key in set) {
+                if (!key.startsWith("share:")) continue
+                val option = key.substringAfter(':')
+                if (option.isNotEmpty() && runCatching { UUID.fromString(option) }.isSuccess) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * True if worn HUDs may be displayed (`@showhud=n` hides all worn HUDs).
+     * Allocation-free fast path for per-frame render checks.
+     */
+    fun canShowHud(): Boolean {
+        if (!enabled || byObject.isEmpty()) return true
+        for (set in byObject.values) {
+            if ("showhud" in set) return false
+        }
+        return true
+    }
+
+    /**
+     * True if the user may touch/interact with the worn HUD identified by [hudObjectId].
+     * Blocked while `@showhud=n` is active, or while `@touchhud=n` / `@touchall=n` is active
+     * without a matching `@touchhud:<uuid>=add` exception.
+     */
+    fun canTouchHud(hudObjectId: UUID? = null): Boolean {
+        if (!enabled) return true
+        if (!canShowHud()) return false
+        if (!isRestricted("touchhud") && !isRestricted("touchall")) return true
+        return hudObjectId != null && hasException("touchhud", hudObjectId.toString())
+    }
 
     /** True if [objectId] holds a bare `@detach=n` self-lock while RLVa is enabled. */
     fun isObjectDetachLocked(objectId: UUID): Boolean = enabled && byObject[objectId]?.contains("detach") == true
@@ -544,6 +711,13 @@ class RlvaEngine(
         return !isRestrictedExact("remattach", attachPointName) && !isRestrictedExact("detach", attachPointName)
     }
 
+    /** True if [attachPointName] has no per-point `@addattach:<point>=n` or `@attach:<point>=n` lock. */
+    fun canAddAttachPoint(attachPointName: String): Boolean {
+        if (!enabled) return true
+        if (attachPointName.isBlank()) return true
+        return !isRestrictedExact("addattach", attachPointName) && !isRestrictedExact("attach", attachPointName)
+    }
+
     /** True if attaching/adding attachments is permitted by `@addattach=n`, `@addattach:<point>=n`, and `@attach:<point>=n`. */
     fun canAddAttach(attachPointName: String = ""): Boolean {
         if (!enabled) return true
@@ -558,6 +732,20 @@ class RlvaEngine(
 
     /** True if wearing/attaching to default attachment point `0` is permitted (`@defaultwear=n`). */
     fun canDefaultWear(): Boolean = !isRestricted("defaultwear")
+
+    /** True if [layerName] has no per-layer `@addoutfit:<layer>=n` lock. */
+    fun canAddOutfitLayer(layerName: String): Boolean {
+        if (!enabled) return true
+        if (layerName.isBlank()) return true
+        return !isRestrictedExact("addoutfit", layerName)
+    }
+
+    /** True if [layerName] has no per-layer `@remoutfit:<layer>=n` lock. */
+    fun canRemoveOutfitLayer(layerName: String): Boolean {
+        if (!enabled) return true
+        if (layerName.isBlank()) return true
+        return !isRestrictedExact("remoutfit", layerName)
+    }
 
     fun canAddOutfit(layerName: String = ""): Boolean = !isRestricted("addoutfit") && (layerName.isEmpty() || !isRestricted("addoutfit", layerName))
     fun canRemoveOutfit(layerName: String = ""): Boolean = !isRestricted("remoutfit") && (layerName.isEmpty() || !isRestricted("remoutfit", layerName))
@@ -936,6 +1124,71 @@ class RlvaEngine(
         const val RLV_VERSION_STRING = "RestrainedLove viewer v2.9.28 (Linkpoint RLVa 2.4.2)"
         const val RLVA_VERSION_NEW_STRING = "RestrainedLove viewer v2.9.28 (Linkpoint RLVa 2.4.2.0)"
         const val RLVA_VERSION_NUM = "2092800"
+        const val MAX_ATTACHMENT_POINT_ID = 55
+
+        /**
+         * Canonical RLVa `@getoutfit` wearable order (RLV 2.9.28 / RLVa 2.4.2):
+         * 9 alphabetical clothing layers, 4 mandatory body parts, and 4 BoM / physics layers.
+         */
+        val RLVA_OUTFIT_ORDER: List<WearableType> = listOf(
+            WearableType.GLOVES,
+            WearableType.JACKET,
+            WearableType.PANTS,
+            WearableType.SHIRT,
+            WearableType.SHOES,
+            WearableType.SKIRT,
+            WearableType.SOCKS,
+            WearableType.UNDERPANTS,
+            WearableType.UNDERSHIRT,
+            WearableType.SKIN,
+            WearableType.EYES,
+            WearableType.HAIR,
+            WearableType.SHAPE,
+            WearableType.ALPHA,
+            WearableType.TATTOO,
+            WearableType.PHYSICS,
+            WearableType.UNIVERSAL,
+        )
+
+        /**
+         * Format an RLVa `@getattach[:<point>]` reply from the set of occupied attachment point IDs (`1..55`).
+         * When [pointName] is empty, returns a 56-character binary mask across point IDs `0..55` (index 0 is always `'0'`).
+         * When [pointName] is non-empty, returns `"1"` if the named point is occupied or `"0"` otherwise.
+         */
+        fun formatGetAttachReply(
+            wornPointIds: Set<Int>,
+            pointName: String = "",
+        ): String {
+            if (pointName.isNotEmpty()) {
+                val pt = WornAttachmentTracker.pointIdForName(pointName) ?: return "0"
+                return if (pt in wornPointIds) "1" else "0"
+            }
+            val sb = StringBuilder(MAX_ATTACHMENT_POINT_ID + 1)
+            for (pt in 0..MAX_ATTACHMENT_POINT_ID) {
+                sb.append(if (pt > 0 && pt in wornPointIds) '1' else '0')
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Format an RLVa `@getoutfit[:<layer>]` reply from the set of currently worn [WearableType] slots.
+         * When [layerName] is empty, returns a binary mask in [RLVA_OUTFIT_ORDER].
+         * When [layerName] is non-empty, returns `"1"` if that layer is worn or `"0"` otherwise.
+         */
+        fun formatGetOutfitReply(
+            wornTypes: Set<WearableType>,
+            layerName: String = "",
+        ): String {
+            if (layerName.isNotEmpty()) {
+                val target = WearableType.entries.firstOrNull { it.rlvaName == layerName.trim().lowercase() } ?: return "0"
+                return if (target in wornTypes) "1" else "0"
+            }
+            val sb = StringBuilder(RLVA_OUTFIT_ORDER.size)
+            for (type in RLVA_OUTFIT_ORDER) {
+                sb.append(if (type in wornTypes) '1' else '0')
+            }
+            return sb.toString()
+        }
 
         /** Wrap an angle in radians into `[-PI, PI]`. */
         internal fun wrapAngle(angle: Float): Float {

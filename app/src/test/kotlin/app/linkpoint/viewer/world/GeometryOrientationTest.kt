@@ -1,8 +1,11 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.image.J2kImage
+import app.linkpoint.core.scene.FoliageMeshGenerator
 import app.linkpoint.core.scene.MeshFace
 import app.linkpoint.core.scene.PrimParams
 import app.linkpoint.core.scene.PrimVolume
+import app.linkpoint.core.scene.Sculpt
 import app.linkpoint.core.terrain.Heightmap
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -422,5 +425,133 @@ class GeometryOrientationTest {
             "32x33 and 33x32 chunks share vertex count 1056 but must have distinct index topology",
             rightEdge.contentEquals(topEdge),
         )
+    }
+
+    @Test
+    fun `packStaticFace produces valid normalized SHORT4 tangent quaternions for prims sculpts foliage and meshes`() {
+        val primFaces = PrimVolume.build(PrimParams(), detail = 12).faces
+        val sculptImg = J2kImage(
+            width = 16,
+            height = 16,
+            components = 3,
+            data = ByteArray(16 * 16 * 3) { idx ->
+                val pixel = idx / 3
+                val x = pixel % 16
+                val y = pixel / 16
+                when (idx % 3) {
+                    0 -> (x * 16).coerceIn(0, 255).toByte()
+                    1 -> (y * 16).coerceIn(0, 255).toByte()
+                    else -> (((x + y) * 8) and 0xFF).toByte()
+                }
+            },
+        )
+        val sculptFace = Sculpt.build(sculptImg, sculptType = 1, maxGrid = 8)
+        val treeFaces = FoliageMeshGenerator.buildTree(speciesId = 0, detailTier = 1)
+        val allFaces = primFaces + sculptFace + treeFaces
+
+        val tScratch = FloatArray(4096 * 3)
+        val bScratch = FloatArray(4096 * 3)
+        for (face in allFaces) {
+            val packed = Geometry.packStaticFace(face, tangentScratch = tScratch, bitangentScratch = bScratch)
+            assertEquals(face.vertexCount, packed.vertexCount)
+            assertEquals(face.indices.size, packed.indexCount)
+            assertEquals(face.vertexCount * Geometry.STRIDE, packed.vertexBuffer.remaining())
+            for (v in 0 until face.vertexCount) {
+                val frame = decodeVertexFrame(packed.vertexBuffer, v)
+                // Decoded normal must align with normalized input vertex normal.
+                val nxIn = face.normals[v * 3]
+                val nyIn = face.normals[v * 3 + 1]
+                val nzIn = face.normals[v * 3 + 2]
+                val nLen = sqrt(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
+                if (nLen > 1e-4f) {
+                    val dotN = (nxIn * frame.nx + nyIn * frame.ny + nzIn * frame.nz) / nLen
+                    assertTrue("Packed normal must align with input normal (dot=$dotN)", dotN > 0.99f)
+                }
+                // T and N must be orthonormal.
+                val tDotN = frame.tx * frame.nx + frame.ty * frame.ny + frame.tz * frame.nz
+                assertEquals("T and N must be orthogonal", 0f, tDotN, 5e-3f)
+            }
+        }
+    }
+
+    @Test
+    fun `packStaticFace preserves handedness for mirrored geometry and mirrored UVs`() {
+        val positions = floatArrayOf(
+            0f, 0f, 0f,
+            1f, 0f, 0f,
+            0f, 1f, 0f,
+            1f, 1f, 0f,
+        )
+        val normals = floatArrayOf(
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+        )
+        val uvs = floatArrayOf(
+            0f,
+            0f,
+            1f,
+            0f,
+            0f,
+            1f,
+            1f,
+            1f,
+        )
+        val indices = intArrayOf(0, 1, 3, 0, 3, 2)
+        val baseFace = MeshFace(0, positions, normals, uvs, indices)
+
+        // Base right-handed face -> qwShort >= 1.
+        val packedBase = Geometry.packStaticFace(baseFace)
+        for (v in 0 until 4) {
+            val f = decodeVertexFrame(packedBase.vertexBuffer, v)
+            assertTrue("Unmirrored face must be right-handed (qw=${f.qwShort})", f.qwShort >= 1)
+            assertEquals(1f, f.handedness, 0f)
+        }
+
+        // Single-axis mirror flips geometric space while keeping UVs unchanged -> left-handed (qwShort <= -1).
+        val mirroredOdd = Geometry.mirrorFace(baseFace, mask = 1)
+        val packedOdd = Geometry.packStaticFace(mirroredOdd)
+        for (v in 0 until 4) {
+            val f = decodeVertexFrame(packedOdd.vertexBuffer, v)
+            assertTrue("Single-axis mirrored face must preserve left-handedness (qw=${f.qwShort})", f.qwShort <= -1)
+            assertEquals(-1f, f.handedness, 0f)
+            assertEquals(-1f, f.tx, 1e-3f)
+            assertEquals(1f, f.by, 1e-3f)
+            assertEquals(1f, f.nz, 1e-3f)
+        }
+
+        // Two-axis mirror preserves orientation -> right-handed (qwShort >= 1).
+        val mirroredEven = Geometry.mirrorFace(baseFace, mask = 3)
+        val packedEven = Geometry.packStaticFace(mirroredEven)
+        for (v in 0 until 4) {
+            val f = decodeVertexFrame(packedEven.vertexBuffer, v)
+            assertTrue("Two-axis mirrored face must stay right-handed (qw=${f.qwShort})", f.qwShort >= 1)
+            assertEquals(1f, f.handedness, 0f)
+        }
+    }
+
+    @Test
+    fun `packRiggedFace packs pure-Kotlin tangents and skin buffers without JNI`() {
+        val face = MeshFace(
+            faceIndex = 0,
+            positions = floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f),
+            normals = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 0f, 0f, 1f),
+            uvs = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f),
+            indices = intArrayOf(0, 1, 2),
+            skinJoints = intArrayOf(0, 1, 0, 0, 1, 2, 0, 0, 2, 0, 0, 0),
+            skinWeights = floatArrayOf(0.75f, 0.25f, 0f, 0f, 0.5f, 0.5f, 0f, 0f, 1f, 0f, 0f, 0f),
+        )
+        val packed = Geometry.packRiggedFace(face, maxBoneIndex = 10)
+        assertTrue(packed.isGpuSkinned)
+        assertEquals(3, packed.vertexCount)
+        assertEquals(3 * Geometry.SKIN_STRIDE, packed.skinBuffer!!.remaining())
+        for (v in 0 until 3) {
+            val f = decodeVertexFrame(packed.vertexBuffer, v)
+            assertEquals(1f, f.tx, 1e-3f)
+            assertEquals(1f, f.by, 1e-3f)
+            assertEquals(1f, f.nz, 1e-3f)
+            assertTrue(f.qwShort >= 1)
+        }
     }
 }

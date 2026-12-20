@@ -1,50 +1,102 @@
 name: Main Push Guardrail
 
-# Lightweight post-push guardrail for `refs/heads/main`:
-# - Verifies that every commit on `main` is either a merge commit or maps to a
-#   merged pull request via the GitHub API (flagging unauthorized direct pushes)
-# - Always runs core repository guardrails and CI script unit tests without
-#   duplicating the full Android/JVM build pipeline in `ci.yml`.
+# Lightweight post-push provenance guardrail for `refs/heads/main`:
+# - On `push` events, verifies every first-parent commit in the pushed range
+#   `github.event.before..HEAD` is either a merge commit or maps to a merged
+#   pull request via the GitHub API (flagging unauthorized direct pushes).
+# - On `workflow_dispatch`, supports manual range audits using `baseline_sha`
+#   + `acknowledgment_reason` or `.github/main-push-guardrail-baseline.json`.
+# - Repository guardrails and `tools/ci` unit tests already run in
+#   `.github/workflows/reusable-verify.yml` (`preflight` and `ci-helper-tests`).
 
 on:
   push:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: 'Optional audited ancestor commit SHA to advance the guardrail baseline (must be an ancestor of HEAD)'
+        required: false
+        type: string
+        default: ''
+      acknowledgment_reason:
+        description: 'Audit reason for acknowledging historical commits up to baseline_sha (required when baseline_sha is provided)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
+concurrency:
+  group: main-push-guardrail-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
   main-push-guardrail:
-    name: Main Push & Repo Guardrails
+    name: Main Push Provenance Guardrail
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     steps:
       - name: Check out repository
         id: checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 50
 
       - name: Verify pull request provenance on main
         if: github.ref == 'refs/heads/main'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_ACTOR: ${{ github.actor }}
           TARGET_COMMIT: ${{ github.event_name == 'push' && github.sha || 'HEAD' }}
+          INPUT_BASELINE_SHA: ${{ inputs.baseline_sha }}
+          INPUT_ACKNOWLEDGMENT_REASON: ${{ inputs.acknowledgment_reason }}
         run: |
           set -euo pipefail
-          ./tools/ci/check_main_merge_commit.sh --before "${GITHUB_EVENT_BEFORE:-}" "${TARGET_COMMIT:-HEAD}"
+          BASELINE_SHA_TRIMMED="$(printf '%s' "${INPUT_BASELINE_SHA:-}" | tr -d '[:space:]')"
+          REASON_TRIMMED="$(printf '%s' "${INPUT_ACKNOWLEDGMENT_REASON:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 
-      - name: Run core repository guardrails and CI unit tests
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          ./tools/ci/check_repo_guardrails.sh
-          python3 -m unittest discover -s tools/ci
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] && [ -n "${BASELINE_SHA_TRIMMED}" ]; then
+            if [ -z "${REASON_TRIMMED}" ]; then
+              echo "::error title=Missing acknowledgment reason for baseline override::acknowledgment_reason is required when baseline_sha is provided on workflow_dispatch."
+              echo "main-push-guardrail error: acknowledgment_reason must be non-empty when baseline_sha is set." >&2
+              exit 1
+            fi
+            ./tools/ci/check_main_merge_commit.sh \
+              --checkpoint-workflow main-push-guardrail.yml \
+              --before "${GITHUB_EVENT_BEFORE:-}" \
+              --baseline-sha "${BASELINE_SHA_TRIMMED}" \
+              "${TARGET_COMMIT:-HEAD}"
+
+            RESOLVED_BASELINE="$(git rev-parse --verify "${BASELINE_SHA_TRIMMED}^{commit}" 2>/dev/null || echo "${BASELINE_SHA_TRIMMED}")"
+            RESOLVED_TARGET="$(git rev-parse --verify "${TARGET_COMMIT:-HEAD}^{commit}" 2>/dev/null || echo "${TARGET_COMMIT:-HEAD}")"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### Main Push Guardrail — Audited Baseline Acknowledgment"
+                echo ""
+                echo "- **Actor:** \`${GITHUB_ACTOR:-unknown}\`"
+                echo "- **Acknowledged baseline SHA:** \`${RESOLVED_BASELINE}\`"
+                echo "- **Verified checkpoint HEAD SHA:** \`${RESOLVED_TARGET}\`"
+                echo "- **Reason:** ${REASON_TRIMMED}"
+                echo "- **Workflow Run ID:** \`${GITHUB_RUN_ID:-unknown}\`"
+                echo ""
+                echo "All first-parent commits in \`${RESOLVED_BASELINE}..${RESOLVED_TARGET}\` (including \`${RESOLVED_TARGET}\`) passed pull request provenance verification. Future \`push\` runs on \`refs/heads/main\` will anchor from \`${RESOLVED_TARGET}\`."
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          else
+            ./tools/ci/check_main_merge_commit.sh \
+              --before "${GITHUB_EVENT_BEFORE:-}" \
+              "${TARGET_COMMIT:-HEAD}"
+          fi

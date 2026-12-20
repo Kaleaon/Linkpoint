@@ -56,7 +56,13 @@ class AmblitMaterialTest {
         }
     }
 
-    private val lit = listOf("prim_lit.mat", "prim_lit_mask.mat", "prim_lit_blend.mat")
+    private val lit = listOf(
+        "prim_lit.mat",
+        "prim_lit_mask.mat",
+        "prim_lit_blend.mat",
+        "prim_lit_blend_2pass.mat",
+        "terrain.mat",
+    )
 
     @Test
     fun allStaticLitMaterialsDeclareTheAmblitUniforms() {
@@ -77,7 +83,7 @@ class AmblitMaterialTest {
             val src = mat(name)
             val postAddInit = src.indexOf("vec3 postAdd = vec3(0.0);")
             assertTrue("$name: postAdd must be initialized to zero", postAddInit >= 0)
-            val projector = src.indexOf("postAdd += projDiffuse + projAmb;")
+            val projector = src.indexOf("postAdd += projDiffuse + projSpec + projAmb;")
             assertTrue("$name: the projector term must accumulate into postAdd", projector > postAddInit)
             val amblit = src.indexOf("postAdd += amblitTerm;")
             assertTrue("$name: the amblit term must accumulate into postAdd", amblit > projector)
@@ -99,21 +105,29 @@ class AmblitMaterialTest {
                     src.contains("float amblitFactor = 1.0 - amblitDot * amblitDot;"),
             )
             assertFalse("$name: amblitDot must not dot tangent-space material.normal", src.contains("dot(material.normal, materialParams.uAmblitLightDir)"))
+            val start = src.indexOf("float amblitDot = ")
+            val end = src.indexOf("postAdd += amblitTerm;", start)
+            assertTrue("$name: the amblit block must exist", start >= 0 && end > start)
+            val block = src.substring(start, end)
             assertTrue(
-                "$name: the term must be grey * factor * weight * baseColor/pi",
-                src.contains("vec3 amblitTerm = materialParams.uAmblitGrey * amblitFactor * materialParams.uAmblitWeight") &&
-                    src.contains("(material.baseColor.rgb / 3.14159265)"),
+                "$name: the term must be grey * factor * weight * baseColor/pi * (1 - metallic) * ambientOcclusion",
+                block.contains("vec3 amblitTerm = materialParams.uAmblitGrey * amblitFactor * materialParams.uAmblitWeight") &&
+                    block.contains("(material.baseColor.rgb / 3.14159265)") &&
+                    block.contains("(1.0 - material.metallic)") &&
+                    block.contains("material.ambientOcclusion"),
             )
         }
     }
 
     @Test
     fun amblitTermIsNeitherEmissiveNorOcclusion() {
+        val occlusionAssignPattern = Regex("""\bmaterial\.ambientOcclusion\s*[-+*/]?=""")
         for (name in lit) {
             val src = mat(name)
             // The amblit block must not write material.emissive (that feeds the
-            // bloom threshold) or material.ambientOcclusion (that already
-            // carries the ORM occlusion) — it only touches postAdd / postLightingColor.
+            // bloom threshold) or assign material.ambientOcclusion (that already
+            // carries the ORM occlusion) — it reads material.ambientOcclusion
+            // and only accumulates into postAdd / postLightingColor.
             // Anchor on the block's first line (the parameter comment above
             // shares its title, so it cannot anchor the block).
             val start = src.indexOf("float amblitDot = ")
@@ -122,13 +136,20 @@ class AmblitMaterialTest {
             assertTrue("$name: the amblit accumulation must exist", end >= 0)
             val block = src.substring(start, end)
             assertFalse("$name: the amblit block must not touch material.emissive", block.contains("material.emissive"))
-            assertFalse("$name: the amblit block must not touch material.ambientOcclusion", block.contains("material.ambientOcclusion"))
+            assertFalse(
+                "$name: the amblit block must not assign material.ambientOcclusion",
+                occlusionAssignPattern.containsMatchIn(block),
+            )
+            assertTrue(
+                "$name: the amblit block must read material.ambientOcclusion",
+                block.contains("material.ambientOcclusion"),
+            )
         }
     }
 
     @Test
     fun unlitMaterialsCarryNoAmblitTerm() {
-        for (name in listOf("prim.mat", "prim_blend.mat")) {
+        for (name in listOf("prim.mat", "prim_mask.mat", "prim_blend.mat")) {
             val src = mat(name)
             assertFalse("$name: the unlit path must not carry the amblit term", src.contains("uAmblit"))
         }

@@ -53,10 +53,21 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         override fun lookup(hostname: String): List<InetAddress> = endpointPolicy.resolveAndValidate(hostname)
     }
 
+    private val httpsPolicyDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> = endpointPolicy.resolveAndValidate(
+            hostname,
+            allowTrustedGridPrivateProxy = true,
+        )
+    }
+
     private val peerIpInterceptor = Interceptor { chain ->
         val peerAddress = chain.connection()?.route()?.socketAddress?.address
             ?: throw EndpointBlockedException("Missing peer socket address for ${chain.request().url.host}")
-        endpointPolicy.validateAddress(peerAddress, chain.request().url.host)
+        endpointPolicy.validateAddress(
+            peerAddress,
+            chain.request().url.host,
+            allowTrustedGridPrivateProxy = chain.request().url.isHttps,
+        )
         chain.proceed(chain.request())
     }
 
@@ -66,6 +77,29 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         .dns(policyDns)
         .addNetworkInterceptor(peerIpInterceptor)
         .build()
+
+    private val httpsPolicyClient: OkHttpClient = policyClient.newBuilder()
+        .dns(httpsPolicyDns)
+        .build()
+
+    private fun clientFor(isHttps: Boolean, timeoutMs: Int, connectWriteTimeoutMs: Int): OkHttpClient {
+        val base = if (isHttps) httpsPolicyClient else policyClient
+        return if (
+            base.callTimeoutMillis == timeoutMs &&
+            base.connectTimeoutMillis == connectWriteTimeoutMs &&
+            base.readTimeoutMillis == timeoutMs &&
+            base.writeTimeoutMillis == connectWriteTimeoutMs
+        ) {
+            base
+        } else {
+            base.newBuilder()
+                .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .connectTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                .build()
+        }
+    }
 
     override fun evictIdleConnections() {
         policyClient.connectionPool.evictAll()
@@ -121,25 +155,15 @@ class OkHttpViewerHttp @JvmOverloads constructor(
         var redirects = 0
 
         val connectWriteTimeoutMs = minOf(timeoutMs, connectWriteTimeoutCapMs)
-        val client = if (
-            policyClient.callTimeoutMillis == timeoutMs &&
-            policyClient.connectTimeoutMillis == connectWriteTimeoutMs &&
-            policyClient.readTimeoutMillis == timeoutMs &&
-            policyClient.writeTimeoutMillis == connectWriteTimeoutMs
-        ) {
-            policyClient
-        } else {
-            policyClient.newBuilder()
-                .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .connectTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .writeTimeout(connectWriteTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
-                .build()
-        }
 
         var finalResponse: HttpResponse? = null
         while (finalResponse == null) {
             endpointPolicy.validateHostLiteral(currentUri.host)
+            val client = clientFor(
+                isHttps = currentUri.scheme.equals("https", ignoreCase = true),
+                timeoutMs = timeoutMs,
+                connectWriteTimeoutMs = connectWriteTimeoutMs,
+            )
             val mediaType = currentContentType?.toMediaTypeOrNull()
             val requiresBody = currentMethod == "POST" || currentMethod == "PUT" || currentMethod == "PATCH"
             val requestBody = when {

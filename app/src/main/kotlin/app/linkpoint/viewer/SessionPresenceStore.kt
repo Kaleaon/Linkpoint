@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.edit
 import app.linkpoint.core.tools.PresenceStatus
 import app.linkpoint.viewer.tiles.requestQuickSettingsTilesRefresh
+import app.linkpoint.viewer.wear.WearPresencePublisher
 import app.linkpoint.viewer.widgets.PresenceGlanceWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -193,6 +194,10 @@ object SessionPresenceStore {
         requestQuickSettingsTilesRefresh(context)
     }
 
+    internal var wearSyncDispatcher: (Context, SessionPresenceSnapshot) -> Unit = { context, snapshot ->
+        val _ = WearPresencePublisher.publish(context, snapshot)
+    }
+
     val snapshot: StateFlow<SessionPresenceSnapshot> = _snapshot.asStateFlow()
 
     fun read(context: Context): SessionPresenceSnapshot {
@@ -340,6 +345,7 @@ object SessionPresenceStore {
         trailingFlushScheduler = ::defaultTrailingFlushScheduler
         widgetRefreshDispatcher = { context, _ -> PresenceGlanceWidget.pushUpdate(context) }
         tileRefreshDispatcher = { context, _ -> requestQuickSettingsTilesRefresh(context) }
+        wearSyncDispatcher = { context, snapshot -> val _ = WearPresencePublisher.publish(context, snapshot) }
     }
 
     private fun defaultTrailingFlushScheduler(delayMs: Long, task: () -> Unit): () -> Unit {
@@ -376,6 +382,7 @@ object SessionPresenceStore {
         saveToPreferences(context, accepted)
         val _ = runCatching { widgetRefreshDispatcher(context, accepted) }
         val _ = runCatching { tileRefreshDispatcher(context, accepted) }
+        val _ = runCatching { wearSyncDispatcher(context, accepted) }
     }
 
     private fun loadFromPreferences(context: Context): SessionPresenceSnapshot {

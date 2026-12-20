@@ -1,7 +1,8 @@
 package app.linkpoint.core.env
 
+import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sqrt
 
@@ -119,8 +120,13 @@ object WaterFog {
         val f = FOG_F
         val t1 = -kd * f.pow(ks * e0)
         val t2 = kd + ks * es
-        val t3 = f.pow(t2 * l) - 1.0
-        val light = min(t1 / t2 * t3, 1.0).pow(1.0 / 1.7)
+        val inscatter = if (abs(t2) < 1e-4) {
+            t1 * l * ln(f)
+        } else {
+            val t3 = f.pow(t2 * l) - 1.0
+            t1 / t2 * t3
+        }
+        val light = inscatter.coerceIn(0.0, 1.0).pow(1.0 / 1.7)
         val d = FOG_F.pow(l * kd)
         val linear = doubleArrayOf(
             DynamicSH.srgbToLinear(fogColor[0]),

@@ -1,6 +1,8 @@
 package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.scene.AttachmentPoint
+import app.linkpoint.core.scene.HudLayout
+import app.linkpoint.core.scene.HudPrimPlacement
 import app.linkpoint.core.scene.SceneStore
 import app.linkpoint.viewer.world.HudOption
 import app.linkpoint.viewer.world.MultiHudState
@@ -19,6 +21,15 @@ class SharedWornHudTracker(
         val point = AttachmentPoint.of(o.attachmentPoint) ?: return@mapNotNull null
         val name = o.fullId?.let(knownName)
         if (name != null && name.startsWith("#")) return@mapNotNull null
+        val placements = scene.members(o).mapNotNull { member ->
+            val rel = scene.relativeTransform(member, o) ?: return@mapNotNull null
+            HudPrimPlacement(member, rel.first, rel.second)
+        }
+        val extents = HudLayout.extents(placements)
+        val widthMeters = extents?.sizeY?.takeIf { it.isFinite() && it > 0f }
+            ?: o.scale.y.takeIf { it.isFinite() && it > 0f }
+        val heightMeters = extents?.sizeZ?.takeIf { it.isFinite() && it > 0f }
+            ?: o.scale.z.takeIf { it.isFinite() && it > 0f }
         HudOption(
             localId = o.localId,
             pointId = o.attachmentPoint,
@@ -26,6 +37,8 @@ class SharedWornHudTracker(
             pointName = point.name,
             attachItemId = o.attachItemId,
             fullId = o.fullId,
+            widthMeters = widthMeters,
+            heightMeters = heightMeters,
         )
     }
 

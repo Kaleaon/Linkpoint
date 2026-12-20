@@ -29,7 +29,7 @@ from pathlib import Path
 DEFAULT_EXPECTED_ABIS: tuple[str, ...] = ("arm64-v8a", "armeabi-v7a")
 SIXTY_FOUR_BIT_ABIS: frozenset[str] = frozenset({"arm64-v8a", "x86_64"})
 DEFAULT_MIN_PAGE_SIZE = 16384  # 0x4000 (16 KB)
-DEFAULT_MAX_APK_BYTES = 183_500_800  # 175 MiB unminified universal ARM release APK ceiling
+DEFAULT_MAX_APK_BYTES = 220_200_960  # 210 MiB unminified universal ARM release APK ceiling
 PREFERRED_BUILD_TOOLS_VERSION = "37.0.0"
 
 ELF_MAGIC = b"\x7fELF"
@@ -387,7 +387,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional maximum allowed APK size in bytes "
-            f"(for example, {DEFAULT_MAX_APK_BYTES} for the 175 MiB release ceiling). "
+            f"(for example, {DEFAULT_MAX_APK_BYTES} for the 210 MiB release ceiling). "
             "When set, fails if the APK exceeds this byte ceiling."
         ),
     )

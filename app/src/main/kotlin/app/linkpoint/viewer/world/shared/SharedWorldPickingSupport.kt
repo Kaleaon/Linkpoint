@@ -2,6 +2,7 @@ package app.linkpoint.viewer.world.shared
 
 import app.linkpoint.core.image.J2kImage
 import app.linkpoint.core.scene.*
+import app.linkpoint.core.terrain.Heightmap
 import java.util.UUID
 
 /** Shared ray-picking geometry, rigged-mesh detection, attachment transform, and mesh LOD radius helpers. */
@@ -16,6 +17,7 @@ class SharedWorldPickingSupport(
     sculptFaceCacheMaxEntries: Int = 64,
     private val animeshPoseProvider: (Long) -> AvatarPose? = { null },
     private val avatarPoseProvider: (Long) -> AvatarPose? = { null },
+    private val heightmapProvider: () -> Heightmap? = { null },
 ) {
     constructor(
         scene: SceneStore,
@@ -25,6 +27,7 @@ class SharedWorldPickingSupport(
         lodFactorProvider: () -> Float,
         animeshPoseProvider: (Long) -> AvatarPose? = { null },
         avatarPoseProvider: (Long) -> AvatarPose? = { null },
+        heightmapProvider: () -> Heightmap? = { null },
     ) : this(
         scene,
         sharedPool,
@@ -35,6 +38,7 @@ class SharedWorldPickingSupport(
         peekSculpt = sculpts::peek,
         animeshPoseProvider = animeshPoseProvider,
         avatarPoseProvider = avatarPoseProvider,
+        heightmapProvider = heightmapProvider,
     )
 
     private val sculptFaceCache = object : LinkedHashMap<String, List<MeshFace>>(sculptFaceCacheMaxEntries, 0.75f, true) {
@@ -79,8 +83,40 @@ class SharedWorldPickingSupport(
         return (avPos + avRot.rotate(bonePos + boneRot.rotate(relPos))) to (avRot * (boneRot * relRot))
     }
 
+    /**
+     * Compute posed local half-extents for a rigged Animesh or non-HUD rigged avatar attachment
+     * from its active [AvatarPose] joint extents plus a limb margin, or `null` when no active
+     * pose is available yet (allowing [WorldPicker] to use its scale-aware fallback envelope).
+     */
+    fun riggedHalfExtentsForObject(o: SimObject): Vec3? {
+        if (!isRiggedMeshObject(o)) return null
+        val animeshRoot = scene.animeshRoot(o)
+        if (animeshRoot != null) {
+            val pose = animeshPoseProvider(animeshRoot.localId) ?: return null
+            return pose.jointHalfExtents(RIGGED_PICK_LIMB_MARGIN_METERS)
+        }
+        val attachRoot = scene.attachmentRoot(o) ?: return null
+        if (AttachmentPoint.isHud(attachRoot.attachmentPoint)) return null
+        val ownerAv = scene.get(attachRoot.parentId)?.takeIf { it.isAvatar } ?: return null
+        val pose = avatarPoseProvider(ownerAv.localId) ?: return null
+        return pose.jointHalfExtents(RIGGED_PICK_LIMB_MARGIN_METERS)
+    }
+
     fun cpuFacesForPick(o: SimObject, distance: Float): List<MeshFace>? {
-        if (o.isAvatar || o.pcode != PCode.PRIM) return null
+        if (o.isAvatar) return null
+        if (PCode.isFoliage(o.pcode)) {
+            val detailTier = MeshLod.selectDetail(distance, meshRadius(o), lodFactorProvider())
+            val species = FoliageMeshGenerator.normalizedSpeciesId(o.pcode, o.treeSpecies)
+            val heightmap = heightmapProvider()
+            val terrainKey = FoliageMeshGenerator.terrainConformanceKey(o, heightmap)
+            val key = SharedGeometryKey.Foliage(o.pcode, species, detailTier, mirrorMask = 0, terrainKey = terrainKey)
+            sharedPool.getGeometry(key)?.faces?.let { return it }
+            val built = FoliageMeshGenerator.build(o, detailTier = detailTier, heightmap = heightmap)
+            if (built.isEmpty()) return null
+            val _ = sharedPool.putGeometry(key, built)
+            return built
+        }
+        if (o.pcode != PCode.PRIM) return null
         val s = o.sculpt ?: return WorldPicker.primFaces(o.params)
         if (s.kind != SculptKind.MESH) {
             val key = "${s.assetId}:${s.type}"
@@ -123,6 +159,8 @@ class SharedWorldPickingSupport(
     }
 
     companion object {
+        const val RIGGED_PICK_LIMB_MARGIN_METERS: Float = 0.6f
+
         fun meshRadius(o: SimObject): Float = 0.5f * o.scale.length()
     }
 }

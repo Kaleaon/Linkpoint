@@ -51,7 +51,7 @@ class WorldObjectSheetLogicTest {
         assertEquals("Sci-Fi Airlock", resolveObjectDisplayName(obj, props = props, knownNames = mapOf(fullId to "Cached Door")))
 
         val bare = SimObject(localId = 88L)
-        assertEquals("Object #88", resolveObjectDisplayName(bare, props = null, knownNames = emptyMap()))
+        assertEquals("Unnamed object", resolveObjectDisplayName(bare, props = null, knownNames = emptyMap()))
     }
 
     @Test
@@ -65,14 +65,15 @@ class WorldObjectSheetLogicTest {
             "Sculpt",
             objectGeometryKindLabel(SimObject(localId = 3L, pcode = PCode.PRIM, sculpt = SculptInfo(UUID(1, 2), type = 1))),
         )
+        assertEquals("Object", objectGeometryKindLabel(SimObject(localId = 4L, pcode = 250)))
     }
 
     @Test
     fun standUpFeedbackChecksBooleanResultAndShowsRlvaBlockedMessage() {
         val actionSheetSrc = readAppSource("app/linkpoint/viewer/ui/WorldActionSheet.kt")
-        val standBlockedCountInSheet = Regex("""Stand blocked by RLVa""").findAll(actionSheetSrc).count()
+        val standBlockedCountInSheet = Regex("""R\.string\.world_action_stand_blocked_rlva""").findAll(actionSheetSrc).count()
         assertEquals(
-            "Both WorldActionSheet and ObjectDetailsDialog must show 'Stand blocked by RLVa' when standUp() returns false",
+            "Both WorldActionSheet and ObjectDetailsDialog must show localized 'Stand blocked by RLVa' when standUp() returns false",
             2,
             standBlockedCountInSheet,
         )
@@ -83,8 +84,8 @@ class WorldObjectSheetLogicTest {
 
         val areaSearchSrc = readAppSource("app/linkpoint/viewer/ui/AreaSearchPanel.kt")
         assertTrue(
-            "AreaSearchPanel Stand action must show 'Stand blocked by RLVa' when standUp() returns false",
-            areaSearchSrc.contains("Stand blocked by RLVa"),
+            "AreaSearchPanel Stand action must show localized 'Stand blocked by RLVa' resource when standUp() returns false",
+            areaSearchSrc.contains("R.string.world_action_stand_blocked_rlva"),
         )
 
         val worldScreenSrc = readAppSource("app/linkpoint/viewer/ui/WorldScreen.kt")

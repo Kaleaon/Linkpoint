@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.ui
 
+import android.content.Context
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -9,7 +11,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.HorizontalDivider
@@ -41,9 +43,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,6 +71,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -95,6 +101,7 @@ import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.scene.CameraFocusTarget
 import app.linkpoint.core.scene.Vec3
 import app.linkpoint.core.tools.SlurlParser
+import app.linkpoint.viewer.ChatDraftKey
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.chat.ChatTranslationController
@@ -105,20 +112,26 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.theme.NavChrome
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ChatAnnouncementCoalescer
+import app.linkpoint.viewer.ui.components.ChatAnnouncementLabels
 import app.linkpoint.viewer.ui.components.HapticEffect
 import app.linkpoint.viewer.ui.components.LinkifiedMessageText
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.TranscriptJumpToBottomPill
 import app.linkpoint.viewer.ui.components.TranscriptScrollItem
+import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.bevel3DFrame
+import app.linkpoint.viewer.ui.components.chatAnnouncementLabels
 import app.linkpoint.viewer.ui.components.frutigerAeroGloss
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import app.linkpoint.viewer.ui.components.rememberHapticPerformer
 import app.linkpoint.viewer.ui.components.rememberReducedMotionEnabled
 import app.linkpoint.viewer.ui.components.rememberTranscriptAutoScrollState
+import app.linkpoint.viewer.ui.components.resolveAccessibleTimeoutMs
 import app.linkpoint.viewer.ui.components.themedLiquidGlass
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import app.linkpoint.viewer.voice.AndroidSpeechRecognizerClient
@@ -143,10 +156,12 @@ enum class LocalChatRange(
     val chatType: Int,
     val shortLabel: String,
     val placeholder: String,
+    @param:StringRes val shortLabelRes: Int,
+    @param:StringRes val placeholderRes: Int,
 ) {
-    SAY(chatType = 1, shortLabel = "Say", placeholder = "Say in local chat…"),
-    SHOUT(chatType = 2, shortLabel = "Shout", placeholder = "Shout in local chat…"),
-    WHISPER(chatType = 0, shortLabel = "Whisper", placeholder = "Whisper in local chat…"),
+    SAY(chatType = 1, shortLabel = "Say", placeholder = "Say in local chat…", shortLabelRes = R.string.enum_local_chat_range_say_short_label, placeholderRes = R.string.enum_local_chat_range_say_placeholder),
+    SHOUT(chatType = 2, shortLabel = "Shout", placeholder = "Shout in local chat…", shortLabelRes = R.string.enum_local_chat_range_shout_short_label, placeholderRes = R.string.enum_local_chat_range_shout_placeholder),
+    WHISPER(chatType = 0, shortLabel = "Whisper", placeholder = "Whisper in local chat…", shortLabelRes = R.string.enum_local_chat_range_whisper_short_label, placeholderRes = R.string.enum_local_chat_range_whisper_placeholder),
     ;
 
     fun next(): LocalChatRange = when (this) {
@@ -265,7 +280,9 @@ internal sealed class MathEvalResult {
 internal object SafeMathExpressionEvaluator {
     private const val MAX_DEPTH = 64
 
-    fun evaluate(expression: String): MathEvalResult {
+    fun evaluate(
+        expression: String,
+    ): MathEvalResult {
         val parser = Parser(expression)
         val value = try {
             val result = parser.parseExpression(depth = 0)
@@ -275,7 +292,7 @@ internal object SafeMathExpressionEvaluator {
             }
             result
         } catch (e: EvalException) {
-            return MathEvalResult.Error(e.message ?: "Invalid expression")
+            return MathEvalResult.Error(e.reason)
         }
         if (!value.isFinite()) {
             return MathEvalResult.Error("Result is not finite")
@@ -297,7 +314,7 @@ internal object SafeMathExpressionEvaluator {
             .trimEnd('.')
     }
 
-    private class EvalException(message: String) : RuntimeException(message)
+    private class EvalException(val reason: String) : RuntimeException(reason)
 
     private class Parser(private val input: String) {
         private var pos = 0
@@ -869,11 +886,13 @@ fun dispatchChatOrSlashCommand(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
     scope: CoroutineScope? = null,
+    context: Context? = null,
 ): SlashCommandDispatchResult = dispatchChatOrSlashCommandResult(
     session = host.session,
     raw = raw,
     range = range,
     scope = scope,
+    context = context,
     commandLineEnabled = host.chatBarCommandLineEnabled.value,
     onSendChat = { text, chatType, channel ->
         host.session.sendChat(text = text, chatType = chatType, channel = channel)
@@ -942,6 +961,7 @@ internal fun dispatchChatOrSlashCommandResult(
     raw: String,
     range: LocalChatRange = LocalChatRange.SAY,
     scope: CoroutineScope? = null,
+    context: Context? = null,
     commandLineEnabled: Boolean = true,
     onSendChat: (text: String, chatType: Int, channel: Int) -> Unit = { text, chatType, channel ->
         session.sendChat(text = text, chatType = chatType, channel = channel)
@@ -974,13 +994,14 @@ internal fun dispatchChatOrSlashCommandResult(
                 val ok = session.teleportLocal(clampedX, clampedY, targetZ)
                 if (ok) {
                     SlashCommandDispatchResult.Status(
-                        "Teleporting to ${clampedX.toInt()}, ${clampedY.toInt()}, ${targetZ.toInt()}",
+                        context?.getString(R.string.world_chat_status_teleport_coords, clampedX.toInt(), clampedY.toInt(), targetZ.toInt())
+                            ?: "Teleporting to ${clampedX.toInt()}, ${clampedY.toInt()}, ${targetZ.toInt()}",
                     )
                 } else {
                     val msg = if (!session.rlva.canTeleportLocation()) {
-                        "Teleporting by location is restricted by RLVa"
+                        context?.getString(R.string.world_chat_error_teleport_location_rlva) ?: "Teleporting by location is restricted by RLVa"
                     } else {
-                        "Local teleport could not be started"
+                        context?.getString(R.string.world_chat_error_teleport_local_not_started) ?: "Local teleport could not be started"
                     }
                     SlashCommandDispatchResult.Error(msg, clearInput = true)
                 }
@@ -993,12 +1014,15 @@ internal fun dispatchChatOrSlashCommandResult(
                 val clampedZ = action.z.coerceIn(0f, 4096f)
                 val ok = session.teleportLocal(x, y, clampedZ)
                 if (ok) {
-                    SlashCommandDispatchResult.Status("Teleporting to altitude ${clampedZ.toInt()} m")
+                    SlashCommandDispatchResult.Status(
+                        context?.getString(R.string.world_chat_status_teleport_altitude, clampedZ.toInt())
+                            ?: "Teleporting to altitude ${clampedZ.toInt()} m",
+                    )
                 } else {
                     val msg = if (!session.rlva.canTeleportLocation()) {
-                        "Teleporting by location is restricted by RLVa"
+                        context?.getString(R.string.world_chat_error_teleport_location_rlva) ?: "Teleporting by location is restricted by RLVa"
                     } else {
-                        "Altitude teleport could not be started"
+                        context?.getString(R.string.world_chat_error_teleport_altitude_not_started) ?: "Altitude teleport could not be started"
                     }
                     SlashCommandDispatchResult.Error(msg, clearInput = true)
                 }
@@ -1011,19 +1035,22 @@ internal fun dispatchChatOrSlashCommandResult(
                 val groundZ = session.heightmap.at(x, y)
                 if (groundZ == null) {
                     SlashCommandDispatchResult.Error(
-                        message = "Terrain height is not loaded yet",
+                        message = context?.getString(R.string.world_chat_error_terrain_height_unloaded) ?: "Terrain height is not loaded yet",
                         clearInput = false,
                     )
                 } else {
                     val clampedZ = groundZ.coerceIn(0f, 4096f)
                     val ok = session.teleportLocal(x, y, clampedZ)
                     if (ok) {
-                        SlashCommandDispatchResult.Status("Teleporting to ground (${clampedZ.toInt()} m)")
+                        SlashCommandDispatchResult.Status(
+                            context?.getString(R.string.world_chat_status_teleport_ground, clampedZ.toInt())
+                                ?: "Teleporting to ground (${clampedZ.toInt()} m)",
+                        )
                     } else {
                         val msg = if (!session.rlva.canTeleportLocation()) {
-                            "Teleporting by location is restricted by RLVa"
+                            context?.getString(R.string.world_chat_error_teleport_location_rlva) ?: "Teleporting by location is restricted by RLVa"
                         } else {
-                            "Ground teleport could not be started"
+                            context?.getString(R.string.world_chat_error_teleport_ground_not_started) ?: "Ground teleport could not be started"
                         }
                         SlashCommandDispatchResult.Error(msg, clearInput = true)
                     }
@@ -1034,7 +1061,7 @@ internal fun dispatchChatOrSlashCommandResult(
                 val eye = cameraEyeProvider()
                 if (eye == null || !eye.x.isFinite() || !eye.y.isFinite() || !eye.z.isFinite()) {
                     SlashCommandDispatchResult.Error(
-                        message = "3D camera position is unavailable",
+                        message = context?.getString(R.string.world_chat_error_camera_position_unavailable) ?: "3D camera position is unavailable",
                         clearInput = false,
                     )
                 } else {
@@ -1044,13 +1071,14 @@ internal fun dispatchChatOrSlashCommandResult(
                     val ok = session.teleportLocal(clampedX, clampedY, clampedZ)
                     if (ok) {
                         SlashCommandDispatchResult.Status(
-                            "Teleporting to camera (${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()})",
+                            context?.getString(R.string.world_chat_status_teleport_camera, clampedX.toInt(), clampedY.toInt(), clampedZ.toInt())
+                                ?: "Teleporting to camera (${clampedX.toInt()}, ${clampedY.toInt()}, ${clampedZ.toInt()})",
                         )
                     } else {
                         val msg = if (!session.rlva.canTeleportLocation()) {
-                            "Teleporting by location is restricted by RLVa"
+                            context?.getString(R.string.world_chat_error_teleport_location_rlva) ?: "Teleporting by location is restricted by RLVa"
                         } else {
-                            "Camera teleport could not be started"
+                            context?.getString(R.string.world_chat_error_teleport_camera_not_started) ?: "Camera teleport could not be started"
                         }
                         SlashCommandDispatchResult.Error(msg, clearInput = true)
                     }
@@ -1065,18 +1093,22 @@ internal fun dispatchChatOrSlashCommandResult(
                 if (match != null) {
                     val ok = session.teleportToAvatar(match.id)
                     if (ok) {
-                        SlashCommandDispatchResult.Status("Teleporting to ${match.name ?: action.query}")
+                        SlashCommandDispatchResult.Status(
+                            context?.getString(R.string.world_chat_status_teleport_target, match.name ?: action.query)
+                                ?: "Teleporting to ${match.name ?: action.query}",
+                        )
                     } else {
                         val msg = if (!session.rlva.canTeleportLocation()) {
-                            "Teleporting by location is restricted by RLVa"
+                            context?.getString(R.string.world_chat_error_teleport_location_rlva) ?: "Teleporting by location is restricted by RLVa"
                         } else {
-                            "Could not teleport to ${match.name ?: action.query}"
+                            context?.getString(R.string.world_chat_error_teleport_target_failed, match.name ?: action.query)
+                                ?: "Could not teleport to ${match.name ?: action.query}"
                         }
                         SlashCommandDispatchResult.Error(msg, clearInput = false)
                     }
                 } else {
                     SlashCommandDispatchResult.Error(
-                        message = "No nearby resident matching \"${action.query}\"",
+                        message = context?.getString(R.string.world_chat_error_no_nearby_resident, action.query) ?: "No nearby resident matching \"${action.query}\"",
                         clearInput = false,
                     )
                 }
@@ -1097,18 +1129,28 @@ internal fun dispatchChatOrSlashCommandResult(
                             )
                         }.onFailure { err ->
                             if (err is CancellationException) throw err
-                            val reason = err.message?.takeIf { it.isNotBlank() } ?: "Region lookup failed"
-                            session.appendSystemMessage("Teleport to \"${action.regionName}\" failed: $reason")
+                            val reason = context?.let { err.toUserFacingError(it, fallbackResId = R.string.world_chat_error_region_lookup_failed) } ?: "Region lookup failed"
+                            session.appendSystemMessage(
+                                context?.getString(R.string.world_chat_error_teleport_region_failed, action.regionName, reason)
+                                    ?: "Teleport to \"${action.regionName}\" failed: $reason",
+                            )
                         }
                     }
-                    SlashCommandDispatchResult.Status("Teleporting to ${action.regionName}")
+                    SlashCommandDispatchResult.Status(
+                        context?.getString(R.string.world_chat_status_teleport_target, action.regionName)
+                            ?: "Teleporting to ${action.regionName}",
+                    )
                 } else {
                     val curRegion = session.region.value?.name
                     if (curRegion != null && curRegion.equals(action.regionName, ignoreCase = true)) {
                         val _ = session.teleportLocal(clampedX, clampedY, clampedZ)
-                        SlashCommandDispatchResult.Status("Teleporting to ${action.regionName}")
+                        SlashCommandDispatchResult.Status(
+                            context?.getString(R.string.world_chat_status_teleport_target, action.regionName)
+                                ?: "Teleporting to ${action.regionName}",
+                        )
                     } else {
-                        val msg = "Teleport to \"${action.regionName}\" could not be started"
+                        val msg = context?.getString(R.string.world_chat_error_teleport_region_not_started, action.regionName)
+                            ?: "Teleport to \"${action.regionName}\" could not be started"
                         session.appendSystemMessage(msg)
                         SlashCommandDispatchResult.Error(msg, clearInput = true)
                     }
@@ -1117,24 +1159,28 @@ internal fun dispatchChatOrSlashCommandResult(
 
             SlashCommandAction.TeleportHome -> {
                 session.teleportHome()
-                SlashCommandDispatchResult.Status("Teleporting home")
+                SlashCommandDispatchResult.Status(context?.getString(R.string.world_chat_status_teleport_home) ?: "Teleporting home")
             }
 
             SlashCommandAction.SetHomeHere -> {
                 session.setHomeHere()
-                SlashCommandDispatchResult.Status("Home location set")
+                SlashCommandDispatchResult.Status(context?.getString(R.string.world_chat_status_home_set) ?: "Home location set")
             }
 
             is SlashCommandAction.CreateLandmarkHere -> {
                 session.createLandmarkHere(action.name)
                 val label = action.name?.takeIf { it.isNotBlank() }
                 SlashCommandDispatchResult.Status(
-                    if (label != null) "Landmark \"$label\" created" else "Landmark created",
+                    if (label != null) {
+                        context?.getString(R.string.world_chat_status_landmark_created_named, label) ?: "Landmark \"$label\" created"
+                    } else {
+                        context?.getString(R.string.world_chat_status_landmark_created) ?: "Landmark created"
+                    },
                 )
             }
 
             SlashCommandAction.StopAutoPilot -> onStopAutoPilot("Auto-Pilot stopped").let {
-                SlashCommandDispatchResult.Status("Auto-Pilot stopped")
+                SlashCommandDispatchResult.Status(context?.getString(R.string.world_chat_status_autopilot_stopped) ?: "Auto-Pilot stopped")
             }
 
             is SlashCommandAction.FollowResident -> {
@@ -1143,10 +1189,13 @@ internal fun dispatchChatOrSlashCommandResult(
                 }
                 if (match != null) {
                     session.startFollowAvatar(match.id, match.name)
-                    SlashCommandDispatchResult.Status("Following ${match.name ?: action.query}")
+                    SlashCommandDispatchResult.Status(
+                        context?.getString(R.string.world_chat_status_following, match.name ?: action.query)
+                            ?: "Following ${match.name ?: action.query}",
+                    )
                 } else {
                     SlashCommandDispatchResult.Error(
-                        message = "No nearby resident matching \"${action.query}\"",
+                        message = context?.getString(R.string.world_chat_error_no_nearby_resident, action.query) ?: "No nearby resident matching \"${action.query}\"",
                         clearInput = false,
                     )
                 }
@@ -1165,10 +1214,13 @@ internal fun dispatchChatOrSlashCommandResult(
                             match.z.toFloat(),
                         ),
                     )
-                    SlashCommandDispatchResult.Status("Looking at ${match.name ?: action.query}")
+                    SlashCommandDispatchResult.Status(
+                        context?.getString(R.string.world_chat_status_looking_at, match.name ?: action.query)
+                            ?: "Looking at ${match.name ?: action.query}",
+                    )
                 } else {
                     SlashCommandDispatchResult.Error(
-                        message = "No nearby resident matching \"${action.query}\"",
+                        message = context?.getString(R.string.world_chat_error_no_nearby_resident, action.query) ?: "No nearby resident matching \"${action.query}\"",
                         clearInput = false,
                     )
                 }
@@ -1176,21 +1228,26 @@ internal fun dispatchChatOrSlashCommandResult(
 
             is SlashCommandAction.SetDrawDistance -> {
                 val clamped = onSetDrawDistance(WorldRenderOptimization.clampDrawDistance(action.meters))
-                val msg = "Draw distance set to ${clamped.toInt()} m"
+                val msg = context?.getString(R.string.world_chat_status_draw_distance_set, clamped.toInt())
+                    ?: "Draw distance set to ${clamped.toInt()} m"
                 session.appendSystemMessage(msg)
                 SlashCommandDispatchResult.Status(msg)
             }
 
             is SlashCommandAction.SetClientAo -> {
                 val enabled = onSetAoEnabled(action.mode)
-                val msg = if (enabled) "Client AO enabled" else "Client AO disabled"
+                val msg = if (enabled) {
+                    context?.getString(R.string.world_chat_status_client_ao_enabled) ?: "Client AO enabled"
+                } else {
+                    context?.getString(R.string.world_chat_status_client_ao_disabled) ?: "Client AO disabled"
+                }
                 session.appendSystemMessage(msg)
                 SlashCommandDispatchResult.Status(msg)
             }
 
             SlashCommandAction.ClearChat -> {
                 onClearChat()
-                SlashCommandDispatchResult.Status("Chat history cleared")
+                SlashCommandDispatchResult.Status(context?.getString(R.string.world_chat_status_chat_cleared) ?: "Chat history cleared")
             }
 
             is SlashCommandAction.EvaluateMath -> {
@@ -1202,7 +1259,7 @@ internal fun dispatchChatOrSlashCommandResult(
     }.getOrElse { err ->
         if (err is CancellationException) throw err
         SlashCommandDispatchResult.Error(
-            message = err.message?.takeIf { it.isNotBlank() } ?: "Command failed",
+            message = context?.let { err.toUserFacingError(it, fallbackResId = R.string.world_chat_error_command_failed) } ?: "Command failed",
             clearInput = false,
         )
     }
@@ -1224,11 +1281,25 @@ internal data class NearbyChatToastItem(
  */
 internal class NearbyChatToastQueue(
     val maxVisible: Int = DEFAULT_MAX_VISIBLE,
-    val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+    timeoutMs: Long = DEFAULT_TIMEOUT_MS,
 ) {
+    var timeoutMs: Long = timeoutMs.coerceAtLeast(0L)
+        private set
+
     private var initialized = false
     private var lastSeenId: Long = Long.MIN_VALUE
     private val active = ArrayList<NearbyChatToastItem>()
+
+    /** Updates the timeout applied to newly ingested toasts without resetting [lastSeenId]. */
+    fun updateTimeoutMs(newTimeoutMs: Long) {
+        timeoutMs = newTimeoutMs.coerceAtLeast(0L)
+    }
+
+    private fun computeExpiresAtMs(nowMs: Long): Long = if (timeoutMs == Long.MAX_VALUE || nowMs > Long.MAX_VALUE - timeoutMs) {
+        Long.MAX_VALUE
+    } else {
+        nowMs + timeoutMs
+    }
 
     /** Returns a snapshot of currently active toast items from oldest to newest. */
     fun activeItems(): List<NearbyChatToastItem> = active.toList()
@@ -1259,7 +1330,7 @@ internal class NearbyChatToastQueue(
         }
 
         active.removeAll { item ->
-            item.expiresAtMs <= nowMs ||
+            (item.expiresAtMs < Long.MAX_VALUE && item.expiresAtMs <= nowMs) ||
                 (item.entry.fromId != null && item.entry.fromId in mutedIds)
         }
 
@@ -1273,7 +1344,7 @@ internal class NearbyChatToastQueue(
             if (entry.outgoing) continue
             if (entry.fromId != null && entry.fromId in mutedIds) continue
             if (entry.text.isBlank()) continue
-            active += NearbyChatToastItem(entry = entry, expiresAtMs = nowMs + timeoutMs)
+            active += NearbyChatToastItem(entry = entry, expiresAtMs = computeExpiresAtMs(nowMs))
         }
 
         if (suppress) {
@@ -1289,13 +1360,16 @@ internal class NearbyChatToastQueue(
 
     /** Removes all toast items whose expiry timestamp is `<= nowMs` and returns remaining items. */
     fun pruneExpired(nowMs: Long): List<NearbyChatToastItem> {
-        active.removeAll { it.expiresAtMs <= nowMs }
+        active.removeAll { it.expiresAtMs < Long.MAX_VALUE && it.expiresAtMs <= nowMs }
         return active.toList()
     }
 
-    /** Returns milliseconds until the earliest active toast expires, or `null` when empty. */
+    /** Returns milliseconds until the earliest expiring active toast, or `null` when none expire. */
     fun nextExpiryDelayMs(nowMs: Long): Long? {
-        val earliest = active.minOfOrNull { it.expiresAtMs } ?: return null
+        val earliest = active.asSequence()
+            .map { it.expiresAtMs }
+            .filter { it < Long.MAX_VALUE }
+            .minOrNull() ?: return null
         return (earliest - nowMs).coerceAtLeast(0L)
     }
 
@@ -1328,6 +1402,35 @@ internal fun resolveNearbyChatOverlayEnterTransition(reducedMotion: Boolean): En
 
 internal fun resolveNearbyChatOverlayExitTransition(reducedMotion: Boolean): ExitTransition = if (reducedMotion) ExitTransition.None else fadeOut() + shrinkVertically(shrinkTowards = Alignment.Bottom)
 
+@Composable
+private fun rememberWorldChatDictationController(host: ViewerHost): ChatVoiceDictationController {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val controller = remember(
+        context,
+        host.session.voice,
+        host.spokenReadout,
+        host.audioFocusCoordinator,
+        host.systemAudioPolicyGate,
+    ) {
+        ChatVoiceDictationController(
+            context = context,
+            voiceController = host.session.voice,
+            onListeningStateChanged = host.spokenReadout::onDictationStateChanged,
+            audioFocusCoordinator = host.audioFocusCoordinator,
+            systemAudioPolicyGate = host.systemAudioPolicyGate,
+        )
+    }
+    DisposableEffect(lifecycleOwner, controller) {
+        lifecycleOwner.lifecycle.addObserver(controller)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(controller)
+            controller.release()
+        }
+    }
+    return controller
+}
+
 /**
  * Persistent bottom local-chat dock for the 3D `WorldScreen`.
  * Lets residents speak in local chat (`Say`, `Shout`, `Whisper`, or `/channel`), view recent
@@ -1345,13 +1448,13 @@ fun WorldChatBar(
     compactLayout: Boolean = false,
     feedExpanded: Boolean? = null,
     onFeedExpandedChange: ((Boolean) -> Unit)? = null,
+    onInputBarHeightChanged: ((Int) -> Unit)? = null,
 ) {
     val cs = MaterialTheme.colorScheme
     val lp = LocalLinkpoint.current
     val pack = LocalLinkpointLayout.current
     val look = LocalLinkpointLook.current
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val performHaptic = rememberHapticPerformer()
     val focusManager = LocalFocusManager.current
     val reducedMotion = rememberReducedMotionEnabled()
@@ -1372,21 +1475,8 @@ fun WorldChatBar(
     val speechRecognitionAvailable = remember(context) {
         AndroidSpeechRecognizerClient.isRecognitionAvailable(context)
     }
-    val dictationController = remember(context, host.session.voice) {
-        ChatVoiceDictationController(
-            context = context,
-            voiceController = host.session.voice,
-        )
-    }
+    val dictationController = rememberWorldChatDictationController(host)
     val dictationState by dictationController.state.collectAsState()
-
-    DisposableEffect(lifecycleOwner, dictationController) {
-        lifecycleOwner.lifecycle.addObserver(dictationController)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(dictationController)
-            dictationController.release()
-        }
-    }
 
     val localLines = remember(allChat, mutedIds) {
         allChat
@@ -1460,14 +1550,25 @@ fun WorldChatBar(
         }
     }
 
-    val coalescer = remember { ChatAnnouncementCoalescer() }
+    val chatAnnounceLabels = chatAnnouncementLabels()
+    val coalescer = remember(chatAnnounceLabels) { ChatAnnouncementCoalescer(labels = chatAnnounceLabels) }
     var liveChatAnnouncement by remember { mutableStateOf("") }
     var pendingVersion by remember { mutableIntStateOf(0) }
     var slashStatusAnnouncement by remember { mutableStateOf("") }
     var slashErrorAnnouncement by remember { mutableStateOf("") }
     val suppressChatSpeech = inputFocused || chatScreenVisible
 
-    val toastQueue = remember(host.session) { NearbyChatToastQueue() }
+    val accessibilityManager = LocalAccessibilityManager.current
+    val toastTimeoutMs = resolveAccessibleTimeoutMs(
+        baseTimeoutMs = NearbyChatToastQueue.DEFAULT_TIMEOUT_MS,
+        accessibilityManager = accessibilityManager,
+        containsText = true,
+        containsControls = true,
+    )
+    val toastQueue = remember(host.session) { NearbyChatToastQueue(timeoutMs = toastTimeoutMs) }
+    SideEffect {
+        toastQueue.updateTimeoutMs(toastTimeoutMs)
+    }
     var activeToasts by remember(host.session) { mutableStateOf<List<NearbyChatToastItem>>(emptyList()) }
     val privacyShield by host.privacyShieldState.collectAsState()
 
@@ -1549,6 +1650,16 @@ fun WorldChatBar(
 
     val scope = rememberCoroutineScope()
     val canSend = connState == ConnectionState.CONNECTED && text.isNotBlank()
+    val autoReplace = rememberChatAutoReplaceController(
+        host = host,
+        text = text,
+        onTextChange = {
+            text = it
+            commandError = null
+        },
+        isLocalChat = true,
+    )
+    val composerAssist = rememberChatComposerAssistController(host, ChatDraftKey.Local, autoReplace)
 
     fun sendCurrentMessage(overrideText: String = text) {
         if (dictationState is DictationState.Listening) {
@@ -1556,18 +1667,26 @@ fun WorldChatBar(
         }
         if (connState != ConnectionState.CONNECTED) return
         host.session.setLocalChatTyping(false)
+        val expandedText = autoReplace.expandForSend(overrideText)
         val payloadText = if (
             replyTranslateEnabled &&
             overrideText == text &&
-            !isViewerChatBarCommandInput(overrideText, chatBarCommandLineEnabled) &&
+            !isViewerChatBarCommandInput(expandedText, chatBarCommandLineEnabled) &&
             !outgoingPreview.isExcluded &&
             !outgoingPreview.translatedText.isNullOrBlank()
         ) {
             outgoingPreview.translatedText
         } else {
-            overrideText
+            expandedText
         }
-        when (val result = dispatchChatOrSlashCommand(host, payloadText, range, scope)) {
+        fun finishSentInput() {
+            composerAssist.recordSent(expandedText)
+            text = ""
+            autoReplace.resetTransientState()
+            focusManager.clearFocus()
+            onMessageSent()
+        }
+        when (val result = dispatchChatOrSlashCommand(host, payloadText, range, scope, context = context)) {
             SlashCommandDispatchResult.Ignored -> {
                 commandError = validateSlashCommandError(
                     raw = payloadText,
@@ -1580,9 +1699,7 @@ fun WorldChatBar(
                 slashErrorAnnouncement = ""
                 commandError = null
                 performHaptic(HapticEffect.CONFIRM)
-                text = ""
-                focusManager.clearFocus()
-                onMessageSent()
+                finishSentInput()
             }
 
             is SlashCommandDispatchResult.Status -> {
@@ -1590,19 +1707,13 @@ fun WorldChatBar(
                 slashStatusAnnouncement = result.message
                 commandError = null
                 performHaptic(HapticEffect.CONFIRM)
-                text = ""
-                focusManager.clearFocus()
-                onMessageSent()
+                finishSentInput()
             }
 
             is SlashCommandDispatchResult.Error -> {
                 slashErrorAnnouncement = result.message
                 commandError = result.message
-                if (result.clearInput) {
-                    text = ""
-                    focusManager.clearFocus()
-                    onMessageSent()
-                }
+                if (result.clearInput) finishSentInput()
             }
         }
     }
@@ -1649,8 +1760,9 @@ fun WorldChatBar(
                 if (ds.sequence != lastHandledDictationSeq) {
                     lastHandledDictationSeq = ds.sequence
                     performHaptic(HapticEffect.REJECT)
-                    commandError = ds.message
-                    slashErrorAnnouncement = ds.message
+                    val dictationError = ds.message.asString(context)
+                    commandError = dictationError
+                    slashErrorAnnouncement = dictationError
                     dictationController.acknowledgeOutcome()
                 }
             }
@@ -1795,32 +1907,16 @@ fun WorldChatBar(
             }
         }
 
-        commandError?.let { err ->
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = cs.errorContainer,
-                contentColor = cs.onErrorContainer,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("world_chat_error")
-                    .linkpointAssertiveAlert(),
-            ) {
-                Text(
-                    text = err,
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-        }
-
-        if (replyTranslateEnabled) {
-            OutgoingTranslationPreviewStrip(
-                replyLanguageCode = effectiveReplyLanguage,
-                previewState = outgoingPreview,
-                onPickLanguage = { showReplyLanguagePicker = true },
-                onClose = { replyTranslateEnabled = false },
-            )
-        }
+        WorldChatBarBanners(
+            commandError = commandError,
+            autoReplace = autoReplace,
+            composerAssist = composerAssist,
+            replyTranslateEnabled = replyTranslateEnabled,
+            effectiveReplyLanguage = effectiveReplyLanguage,
+            outgoingPreview = outgoingPreview,
+            onPickLanguage = { showReplyLanguagePicker = true },
+            onCloseReplyTranslate = { replyTranslateEnabled = false },
+        )
 
         val chatBarModifier = when (pack.navChrome) {
             NavChrome.LIQUID_GLASS ->
@@ -1847,7 +1943,13 @@ fun WorldChatBar(
             contentColor = cs.onSurface,
             border = if (pack.navChrome == NavChrome.LIQUID_GLASS) null else border,
             tonalElevation = if (pack.navChrome == NavChrome.BOTTOM_DOCK || pack.navChrome == NavChrome.ORBITAL_HUD) 4.dp else 0.dp,
-            modifier = chatBarModifier,
+            modifier = chatBarModifier.then(
+                if (onInputBarHeightChanged != null) {
+                    Modifier.onSizeChanged { onInputBarHeightChanged(it.height) }
+                } else {
+                    Modifier
+                },
+            ),
         ) {
             Row(
                 modifier = Modifier
@@ -1935,19 +2037,19 @@ fun WorldChatBar(
                     LocalChatRange.SHOUT -> cs.onTertiaryContainer
                     LocalChatRange.WHISPER -> cs.onSecondaryContainer
                 }
-                val rangeLabel = if (pack.uppercaseHeaders) range.shortLabel.uppercase() else range.shortLabel
+                val rangeShortLabel = stringResource(range.shortLabelRes)
+                val rangeLabel = if (pack.uppercaseHeaders) rangeShortLabel.uppercase() else rangeShortLabel
                 if (compactLayout) {
+                    val rangeChannelCd = stringResource(R.string.social_world_chat_range_channel_cd, rangeShortLabel, activeChannelLabel)
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(MaterialTheme.shapes.small)
-                            .clickable(role = Role.Button) {
+                            .audioClickable(role = Role.Button) {
                                 performHaptic(HapticEffect.CHIP_TAP)
                                 range = range.next()
                             }
-                            .semantics {
-                                contentDescription = "Chat range: ${range.shortLabel}, $activeChannelLabel. Double tap to switch."
-                            }
+                            .semantics { contentDescription = rangeChannelCd }
                             .padding(vertical = 4.dp)
                             .testTag("world_chat_range_toggle"),
                         contentAlignment = Alignment.Center,
@@ -1983,16 +2085,17 @@ fun WorldChatBar(
                         }
                     }
                 } else {
+                    val rangeOnlyCd = stringResource(R.string.social_world_chat_range_cd, rangeShortLabel)
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(MaterialTheme.shapes.small)
-                            .clickable(role = Role.Button) {
+                            .audioClickable(role = Role.Button) {
                                 performHaptic(HapticEffect.CHIP_TAP)
                                 range = range.next()
                             }
                             .semantics {
-                                contentDescription = "Chat range: ${range.shortLabel}. Double tap to switch."
+                                contentDescription = rangeOnlyCd
                             }
                             .padding(horizontal = 2.dp, vertical = 8.dp)
                             .testTag("world_chat_range_toggle"),
@@ -2045,7 +2148,7 @@ fun WorldChatBar(
                     ) {
                         if (text.isEmpty()) {
                             Text(
-                                text = range.placeholder,
+                                text = stringResource(range.placeholderRes),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = lp.mutedOnSurface,
                                 maxLines = 1,
@@ -2053,13 +2156,12 @@ fun WorldChatBar(
                             )
                         }
                         BasicTextField(
-                            value = text,
+                            value = autoReplace.fieldValue,
                             onValueChange = {
                                 if (dictationState is DictationState.Listening) {
                                     dictationController.cancel()
                                 }
-                                text = it
-                                commandError = null
+                                composerAssist.onFieldValueChange(it)
                             },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodyMedium.copy(color = cs.onSurface),
@@ -2080,7 +2182,7 @@ fun WorldChatBar(
                                         onDismissed()
                                         true
                                     } else {
-                                        false
+                                        composerAssist.handlePreviewKeyEvent(keyEvent)
                                     }
                                 }
                                 .onFocusChanged { focusState ->
@@ -2099,80 +2201,180 @@ fun WorldChatBar(
                     }
                 }
 
-                // Push-to-dictate microphone button (hidden when SpeechRecognizer is unavailable)
-                if (speechRecognitionAvailable) {
-                    val isListening = dictationState is DictationState.Listening
-                    val dictateStateLabel = if (isListening) {
-                        stringResource(R.string.world_world_chat_bar_dictate_state_listening)
+                val isListening = dictationState is DictationState.Listening
+                val dictateStateLabel = if (isListening) {
+                    stringResource(R.string.world_world_chat_bar_dictate_state_listening)
+                } else {
+                    stringResource(R.string.world_world_chat_bar_dictate_state_idle)
+                }
+                val dictateActionLabel = if (isListening) {
+                    stringResource(R.string.world_world_chat_bar_dictate_stop)
+                } else {
+                    stringResource(R.string.world_world_chat_bar_dictate_start)
+                }
+                val translateActionLabel = stringResource(R.string.social_chat_reply_translate_toggle_cd)
+                val onDictateClick: () -> Unit = {
+                    if (isListening) {
+                        performHaptic(HapticEffect.TOGGLE_OFF)
+                        dictationController.stopListening()
                     } else {
-                        stringResource(R.string.world_world_chat_bar_dictate_state_idle)
-                    }
-                    ThemedIconButton(
-                        onClick = {
-                            if (isListening) {
-                                performHaptic(HapticEffect.TOGGLE_OFF)
-                                dictationController.stopListening()
-                            } else {
-                                dictateMicRequester.request(
-                                    onGranted = { startDictation() },
-                                    onDenied = {
-                                        performHaptic(HapticEffect.REJECT)
-                                        commandError = micPermissionDeniedMsg
-                                        slashErrorAnnouncement = micPermissionDeniedMsg
-                                    },
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .semantics { stateDescription = dictateStateLabel }
-                            .testTag("world_chat_dictate"),
-                    ) {
-                        Icon(
-                            imageVector = if (isListening) Icons.Filled.Stop else Icons.Filled.Mic,
-                            contentDescription = if (isListening) {
-                                stringResource(R.string.world_world_chat_bar_dictate_stop)
-                            } else {
-                                stringResource(R.string.world_world_chat_bar_dictate_start)
+                        dictateMicRequester.request(
+                            onGranted = { startDictation() },
+                            onDenied = {
+                                performHaptic(HapticEffect.REJECT)
+                                commandError = micPermissionDeniedMsg
+                                slashErrorAnnouncement = micPermissionDeniedMsg
                             },
-                            tint = if (isListening) cs.error else cs.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
-
-                // Outgoing reply translation toggle
-                ThemedIconButton(
-                    onClick = {
-                        performHaptic(HapticEffect.CHIP_TAP)
-                        replyTranslateEnabled = !replyTranslateEnabled
-                    },
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("world_chat_translate_toggle"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Translate,
-                        contentDescription = stringResource(R.string.social_chat_reply_translate_toggle_cd),
-                        tint = if (replyTranslateEnabled) cs.primary else cs.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
-                    )
+                val onTranslateToggleClick: () -> Unit = {
+                    performHaptic(HapticEffect.CHIP_TAP)
+                    replyTranslateEnabled = !replyTranslateEnabled
                 }
 
-                // Send button
-                ThemedIconButton(
-                    onClick = { sendCurrentMessage() },
-                    enabled = canSend,
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("world_chat_send"),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send local chat",
-                        tint = if (canSend) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.45f),
-                        modifier = Modifier.size(20.dp),
-                    )
+                if (compactLayout) {
+                    // Compact phones (< 420dp): keep primary row at 3 x 48dp buttons (history,
+                    // stacked range+channel, and a single trailing send/overflow slot) so the text
+                    // field retains >= 180dp on 360dp phones.
+                    var compactOverflowExpanded by remember { mutableStateOf(false) }
+                    if (text.isNotBlank() && !isListening) {
+                        ThemedIconButton(
+                            onClick = { sendCurrentMessage() },
+                            enabled = canSend,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("world_chat_send"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = stringResource(R.string.social_world_chat_send_local_cd),
+                                tint = if (canSend) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    } else {
+                        Box {
+                            ThemedIconButton(
+                                onClick = {
+                                    performHaptic(HapticEffect.CHIP_TAP)
+                                    compactOverflowExpanded = true
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .testTag("world_chat_overflow_toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreVert,
+                                    contentDescription = stringResource(R.string.inventory_preview_more_actions),
+                                    tint = when {
+                                        isListening -> cs.error
+                                        replyTranslateEnabled -> cs.primary
+                                        else -> cs.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            ThemedDropdownMenu(
+                                expanded = compactOverflowExpanded,
+                                onDismissRequest = { compactOverflowExpanded = false },
+                                modifier = Modifier.testTag("world_chat_overflow_menu"),
+                            ) {
+                                if (speechRecognitionAvailable) {
+                                    ThemedDropdownMenuItem(
+                                        text = { Text(dictateActionLabel) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (isListening) Icons.Filled.Stop else Icons.Filled.Mic,
+                                                contentDescription = null,
+                                                tint = if (isListening) cs.error else cs.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        },
+                                        onClick = {
+                                            compactOverflowExpanded = false
+                                            onDictateClick()
+                                        },
+                                        playInteractionSound = false,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .semantics { stateDescription = dictateStateLabel }
+                                            .testTag("world_chat_dictate"),
+                                    )
+                                }
+                                ThemedDropdownMenuItem(
+                                    text = { Text(translateActionLabel) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Translate,
+                                            contentDescription = null,
+                                            tint = if (replyTranslateEnabled) cs.primary else cs.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    },
+                                    selected = replyTranslateEnabled,
+                                    onClick = {
+                                        compactOverflowExpanded = false
+                                        onTranslateToggleClick()
+                                    },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("world_chat_translate_toggle"),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Push-to-dictate microphone button (hidden when SpeechRecognizer is unavailable)
+                    if (speechRecognitionAvailable) {
+                        ThemedIconButton(
+                            onClick = onDictateClick,
+                            playInteractionSound = false,
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { stateDescription = dictateStateLabel }
+                                .testTag("world_chat_dictate"),
+                        ) {
+                            Icon(
+                                imageVector = if (isListening) Icons.Filled.Stop else Icons.Filled.Mic,
+                                contentDescription = dictateActionLabel,
+                                tint = if (isListening) cs.error else cs.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    // Outgoing reply translation toggle
+                    ThemedIconButton(
+                        onClick = onTranslateToggleClick,
+                        checked = replyTranslateEnabled,
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("world_chat_translate_toggle"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Translate,
+                            contentDescription = translateActionLabel,
+                            tint = if (replyTranslateEnabled) cs.primary else cs.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+
+                    // Send button
+                    ThemedIconButton(
+                        onClick = { sendCurrentMessage() },
+                        enabled = canSend,
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("world_chat_send"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = stringResource(R.string.social_world_chat_send_local_cd),
+                            tint = if (canSend) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -2185,11 +2387,12 @@ internal fun formatNearbyChatToastPreview(
     privacyShieldActive: Boolean,
     redactedSender: String,
     redactedBody: String,
+    labels: ChatAnnouncementLabels = ChatAnnouncementLabels(),
 ): Pair<String, String> = if (privacyShieldActive) {
     redactedSender to redactedBody
 } else {
-    val sender = AccessibleControlsDefaults.formatChatSenderHeader(entry)
-    val body = translatedBody ?: AccessibleControlsDefaults.formatChatBodyText(entry)
+    val sender = AccessibleControlsDefaults.formatChatSenderHeader(entry, labels)
+    val body = translatedBody ?: AccessibleControlsDefaults.formatChatBodyText(entry, labels)
     sender to body
 }
 
@@ -2205,6 +2408,7 @@ private fun NearbyChatOverlayStrip(
     val cs = MaterialTheme.colorScheme
     val pack = LocalLinkpointLayout.current
     val look = LocalLinkpointLook.current
+    val chatAnnounceLabels = chatAnnouncementLabels()
     val openHistoryActionLabel = stringResource(R.string.world_chat_toast_open_history_action)
     val redactedSender = stringResource(R.string.privacy_shield_redacted_chat_sender)
     val redactedBody = stringResource(R.string.privacy_shield_redacted_chat_body)
@@ -2244,6 +2448,7 @@ private fun NearbyChatOverlayStrip(
                 privacyShieldActive = privacyShieldActive,
                 redactedSender = redactedSender,
                 redactedBody = redactedBody,
+                labels = chatAnnounceLabels,
             )
             val pillBorder: BorderStroke = if (
                 pack.navChrome == NavChrome.WINAMP_CLASSIC || pack.navChrome == NavChrome.WIN95_CLASSIC
@@ -2269,9 +2474,11 @@ private fun NearbyChatOverlayStrip(
                 border = pillBorder,
                 modifier = Modifier
                     .padding(end = 24.dp)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .minimumInteractiveComponentSize()
                     .then(pillChromeModifier)
                     .clip(shape)
-                    .clickable(
+                    .audioClickable(
                         role = Role.Button,
                         onClickLabel = openHistoryActionLabel,
                         onClick = onTapToast,
@@ -2290,14 +2497,18 @@ private fun NearbyChatOverlayStrip(
                     }
                     append(body)
                 }
-                Text(
-                    text = formattedLine,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                Box(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                )
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = formattedLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -2314,6 +2525,7 @@ private fun WorldChatMiniFeed(
     onLinkClick: (uri: String, sender: String) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val chatAnnounceLabels = chatAnnouncementLabels()
     val listState = rememberLazyListState()
     val scrollItems = remember(lines) {
         lines.map { TranscriptScrollItem(id = it.id, isOutgoing = it.outgoing) }
@@ -2382,8 +2594,14 @@ private fun WorldChatMiniFeed(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         items(lines, key = { it.id }) { entry ->
-                            val sender = AccessibleControlsDefaults.formatChatSenderHeader(entry)
-                            val body = AccessibleControlsDefaults.formatChatBodyText(entry)
+                            val sender = AccessibleControlsDefaults.formatChatSenderHeader(
+                                entry,
+                                chatAnnounceLabels,
+                            )
+                            val body = AccessibleControlsDefaults.formatChatBodyText(
+                                entry,
+                                chatAnnounceLabels,
+                            )
                             val translationState = translationStates[entry.id]
                             val translatedActive = translationState is MessageTranslationState.Translated &&
                                 !translationState.showingOriginal
@@ -2450,4 +2668,53 @@ private fun WorldChatMiniFeed(
             }
         }
     }
+}
+
+@Composable
+private fun WorldChatBarBanners(
+    commandError: String?,
+    autoReplace: ChatAutoReplaceController,
+    composerAssist: ChatComposerAssistController,
+    replyTranslateEnabled: Boolean,
+    effectiveReplyLanguage: String,
+    outgoingPreview: OutgoingTranslationPreviewState,
+    onPickLanguage: () -> Unit,
+    onCloseReplyTranslate: () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    commandError?.let { err ->
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = cs.errorContainer,
+            contentColor = cs.onErrorContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("world_chat_error")
+                .linkpointAssertiveAlert(),
+        ) {
+            Text(
+                text = err,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+    }
+
+    ChatAutoReplaceUndoBanner(
+        edit = autoReplace.pendingUndo,
+        onUndo = autoReplace.onUndo,
+    )
+
+    if (replyTranslateEnabled) {
+        OutgoingTranslationPreviewStrip(
+            replyLanguageCode = effectiveReplyLanguage,
+            previewState = outgoingPreview,
+            onPickLanguage = onPickLanguage,
+            onClose = onCloseReplyTranslate,
+        )
+    }
+
+    ChatComposerAssistStrip(
+        controller = composerAssist,
+    )
 }

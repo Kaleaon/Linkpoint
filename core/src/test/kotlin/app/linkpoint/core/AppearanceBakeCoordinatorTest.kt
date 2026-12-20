@@ -4,6 +4,7 @@ import app.linkpoint.core.appearance.AppearanceBakeCoordinator
 import app.linkpoint.core.inventory.AisClient
 import app.linkpoint.core.inventory.AisHttpResponse
 import app.linkpoint.core.inventory.FakeAisTransport
+import app.linkpoint.core.inventory.InventoryFetchException
 import app.linkpoint.core.inventory.InventoryRepository
 import app.linkpoint.core.inventory.UdpInventoryDataSource
 import app.linkpoint.core.llsd.Llsd
@@ -637,6 +638,7 @@ class AppearanceBakeCoordinatorTest {
             val bakeVersions = CopyOnWriteArrayList<Int>()
             val bakeSignal = TestSignal()
             val aisCalls = AtomicInteger(0)
+            val releaseFirstAis = CompletableDeferred<Unit>()
             val http = object : Http {
                 override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
 
@@ -687,7 +689,8 @@ class AppearanceBakeCoordinatorTest {
                     )
 
                     url.startsWith("http://sim.test/ais/category/") && method == "POST" -> {
-                        delay(20)
+                        // Hold the first AIS mutation in flight until all three rapid wearItem() calls are queued.
+                        releaseFirstAis.await()
                         aisCalls.incrementAndGet()
                         val nextVer = cofVersionCounter.incrementAndGet()
                         HttpResponse(
@@ -719,15 +722,17 @@ class AppearanceBakeCoordinatorTest {
                 val pants = InventoryItem(pantsItemId, clothingFolderId, "Pants", 5, 18, "", pantsAssetId, flags = WearableType.PANTS.code)
                 val jacket = InventoryItem(jacketItemId, clothingFolderId, "Jacket", 5, 18, "", jacketAssetId, flags = WearableType.JACKET.code)
 
-                session.wearItem(shirt)
-                session.wearItem(pants)
-                session.wearItem(jacket)
+                assertTrue(session.wearItem(shirt))
+                assertTrue(session.wearItem(pants))
+                assertTrue(session.wearItem(jacket))
+                val _ = releaseFirstAis.complete(Unit)
 
                 val _ = bakeSignal.awaitValue(timeoutMs = 4_000) { bakeVersions.firstOrNull() }
                 delay(200)
                 assertEquals(3, aisCalls.get())
                 assertEquals(listOf(23), bakeVersions.toList())
             } finally {
+                val _ = releaseFirstAis.complete(Unit)
                 session.logout()
                 scope.cancel()
             }
@@ -1185,7 +1190,14 @@ class AppearanceBakeCoordinatorTest {
             val copyShirtAssetId = UUID.fromString("22222222-0000-4000-8000-000000000204")
 
             val http = object : Http {
-                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(404, ByteArray(0))
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = when {
+                    url.startsWith("http://sim.test/viewer-asset") -> HttpResponse(
+                        200,
+                        app.linkpoint.core.scene.LLWearable.createDefault(WearableType.SHAPE, "Baseline Shape").serializeBytes(),
+                    )
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
 
                 override suspend fun post(
                     url: String,
@@ -1211,6 +1223,7 @@ class AppearanceBakeCoordinatorTest {
                             mapOf(
                                 "FetchInventoryDescendents2" to "http://sim.test/inv",
                                 "InventoryAPIv3" to "http://sim.test/ais",
+                                "ViewerAsset" to "http://sim.test/viewer-asset",
                                 "NewFileAgentInventory" to "http://sim.test/new-file-agent-inv",
                                 "UpdateAvatarAppearance" to "http://sim.test/caps/update-appearance",
                                 "SimulatorFeatures" to mapOf("CentralBakeVersion" to 1),
@@ -2377,6 +2390,7 @@ class AppearanceBakeCoordinatorTest {
                 appearanceBakeDebounceMs = 10L,
                 appearanceBakeRetryBaseDelayMs = 5L,
             )
+            session.inventoryHttpFetchMaxAttempts = 1
             try {
                 session.connect(buildLogin(sim, initialCofVersion = 10))
                 val _ = session.appearanceBakeCoordinator.regionConfig.awaitState(what = "SSA enabled") { it.isSsaEnabled }
@@ -3244,5 +3258,354 @@ class AppearanceBakeCoordinatorTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun refreshCofInventoryFetchExceptionLogsStructuredSsaBakeTelemetry(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            // 1. resolveInitialCofVersion logs InventoryFetchException through onBakeEvent.
+            val initialEvents = CopyOnWriteArrayList<String>()
+            val initialHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = HttpResponse(
+                    200,
+                    Llsd.toXml(mapOf("success" to true, "cof_version" to 0)).toByteArray(),
+                )
+            }
+            val initialCoordinator = AppearanceBakeCoordinator(
+                http = initialHttp,
+                scope = scope,
+                cofVersionProvider = { null },
+                refreshCof = {
+                    throw InventoryFetchException(
+                        message = "FetchInventoryDescendents2 failed with HTTP 503",
+                        statusCode = 503,
+                        retryable = true,
+                    )
+                },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeEvent = { initialEvents += it },
+            )
+            val _ = initialCoordinator.configureRegion("http://sim.test/caps/update-appearance")
+            val initialOk = initialCoordinator.requestBakeAndAwait(emitBakeState = false)
+            assertTrue(initialOk)
+            assertTrue(
+                "Expected resolveInitialCofVersion InventoryFetchException telemetry, got: $initialEvents",
+                initialEvents.any {
+                    "resolveInitialCofVersion" in it && "HTTP 503" in it && "retryable=true" in it
+                },
+            )
+
+            // 2. refreshCofAndReconcile logs InventoryFetchException through onBakeEvent during SSA retry.
+            val reconcileEvents = CopyOnWriteArrayList<String>()
+            val bakeAttempts = AtomicInteger(0)
+            val reconcileHttp = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = if (bakeAttempts.incrementAndGet() == 1) {
+                    HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("success" to false, "expected" to 3, "error" to "stale cof_version")).toByteArray(),
+                    )
+                } else {
+                    HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("success" to true, "cof_version" to 3)).toByteArray(),
+                    )
+                }
+            }
+            val reconcileCoordinator = AppearanceBakeCoordinator(
+                http = reconcileHttp,
+                scope = scope,
+                cofVersionProvider = { 1 },
+                refreshCof = {
+                    throw InventoryFetchException(
+                        message = "FetchInventoryDescendents2 failed with HTTP 403",
+                        statusCode = 403,
+                        retryable = false,
+                    )
+                },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeEvent = { reconcileEvents += it },
+            )
+            val _ = reconcileCoordinator.configureRegion("http://sim.test/caps/update-appearance")
+            val reconcileOk = reconcileCoordinator.requestBakeAndAwait(emitBakeState = false)
+            assertTrue(reconcileOk)
+            assertTrue(
+                "Expected refreshCofAndReconcile InventoryFetchException telemetry, got: $reconcileEvents",
+                reconcileEvents.any {
+                    "refreshCofAndReconcile" in it && "HTTP 403" in it && "retryable=false" in it
+                },
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancellingInFlightBackgroundSsaBakeViaRequestBakeAndAwaitEmitsNoStaleCallbacks(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val states = CopyOnWriteArrayList<AppearanceSyncState>()
+            val firstBakeStarted = CompletableDeferred<Unit>()
+            val firstBakeCancelled = CompletableDeferred<Unit>()
+            val requestCount = AtomicInteger(0)
+            val http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse {
+                    val call = requestCount.incrementAndGet()
+                    if (call == 1) {
+                        firstBakeStarted.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            firstBakeCancelled.complete(Unit)
+                        }
+                    }
+                    return HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("success" to true, "cof_version" to 2)).toByteArray(),
+                    )
+                }
+            }
+            val coordinator = AppearanceBakeCoordinator(
+                http = http,
+                scope = scope,
+                cofVersionProvider = { 2 },
+                refreshCof = { 2 },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeState = { states += it },
+            )
+            val _ = coordinator.configureRegion("http://sim.test/caps/update-appearance")
+
+            coordinator.requestSync(immediate = true)
+            firstBakeStarted.await()
+            assertEquals(1, states.size)
+            assertTrue(states[0] is AppearanceSyncState.Baking)
+
+            val explicitOk = coordinator.requestBakeAndAwait(emitBakeState = false)
+            firstBakeCancelled.await()
+            assertTrue("Explicit requestBakeAndAwait must succeed", explicitOk)
+            assertEquals(
+                "Cancelled background bake must not emit Idle, Succeeded, or Failed after requestBakeAndAwait",
+                1,
+                states.size,
+            )
+            assertTrue(states[0] is AppearanceSyncState.Baking)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun supersedingBackgroundSsaBakeEmitsNoIntermediateIdleFlash(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val states = CopyOnWriteArrayList<AppearanceSyncState>()
+            val firstBakeStarted = CompletableDeferred<Unit>()
+            val secondBakeFinished = CompletableDeferred<Unit>()
+            val requestCount = AtomicInteger(0)
+            val http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse {
+                    val call = requestCount.incrementAndGet()
+                    if (call == 1) {
+                        firstBakeStarted.complete(Unit)
+                        awaitCancellation()
+                    }
+                    return HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("success" to true, "cof_version" to 3)).toByteArray(),
+                    )
+                }
+            }
+            val coordinator = AppearanceBakeCoordinator(
+                http = http,
+                scope = scope,
+                cofVersionProvider = { 3 },
+                refreshCof = { 3 },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeState = { state ->
+                    states += state
+                    if (state is AppearanceSyncState.Succeeded) {
+                        secondBakeFinished.complete(Unit)
+                    }
+                },
+            )
+            val _ = coordinator.configureRegion("http://sim.test/caps/update-appearance")
+
+            coordinator.requestSync(immediate = true)
+            firstBakeStarted.await()
+
+            // Superseding background bake cancels the first bake without flashing Idle.
+            coordinator.requestSync(immediate = true)
+            secondBakeFinished.await()
+
+            assertFalse(
+                "Superseding background bake must not emit intermediate Idle, got: $states",
+                states.any { it is AppearanceSyncState.Idle },
+            )
+            assertEquals(
+                "Only the superseding bake should emit Succeeded, got: $states",
+                1,
+                states.count { it is AppearanceSyncState.Succeeded },
+            )
+            assertTrue(states.last() is AppearanceSyncState.Succeeded)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun uncontestedBackgroundSsaBakeEmitsLifecycleAndResetsToIdleWhenCancelledWithoutReplacement(): Unit = runBlocking {
+        // 1. Uncontested success emits Baking -> Succeeded.
+        val successScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val states = CopyOnWriteArrayList<AppearanceSyncState>()
+            val done = CompletableDeferred<Unit>()
+            val coordinator = AppearanceBakeCoordinator(
+                http = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ) = HttpResponse(200, Llsd.toXml(mapOf("success" to true, "cof_version" to 1)).toByteArray())
+                },
+                scope = successScope,
+                cofVersionProvider = { 1 },
+                refreshCof = { 1 },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeState = {
+                    states += it
+                    if (it is AppearanceSyncState.Succeeded) done.complete(Unit)
+                },
+            )
+            val _ = coordinator.configureRegion("http://sim.test/caps/update-appearance")
+            coordinator.requestSync(immediate = true)
+            done.await()
+            assertEquals(2, states.size)
+            assertTrue(states[0] is AppearanceSyncState.Baking)
+            assertTrue(states[1] is AppearanceSyncState.Succeeded)
+        } finally {
+            successScope.cancel()
+        }
+
+        // 2. Uncontested failure emits Baking -> Failed.
+        val failScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val states = CopyOnWriteArrayList<AppearanceSyncState>()
+            val done = CompletableDeferred<Unit>()
+            val coordinator = AppearanceBakeCoordinator(
+                http = object : Http {
+                    override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                    override suspend fun post(
+                        url: String,
+                        body: ByteArray,
+                        contentType: String,
+                        headers: Map<String, String>,
+                        timeoutMs: Int,
+                        maxResponseBytes: Int,
+                    ) = HttpResponse(400, ByteArray(0))
+                },
+                scope = failScope,
+                cofVersionProvider = { 1 },
+                refreshCof = { 1 },
+                sendLegacyAppearance = {},
+                isConnected = { true },
+                debounceMs = 0L,
+                retryBaseDelayMs = 0L,
+                onBakeState = {
+                    states += it
+                    if (it is AppearanceSyncState.Failed) done.complete(Unit)
+                },
+            )
+            val _ = coordinator.configureRegion("http://sim.test/caps/update-appearance")
+            coordinator.requestSync(immediate = true)
+            done.await()
+            assertEquals(2, states.size)
+            assertTrue(states[0] is AppearanceSyncState.Baking)
+            assertTrue(states[1] is AppearanceSyncState.Failed)
+        } finally {
+            failScope.cancel()
+        }
+
+        // 3. Cancellation without replacement (scope cancelled) resets Baking -> Idle.
+        val cancelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val cancelStates = CopyOnWriteArrayList<AppearanceSyncState>()
+        val bakeStarted = CompletableDeferred<Unit>()
+        val idleEmitted = CompletableDeferred<Unit>()
+        val coordinator = AppearanceBakeCoordinator(
+            http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+
+                override suspend fun post(
+                    url: String,
+                    body: ByteArray,
+                    contentType: String,
+                    headers: Map<String, String>,
+                    timeoutMs: Int,
+                    maxResponseBytes: Int,
+                ): HttpResponse {
+                    bakeStarted.complete(Unit)
+                    awaitCancellation()
+                }
+            },
+            scope = cancelScope,
+            cofVersionProvider = { 1 },
+            refreshCof = { 1 },
+            sendLegacyAppearance = {},
+            isConnected = { true },
+            debounceMs = 0L,
+            retryBaseDelayMs = 0L,
+            onBakeState = {
+                cancelStates += it
+                if (it is AppearanceSyncState.Idle) idleEmitted.complete(Unit)
+            },
+        )
+        val _ = coordinator.configureRegion("http://sim.test/caps/update-appearance")
+        coordinator.requestSync(immediate = true)
+        bakeStarted.await()
+        cancelScope.cancel()
+        idleEmitted.await()
+        assertEquals(2, cancelStates.size)
+        assertTrue(cancelStates[0] is AppearanceSyncState.Baking)
+        assertTrue(cancelStates[1] is AppearanceSyncState.Idle)
     }
 }

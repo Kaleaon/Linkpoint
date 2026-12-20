@@ -47,6 +47,11 @@ internal class AttachmentStateReconciler(
         var appearanceAttachmentsReceived: Boolean = false,
     )
 
+    data class BatchAttachPlan<T>(
+        val itemsToRez: List<T>,
+        val alreadyWornItems: List<T>,
+    )
+
     data class TransitionReconcileResult(
         val completed: Boolean = false,
         val prunedItemIds: Set<UUID> = emptySet(),
@@ -67,6 +72,7 @@ internal class AttachmentStateReconciler(
     private val pendingWorldAttaches = CopyOnWriteArrayList<PendingWorldAttach>()
     private val pendingOptimisticCofAdds = ConcurrentHashMap.newKeySet<UUID>()
     private val recentOptimisticCofRemovals = ConcurrentHashMap<UUID, Long>()
+    private val recentOptimisticDetaches = ConcurrentHashMap<UUID, Long>()
 
     private val transitionLock = Any()
     private var transitionEpoch: Long = 0L
@@ -172,6 +178,7 @@ internal class AttachmentStateReconciler(
         for (id in itemIds) {
             if (id == Messages.NULL_UUID) continue
             recentOptimisticCofRemovals.remove(id)
+            recentOptimisticDetaches.remove(id)
             attachedItemIds.add(id)
             if (basePt > 0) {
                 pendingUnknownPointItemIds.remove(id)
@@ -198,17 +205,90 @@ internal class AttachmentStateReconciler(
     }
 
     /**
-     * Record a batch outfit attach (e.g. `RezMultipleAttachmentsFromInv` with `ATTACHMENT_ADD_FLAG`).
-     * Registers [itemIds] as worn and pending unknown-point confirmation instead of passing
-     * `ATTACHMENT_ADD_FLAG` to [WornAttachmentTracker.recordFallback].
+     * Partition [candidates] into unworn items to rez and already-worn items to preserve,
+     * deduplicating repeated target IDs within the same batch request.
+     *
+     * Treats a target ID as already worn only when it matches a live non-temporary self-attachment
+     * in [scene] or an active entry in [attachedItemIds] (never consulting Current Outfit Folder links).
      */
-    fun recordBatchPendingAttach(itemIds: Collection<UUID>) {
-        if (itemIds.isEmpty()) return
+    fun <T> planBatchAttach(
+        candidates: List<T>,
+        scene: SceneStore,
+        selfId: UUID?,
+        targetIdOf: (T) -> UUID,
+        resolveTargetId: (UUID) -> UUID = { it },
+    ): BatchAttachPlan<T> {
+        if (candidates.isEmpty()) {
+            return BatchAttachPlan(itemsToRez = emptyList(), alreadyWornItems = emptyList())
+        }
+        val wornTargetIds = HashSet<UUID>()
+        for (attachedId in attachedItemIds) {
+            if (attachedId == Messages.NULL_UUID) continue
+            wornTargetIds += attachedId
+            val resolved = resolveTargetId(attachedId)
+            if (resolved != Messages.NULL_UUID) {
+                wornTargetIds += resolved
+            }
+        }
+        val selfLocalId = selfId?.let { scene.findByFullId(it)?.localId }
+        if (selfLocalId != null) {
+            for (root in collectSelfAttachmentRoots(scene, selfLocalId)) {
+                if (root.isTemporaryOnRez) continue
+                val attachItemId = root.attachItemId?.takeUnless { it == Messages.NULL_UUID } ?: continue
+                wornTargetIds += attachItemId
+                val resolved = resolveTargetId(attachItemId)
+                if (resolved != Messages.NULL_UUID) {
+                    wornTargetIds += resolved
+                }
+            }
+        }
+        val seenUnwornTargets = HashSet<UUID>()
+        val seenWornTargets = HashSet<UUID>()
+        val itemsToRez = ArrayList<T>(candidates.size)
+        val alreadyWornItems = ArrayList<T>()
+        for (candidate in candidates) {
+            val targetId = targetIdOf(candidate)
+            if (targetId == Messages.NULL_UUID) continue
+            if (targetId in wornTargetIds) {
+                if (seenWornTargets.add(targetId)) {
+                    alreadyWornItems += candidate
+                }
+            } else if (seenUnwornTargets.add(targetId)) {
+                itemsToRez += candidate
+            }
+        }
+        return BatchAttachPlan(
+            itemsToRez = itemsToRez,
+            alreadyWornItems = alreadyWornItems,
+        )
+    }
+
+    /**
+     * Record a batch outfit attach (e.g. `RezMultipleAttachmentsFromInv` with `ATTACHMENT_ADD_FLAG`).
+     * Registers [itemIds] as worn and tracks unknown-point confirmation only for items that do not
+     * already have a known attachment point in [WornAttachmentTracker] or the live non-temporary [scene].
+     */
+    fun recordBatchPendingAttach(
+        itemIds: Collection<UUID>,
+        scene: SceneStore? = null,
+        selfId: UUID? = null,
+        resolveTargetId: (UUID) -> UUID = { it },
+        optimisticCofAddItemIds: Collection<UUID> = emptyList(),
+    ) {
+        if (itemIds.isEmpty() && optimisticCofAddItemIds.isEmpty()) return
         for (id in itemIds) {
             if (id == Messages.NULL_UUID) continue
             recentOptimisticCofRemovals.remove(id)
+            recentOptimisticDetaches.remove(id)
             attachedItemIds.add(id)
-            pendingUnknownPointItemIds.add(id)
+            val targetId = resolveTargetId(id).takeUnless { it == Messages.NULL_UUID } ?: id
+            val hasKnownPoint = hasKnownAttachmentPoint(id, scene, selfId) ||
+                (targetId != id && hasKnownAttachmentPoint(targetId, scene, selfId))
+            if (hasKnownPoint) {
+                pendingUnknownPointItemIds.remove(id)
+            } else {
+                pendingUnknownPointItemIds.add(id)
+            }
         }
         synchronized(transitionLock) {
             val transition = activeTransition
@@ -221,7 +301,32 @@ internal class AttachmentStateReconciler(
                 }
             }
         }
+        for (id in optimisticCofAddItemIds) {
+            if (id != Messages.NULL_UUID) {
+                pendingOptimisticCofAdds.add(id)
+            }
+        }
         syncWornAttachmentIds()
+    }
+
+    private fun hasKnownAttachmentPoint(
+        itemId: UUID,
+        scene: SceneStore?,
+        selfId: UUID?,
+    ): Boolean {
+        val fallbackPt = tracker.fallbackPointId(itemId)
+        if (fallbackPt != null && fallbackPt > 0) return true
+        if (scene == null) return false
+        val myLocalId = selfId?.let { scene.findByFullId(it)?.localId }
+        val obj = scene.findByAttachItemId(itemId, ownerLocalId = myLocalId) ?: return false
+        if (obj.isTemporaryOnRez || obj.attachmentPoint <= 0) return false
+        val parentObj = if (obj.parentId != 0L) scene.get(obj.parentId) else null
+        val belongsToOtherAvatar =
+            parentObj != null &&
+                parentObj.isAvatar &&
+                myLocalId != null &&
+                parentObj.localId != myLocalId
+        return !belongsToOtherAvatar
     }
 
     /** Record a local detach (inventory detach, scene detach, detach-all, or RLVa shared detach). */
@@ -233,9 +338,11 @@ internal class AttachmentStateReconciler(
         val clearSet = idsToClear.toSet()
         attachedItemIds.removeAll(clearSet)
         pendingUnknownPointItemIds.removeAll(clearSet)
+        val now = clock()
         for (id in clearSet) {
             tracker.removeFallback(id)
             pendingOptimisticCofAdds.remove(id)
+            recentOptimisticDetaches[id] = now
             if (recordOptimisticCofRemoval) {
                 recordOptimisticCofRemoval(id)
             }
@@ -288,6 +395,12 @@ internal class AttachmentStateReconciler(
         pendingOptimisticCofAdds.remove(itemId)
     }
 
+    fun clearPendingOptimisticCofAdds(itemIds: Collection<UUID>) {
+        for (id in itemIds) {
+            pendingOptimisticCofAdds.remove(id)
+        }
+    }
+
     fun isPendingOptimisticCofAdd(itemId: UUID): Boolean = itemId in pendingOptimisticCofAdds
 
     fun recordOptimisticCofRemoval(itemId: UUID) {
@@ -297,6 +410,14 @@ internal class AttachmentStateReconciler(
     fun consumeOptimisticCofRemoval(itemId: UUID): Boolean {
         val ts = recentOptimisticCofRemovals.remove(itemId) ?: return false
         return clock() - ts <= optimisticCofDedupWindowMs
+    }
+
+    /** Non-consuming check for whether [id] was recently detached locally while awaiting simulator `KillObject`. */
+    fun isRecentlyDetached(id: UUID): Boolean {
+        val ts = recentOptimisticDetaches[id] ?: return false
+        if (clock() - ts <= optimisticCofDedupWindowMs) return true
+        val _ = recentOptimisticDetaches.remove(id, ts)
+        return false
     }
 
     /**
@@ -311,6 +432,10 @@ internal class AttachmentStateReconciler(
     ) {
         if (attachItemId == Messages.NULL_UUID) return
         recentOptimisticCofRemovals.remove(attachItemId)
+        recentOptimisticDetaches.remove(attachItemId)
+        if (fullId != null) {
+            recentOptimisticDetaches.remove(fullId)
+        }
         val changed = attachedItemIds.add(attachItemId)
         val basePt = attachmentPoint and ATTACHMENT_POINT_MASK
         val expanded = expandIds(setOf(attachItemId))
@@ -373,6 +498,7 @@ internal class AttachmentStateReconciler(
     ): Long {
         pendingOptimisticCofAdds.clear()
         recentOptimisticCofRemovals.clear()
+        recentOptimisticDetaches.clear()
         pendingWorldAttaches.clear()
 
         val priorWorn = LinkedHashSet<UUID>(attachedItemIds)
@@ -596,6 +722,7 @@ internal class AttachmentStateReconciler(
         pendingWorldAttaches.clear()
         pendingOptimisticCofAdds.clear()
         recentOptimisticCofRemovals.clear()
+        recentOptimisticDetaches.clear()
         synchronized(transitionLock) {
             activeTransition = null
             _regionTransitionActive.value = false

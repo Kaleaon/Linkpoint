@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -32,22 +33,31 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.model.ConnectionState
 import app.linkpoint.core.model.GroupBanEntry
 import app.linkpoint.core.model.GroupBanListState
 import app.linkpoint.core.model.GroupInfo
@@ -60,19 +70,27 @@ import app.linkpoint.core.model.GroupRoleUpdateType
 import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.LocalLinkpointLook
+import app.linkpoint.viewer.theme.opaqueContainerColors
+import app.linkpoint.viewer.ui.components.ConfirmDiscardChangesDialog
 import app.linkpoint.viewer.ui.components.LinkpointLoadingLayout
 import app.linkpoint.viewer.ui.components.LinkpointLoadingState
+import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedCard
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedHudChip
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
 import app.linkpoint.viewer.ui.components.worldTextInputFocus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.UUID
 
 /** Descriptor pairing a [GroupPowers] bit with its localized label resource. */
@@ -96,6 +114,139 @@ private val EDITABLE_GROUP_ABILITIES: List<GroupAbilityDescriptor> = listOf(
     GroupAbilityDescriptor(GroupPowers.GROUP_CHANGE_IDENTITY, R.string.group_ability_change_identity),
 )
 
+internal const val GROUP_INLINE_LOAD_TIMEOUT_MS: Long = 10_000L
+
+internal enum class GroupInlineLoadStatus {
+    LOADING,
+    FAILED,
+}
+
+internal data class GroupInlineLoadState(
+    val status: GroupInlineLoadStatus = GroupInlineLoadStatus.LOADING,
+    val errorMessage: String? = null,
+)
+
+internal data class GroupInlineLoaderController(
+    val state: GroupInlineLoadState,
+    val retry: () -> Unit,
+)
+
+@Composable
+internal fun rememberGroupInlineLoader(
+    groupId: UUID?,
+    hasData: Boolean,
+    isConnected: Boolean,
+    session: ViewerSession,
+    disconnectedMessage: String,
+    timeoutMessage: String,
+    failureMessage: String,
+    enabled: Boolean = true,
+    timeoutMs: Long = GROUP_INLINE_LOAD_TIMEOUT_MS,
+    request: (UUID) -> Unit,
+): GroupInlineLoaderController {
+    var retryNonce by remember(groupId) { mutableIntStateOf(0) }
+    var loadState by remember(groupId) { mutableStateOf(GroupInlineLoadState()) }
+    val currentHasData by rememberUpdatedState(hasData)
+    val currentRequest by rememberUpdatedState(request)
+
+    LaunchedEffect(groupId, isConnected, retryNonce, enabled) {
+        if (!enabled || groupId == null) return@LaunchedEffect
+        if (currentHasData) {
+            if (isConnected) {
+                val _ = runConnectedSessionAction(session) {
+                    currentRequest(groupId)
+                }
+            }
+            return@LaunchedEffect
+        }
+        loadState = GroupInlineLoadState(status = GroupInlineLoadStatus.LOADING)
+        var errorMsg: String? = null
+        val dispatched = try {
+            runConnectedSessionAction(
+                session = session,
+                disconnectedMessage = disconnectedMessage,
+                onDisconnected = { errorMsg = it },
+            ) {
+                currentRequest(groupId)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            errorMsg = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: failureMessage
+            false
+        }
+        if (!dispatched) {
+            loadState = GroupInlineLoadState(
+                status = GroupInlineLoadStatus.FAILED,
+                errorMessage = errorMsg ?: failureMessage,
+            )
+            return@LaunchedEffect
+        }
+        delay(timeoutMs)
+        if (!currentHasData) {
+            loadState = GroupInlineLoadState(
+                status = GroupInlineLoadStatus.FAILED,
+                errorMessage = timeoutMessage,
+            )
+        }
+    }
+
+    return GroupInlineLoaderController(
+        state = loadState,
+        retry = { retryNonce++ },
+    )
+}
+
+@Composable
+internal fun GroupInlineLoaderStateView(
+    state: GroupInlineLoadState,
+    loadingText: String,
+    onRetry: () -> Unit,
+    loadingTestTag: String,
+    errorTestTag: String,
+    retryTestTag: String,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    if (state.status == GroupInlineLoadStatus.LOADING) {
+        LinkpointLoadingState(
+            layout = LinkpointLoadingLayout.Inline,
+            size = 16.dp,
+            label = loadingText,
+            labelStyle = MaterialTheme.typography.bodySmall,
+            labelColor = cs.onSurfaceVariant,
+            contentPadding = PaddingValues(0.dp), // guardrail-allow-zero-padding: inline loading indicator inside parent section
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag(loadingTestTag),
+        )
+    } else {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .testTag(errorTestTag),
+            verticalArrangement = Arrangement.spacedBy(LocalLinkpointLook.current.densityTokens.listSpacing),
+        ) {
+            ThemedInlineStatusText(
+                text = state.errorMessage.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.error,
+                liveRegionMode = LiveRegionMode.Assertive,
+                modifier = Modifier.testTag("${errorTestTag}_message"),
+            )
+            ThemedButton(
+                onClick = onRetry,
+                variant = ThemedButtonVariant.OUTLINED,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag(retryTestTag),
+            ) {
+                Text(stringResource(R.string.action_retry))
+            }
+        }
+    }
+}
+
 /**
  * Populates the `Roles` tab inside [GroupsScreen]'s `LazyColumn`.
  * Gates creation, editing, and deletion on the resident's `effectivePowers`.
@@ -108,6 +259,8 @@ internal fun LazyListScope.groupRolesTabContent(
     onCreateRole: () -> Unit,
     onEditRole: (GroupRoleData) -> Unit,
     onDeleteRole: (GroupRoleData) -> Unit,
+    rolesLoadState: GroupInlineLoadState? = null,
+    onRetryRoles: (() -> Unit)? = null,
 ) {
     val canCreate = GroupPowers.hasPower(effectivePowers, GroupPowers.ROLE_CREATE)
     val canEdit = GroupPowers.hasPower(effectivePowers, GroupPowers.ROLE_PROPERTIES) ||
@@ -137,12 +290,24 @@ internal fun LazyListScope.groupRolesTabContent(
 
     if (roles.isEmpty()) {
         item(key = "grp_roles_empty") {
-            Text(
-                text = stringResource(R.string.group_roles_empty),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = 8.dp),
-            )
+            if (rolesLoadState != null && onRetryRoles != null) {
+                GroupInlineLoaderStateView(
+                    state = rolesLoadState,
+                    loadingText = stringResource(R.string.group_roles_empty),
+                    onRetry = onRetryRoles,
+                    loadingTestTag = "group_detail_roles_loading",
+                    errorTestTag = "group_detail_roles_error",
+                    retryTestTag = "group_detail_roles_retry",
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            } else {
+                Text(
+                    text = stringResource(R.string.group_roles_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+            }
         }
     } else {
         items(roles, key = { "role_${it.roleId}" }) { role ->
@@ -162,6 +327,45 @@ internal fun LazyListScope.groupRolesTabContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+internal fun GroupRoleAbilityChips(
+    powers: Long,
+    modifier: Modifier = Modifier,
+    maxChips: Int? = null,
+) {
+    val activeAbilityLabels = remember(powers) {
+        EDITABLE_GROUP_ABILITIES.filter { GroupPowers.hasPower(powers, it.bit) }
+    }
+    if (activeAbilityLabels.isEmpty()) return
+    val visibleAbilities = if (maxChips != null) {
+        activeAbilityLabels.take(maxChips)
+    } else {
+        activeAbilityLabels
+    }
+    val cs = MaterialTheme.colorScheme
+    val chipColors = cs.opaqueContainerColors(ContainerTone.SECONDARY)
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        visibleAbilities.forEach { desc ->
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = chipColors.container,
+            ) {
+                Text(
+                    text = stringResource(desc.labelRes),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = chipColors.content,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun GroupRoleCard(
     role: GroupRoleData,
     canEdit: Boolean,
@@ -170,7 +374,6 @@ private fun GroupRoleCard(
     onDelete: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val activeAbilityLabels = EDITABLE_GROUP_ABILITIES.filter { GroupPowers.hasPower(role.powers, it.bit) }
 
     ThemedCard(
         modifier = Modifier
@@ -178,10 +381,8 @@ private fun GroupRoleCard(
             .testTag("group_role_card_${role.roleId}"),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(LocalLinkpointLook.current.densityTokens.listSpacing),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -226,27 +427,10 @@ private fun GroupRoleCard(
                 )
             }
 
-            if (activeAbilityLabels.isNotEmpty()) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    activeAbilityLabels.take(4).forEach { desc ->
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = cs.secondaryContainer.copy(alpha = 0.55f),
-                        ) {
-                            Text(
-                                text = stringResource(desc.labelRes),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = cs.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
-                        }
-                    }
-                }
-            }
+            GroupRoleAbilityChips(
+                powers = role.powers,
+                maxChips = 4,
+            )
 
             if (canEdit || canDelete) {
                 Row(
@@ -377,10 +561,12 @@ internal fun LazyListScope.groupBansTabContent(
     val combinedError = actionError ?: banListState.error
     if (combinedError != null) {
         item(key = "grp_bans_error") {
-            Text(
+            ThemedInlineStatusText(
                 text = combinedError,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
+                liveRegionMode = LiveRegionMode.Assertive,
+                modifier = Modifier.testTag("group_bans_error"),
             )
         }
     }
@@ -419,11 +605,9 @@ internal fun LazyListScope.groupBansTabContent(
                     .testTag("group_ban_row_${entry.agentId}"),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(LocalLinkpointLook.current.densityTokens.listSpacing),
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
@@ -473,22 +657,40 @@ internal fun RoleEditorDialog(
     onDismiss: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val connectionState by host.session.state.collectAsState()
+    val isConnected = connectionState == ConnectionState.CONNECTED
     val isCreate = existingRole == null
     val canEditProperties = isCreate || GroupPowers.hasPower(effectivePowers, GroupPowers.ROLE_PROPERTIES)
     val canEditAbilities = (isCreate || GroupPowers.hasPower(effectivePowers, GroupPowers.ROLE_CHANGE_ACTIONS)) && !isOwnersRole
 
-    var name by remember(existingRole?.roleId) { mutableStateOf(existingRole?.name.orEmpty()) }
-    var title by remember(existingRole?.roleId) { mutableStateOf(existingRole?.title.orEmpty()) }
-    var description by remember(existingRole?.roleId) { mutableStateOf(existingRole?.description.orEmpty()) }
-    var powers by remember(existingRole?.roleId) { mutableLongStateOf(existingRole?.powers ?: 0L) }
+    val baselineName = existingRole?.name.orEmpty()
+    val baselineTitle = existingRole?.title.orEmpty()
+    val baselineDescription = existingRole?.description.orEmpty()
+    val baselinePowers = existingRole?.powers ?: 0L
+    val roleKey = "$groupId:${existingRole?.roleId}"
+
+    var name by rememberSaveable(roleKey) { mutableStateOf(baselineName) }
+    var title by rememberSaveable(roleKey) { mutableStateOf(baselineTitle) }
+    var description by rememberSaveable(roleKey) { mutableStateOf(baselineDescription) }
+    var powers by rememberSaveable(roleKey) { mutableLongStateOf(baselinePowers) }
     var nameError by remember { mutableStateOf<String?>(null) }
+    var submitError by remember { mutableStateOf<String?>(null) }
+    var showDiscardConfirm by remember(roleKey) { mutableStateOf(false) }
+    val hasUnsavedChanges = name != baselineName ||
+        title != baselineTitle ||
+        description != baselineDescription ||
+        powers != baselinePowers
     val nameRequiredText = stringResource(R.string.group_role_name_required)
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    val saveFailedMsg = stringResource(R.string.group_role_save_failed)
 
     ThemedDialog(
         title = stringResource(
             if (isCreate) R.string.group_role_editor_create_title else R.string.group_role_editor_edit_title,
         ),
         onDismissRequest = onDismiss,
+        canDismiss = !hasUnsavedChanges,
+        onDismissBlocked = { showDiscardConfirm = true },
         scrollableBody = false,
         confirmButton = {
             ThemedButton(
@@ -498,33 +700,47 @@ internal fun RoleEditorDialog(
                         nameError = nameRequiredText
                         return@ThemedButton
                     }
-                    val _ = runCatching {
-                        if (isCreate) {
-                            val _ = host.session.createGroupRole(
-                                groupId = groupId,
-                                name = trimmedName,
-                                title = title.trim(),
-                                description = description.trim(),
-                                powers = powers,
-                            )
-                        } else {
-                            val updateType = when {
-                                canEditProperties && canEditAbilities -> GroupRoleUpdateType.UPDATE_ALL
-                                canEditAbilities -> GroupRoleUpdateType.UPDATE_POWERS
-                                else -> GroupRoleUpdateType.UPDATE_PROPERTIES
+                    submitError = null
+                    val succeeded = try {
+                        runConnectedSessionAction(
+                            session = host.session,
+                            disconnectedMessage = disconnectedMsg,
+                            onDisconnected = { submitError = it },
+                        ) {
+                            if (isCreate) {
+                                val _ = host.session.createGroupRole(
+                                    groupId = groupId,
+                                    name = trimmedName,
+                                    title = title.trim(),
+                                    description = description.trim(),
+                                    powers = powers,
+                                )
+                            } else {
+                                val updateType = when {
+                                    canEditProperties && canEditAbilities -> GroupRoleUpdateType.UPDATE_ALL
+                                    canEditAbilities -> GroupRoleUpdateType.UPDATE_POWERS
+                                    else -> GroupRoleUpdateType.UPDATE_PROPERTIES
+                                }
+                                host.session.updateGroupRole(
+                                    groupId = groupId,
+                                    roleId = existingRole.roleId,
+                                    name = trimmedName,
+                                    title = title.trim(),
+                                    description = description.trim(),
+                                    powers = powers,
+                                    updateType = updateType,
+                                )
                             }
-                            host.session.updateGroupRole(
-                                groupId = groupId,
-                                roleId = existingRole.roleId,
-                                name = trimmedName,
-                                title = title.trim(),
-                                description = description.trim(),
-                                powers = powers,
-                                updateType = updateType,
-                            )
                         }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        submitError = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: saveFailedMsg
+                        false
                     }
-                    onDismiss()
+                    if (succeeded) {
+                        onDismiss()
+                    }
                 },
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -535,7 +751,7 @@ internal fun RoleEditorDialog(
         },
         dismissButton = {
             ThemedButton(
-                onClick = onDismiss,
+                onClick = { if (hasUnsavedChanges) showDiscardConfirm = true else onDismiss() },
                 variant = ThemedButtonVariant.TEXT,
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
             ) {
@@ -549,11 +765,15 @@ internal fun RoleEditorDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (!isConnected) {
+                SimulatorReconnectingBanner(testTag = "group_role_editor_reconnecting_banner")
+            }
             ThemedTextField(
                 value = name,
                 onValueChange = {
                     name = it
                     nameError = null
+                    submitError = null
                 },
                 enabled = canEditProperties,
                 label = { Text(stringResource(R.string.group_role_name_label)) },
@@ -566,7 +786,10 @@ internal fun RoleEditorDialog(
             )
             ThemedTextField(
                 value = title,
-                onValueChange = { title = it },
+                onValueChange = {
+                    title = it
+                    submitError = null
+                },
                 enabled = canEditProperties,
                 label = { Text(stringResource(R.string.group_role_title_label)) },
                 singleLine = true,
@@ -577,14 +800,18 @@ internal fun RoleEditorDialog(
             )
             ThemedTextField(
                 value = description,
-                onValueChange = { description = it },
+                onValueChange = {
+                    description = it
+                    submitError = null
+                },
                 enabled = canEditProperties,
                 label = { Text(stringResource(R.string.group_role_description_label)) },
                 minLines = 2,
                 maxLines = 4,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .worldTextInputFocus(host.worldInput),
+                    .worldTextInputFocus(host.worldInput)
+                    .testTag("group_role_description_input"),
             )
             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.4f))
             Text(
@@ -607,10 +834,32 @@ internal fun RoleEditorDialog(
                     enabled = canEditAbilities,
                     onCheckedChange = { enabled ->
                         powers = if (enabled) powers or ability.bit else powers and ability.bit.inv()
+                        submitError = null
                     },
                 )
             }
+            if (submitError != null) {
+                ThemedInlineStatusText(
+                    text = submitError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("group_role_editor_error"),
+                )
+            }
         }
+    }
+
+    if (showDiscardConfirm) {
+        ConfirmDiscardChangesDialog(
+            onDiscard = {
+                showDiscardConfirm = false
+                onDismiss()
+            },
+            onKeepEditing = { showDiscardConfirm = false },
+            discardTestTag = "group_role_discard_confirm",
+            keepEditingTestTag = "group_role_discard_keep_editing",
+        )
     }
 }
 
@@ -619,16 +868,26 @@ internal fun RoleEditorDialog(
 internal fun DeleteRoleConfirmDialog(
     role: GroupRoleData,
     groupName: String,
-    onConfirm: () -> Unit,
+    onConfirm: () -> String?,
     onDismiss: () -> Unit,
+    isConnected: Boolean = true,
 ) {
     val cs = MaterialTheme.colorScheme
+    var submitError by remember(role.roleId) { mutableStateOf<String?>(null) }
     ThemedDialog(
         title = stringResource(R.string.group_role_delete_confirm_title, role.name.ifBlank { "—" }),
         onDismissRequest = onDismiss,
         confirmButton = {
             ThemedButton(
-                onClick = onConfirm,
+                onClick = {
+                    submitError = null
+                    val error = onConfirm()
+                    if (error == null) {
+                        onDismiss()
+                    } else {
+                        submitError = error
+                    }
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = cs.error, contentColor = cs.onError),
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -647,7 +906,24 @@ internal fun DeleteRoleConfirmDialog(
             }
         },
     ) {
-        Text(stringResource(R.string.group_role_delete_confirm_body, role.name.ifBlank { "—" }, groupName))
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (!isConnected) {
+                SimulatorReconnectingBanner(testTag = "group_role_delete_reconnecting_banner")
+            }
+            Text(stringResource(R.string.group_role_delete_confirm_body, role.name.ifBlank { "—" }, groupName))
+            if (submitError != null) {
+                ThemedInlineStatusText(
+                    text = submitError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("group_role_delete_error"),
+                )
+            }
+        }
     }
 }
 
@@ -702,8 +978,11 @@ internal fun BanResidentDialog(
     val invalidMsg = stringResource(R.string.group_ban_add_invalid)
     val protectedMsg = stringResource(R.string.group_ban_add_self_or_owner)
 
-    val candidates = remember(query, knownNames, protectedIds) {
+    val activeLocaleTags = LocalConfiguration.current.locales.toLanguageTags()
+    val defaultLocale = Locale.getDefault()
+    val candidates = remember(query, knownNames, protectedIds, activeLocaleTags, defaultLocale) {
         val q = query.trim().lowercase()
+        val nameComparator = LocaleFormatters.stringComparator(locale = defaultLocale)
         knownNames.entries
             .asSequence()
             .filter { (id, name) ->
@@ -712,7 +991,10 @@ internal fun BanResidentDialog(
                     name.isNotBlank() &&
                     (q.isEmpty() || name.lowercase().contains(q) || id.toString().lowercase().contains(q))
             }
-            .sortedBy { it.value.lowercase() }
+            .sortedWith(
+                compareBy<Map.Entry<UUID, String>, String>(nameComparator) { it.value }
+                    .thenBy { it.key },
+            )
             .take(8)
             .toList()
     }
@@ -806,8 +1088,9 @@ internal fun AssignMemberRolesDialog(
     ownerRoleId: UUID,
     selfId: UUID,
     effectivePowers: Long,
-    onSave: (addRoleIds: Set<UUID>, removeRoleIds: Set<UUID>) -> Unit,
+    onSave: (addRoleIds: Set<UUID>, removeRoleIds: Set<UUID>) -> String?,
     onDismiss: () -> Unit,
+    isConnected: Boolean = true,
 ) {
     val cs = MaterialTheme.colorScheme
     val canAssign = GroupPowers.hasPower(effectivePowers, GroupPowers.ROLE_ASSIGN_MEMBER)
@@ -817,6 +1100,7 @@ internal fun AssignMemberRolesDialog(
     var selectedRoles by remember(member.agentId, initialAssignedRoleIds) {
         mutableStateOf(initialAssignedRoleIds + Messages.NULL_UUID)
     }
+    var submitError by remember(member.agentId) { mutableStateOf<String?>(null) }
 
     ThemedDialog(
         title = stringResource(R.string.group_assign_roles_title, memberName),
@@ -825,10 +1109,15 @@ internal fun AssignMemberRolesDialog(
         confirmButton = {
             ThemedButton(
                 onClick = {
+                    submitError = null
                     val addIds = (selectedRoles - initialAssignedRoleIds) - Messages.NULL_UUID
                     val removeIds = (initialAssignedRoleIds - selectedRoles) - Messages.NULL_UUID
-                    onSave(addIds, removeIds)
-                    onDismiss()
+                    val error = onSave(addIds, removeIds)
+                    if (error == null) {
+                        onDismiss()
+                    } else {
+                        submitError = error
+                    }
                 },
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -853,6 +1142,9 @@ internal fun AssignMemberRolesDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (!isConnected) {
+                SimulatorReconnectingBanner(testTag = "group_assign_roles_reconnecting_banner")
+            }
             Text(
                 text = stringResource(R.string.group_assign_roles_subtitle),
                 style = MaterialTheme.typography.bodySmall,
@@ -884,13 +1176,54 @@ internal fun AssignMemberRolesDialog(
                         enabled = enabled,
                         onCheckedChange = { next ->
                             selectedRoles = if (next) selectedRoles + role.roleId else selectedRoles - role.roleId
+                            submitError = null
                         },
+                        modifier = Modifier.testTag("group_assign_role_switch_${role.roleId}"),
                     )
                 }
+            }
+            if (submitError != null) {
+                ThemedInlineStatusText(
+                    text = submitError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("group_assign_roles_error"),
+                )
             }
         }
     }
 }
+
+private data class EditGroupInfoDefaults(
+    val charterKey: String?,
+    val charter: String,
+    val insigniaKey: UUID?,
+    val insigniaText: String,
+    val feeKey: Int?,
+    val feeText: String,
+    val openEnrollmentKey: Boolean?,
+    val openEnrollment: Boolean,
+    val showInListKey: Boolean?,
+    val showInList: Boolean,
+    val maturePublishKey: Boolean?,
+    val maturePublish: Boolean,
+)
+
+private fun resolveEditGroupInfoDefaults(profile: GroupProfile?): EditGroupInfoDefaults = EditGroupInfoDefaults(
+    charterKey = profile?.charter,
+    charter = profile?.charter.orEmpty(),
+    insigniaKey = profile?.insigniaId,
+    insigniaText = profile?.insigniaId?.takeIf { it != Messages.NULL_UUID }?.toString().orEmpty(),
+    feeKey = profile?.membershipFee,
+    feeText = (profile?.membershipFee ?: 0).toString(),
+    openEnrollmentKey = profile?.openEnrollment,
+    openEnrollment = profile?.openEnrollment ?: false,
+    showInListKey = profile?.showInList,
+    showInList = profile?.showInList ?: true,
+    maturePublishKey = profile?.maturePublish,
+    maturePublish = profile?.maturePublish ?: false,
+)
 
 /** Dialog for updating group charter, insignia UUID, membership fee, and enrollment flags. */
 @Composable
@@ -900,32 +1233,36 @@ internal fun EditGroupInfoDialog(
     profile: GroupProfile?,
     onDismiss: () -> Unit,
 ) {
-    var charter by remember(group.id, profile?.charter) { mutableStateOf(profile?.charter.orEmpty()) }
-    var insigniaText by remember(group.id, profile?.insigniaId) {
-        mutableStateOf(
-            profile?.insigniaId?.takeIf { it != Messages.NULL_UUID }?.toString().orEmpty(),
-        )
-    }
-    var feeText by remember(group.id, profile?.membershipFee) {
-        mutableStateOf((profile?.membershipFee ?: 0).toString())
-    }
-    var openEnrollment by remember(group.id, profile?.openEnrollment) {
-        mutableStateOf(profile?.openEnrollment ?: false)
-    }
-    var showInList by remember(group.id, profile?.showInList) {
-        mutableStateOf(profile?.showInList ?: true)
-    }
-    var maturePublish by remember(group.id, profile?.maturePublish) {
-        mutableStateOf(profile?.maturePublish ?: false)
-    }
+    val cs = MaterialTheme.colorScheme
+    val connectionState by host.session.state.collectAsState()
+    val isConnected = connectionState == ConnectionState.CONNECTED
+    val defaults = resolveEditGroupInfoDefaults(profile)
+    var charter by rememberSaveable(group.id, defaults.charterKey) { mutableStateOf(defaults.charter) }
+    var insigniaText by rememberSaveable(group.id, defaults.insigniaKey) { mutableStateOf(defaults.insigniaText) }
+    var feeText by rememberSaveable(group.id, defaults.feeKey) { mutableStateOf(defaults.feeText) }
+    var openEnrollment by rememberSaveable(group.id, defaults.openEnrollmentKey) { mutableStateOf(defaults.openEnrollment) }
+    var showInList by rememberSaveable(group.id, defaults.showInListKey) { mutableStateOf(defaults.showInList) }
+    var maturePublish by rememberSaveable(group.id, defaults.maturePublishKey) { mutableStateOf(defaults.maturePublish) }
     var insigniaError by remember { mutableStateOf<String?>(null) }
     var feeError by remember { mutableStateOf<String?>(null) }
+    var submitError by remember { mutableStateOf<String?>(null) }
+    var showDiscardConfirm by remember(group.id) { mutableStateOf(false) }
+    val hasUnsavedChanges = charter != defaults.charter ||
+        insigniaText != defaults.insigniaText ||
+        feeText != defaults.feeText ||
+        openEnrollment != defaults.openEnrollment ||
+        showInList != defaults.showInList ||
+        maturePublish != defaults.maturePublish
     val invalidInsigniaMsg = stringResource(R.string.group_create_invalid_insignia)
     val invalidFeeMsg = stringResource(R.string.group_create_invalid_fee)
+    val disconnectedMsg = stringResource(R.string.shell_reconnecting_action_unavailable)
+    val saveFailedMsg = stringResource(R.string.group_edit_info_save_failed)
 
     ThemedDialog(
         title = stringResource(R.string.group_edit_info_title, group.name.ifBlank { "—" }),
         onDismissRequest = onDismiss,
+        canDismiss = !hasUnsavedChanges,
+        onDismissBlocked = { showDiscardConfirm = true },
         scrollableBody = false,
         confirmButton = {
             ThemedButton(
@@ -945,21 +1282,35 @@ internal fun EditGroupInfoDialog(
                         feeError = invalidFeeMsg
                         return@ThemedButton
                     }
-                    val _ = runCatching {
-                        host.session.updateGroupInfo(
-                            GroupInfoUpdate(
-                                groupId = group.id,
-                                charter = charter,
-                                showInList = showInList,
-                                insigniaId = insigniaUuid,
-                                membershipFee = parsedFee,
-                                openEnrollment = openEnrollment,
-                                allowPublish = profile?.allowPublish ?: true,
-                                maturePublish = maturePublish,
-                            ),
-                        )
+                    submitError = null
+                    val succeeded = try {
+                        runConnectedSessionAction(
+                            session = host.session,
+                            disconnectedMessage = disconnectedMsg,
+                            onDisconnected = { submitError = it },
+                        ) {
+                            host.session.updateGroupInfo(
+                                GroupInfoUpdate(
+                                    groupId = group.id,
+                                    charter = charter,
+                                    showInList = showInList,
+                                    insigniaId = insigniaUuid,
+                                    membershipFee = parsedFee,
+                                    openEnrollment = openEnrollment,
+                                    allowPublish = profile?.allowPublish ?: true,
+                                    maturePublish = maturePublish,
+                                ),
+                            )
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        submitError = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: saveFailedMsg
+                        false
                     }
-                    onDismiss()
+                    if (succeeded) {
+                        onDismiss()
+                    }
                 },
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
@@ -970,7 +1321,7 @@ internal fun EditGroupInfoDialog(
         },
         dismissButton = {
             ThemedButton(
-                onClick = onDismiss,
+                onClick = { if (hasUnsavedChanges) showDiscardConfirm = true else onDismiss() },
                 variant = ThemedButtonVariant.TEXT,
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
             ) {
@@ -984,9 +1335,15 @@ internal fun EditGroupInfoDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (!isConnected) {
+                SimulatorReconnectingBanner(testTag = "group_edit_info_reconnecting_banner")
+            }
             ThemedTextField(
                 value = charter,
-                onValueChange = { charter = it },
+                onValueChange = {
+                    charter = it
+                    submitError = null
+                },
                 label = { Text(stringResource(R.string.group_create_charter_label)) },
                 minLines = 3,
                 maxLines = 6,
@@ -1000,19 +1357,22 @@ internal fun EditGroupInfoDialog(
                 onValueChange = {
                     insigniaText = it
                     insigniaError = null
+                    submitError = null
                 },
                 label = { Text(stringResource(R.string.group_create_insignia_label)) },
                 errorMessage = insigniaError,
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .worldTextInputFocus(host.worldInput),
+                    .worldTextInputFocus(host.worldInput)
+                    .testTag("group_edit_insignia_input"),
             )
             ThemedTextField(
                 value = feeText,
                 onValueChange = {
                     feeText = it
                     feeError = null
+                    submitError = null
                 },
                 label = { Text(stringResource(R.string.group_create_fee_label)) },
                 errorMessage = feeError,
@@ -1027,21 +1387,51 @@ internal fun EditGroupInfoDialog(
                 label = stringResource(R.string.group_create_open_enrollment),
                 description = stringResource(R.string.group_create_open_enrollment_desc),
                 checked = openEnrollment,
-                onCheckedChange = { openEnrollment = it },
+                onCheckedChange = {
+                    openEnrollment = it
+                    submitError = null
+                },
             )
             GroupAdminSwitchRow(
                 label = stringResource(R.string.group_create_show_in_search),
                 description = stringResource(R.string.group_create_show_in_search_desc),
                 checked = showInList,
-                onCheckedChange = { showInList = it },
+                onCheckedChange = {
+                    showInList = it
+                    submitError = null
+                },
             )
             GroupAdminSwitchRow(
                 label = stringResource(R.string.group_create_mature),
                 description = stringResource(R.string.group_create_mature_desc),
                 checked = maturePublish,
-                onCheckedChange = { maturePublish = it },
+                onCheckedChange = {
+                    maturePublish = it
+                    submitError = null
+                },
             )
+            if (submitError != null) {
+                ThemedInlineStatusText(
+                    text = submitError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("group_edit_info_error"),
+                )
+            }
         }
+    }
+
+    if (showDiscardConfirm) {
+        ConfirmDiscardChangesDialog(
+            onDiscard = {
+                showDiscardConfirm = false
+                onDismiss()
+            },
+            onKeepEditing = { showDiscardConfirm = false },
+            discardTestTag = "group_edit_info_discard_confirm",
+            keepEditingTestTag = "group_edit_info_discard_keep_editing",
+        )
     }
 }
 
@@ -1057,13 +1447,13 @@ internal fun CreateGroupDialog(
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
 
-    var name by remember { mutableStateOf("") }
-    var charter by remember { mutableStateOf("") }
-    var insigniaText by remember { mutableStateOf("") }
-    var feeText by remember { mutableStateOf("0") }
-    var openEnrollment by remember { mutableStateOf(true) }
-    var showInList by remember { mutableStateOf(true) }
-    var maturePublish by remember { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var charter by rememberSaveable { mutableStateOf("") }
+    var insigniaText by rememberSaveable { mutableStateOf("") }
+    var feeText by rememberSaveable { mutableStateOf("0") }
+    var openEnrollment by rememberSaveable { mutableStateOf(true) }
+    var showInList by rememberSaveable { mutableStateOf(true) }
+    var maturePublish by rememberSaveable { mutableStateOf(false) }
 
     var nameError by remember { mutableStateOf<String?>(null) }
     var insigniaError by remember { mutableStateOf<String?>(null) }
@@ -1071,6 +1461,14 @@ internal fun CreateGroupDialog(
     var submitError by remember { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var showFeeConfirm by remember { mutableStateOf(false) }
+    var showDiscardConfirm by remember { mutableStateOf(false) }
+    val hasUnsavedChanges = name.isNotEmpty() ||
+        charter.isNotEmpty() ||
+        insigniaText.isNotEmpty() ||
+        feeText != "0" ||
+        !openEnrollment ||
+        !showInList ||
+        maturePublish
 
     val nameRequiredMsg = stringResource(R.string.group_create_name_required)
     val invalidInsigniaMsg = stringResource(R.string.group_create_invalid_insignia)
@@ -1080,6 +1478,12 @@ internal fun CreateGroupDialog(
     ThemedDialog(
         title = stringResource(R.string.group_create_title),
         onDismissRequest = { if (!submitting) onDismiss() },
+        canDismiss = !submitting && !hasUnsavedChanges,
+        onDismissBlocked = {
+            if (!submitting && hasUnsavedChanges) {
+                showDiscardConfirm = true
+            }
+        },
         scrollableBody = false,
         confirmButton = {
             ThemedButton(
@@ -1111,7 +1515,11 @@ internal fun CreateGroupDialog(
         dismissButton = {
             ThemedButton(
                 enabled = !submitting,
-                onClick = onDismiss,
+                onClick = {
+                    if (!submitting) {
+                        if (hasUnsavedChanges) showDiscardConfirm = true else onDismiss()
+                    }
+                },
                 variant = ThemedButtonVariant.TEXT,
                 modifier = Modifier.defaultMinSize(minHeight = 48.dp),
             ) {
@@ -1125,15 +1533,16 @@ internal fun CreateGroupDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val feeNoticeColors = cs.opaqueContainerColors(ContainerTone.SECONDARY)
             Surface(
                 shape = MaterialTheme.shapes.small,
-                color = cs.secondaryContainer.copy(alpha = 0.6f),
+                color = feeNoticeColors.container,
                 border = BorderStroke(1.dp, cs.outlineVariant),
             ) {
                 Text(
                     text = stringResource(R.string.group_create_fee_notice),
                     style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSecondaryContainer,
+                    color = feeNoticeColors.content,
                     modifier = Modifier.padding(10.dp),
                 )
             }
@@ -1215,10 +1624,12 @@ internal fun CreateGroupDialog(
                 onCheckedChange = { maturePublish = it },
             )
             if (submitError != null) {
-                Text(
+                ThemedInlineStatusText(
                     text = submitError.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    modifier = Modifier.testTag("group_create_error"),
                 )
             }
         }
@@ -1283,6 +1694,18 @@ internal fun CreateGroupDialog(
         ) {
             Text(stringResource(R.string.group_create_confirm_body, name.trim()))
         }
+    }
+
+    if (showDiscardConfirm && !submitting) {
+        ConfirmDiscardChangesDialog(
+            onDiscard = {
+                showDiscardConfirm = false
+                onDismiss()
+            },
+            onKeepEditing = { showDiscardConfirm = false },
+            discardTestTag = "group_create_discard_confirm",
+            keepEditingTestTag = "group_create_discard_keep_editing",
+        )
     }
 }
 

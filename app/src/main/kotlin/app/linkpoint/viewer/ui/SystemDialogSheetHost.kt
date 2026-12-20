@@ -66,19 +66,24 @@ import app.linkpoint.core.model.NotificationKind
 import app.linkpoint.core.model.NotificationRecord
 import app.linkpoint.core.model.NotificationStatus
 import app.linkpoint.core.model.PendingOffer
+import app.linkpoint.core.model.RegionRestartAlertParser
+import app.linkpoint.core.model.RegionRestartState
 import app.linkpoint.core.model.ScriptDialog
 import app.linkpoint.core.model.ScriptPermissionPrompt
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
 import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.ProvideModalTransitionAudioScope
 import app.linkpoint.viewer.ui.components.StatusBadgeTone
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDockedSheetSurface
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
+import app.linkpoint.viewer.ui.components.ThemedInlineStatusText
 import app.linkpoint.viewer.ui.components.linkpointAssertiveAlert
 import app.linkpoint.viewer.ui.components.linkpointHeading
+import app.linkpoint.viewer.ui.components.rememberModalTransitionAudioController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -90,30 +95,12 @@ import java.util.UUID
  * `DISMISS`) can be surfaced immediately.
  */
 object RegionRestartAlertDetector {
-    private val RESTART_PATTERNS = listOf(
-        "region restart",
-        "region is restarting",
-        "region will restart",
-        "simulator is restarting",
-        "simulator will restart",
-        "will restart in",
-        "restarting in",
-        "restart for maintenance",
-        "shutting down",
-        "shut down in",
-        "going down for",
-        "rolling restart",
-    )
-
     fun isRegionRestartAlert(record: NotificationRecord): Boolean {
         if (record.kind != NotificationKind.SIMULATOR_ALERT) return false
         return isRegionRestartMessage(record.title, record.body)
     }
 
-    fun isRegionRestartMessage(title: String, body: String): Boolean {
-        val combined = "${title.lowercase(Locale.ROOT)} ${body.lowercase(Locale.ROOT)}"
-        return RESTART_PATTERNS.any { combined.contains(it) }
-    }
+    fun isRegionRestartMessage(title: String, body: String): Boolean = RegionRestartAlertParser.isRestartMessage(title, body)
 }
 
 /**
@@ -241,10 +228,18 @@ fun AutoPilotFloatingChip(
     val cs = MaterialTheme.colorScheme
     val label = when (autoPilot) {
         is AutoPilotState.Following ->
-            "Following ${autoPilot.targetName} · ${LocaleFormatters.formatMeters(autoPilot.distanceMeters)}"
+            stringResource(
+                R.string.autopilot_following_status,
+                autoPilot.targetName,
+                LocaleFormatters.formatMeters(autoPilot.distanceMeters),
+            )
 
         is AutoPilotState.WalkingTo ->
-            "Walking to ${autoPilot.label} · ${LocaleFormatters.formatMeters(autoPilot.distanceMeters)}"
+            stringResource(
+                R.string.autopilot_walking_status,
+                autoPilot.label,
+                LocaleFormatters.formatMeters(autoPilot.distanceMeters),
+            )
 
         AutoPilotState.Idle -> ""
     }
@@ -254,7 +249,7 @@ fun AutoPilotFloatingChip(
             .widthIn(max = 420.dp)
             .testTag("autopilot_status_banner"),
         shape = LocalLinkpointLook.current.chipShape,
-        color = cs.secondaryContainer.copy(alpha = 0.94f),
+        color = cs.secondaryContainer.copy(alpha = 0.94f), // guardrail-allow-container-alpha: near-opaque HUD overlay chrome
         contentColor = cs.onSecondaryContainer,
         border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.55f)),
         tonalElevation = 6.dp,
@@ -328,6 +323,10 @@ fun SystemDialogSheetHost(
     val dialogs by session.dialogs.collectAsState()
     val doNotDisturb by session.doNotDisturb.collectAsState()
     val paymentTarget by host.paymentTarget.collectAsState()
+    val regionRestartState by session.regionRestartState.collectAsState()
+    val favoriteLandmarks by session.favoriteLandmarks.collectAsState()
+    val allLandmarks by session.allLandmarks.collectAsState()
+    val inventory by session.inventory.collectAsState()
 
     val queue = remember(
         scriptPermissions,
@@ -356,8 +355,12 @@ fun SystemDialogSheetHost(
 
     when (active) {
         is SystemDialogMoment.CautionScriptPermission -> {
+            val cautionObjectLabel = active.prompt.objectName.ifBlank {
+                stringResource(R.string.system_dialog_scripted_object_fallback)
+            }
             ScriptCautionModal(
                 prompt = active.prompt,
+                isConnected = isConnected,
                 onDeny = {
                     val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
                         session.answerScriptPermission(active.prompt, grant = false)
@@ -368,6 +371,14 @@ fun SystemDialogSheetHost(
                         session.answerScriptPermission(active.prompt, grant = true)
                     }
                 },
+                onIgnore = {
+                    session.ignoreScriptPermission(active.prompt)
+                },
+                onBlockObject = {
+                    val _ = runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                        session.muteEntity(active.prompt.taskId, cautionObjectLabel, isObject = true)
+                    }
+                },
             )
         }
 
@@ -376,19 +387,50 @@ fun SystemDialogSheetHost(
         }
 
         is SystemDialogMoment.RegionRestartAlert -> {
+            LaunchedEffect(isConnected, active.record.id) {
+                if (isConnected && favoriteLandmarks.isEmpty() && allLandmarks.isEmpty()) {
+                    val _ = runConnectedSessionAction(session) {
+                        session.loadPlacesFolders()
+                    }
+                }
+            }
+            val landmarkFallbackName = stringResource(R.string.region_restart_landmark_fallback_name)
+            val landmarks = remember(favoriteLandmarks, allLandmarks, inventory, landmarkFallbackName) {
+                buildRestartLandmarkOptions(
+                    favorites = favoriteLandmarks,
+                    allLandmarks = allLandmarks,
+                    inventory = inventory,
+                    fallbackName = landmarkFallbackName,
+                )
+            }
+            val matchedRestart = regionRestartState?.takeIf { it.notificationId == active.record.id }
+                ?: regionRestartState
             RegionRestartSheetContent(
                 record = active.record,
+                restartState = matchedRestart,
+                landmarks = landmarks,
+                isConnected = isConnected,
+                reconnectingNotice = reconnectingNotice,
                 queueSize = queueSize,
+                onTeleportToLandmark = { option ->
+                    if (runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
+                            session.teleportToLandmark(option.assetId, option.name)
+                        }
+                    ) {
+                        session.markNotificationRead(active.record.id)
+                    }
+                },
                 onTeleportHome = {
                     if (runConnectedSessionAction(session, disconnectedMsg, onDisconnected) {
                             session.teleportHome()
                         }
                     ) {
-                        session.dismissNotification(active.record.id)
+                        session.markNotificationRead(active.record.id)
                     }
                 },
-                onStay = { session.dismissNotification(active.record.id) },
+                onStay = { session.markNotificationRead(active.record.id) },
                 onDismiss = { session.dismissNotification(active.record.id) },
+                onClose = { session.markNotificationRead(active.record.id) },
                 modifier = modifier,
             )
         }
@@ -478,6 +520,8 @@ private fun SystemDialogSheetContainer(
     modifier: Modifier = Modifier,
     sheetTestTag: String = "system_dialog_sheet",
     isUrgent: Boolean = false,
+    accentColorOverride: androidx.compose.ui.graphics.Color? = null,
+    transitionAudioKey: Any? = Unit,
     content: @Composable () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -489,160 +533,333 @@ private fun SystemDialogSheetContainer(
     } else {
         480.dp
     }
-    val accent = if (isUrgent) cs.primary else cs.secondary
+    val accent = accentColorOverride ?: if (isUrgent) cs.primary else cs.secondary
+    val transitionAudio = rememberModalTransitionAudioController(
+        lifecycleKey = transitionAudioKey,
+    )
 
-    ThemedDockedSheetSurface(
-        modifier = modifier
-            .fillMaxWidth()
-            .widthIn(max = 560.dp)
-            .imePadding()
-            .testTag("system_dialog_sheet_host"),
-        accentColor = accent,
-        paneTitleText = categoryLabel,
-        showDragHandle = true,
-        applyNavigationBarsPadding = false,
-        applyImePadding = false,
-    ) {
-        Column(
-            modifier = Modifier
+    ProvideModalTransitionAudioScope(transitionAudio) {
+        ThemedDockedSheetSurface(
+            modifier = modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-                .testTag(sheetTestTag),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .imePadding()
+                .testTag("system_dialog_sheet_host"),
+            accentColor = accent,
+            paneTitleText = categoryLabel,
+            showDragHandle = true,
+            applyNavigationBarsPadding = false,
+            applyImePadding = false,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag(sheetTestTag),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = accent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Text(
-                        text = categoryLabel.uppercase(Locale.ROOT),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp,
-                        color = accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.linkpointHeading(),
-                    )
-                    if (queueSize > 1) {
-                        Surface(
-                            shape = look.badgeShape,
-                            color = cs.surfaceContainerHighest,
-                            contentColor = cs.onSurfaceVariant,
-                            modifier = Modifier.testTag("system_dialog_queue_badge"),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.system_dialog_queue_counter, queueSize),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = categoryLabel.uppercase(Locale.getDefault()),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.linkpointHeading(),
+                        )
+                        if (queueSize > 1) {
+                            Surface(
+                                shape = look.badgeShape,
+                                color = cs.surfaceContainerHighest,
+                                contentColor = cs.onSurfaceVariant,
+                                modifier = Modifier.testTag("system_dialog_queue_badge"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.system_dialog_queue_counter, queueSize),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
+                    ThemedButton(
+                        onClick = {
+                            transitionAudio.emitCloseOnce()
+                            onClose()
+                        },
+                        variant = ThemedButtonVariant.TEXT,
+                        playInteractionSound = false,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("system_dialog_close"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.system_dialog_close),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
                 }
-                ThemedButton(
-                    onClick = onClose,
-                    variant = ThemedButtonVariant.TEXT,
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("system_dialog_close"),
-                ) {
-                    Text(
-                        text = stringResource(R.string.system_dialog_close),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = cs.onSurfaceVariant,
-                    )
-                }
+                content()
             }
-            content()
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RegionRestartSheetContent(
     record: NotificationRecord,
+    restartState: RegionRestartState?,
+    landmarks: List<RegionRestartLandmarkOption>,
+    isConnected: Boolean,
+    reconnectingNotice: String?,
     queueSize: Int,
+    onTeleportToLandmark: (RegionRestartLandmarkOption) -> Unit,
     onTeleportHome: () -> Unit,
     onStay: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onClose: () -> Unit = onDismiss,
+) {
+    RegionRestartEvacuationSheet(
+        record = record,
+        restartState = restartState,
+        landmarks = landmarks,
+        isConnected = isConnected,
+        reconnectingNotice = reconnectingNotice,
+        queueSize = queueSize,
+        onTeleportToLandmark = onTeleportToLandmark,
+        onTeleportHome = onTeleportHome,
+        onStay = onStay,
+        onDismiss = onDismiss,
+        onClose = onClose,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun RegionRestartEvacuationSheet(
+    record: NotificationRecord,
+    restartState: RegionRestartState?,
+    landmarks: List<RegionRestartLandmarkOption>,
+    modifier: Modifier = Modifier,
+    isConnected: Boolean = true,
+    reconnectingNotice: String? = null,
+    queueSize: Int = 1,
+    onTeleportToLandmark: (RegionRestartLandmarkOption) -> Unit,
+    onTeleportHome: () -> Unit,
+    onStay: () -> Unit,
+    onDismiss: () -> Unit,
+    onClose: () -> Unit = onDismiss,
+    nowMsProvider: () -> Long = System::currentTimeMillis,
 ) {
     val cs = MaterialTheme.colorScheme
-    val headline = record.title.ifBlank { "Region restart warning" }
+    val regionName = restartState?.regionName?.takeIf { it.isNotBlank() }
+    val headline = if (regionName != null) {
+        stringResource(R.string.region_restart_title_region, regionName)
+    } else {
+        record.title.ifBlank { stringResource(R.string.system_dialog_region_restart_fallback) }
+    }
+    val bodyText = restartState?.rawMessage?.takeIf { it.isNotBlank() } ?: record.body
+    val announcementText = stringResource(R.string.system_dialog_estate_message_announcement, headline, bodyText)
+    val remainingSeconds = rememberRestartRemainingSeconds(
+        restartAtMs = restartState?.restartAtMs,
+        nowMsProvider = nowMsProvider,
+    )
+    var selectedLandmarkId by remember(record.id) { mutableStateOf<UUID?>(null) }
+    val selectedLandmark = remember(landmarks, selectedLandmarkId) {
+        landmarks.firstOrNull { it.assetId == selectedLandmarkId } ?: landmarks.firstOrNull()
+    }
+
     SystemDialogSheetContainer(
-        categoryLabel = "ESTATE MESSAGE",
+        categoryLabel = stringResource(R.string.system_dialog_category_estate_message),
         icon = Icons.Filled.Warning,
         queueSize = queueSize,
-        onClose = onDismiss,
+        onClose = onClose,
         modifier = modifier,
         sheetTestTag = "region_restart_sheet",
         isUrgent = true,
+        accentColorOverride = cs.secondary,
+        transitionAudioKey = "region_restart:${record.id}",
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = headline,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
                 color = cs.onSurface,
-                modifier = Modifier.linkpointHeading(),
+                modifier = Modifier
+                    .weight(1f)
+                    .linkpointHeading()
+                    .testTag("region_restart_headline"),
             )
-            Text(
-                text = record.body,
-                style = MaterialTheme.typography.bodyMedium,
-                color = cs.onSurfaceVariant,
-                modifier = Modifier.linkpointAssertiveAlert(
-                    announcement = "Estate message: $headline. ${record.body}",
-                ),
+            if (remainingSeconds != null) {
+                RegionRestartCountdownBadge(
+                    remainingSeconds = remainingSeconds,
+                    testTagName = "region_restart_countdown",
+                )
+            }
+        }
+
+        Text(
+            text = bodyText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = cs.onSurfaceVariant,
+            modifier = Modifier.linkpointAssertiveAlert(
+                announcement = announcementText,
+            ),
+        )
+
+        if (!reconnectingNotice.isNullOrBlank()) {
+            ThemedInlineStatusText(
+                text = reconnectingNotice,
+                style = MaterialTheme.typography.bodySmall,
+                color = cs.error,
+                liveRegionMode = LiveRegionMode.Assertive,
+                modifier = Modifier.testTag("region_restart_reconnecting_notice"),
             )
         }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+
+        if (landmarks.isNotEmpty() && selectedLandmark != null) {
+            RegionRestartLandmarkPicker(
+                landmarks = landmarks,
+                selectedLandmark = selectedLandmark,
+                onSelectLandmark = { selectedLandmarkId = it.assetId },
+                selectorTestTag = "region_restart_landmark_selector",
+                optionTagPrefix = "region_restart_landmark_option",
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            ThemedButton(
-                onClick = onTeleportHome,
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("region_restart_teleport_home"),
-            ) {
-                Text(stringResource(R.string.region_restart_teleport_home), fontWeight = FontWeight.Bold)
-            }
-            ThemedButton(
-                onClick = onStay,
-                variant = ThemedButtonVariant.OUTLINED,
-                border = BorderStroke(1.dp, cs.primary),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("region_restart_stay"),
-            ) {
-                Text(stringResource(R.string.region_restart_stay), color = cs.primary, fontWeight = FontWeight.SemiBold)
-            }
-            ThemedButton(
-                onClick = onDismiss,
-                variant = ThemedButtonVariant.OUTLINED,
-                border = BorderStroke(1.dp, cs.outlineVariant),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("region_restart_dismiss"),
-            ) {
-                Text(stringResource(R.string.region_restart_dismiss), color = cs.onSurfaceVariant)
+            if (selectedLandmark != null) {
+                ThemedButton(
+                    onClick = { onTeleportToLandmark(selectedLandmark) },
+                    enabled = isConnected,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("region_restart_teleport_landmark"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.region_restart_teleport_landmark),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ThemedButton(
+                        onClick = onTeleportHome,
+                        enabled = isConnected,
+                        variant = ThemedButtonVariant.OUTLINED,
+                        border = BorderStroke(1.dp, cs.primary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("region_restart_teleport_home"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.region_restart_teleport_home),
+                            color = cs.primary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    ThemedButton(
+                        onClick = onStay,
+                        variant = ThemedButtonVariant.OUTLINED,
+                        border = BorderStroke(1.dp, cs.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("region_restart_stay"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.region_restart_stay),
+                            color = cs.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            } else {
+                ThemedButton(
+                    onClick = onTeleportHome,
+                    enabled = isConnected,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("region_restart_teleport_home"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.region_restart_teleport_home),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ThemedButton(
+                        onClick = onStay,
+                        variant = ThemedButtonVariant.OUTLINED,
+                        border = BorderStroke(1.dp, cs.primary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("region_restart_stay"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.region_restart_stay),
+                            color = cs.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    ThemedButton(
+                        onClick = onDismiss,
+                        variant = ThemedButtonVariant.OUTLINED,
+                        border = BorderStroke(1.dp, cs.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("region_restart_dismiss"),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.region_restart_dismiss),
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }
@@ -657,13 +874,18 @@ private fun SimulatorAlertSheetContent(
 ) {
     val cs = MaterialTheme.colorScheme
     SystemDialogSheetContainer(
-        categoryLabel = if (record.senderIsObject) "OBJECT ALERT" else "SIMULATOR ALERT",
+        categoryLabel = if (record.senderIsObject) {
+            stringResource(R.string.system_dialog_category_object_alert)
+        } else {
+            stringResource(R.string.system_dialog_category_simulator_alert)
+        },
         icon = Icons.Filled.NotificationsActive,
         queueSize = queueSize,
         onClose = onDismiss,
         modifier = modifier,
         sheetTestTag = "simulator_alert_sheet",
         isUrgent = record.modal,
+        transitionAudioKey = "simulator_alert:${record.id}",
     ) {
         if (record.subtitle.isNotBlank()) {
             Text(
@@ -724,22 +946,28 @@ private fun OfferSheetContent(
     }
 
     val (categoryLabel, icon) = when (offer) {
-        is PendingOffer.Lure -> "TELEPORT LURE" to Icons.Filled.Place
+        is PendingOffer.Lure -> stringResource(R.string.system_dialog_category_teleport_lure) to Icons.Filled.Place
 
-        is PendingOffer.TeleportRequest -> "TELEPORT REQUEST" to Icons.Filled.Place
+        is PendingOffer.TeleportRequest -> stringResource(R.string.system_dialog_category_teleport_request) to Icons.Filled.Place
 
-        is PendingOffer.Friend -> "FRIENDSHIP OFFER" to Icons.Filled.Groups
+        is PendingOffer.Friend -> stringResource(R.string.system_dialog_category_friendship_offer) to Icons.Filled.Groups
 
         is PendingOffer.InventoryOffer ->
-            (if (offer.isTaskOffer) "OBJECT INVENTORY OFFER" else "INVENTORY OFFER") to Icons.Filled.Inventory2
+            (
+                if (offer.isTaskOffer) {
+                    stringResource(R.string.system_dialog_category_object_inventory_offer)
+                } else {
+                    stringResource(R.string.system_dialog_category_inventory_offer)
+                }
+                ) to Icons.Filled.Inventory2
 
-        is PendingOffer.GroupInvitation -> "GROUP INVITATION" to Icons.Filled.Groups
+        is PendingOffer.GroupInvitation -> stringResource(R.string.system_dialog_category_group_invitation) to Icons.Filled.Groups
 
-        is PendingOffer.ConferenceInvitation -> "CONFERENCE INVITATION" to Icons.Filled.Groups
+        is PendingOffer.ConferenceInvitation -> stringResource(R.string.system_dialog_category_conference_invitation) to Icons.Filled.Groups
     }
 
     val displaySender = if (hideNames && offer !is PendingOffer.InventoryOffer) {
-        "A resident"
+        stringResource(R.string.system_dialog_anonymous_resident)
     } else {
         offer.fromName.ifBlank { "—" }
     }
@@ -756,14 +984,17 @@ private fun OfferSheetContent(
         modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
         sheetTestTag = "pending_offers_banner",
         isUrgent = offer is PendingOffer.Lure || offer is PendingOffer.TeleportRequest,
+        transitionAudioKey = "offer:${offer.id}",
     ) {
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "offer_reconnecting_banner")
         } else if (!reconnectingNotice.isNullOrBlank()) {
-            Text(
+            ThemedInlineStatusText(
                 text = reconnectingNotice,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
+                liveRegionMode = LiveRegionMode.Assertive,
+                modifier = Modifier.testTag("offer_reconnecting_notice"),
             )
         }
         when (offer) {
@@ -823,9 +1054,15 @@ private fun OfferSheetContent(
                 ) {
                     Text(
                         text = if (paid) {
-                            "Enrollment fee: L$${offer.membershipFee} (charged upon joining)"
+                            stringResource(
+                                R.string.system_dialog_group_enrollment_fee_paid,
+                                LocaleFormatters.formatLinden(offer.membershipFee),
+                            )
                         } else {
-                            "Enrollment fee: L$0 (Free to join)"
+                            stringResource(
+                                R.string.system_dialog_group_enrollment_fee_free,
+                                LocaleFormatters.formatLinden(0),
+                            )
                         },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
@@ -844,7 +1081,7 @@ private fun OfferSheetContent(
 
             is PendingOffer.ConferenceInvitation -> {
                 Text(
-                    text = offer.sessionName.ifBlank { "Conference" },
+                    text = offer.sessionName.ifBlank { stringResource(R.string.system_dialog_conference_fallback) },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
@@ -865,9 +1102,9 @@ private fun OfferSheetContent(
 
             is PendingOffer.Lure, is PendingOffer.Friend, is PendingOffer.TeleportRequest -> {
                 val what = when (offer) {
-                    is PendingOffer.Lure -> "offered a teleport"
-                    is PendingOffer.TeleportRequest -> "requested a teleport"
-                    else -> "sent a friend request"
+                    is PendingOffer.Lure -> stringResource(R.string.system_dialog_offer_action_lure)
+                    is PendingOffer.TeleportRequest -> stringResource(R.string.system_dialog_offer_action_tp_request)
+                    else -> stringResource(R.string.system_dialog_offer_action_friend)
                 }
                 Text(
                     text = stringResource(R.string.system_dialog_offer_sender_action, displaySender, what),
@@ -894,15 +1131,22 @@ private fun OfferSheetContent(
 
         val acceptLabel = when (offer) {
             is PendingOffer.GroupInvitation ->
-                if (offer.membershipFee > 0) "Pay L$${offer.membershipFee} & Join" else "Join Group"
+                if (offer.membershipFee > 0) {
+                    stringResource(
+                        R.string.system_dialog_offer_pay_and_join,
+                        LocaleFormatters.formatLinden(offer.membershipFee),
+                    )
+                } else {
+                    stringResource(R.string.system_dialog_offer_join_group)
+                }
 
-            is PendingOffer.ConferenceInvitation -> "Join"
+            is PendingOffer.ConferenceInvitation -> stringResource(R.string.system_dialog_offer_join)
 
-            is PendingOffer.TeleportRequest -> "Send Teleport"
+            is PendingOffer.TeleportRequest -> stringResource(R.string.system_dialog_offer_send_teleport)
 
-            is PendingOffer.Lure -> "Teleport"
+            is PendingOffer.Lure -> stringResource(R.string.system_dialog_offer_teleport)
 
-            else -> "Accept"
+            else -> stringResource(R.string.system_dialog_offer_accept)
         }
 
         FlowRow(
@@ -964,8 +1208,9 @@ private fun OfferSheetContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ScriptPermissionSheetContent(
+internal fun ScriptPermissionSheetContent(
     host: ViewerHost,
     prompt: ScriptPermissionPrompt,
     queueSize: Int,
@@ -975,29 +1220,34 @@ private fun ScriptPermissionSheetContent(
     onDisconnected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val objectLabel = prompt.objectName.ifBlank { "Scripted Object" }
-    val ownerLabel = prompt.objectOwner.ifBlank { "Unknown" }
+    val objectLabel = prompt.objectName.ifBlank { stringResource(R.string.system_dialog_scripted_object_fallback) }
+    val ownerLabel = prompt.objectOwner.ifBlank { stringResource(R.string.system_dialog_unknown_fallback) }
     val permsLabel = prompt.permissionLabels.joinToString(", ")
+    val permissionAnnouncement = stringResource(
+        R.string.system_dialog_script_permission_announcement,
+        objectLabel,
+        ownerLabel,
+        permsLabel,
+    )
 
     SystemDialogSheetContainer(
-        categoryLabel = "SCRIPT PERMISSION",
+        categoryLabel = stringResource(R.string.system_dialog_category_script_permission),
         icon = Icons.Filled.Security,
         queueSize = queueSize,
-        onClose = {
-            val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
-                host.session.answerScriptPermission(prompt, grant = false)
-            }
-        },
+        onClose = { host.session.ignoreScriptPermission(prompt) },
         modifier = modifier,
         sheetTestTag = "script_permission_banner",
+        transitionAudioKey = "script_permission:${prompt.taskId}:${prompt.itemId}:${prompt.questions}",
     ) {
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "script_permission_reconnecting_banner")
         } else if (!reconnectingNotice.isNullOrBlank()) {
-            Text(
+            ThemedInlineStatusText(
                 text = reconnectingNotice,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
+                liveRegionMode = LiveRegionMode.Assertive,
+                modifier = Modifier.testTag("script_permission_reconnecting_notice"),
             )
         }
         Text(
@@ -1015,13 +1265,49 @@ private fun ScriptPermissionSheetContent(
             text = stringResource(R.string.social_social_and_rlva_requests, permsLabel),
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.linkpointAssertiveAlert(
-                announcement = "Script permission request from $objectLabel, owner $ownerLabel. Requests: $permsLabel",
+                announcement = permissionAnnouncement,
             ),
         )
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val blockObjectCd = stringResource(R.string.social_script_perm_block_object_cd, objectLabel, ownerLabel)
+            val ignorePermCd = stringResource(R.string.social_script_perm_ignore_cd, permsLabel, objectLabel, ownerLabel)
+            val denyPermCd = stringResource(R.string.social_script_perm_deny_cd, permsLabel, objectLabel, ownerLabel)
+            val grantPermCd = stringResource(R.string.social_script_perm_grant_cd, permsLabel, objectLabel, ownerLabel)
+            ThemedButton(
+                onClick = {
+                    val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
+                        host.session.muteEntity(prompt.taskId, objectLabel, isObject = true)
+                    }
+                },
+                enabled = isConnected,
+                variant = ThemedButtonVariant.TEXT,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = blockObjectCd
+                    }
+                    .testTag("script_permission_block_object"),
+            ) {
+                Icon(Icons.Filled.Block, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.system_dialog_block_object))
+            }
+            ThemedButton(
+                onClick = { host.session.ignoreScriptPermission(prompt) },
+                variant = ThemedButtonVariant.TEXT,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = ignorePermCd
+                    }
+                    .testTag("script_permission_ignore"),
+            ) {
+                Text(stringResource(R.string.shell_root_ignore))
+            }
             ThemedButton(
                 onClick = {
                     val _ = runConnectedSessionAction(host.session, disconnectedMsg, onDisconnected) {
@@ -1033,7 +1319,7 @@ private fun ScriptPermissionSheetContent(
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .semantics {
-                        contentDescription = "Deny $permsLabel for $objectLabel (Owner: $ownerLabel)"
+                        contentDescription = denyPermCd
                     }
                     .testTag("script_permission_deny"),
             ) {
@@ -1049,7 +1335,7 @@ private fun ScriptPermissionSheetContent(
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
                     .semantics {
-                        contentDescription = "Grant $permsLabel to $objectLabel (Owner: $ownerLabel)"
+                        contentDescription = grantPermCd
                     }
                     .testTag("script_permission_grant"),
             ) {
@@ -1107,12 +1393,13 @@ internal fun ExperiencePermissionSheetContent(
     }
 
     SystemDialogSheetContainer(
-        categoryLabel = "EXPERIENCE PERMISSION",
+        categoryLabel = stringResource(R.string.system_dialog_category_experience_permission),
         icon = Icons.Filled.Security,
         queueSize = queueSize,
         onClose = { submitDecision(ExperiencePermissionDecision.IGNORE) },
         modifier = modifier,
         sheetTestTag = "experience_permission_banner",
+        transitionAudioKey = "experience_permission:${prompt.experienceId}:${prompt.objectId}",
     ) {
         if (!isConnected) {
             SimulatorReconnectingBanner(testTag = "experience_permission_reconnecting_banner")
@@ -1256,16 +1543,22 @@ private fun ScriptDialogSheetContent(
     val ownerId = dialog.ownerId?.takeIf { it != UUID(0, 0) && it != session.selfId }
     val ownerMuted = ownerId != null && ownerId in mutedIds
 
+    val objectFallback = stringResource(R.string.system_dialog_object_fallback)
     SystemDialogSheetContainer(
-        categoryLabel = if (dialog.isTextBox) "SCRIPT TEXT BOX" else "SCRIPT DIALOG",
+        categoryLabel = if (dialog.isTextBox) {
+            stringResource(R.string.system_dialog_category_script_text_box)
+        } else {
+            stringResource(R.string.system_dialog_category_script_dialog)
+        },
         icon = Icons.Filled.Terminal,
         queueSize = queueSize,
         onClose = { session.dismissDialog(dialog) },
         modifier = modifier,
         sheetTestTag = "script_dialog_card",
+        transitionAudioKey = "script_dialog:${dialog.objectId}:${dialog.channel}",
     ) {
         Text(
-            text = dialog.objectName.ifBlank { "Object" },
+            text = dialog.objectName.ifBlank { objectFallback },
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.linkpointHeading(),
@@ -1324,7 +1617,13 @@ private fun ScriptDialogSheetContent(
             ) {
                 Icon(Icons.Filled.Block, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (objectMuted) "Unblock object" else "Block object")
+                Text(
+                    if (objectMuted) {
+                        stringResource(R.string.system_dialog_unblock_object)
+                    } else {
+                        stringResource(R.string.system_dialog_block_object)
+                    },
+                )
             }
             if (ownerId != null) {
                 ThemedButton(
@@ -1345,7 +1644,13 @@ private fun ScriptDialogSheetContent(
                 ) {
                     Icon(Icons.Filled.Block, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (ownerMuted) "Unblock owner" else "Block owner")
+                    Text(
+                        if (ownerMuted) {
+                            stringResource(R.string.system_dialog_unblock_owner)
+                        } else {
+                            stringResource(R.string.system_dialog_block_owner)
+                        },
+                    )
                 }
             }
             ThemedButton(

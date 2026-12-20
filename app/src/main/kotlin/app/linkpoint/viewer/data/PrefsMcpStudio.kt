@@ -14,6 +14,18 @@ internal fun Prefs.writeMcpEnabled(value: Boolean) {
     sp.edit { putBoolean("mcp_enabled", value) }
 }
 
+internal fun Prefs.readMcpAppFunctionsEnabled(): Boolean = sp.getBoolean("mcp_app_functions_enabled", true)
+
+internal fun Prefs.writeMcpAppFunctionsEnabled(value: Boolean) {
+    sp.edit { putBoolean("mcp_app_functions_enabled", value) }
+}
+
+internal fun Prefs.readExternalRoutineIntentEnabled(): Boolean = sp.getBoolean("external_routine_intent_enabled", false)
+
+internal fun Prefs.writeExternalRoutineIntentEnabled(value: Boolean) {
+    sp.edit { putBoolean("external_routine_intent_enabled", value) }
+}
+
 internal fun Prefs.readMcpLanEnabled(): Boolean = sp.getBoolean("mcp_lan_enabled", false)
 
 internal fun Prefs.writeMcpLanEnabled(value: Boolean) {
@@ -113,6 +125,26 @@ private fun Prefs.rotateMcpRelayTokenWithBearer(existingBearer: String): String 
     return generated
 }
 
+internal fun Prefs.readOrGenerateExternalRoutineTriggerToken(): String {
+    val existingBearer = secrets.get(Prefs.MCP_BEARER_TOKEN)
+    val existingRelay = secrets.get(Prefs.MCP_RELAY_TOKEN)
+    secrets.get(Prefs.EXTERNAL_ROUTINE_TRIGGER_TOKEN)
+        .takeIf { it.length >= 16 && it != existingBearer && it != existingRelay }
+        ?.let { return it }
+    return rotateExternalRoutineTriggerTokenInternal()
+}
+
+internal fun Prefs.rotateExternalRoutineTriggerTokenInternal(): String {
+    val existingBearer = secrets.get(Prefs.MCP_BEARER_TOKEN)
+    val existingRelay = secrets.get(Prefs.MCP_RELAY_TOKEN)
+    var generated = McpLocalServer.generateBearerToken()
+    while (generated == existingBearer || generated == existingRelay) {
+        generated = McpLocalServer.generateBearerToken()
+    }
+    secrets.put(Prefs.EXTERNAL_ROUTINE_TRIGGER_TOKEN, generated)
+    return generated
+}
+
 internal fun Prefs.readMcpToolPermissions(): Map<String, String> {
     val raw = sp.getString("mcp_tool_permissions", null).orEmpty()
     if (raw.isBlank()) return emptyMap()
@@ -127,14 +159,68 @@ internal fun Prefs.writeMcpToolPermissions(perms: Map<String, String>) {
     sp.edit { putString("mcp_tool_permissions", encoded) }
 }
 
-internal fun Prefs.readAutomationCustomRoutinesJson(): String = sp.getString(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES, "").orEmpty()
-
-internal fun Prefs.writeAutomationCustomRoutinesJson(encoded: String) {
-    sp.edit { putString(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES, encoded) }
+internal fun Prefs.readAutomationCustomRoutinesJson(gridScope: String = activeGridCacheKey): String {
+    val scope = resolveGridScope(gridScope)
+    val canonicalKey = "${Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$scope"
+    if (sp.contains(canonicalKey)) {
+        return sp.getString(canonicalKey, "").orEmpty()
+    }
+    if (sp.contains(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY)) {
+        val legacy = sp.getString(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY, "").orEmpty()
+        sp.edit {
+            if (legacy.isNotBlank()) {
+                putString(canonicalKey, legacy)
+            }
+            remove(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY)
+        }
+        return legacy
+    }
+    return ""
 }
 
-internal fun Prefs.readAutomationRulesJson(): String = sp.getString(Prefs.KEY_AUTOMATION_RULES, "").orEmpty()
+internal fun Prefs.writeAutomationCustomRoutinesJson(
+    encoded: String,
+    gridScope: String = activeGridCacheKey,
+) {
+    val scope = resolveGridScope(gridScope)
+    val canonicalKey = "${Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$scope"
+    sp.edit {
+        putString(canonicalKey, encoded)
+        if (sp.contains(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY)) {
+            remove(Prefs.KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY)
+        }
+    }
+}
 
-internal fun Prefs.writeAutomationRulesJson(encoded: String) {
-    sp.edit { putString(Prefs.KEY_AUTOMATION_RULES, encoded) }
+internal fun Prefs.readAutomationRulesJson(gridScope: String = activeGridCacheKey): String {
+    val scope = resolveGridScope(gridScope)
+    val canonicalKey = "${Prefs.KEY_AUTOMATION_RULES_V2_PREFIX}$scope"
+    if (sp.contains(canonicalKey)) {
+        return sp.getString(canonicalKey, "").orEmpty()
+    }
+    if (sp.contains(Prefs.KEY_AUTOMATION_RULES_LEGACY)) {
+        val legacy = sp.getString(Prefs.KEY_AUTOMATION_RULES_LEGACY, "").orEmpty()
+        sp.edit {
+            if (legacy.isNotBlank()) {
+                putString(canonicalKey, legacy)
+            }
+            remove(Prefs.KEY_AUTOMATION_RULES_LEGACY)
+        }
+        return legacy
+    }
+    return ""
+}
+
+internal fun Prefs.writeAutomationRulesJson(
+    encoded: String,
+    gridScope: String = activeGridCacheKey,
+) {
+    val scope = resolveGridScope(gridScope)
+    val canonicalKey = "${Prefs.KEY_AUTOMATION_RULES_V2_PREFIX}$scope"
+    sp.edit {
+        putString(canonicalKey, encoded)
+        if (sp.contains(Prefs.KEY_AUTOMATION_RULES_LEGACY)) {
+            remove(Prefs.KEY_AUTOMATION_RULES_LEGACY)
+        }
+    }
 }

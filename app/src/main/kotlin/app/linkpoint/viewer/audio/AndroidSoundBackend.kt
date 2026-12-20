@@ -21,12 +21,14 @@ import app.linkpoint.core.scene.Vec3
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.max
@@ -124,6 +126,19 @@ class AndroidSoundBackend private constructor(
         fun start()
         fun recenter()
         fun stop()
+    }
+
+    /**
+     * Non-blocking listener invoked on the `THREAD_PRIORITY_URGENT_AUDIO` binaural render loop
+     * with each freshly mixed 256-frame 44.1 kHz 16-bit stereo PCM block before `sink.write`.
+     * Implementations MUST NOT allocate or block.
+     */
+    fun interface PcmTapSink {
+        fun onPcmBlock(
+            pcm16Interleaved: ShortArray,
+            offset: Int,
+            sampleCount: Int,
+        )
     }
 
     /** Production constructor: binaural HRTF mixer over a single stereo AudioTrack with optional API 33+ HeadTracker. */
@@ -251,21 +266,30 @@ class AndroidSoundBackend private constructor(
     )
 
     private val lock = Any()
+    private val isOnIoExecutorThread = ThreadLocal<Boolean>()
+
+    @Volatile private var lastIoWorkerThread: Thread? = null
     private val renderWakeLock = ReentrantLock()
     private val renderWakeCondition = renderWakeLock.newCondition()
     private val renderStopped = AtomicBoolean(false)
     private val renderSuspended = AtomicBoolean(false)
     private val renderSinkPaused = AtomicBoolean(false)
+    private val pcmTapSink = AtomicReference<PcmTapSink?>(null)
     internal val renderThreadParked = AtomicBoolean(false)
+    internal val renderThreadIdleParked = AtomicBoolean(false)
     internal val renderLoopIterations = AtomicInteger(0)
 
     @Volatile internal var onRenderThreadParked: (() -> Unit)? = null
+
+    @Volatile internal var onRenderThreadIdleParked: (() -> Unit)? = null
 
     @Volatile private var binauralEnabled = pcmDecoder != null && audioSinkFactory != null
 
     @Volatile private var pool: PoolHandle? = null
     private var released = false
     private var suspended = false
+    private var binauralEngineStartAttempted = false
+    private var legacyPoolInitRequested = false
     private var gridGeneration = 0L
     private var pendingClearGeneration: Long? = null
 
@@ -405,9 +429,20 @@ class AndroidSoundBackend private constructor(
         spatializerMonitor.setOnActiveChanged(::onSpatializerActiveChanged)
         if (binauralEnabled && mixer != null) {
             mixer.onChannelFinished = ::onBinauralChannelFinished
+        }
+    }
+
+    private fun ensureBinauralEngineStarted() {
+        val shouldStart = synchronized(lock) {
+            if (released || !binauralEnabled || mixer == null || binauralEngineStartAttempted) {
+                false
+            } else {
+                binauralEngineStartAttempted = true
+                true
+            }
+        }
+        if (shouldStart) {
             startBinauralEngine()
-        } else {
-            initLegacySoundPoolAsync()
         }
     }
 
@@ -417,7 +452,7 @@ class AndroidSoundBackend private constructor(
         val sink = runCatching { sinkFactory() }.getOrElse { e ->
             Log.w(TAG, "AudioTrack binaural sink unavailable (${e.message}); falling back to SoundPool/MediaPlayer")
             binauralEnabled = false
-            initLegacySoundPoolAsync()
+            ensureLegacySoundPoolInitAsync()
             return
         }
 
@@ -511,11 +546,14 @@ class AndroidSoundBackend private constructor(
                     }
                     if (!playing) {
                         renderWakeLock.withLock {
-                            if (!renderStopped.get() && !renderSuspended.get() && activeMixer.activeSourceCount == 0) {
+                            while (!renderStopped.get() && !renderSuspended.get() && activeMixer.activeSourceCount == 0) {
+                                renderThreadIdleParked.set(true)
+                                onRenderThreadIdleParked?.invoke()
                                 val _ = runCatching {
-                                    renderWakeCondition.await(IDLE_WAIT_MS, TimeUnit.MILLISECONDS)
+                                    renderWakeCondition.await()
                                 }
                             }
+                            renderThreadIdleParked.set(false)
                         }
                         continue
                     }
@@ -528,6 +566,7 @@ class AndroidSoundBackend private constructor(
                 }
 
                 val _ = activeMixer.renderBlock(pcm16Scratch, BinauralHrtfMixer.BLOCK_FRAMES)
+                pcmTapSink.get()?.onPcmBlock(pcm16Scratch, 0, pcm16Scratch.size)
                 val written = runCatching {
                     sink.write(pcm16Scratch, 0, pcm16Scratch.size)
                 }.getOrDefault(-1)
@@ -537,7 +576,21 @@ class AndroidSoundBackend private constructor(
             }
         } finally {
             renderThreadParked.set(false)
+            renderThreadIdleParked.set(false)
             val _ = runCatching { sink.stopAndRelease() }
+        }
+    }
+
+    /**
+     * Attach a non-blocking PCM tap sink receiving each mixed 44.1 kHz stereo block from
+     * [runBinauralRenderLoop]. Closing the returned handle detaches this sink without affecting
+     * any newer tap that may have replaced it.
+     */
+    fun attachPcmTap(sink: PcmTapSink): AutoCloseable {
+        pcmTapSink.set(sink)
+        ensureBinauralEngineStarted()
+        return AutoCloseable {
+            val _ = pcmTapSink.compareAndSet(sink, null)
         }
     }
 
@@ -583,6 +636,20 @@ class AndroidSoundBackend private constructor(
         renderSuspended.set(false)
         activeTracker?.let { val _ = runCatching { it.start() } }
         wakeRenderThread()
+    }
+
+    private fun ensureLegacySoundPoolInitAsync() {
+        val shouldInit = synchronized(lock) {
+            if (released || legacyPoolInitRequested || poolFactory == null) {
+                false
+            } else {
+                legacyPoolInitRequested = true
+                true
+            }
+        }
+        if (shouldInit) {
+            initLegacySoundPoolAsync()
+        }
     }
 
     private fun initLegacySoundPoolAsync() {
@@ -663,6 +730,12 @@ class AndroidSoundBackend private constructor(
         right: Float,
         nonSpatial: Boolean,
     ) {
+        if (synchronized(lock) { released || suspended }) return
+        ensureBinauralEngineStarted()
+        if (!binauralEnabled) {
+            playLegacy(channel, soundId, loop, left, right, nonSpatial)
+            return
+        }
         val detached = DetachedResources()
         var spatialStageRequest: SpatialStageRequest? = null
         var startReq: BinauralStartRequest? = null
@@ -902,6 +975,8 @@ class AndroidSoundBackend private constructor(
         right: Float,
         nonSpatial: Boolean,
     ) {
+        if (synchronized(lock) { released || suspended }) return
+        ensureLegacySoundPoolInitAsync()
         val finishedChannels = ArrayList<Int>(1)
         val detached = DetachedResources()
         var spatialStageRequest: SpatialStageRequest? = null
@@ -986,7 +1061,11 @@ class AndroidSoundBackend private constructor(
      * Stop all active channels, unload cached PCM/SoundPool samples, recenter head tracking, and
      * optionally switch the Ogg staging directory (for per-grid isolation) or wipe staged `.ogg` files.
      */
-    fun resetForGridSwitch(newDir: File? = null, clearOldDir: Boolean = false) {
+    fun resetForGridSwitch(
+        newDir: File? = null,
+        clearOldDir: Boolean = false,
+        awaitClear: Boolean = false,
+    ) {
         val detached = DetachedResources()
         val unloadedSampleIds: List<Int>
         val activePool: PoolHandle?
@@ -1034,22 +1113,53 @@ class AndroidSoundBackend private constructor(
         }
         if (clearOldDir) {
             val preserveInUse = newDir == null
-            try {
-                ioExecutor.execute {
-                    clearDirectoryContentsGuarded(
-                        targetDir = oldDir,
-                        expectedGeneration = clearGeneration,
-                        preserveInUse = preserveInUse,
-                    )
-                }
-            } catch (_: RejectedExecutionException) {
-                if (preserveInUse) {
-                    synchronized(lock) {
-                        if (pendingClearGeneration == clearGeneration) {
-                            pendingClearGeneration = null
+            val clearTask = {
+                clearDirectoryContentsGuarded(
+                    targetDir = oldDir,
+                    expectedGeneration = clearGeneration,
+                    preserveInUse = preserveInUse,
+                )
+            }
+            if (awaitClear && isCurrentThreadIoExecutor()) {
+                clearTask()
+            } else {
+                val clearStarted = AtomicBoolean(false)
+                val callerThread = Thread.currentThread()
+                val future = try {
+                    ioExecutor.submit {
+                        if (clearStarted.compareAndSet(false, true)) {
+                            runOnIoWorker(callerThread, clearTask)
                         }
                     }
+                } catch (_: RejectedExecutionException) {
+                    clearPendingGenerationIfMatches(preserveInUse, clearGeneration)
+                    null
                 }
+                if (awaitClear && future != null) {
+                    try {
+                        val _ = future.get()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        if ((future.cancel(false) || future.isCancelled) && clearStarted.compareAndSet(false, true)) {
+                            clearPendingGenerationIfMatches(preserveInUse, clearGeneration)
+                        }
+                    } catch (_: CancellationException) {
+                        if (clearStarted.compareAndSet(false, true)) {
+                            clearPendingGenerationIfMatches(preserveInUse, clearGeneration)
+                        }
+                    } catch (_: ExecutionException) {
+                        clearPendingGenerationIfMatches(preserveInUse, clearGeneration)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun clearPendingGenerationIfMatches(preserveInUse: Boolean, expectedGeneration: Long) {
+        if (!preserveInUse) return
+        synchronized(lock) {
+            if (pendingClearGeneration == expectedGeneration) {
+                pendingClearGeneration = null
             }
         }
     }
@@ -1115,7 +1225,7 @@ class AndroidSoundBackend private constructor(
         channels.values.any { it.soundId == soundId }
 
     /** Stop playback, unload cached samples, and delete staged `.ogg` files in the active directory. */
-    fun clearStagedSounds() = resetForGridSwitch(newDir = null, clearOldDir = true)
+    fun clearStagedSounds(awaitCompletion: Boolean = true) = resetForGridSwitch(newDir = null, clearOldDir = true, awaitClear = awaitCompletion)
 
     /** Total bytes currently occupied by staged `.ogg` files on disk. */
     fun stagedBytesUsed(): Long {
@@ -2167,9 +2277,33 @@ class AndroidSoundBackend private constructor(
         }
     }
 
-    private fun submitIo(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+    private fun isCurrentThreadIoExecutor(): Boolean {
+        val current = Thread.currentThread()
+        return isOnIoExecutorThread.get() == true || current === lastIoWorkerThread
+    }
+
+    private fun runOnIoWorker(callerThread: Thread, task: () -> Unit) {
+        val current = Thread.currentThread()
+        if (current !== callerThread) {
+            lastIoWorkerThread = current
+        }
+        val wasOnIo = isOnIoExecutorThread.get() == true
+        isOnIoExecutorThread.set(true)
         try {
-            ioExecutor.execute(task)
+            task()
+        } finally {
+            if (!wasOnIo) {
+                isOnIoExecutorThread.remove()
+            }
+        }
+    }
+
+    private fun submitIo(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        val callerThread = Thread.currentThread()
+        try {
+            ioExecutor.execute {
+                runOnIoWorker(callerThread, task)
+            }
         } catch (_: RejectedExecutionException) {
             onRejected?.invoke()
         }
@@ -2300,26 +2434,48 @@ class AndroidSoundBackend private constructor(
     }
 
     private class HandlerThreadCallbackScheduler : CallbackScheduler {
-        private val thread = HandlerThread("SoundBackendCallbacks").apply {
-            isDaemon = true
-            start()
+        private val lock = Any()
+        private var thread: HandlerThread? = null
+        private var handler: Handler? = null
+        private var shutDown = false
+
+        private fun ensureHandler(): Handler? = synchronized(lock) {
+            if (shutDown) return null
+            handler ?: run {
+                val createdThread = HandlerThread("SoundBackendCallbacks").apply {
+                    isDaemon = true
+                    start()
+                }
+                val createdHandler = Handler(createdThread.looper)
+                thread = createdThread
+                handler = createdHandler
+                createdHandler
+            }
         }
-        private val handler = Handler(thread.looper)
 
         override fun post(action: Runnable) {
-            handler.post(action)
+            val _ = ensureHandler()?.post(action)
         }
 
         override fun postDelayed(action: Runnable, delayMs: Long) {
-            handler.postDelayed(action, delayMs)
+            val _ = ensureHandler()?.postDelayed(action, delayMs)
         }
 
         override fun removeCallbacks(action: Runnable) {
-            handler.removeCallbacks(action)
+            val currentHandler = synchronized(lock) { handler }
+            currentHandler?.removeCallbacks(action)
         }
 
         override fun shutdown() {
-            thread.quitSafely()
+            val currentThread = synchronized(lock) {
+                if (shutDown) return
+                shutDown = true
+                val existing = thread
+                thread = null
+                handler = null
+                existing
+            }
+            val _ = currentThread?.quitSafely()
         }
     }
 
@@ -2340,7 +2496,6 @@ class AndroidSoundBackend private constructor(
         private const val TARGET_BUFFER_FRAMES = BinauralHrtfMixer.BLOCK_FRAMES * 4 // 1024 frames ~= 23.2 ms (< 50 ms)
         private const val TARGET_BUFFER_BYTES = TARGET_BUFFER_FRAMES * STEREO_FRAME_BYTES
         private const val IDLE_PAUSE_NS = 200_000_000L
-        private const val IDLE_WAIT_MS = 50L
         private const val RENDER_JOIN_TIMEOUT_MS = 500L
 
         /**

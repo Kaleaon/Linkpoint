@@ -3,6 +3,7 @@ package app.linkpoint.core.scene
 import app.linkpoint.core.llsd.Llsd
 import app.linkpoint.core.llsd.LlsdBinary
 import app.linkpoint.core.net.Caps
+import app.linkpoint.core.net.DynamicConcurrencyGate
 import app.linkpoint.core.net.Http
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -13,8 +14,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.Deflater
@@ -480,13 +479,28 @@ class LegacyMaterialFetcher(
 ) {
     private data class CacheSlot(val material: LegacyMaterial?)
 
-    @Volatile
-    var maxEntries: Int = maxEntries.coerceAtLeast(0)
-        private set
+    private val gate = DynamicConcurrencyGate(maxConcurrent)
 
-    val maxConcurrent: Int = maxConcurrent.coerceAtLeast(1)
-    val maxBatchSize: Int = maxBatchSize.coerceAtLeast(1)
-    val maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+    @Volatile
+    private var _maxEntries: Int = maxEntries.coerceAtLeast(0)
+
+    @Volatile
+    private var _maxBatchSize: Int = maxBatchSize.coerceAtLeast(1)
+
+    @Volatile
+    private var _maxResponseBytes: Int = maxResponseBytes.coerceAtLeast(1)
+
+    val maxEntries: Int
+        get() = _maxEntries
+
+    val maxConcurrent: Int
+        get() = gate.maxPermits
+
+    val maxBatchSize: Int
+        get() = _maxBatchSize
+
+    val maxResponseBytes: Int
+        get() = _maxResponseBytes
     private val lock = Any()
     private val generation = java.util.concurrent.atomic.AtomicLong(0L)
     private val _completionVersion = MutableStateFlow(0L)
@@ -495,7 +509,6 @@ class LegacyMaterialFetcher(
     private val pendingQueue = LinkedHashSet<UUID>()
     private var flushScheduled = false
     private var drainJob: kotlinx.coroutines.Job? = null
-    private val gate = Semaphore(this.maxConcurrent)
 
     /** Return the cached [LegacyMaterial] if available, or null if pending, absent, or unknown. */
     fun peek(id: UUID): LegacyMaterial? {
@@ -651,11 +664,21 @@ class LegacyMaterialFetcher(
         }
     }
 
+    /**
+     * Update batch concurrency, batch size, and HTTP response byte limits live after runtime
+     * device-tier reclassification without cancelling in-flight RenderMaterials requests.
+     */
+    fun updateTierLimits(tier: AssetStreamingTier) {
+        gate.updateLimit(tier.legacyMaterialMaxConcurrent)
+        _maxBatchSize = tier.legacyMaterialMaxBatchSize.coerceAtLeast(1)
+        _maxResponseBytes = tier.legacyMaterialMaxResponseBytes.coerceAtLeast(1)
+    }
+
     /** Update the bounded LRU entry cap in place and immediately evict oldest entries over the new limit. */
     fun updateCacheLimits(maxEntries: Int) {
         val clamped = maxEntries.coerceAtLeast(0)
         synchronized(lock) {
-            this.maxEntries = clamped
+            _maxEntries = clamped
             if (clamped == 0) {
                 lru.clear()
             } else {

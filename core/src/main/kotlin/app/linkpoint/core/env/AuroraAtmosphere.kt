@@ -11,6 +11,23 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 import kotlin.math.tan
 
+/** Visual presentation mode for avatars while their textures and rigged attachments stream in. */
+enum class AvatarLoadingSilhouetteMode(val prefKey: String) {
+    /** Glowing 3D Fresnel rim outline with a smooth feet-up reveal wipe once loaded. */
+    FRESNEL_REVEAL("fresnel_reveal"),
+
+    /** Lightweight flat translucent silhouette without Fresnel math or vertical clip sweep. */
+    SIMPLE_SILHOUETTE("simple_silhouette"),
+
+    /** Disabled — render avatar parts directly as they arrive. */
+    OFF("off"),
+    ;
+
+    companion object {
+        fun fromPrefKey(raw: String?): AvatarLoadingSilhouetteMode = entries.firstOrNull { it.prefKey.equals(raw, ignoreCase = true) } ?: FRESNEL_REVEAL
+    }
+}
+
 /**
  * Shared Aurora-Viewer–inspired atmosphere, post-processing, and streaming configuration
  * consumed identically by both the OpenGL ES and Filament rendering backends.
@@ -30,6 +47,8 @@ data class AuroraRenderSettings(
     val bloomStrength: Float = 0.55f,
     /** Prioritize self & nearby avatars ahead of distant scenery during streaming. */
     val progressiveAvatarStreaming: Boolean = true,
+    /** Stylized loading silhouette & feet-up reveal mode for streaming avatars. */
+    val avatarLoadingSilhouetteMode: AvatarLoadingSilhouetteMode = AvatarLoadingSilhouetteMode.FRESNEL_REVEAL,
 ) {
     fun normalized(): AuroraRenderSettings = copy(
         godRaysIntensity = godRaysIntensity.coerceIn(0f, 1f),
@@ -68,6 +87,9 @@ class AuroraAtmosphereFrame(
     val bloomStrength: Float,
     val bloomThreshold: Float,
     val exposure: Float,
+    val skyFogDensity: Float = fogDensity,
+    val skyFogHeightFalloff: Float = fogHeightFalloff,
+    val skyFogHorizonColor: FloatArray = fogHorizonColor,
 )
 
 /**
@@ -183,13 +205,23 @@ object AuroraAtmosphere {
             sky.hazeDensity.toFloat().coerceIn(0.05f, 2.5f) * 0.0042f +
                 sky.hazeHorizon.toFloat().coerceIn(0f, 1.5f) * 0.0018f
             )
+        val skyFogDensity = (hazeBase * cfg.fogDensityMultiplier).coerceIn(0f, 0.035f)
+        val skyFogHeightFalloff = (0.012f + 0.006f * cfg.fogDensityMultiplier).coerceIn(0.004f, 0.03f)
+        val bh = sky.blueHorizon
+        val amb = sample.ambientColor
+        val dayMix = if (st.sunUp) 0.76f else 0.42f
+        val skyFogHorizonColor = floatArrayOf(
+            (bh[0].toFloat() * dayMix + amb[0].toFloat() * (1f - dayMix)).coerceIn(0.02f, 1f),
+            (bh[1].toFloat() * dayMix + amb[1].toFloat() * (1f - dayMix)).coerceIn(0.03f, 1f),
+            (bh[2].toFloat() * dayMix + amb[2].toFloat() * (1f - dayMix)).coerceIn(0.05f, 1f),
+        )
         val fogDensity = if (underwater) {
             val w = sample.water
             WaterFog.modifiedWaterFogDensity(w.fogDensity, w.fogMod, true).toFloat().coerceIn(0.02f, 4.0f)
         } else {
-            (hazeBase * cfg.fogDensityMultiplier).coerceIn(0f, 0.035f)
+            skyFogDensity
         }
-        val fogHeightFalloff = if (underwater) 0.0f else (0.012f + 0.006f * cfg.fogDensityMultiplier).coerceIn(0.004f, 0.03f)
+        val fogHeightFalloff = if (underwater) 0.0f else skyFogHeightFalloff
 
         val fogHorizonColor = if (underwater) {
             floatArrayOf(
@@ -198,14 +230,7 @@ object AuroraAtmosphere {
                 sample.water.fogColor[2].toFloat().coerceIn(0f, 1f),
             )
         } else {
-            val bh = sky.blueHorizon
-            val amb = sample.ambientColor
-            val dayMix = if (st.sunUp) 0.76f else 0.42f
-            floatArrayOf(
-                (bh[0].toFloat() * dayMix + amb[0].toFloat() * (1f - dayMix)).coerceIn(0.02f, 1f),
-                (bh[1].toFloat() * dayMix + amb[1].toFloat() * (1f - dayMix)).coerceIn(0.03f, 1f),
-                (bh[2].toFloat() * dayMix + amb[2].toFloat() * (1f - dayMix)).coerceIn(0.05f, 1f),
-            )
+            skyFogHorizonColor
         }
 
         val fogInscatterColor = floatArrayOf(
@@ -241,6 +266,9 @@ object AuroraAtmosphere {
             bloomStrength = effectiveBloomStrength,
             bloomThreshold = bloomThreshold,
             exposure = exposure,
+            skyFogDensity = skyFogDensity,
+            skyFogHeightFalloff = skyFogHeightFalloff,
+            skyFogHorizonColor = skyFogHorizonColor,
         )
     }
 }

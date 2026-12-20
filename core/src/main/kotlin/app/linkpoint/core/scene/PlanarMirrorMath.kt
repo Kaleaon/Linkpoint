@@ -428,30 +428,59 @@ class PlanarMirrorBindingState<T : Any> {
 }
 
 /**
- * Pure-Kotlin state machine for amortized 6-face local reflection probe cubemap capture with an
- * LRU cache of up to [maxCachedStaticProbes] static probes keyed by `localId`.
+ * Pure-Kotlin state machine for amortized 6-face local reflection probe cubemap capture followed
+ * by amortized per-mip GGX prefiltering (1 mip level per frame across [prefilterMipLevels] levels)
+ * with an LRU cache of up to [maxCachedStaticProbes] static probes keyed by `localId`.
  *
  * Generic over [T] (Filament `Texture` in `:app`, lightweight token in `:core` unit tests) so
- * double-buffered staging, face-by-face amortization, structural-version invalidation, dynamic
- * recapture cadence, and safe deferred retirement are pinned by pure-JVM tests.
+ * double-buffered staging, face-by-face capture amortization, mip-by-mip prefilter amortization,
+ * structural-version invalidation, dynamic recapture cadence, and safe deferred retirement are
+ * pinned by pure-JVM tests.
  */
 class LocalProbeCaptureScheduler<T : Any>(
     private val maxCachedStaticProbes: Int = MAX_CACHED_STATIC_PROBES,
+    prefilterMipLevels: Int = PREFILTER_MIP_LEVELS,
 ) {
-    /** Action returned by [step] telling the renderer what GPU work (at most 1 face) to do. */
+    /** Active GGX prefilter mip level count (e.g. 7 for 64px, 8 for 128px, 9 for 256px). */
+    var prefilterMipLevels: Int = prefilterMipLevels.coerceAtLeast(0)
+        private set
+
+    /** Active staging lifecycle phase for [stagingProbeLocalId]. */
+    enum class StagingPhase {
+        IDLE,
+        CAPTURING,
+        PREFILTERING,
+    }
+
+    /** Action returned by [step] telling the renderer what GPU work to do this frame. */
     sealed class StepAction<out T : Any> {
-        /** No cubemap face render needed this frame; [readyTexture] is the active probe cubemap (or null). */
+        /** No cubemap render needed this frame; [readyTexture] is the active probe cubemap (or null). */
         data class Idle<T : Any>(val readyTexture: T?) : StepAction<T>()
 
         /**
          * Render [faceIndex] (`0..5`, matching `+X, -X, +Y, -Y, +Z, -Z`) of probe [probeLocalId]
-         * into the staging cubemap. Call [onFaceRendered] after rendering the face; if [faceIndex]
-         * is `5`, generate mipmaps and promote the staging cubemap.
+         * into the staging cubemap. Call [onFaceRendered] after rendering the face; when
+         * [faceIndex] is `5`, either pass a non-null `promotedTexture` to skip prefiltering
+         * (fallback path) or pass `null` to transition into the amortized [PrefilterMip] phase.
          */
         data class CaptureFace<T : Any>(
             val probeLocalId: Long,
             val faceIndex: Int,
             val isFirstFace: Boolean,
+            val currentReadyTexture: T?,
+        ) : StepAction<T>()
+
+        /**
+         * Prefilter all 6 faces of [mipLevel] (`0 until prefilterMipLevels`) for probe
+         * [probeLocalId] into the staging GGX prefilter cubemap. Call [onPrefilterMipRendered]
+         * after rendering the 6 faces for this mip level, passing the finished prefiltered
+         * texture when [isLastMip] is true.
+         */
+        data class PrefilterMip<T : Any>(
+            val probeLocalId: Long,
+            val mipLevel: Int,
+            val isFirstMip: Boolean,
+            val isLastMip: Boolean,
             val currentReadyTexture: T?,
         ) : StepAction<T>()
     }
@@ -467,12 +496,20 @@ class LocalProbeCaptureScheduler<T : Any>(
     private val cache = LinkedHashMap<Long, CachedEntry<T>>(maxCachedStaticProbes + 2, 0.75f, true)
     private val retired = ArrayList<T>()
 
-    /** Probe `localId` currently being captured into the staging cubemap, or `null`. */
+    /** Probe `localId` currently being captured or prefiltered in staging, or `null`. */
     var stagingProbeLocalId: Long? = null
+        private set
+
+    /** Current staging phase (`IDLE`, `CAPTURING`, or `PREFILTERING`). */
+    var stagingPhase: StagingPhase = StagingPhase.IDLE
         private set
 
     /** Next face index (`0..5`) to capture into the staging cubemap. */
     var nextFaceIndex: Int = 0
+        private set
+
+    /** Next mip level (`0 until prefilterMipLevels`) to GGX-prefilter. */
+    var nextPrefilterMipLevel: Int = 0
         private set
 
     private var stagingStructuralVersion: Long = -1L
@@ -486,8 +523,8 @@ class LocalProbeCaptureScheduler<T : Any>(
     fun readyTextureFor(localId: Long): T? = cache[localId]?.texture
 
     /**
-     * Advance the amortized capture scheduler by one frame for the active non-mirror probe
-     * [probeLocalId] (or `null` when the camera is outdoors).
+     * Advance the amortized capture/prefilter scheduler by one frame for the active non-mirror
+     * probe [probeLocalId] (or `null` when the camera is outdoors).
      */
     fun step(
         probeLocalId: Long?,
@@ -507,26 +544,26 @@ class LocalProbeCaptureScheduler<T : Any>(
         val cached = cache[probeLocalId]
         val isInitialOrStale = cached == null || cached.structuralVersion != structuralVersion
 
-        // If we switched to a different probe mid-capture, restart staging for the new probe.
+        // If we switched to a different probe mid-capture or mid-prefilter, restart staging.
         if (stagingProbeLocalId != null && stagingProbeLocalId != probeLocalId) {
             cancelStaging()
         }
 
-        val inProgress = stagingProbeLocalId == probeLocalId
-        val needCapture = when {
+        val inProgress = stagingProbeLocalId == probeLocalId && stagingPhase != StagingPhase.IDLE
+        val needWork = when {
             inProgress -> true
             isInitialOrStale -> true
             isDynamic && allowDynamicRecapture -> true
             else -> false
         }
 
-        if (!needCapture) {
+        if (!needWork) {
             framesSinceLastFace = 0
             return StepAction.Idle(readyTexture = cached?.texture)
         }
 
-        // Initial capture (no ready texture yet) or structural invalidation captures 1 face per frame
-        // so all 6 faces complete in 6 frames. Ongoing dynamic refreshes throttle face cadence.
+        // Initial capture (no ready texture yet) or structural invalidation runs 1 step per frame
+        // (6 capture frames + 7 prefilter frames). Ongoing dynamic refreshes throttle step cadence.
         val isRefreshOfReadyDynamic = !isInitialOrStale && isDynamic
         if (isRefreshOfReadyDynamic) {
             val cadence = FilamentRenderPolicy.localProbeDynamicFaceCadenceFrames(moderateLoad)
@@ -538,56 +575,151 @@ class LocalProbeCaptureScheduler<T : Any>(
 
         if (!inProgress) {
             stagingProbeLocalId = probeLocalId
+            stagingPhase = StagingPhase.CAPTURING
             nextFaceIndex = 0
+            nextPrefilterMipLevel = 0
             stagingStructuralVersion = structuralVersion
             stagingIsDynamic = isDynamic
         }
 
-        return StepAction.CaptureFace(
-            probeLocalId = probeLocalId,
-            faceIndex = nextFaceIndex,
-            isFirstFace = nextFaceIndex == 0,
-            currentReadyTexture = cached?.texture,
-        )
+        return when (stagingPhase) {
+            StagingPhase.CAPTURING -> StepAction.CaptureFace(
+                probeLocalId = probeLocalId,
+                faceIndex = nextFaceIndex,
+                isFirstFace = nextFaceIndex == 0,
+                currentReadyTexture = cached?.texture,
+            )
+
+            StagingPhase.PREFILTERING -> StepAction.PrefilterMip(
+                probeLocalId = probeLocalId,
+                mipLevel = nextPrefilterMipLevel,
+                isFirstMip = nextPrefilterMipLevel == 0,
+                isLastMip = nextPrefilterMipLevel >= prefilterMipLevels - 1,
+                currentReadyTexture = cached?.texture,
+            )
+
+            StagingPhase.IDLE -> StepAction.Idle(readyTexture = cached?.texture)
+        }
     }
 
     /**
      * Record that [faceIndex] for [probeLocalId] finished rendering.
-     * When [faceIndex] is `5` and [promotedTexture] is provided, promotes it into the ready cache,
-     * moves any superseded or LRU-evicted textures to the retired queue, and returns `true`.
+     *
+     * When [faceIndex] is `5`:
+     * - If [promotedTexture] is provided (e.g. prefilter skipped/unavailable fallback), promotes it
+     *   immediately into the ready cache, moves superseded/evicted textures to the retired queue,
+     *   and returns `true`.
+     * - If [promotedTexture] is `null` and [prefilterMipLevels] > 0, transitions staging into
+     *   [StagingPhase.PREFILTERING] at mip 0 and returns `false`.
      */
     fun onFaceRendered(
         probeLocalId: Long,
         faceIndex: Int,
         promotedTexture: T? = null,
     ): Boolean {
-        if (stagingProbeLocalId != probeLocalId || faceIndex != nextFaceIndex) return false
+        if (stagingPhase != StagingPhase.CAPTURING || stagingProbeLocalId != probeLocalId || faceIndex != nextFaceIndex) {
+            return false
+        }
         framesSinceLastFace = 0
         if (faceIndex < FACE_COUNT - 1) {
             nextFaceIndex = faceIndex + 1
             return false
         }
+        if (promotedTexture != null) {
+            return promoteAndFinishStaging(probeLocalId, promotedTexture)
+        }
+        if (prefilterMipLevels > 0) {
+            stagingPhase = StagingPhase.PREFILTERING
+            nextFaceIndex = 0
+            nextPrefilterMipLevel = 0
+            return false
+        }
+        cancelStaging()
+        return false
+    }
+
+    /**
+     * Record that all 6 faces of prefilter [mipLevel] for [probeLocalId] finished rendering.
+     * When [mipLevel] is the final mip (`prefilterMipLevels - 1`) and [promotedTexture] is
+     * provided, promotes it into the ready cache, moves superseded/evicted textures to the retired
+     * queue, and returns `true`.
+     */
+    fun onPrefilterMipRendered(
+        probeLocalId: Long,
+        mipLevel: Int,
+        promotedTexture: T? = null,
+    ): Boolean {
+        if (stagingPhase != StagingPhase.PREFILTERING ||
+            stagingProbeLocalId != probeLocalId ||
+            mipLevel != nextPrefilterMipLevel
+        ) {
+            return false
+        }
+        framesSinceLastFace = 0
+        if (mipLevel < prefilterMipLevels - 1) {
+            nextPrefilterMipLevel = mipLevel + 1
+            return false
+        }
+        if (promotedTexture != null) {
+            return promoteAndFinishStaging(probeLocalId, promotedTexture)
+        }
+        cancelStaging()
+        return false
+    }
+
+    /**
+     * Abort an in-progress prefilter stage for [probeLocalId] and promote the hardware-mipped
+     * [fallbackTexture] directly into the ready cache so the probe remains usable if GPU GGX
+     * prefiltering fails mid-way.
+     */
+    fun onPrefilterFallback(
+        probeLocalId: Long,
+        fallbackTexture: T,
+    ): Boolean {
+        if (stagingPhase != StagingPhase.PREFILTERING || stagingProbeLocalId != probeLocalId) {
+            return false
+        }
+        framesSinceLastFace = 0
+        return promoteAndFinishStaging(probeLocalId, fallbackTexture)
+    }
+
+    private fun promoteAndFinishStaging(
+        probeLocalId: Long,
+        promotedTexture: T,
+    ): Boolean {
         val finishedStructuralVersion = stagingStructuralVersion
         val finishedIsDynamic = stagingIsDynamic
-        stagingProbeLocalId = null
-        nextFaceIndex = 0
-        if (promotedTexture != null) {
-            val previous = cache.put(
-                probeLocalId,
-                CachedEntry(
-                    localId = probeLocalId,
-                    texture = promotedTexture,
-                    structuralVersion = finishedStructuralVersion,
-                    isDynamic = finishedIsDynamic,
-                ),
-            )
-            if (previous != null && previous.texture !== promotedTexture) {
-                retired += previous.texture
-            }
-            evictIfNeeded(protectedLocalId = probeLocalId)
-            return true
+        cancelStaging()
+        val previous = cache.put(
+            probeLocalId,
+            CachedEntry(
+                localId = probeLocalId,
+                texture = promotedTexture,
+                structuralVersion = finishedStructuralVersion,
+                isDynamic = finishedIsDynamic,
+            ),
+        )
+        if (previous != null && previous.texture !== promotedTexture) {
+            retired += previous.texture
         }
-        return false
+        evictIfNeeded(protectedLocalId = probeLocalId)
+        return true
+    }
+
+    /** True when one or more replaced/evicted textures are queued for deferred destruction. */
+    val hasPendingRetired: Boolean get() = retired.isNotEmpty()
+
+    /**
+     * Update the active GGX prefilter mip count (e.g. when local probe resolution changes between
+     * 64/7, 128/8, and 256/9). When [levels] differs from [prefilterMipLevels], cancels in-flight
+     * staging, updates [prefilterMipLevels], and releases all cached probe textures so callers can
+     * safely unbind and retire them before capturing at the new resolution.
+     */
+    fun updatePrefilterMipLevels(levels: Int): List<T> {
+        val safeLevels = levels.coerceAtLeast(0)
+        if (safeLevels == prefilterMipLevels) return emptyList()
+        prefilterMipLevels = safeLevels
+        return clearAll()
     }
 
     /** Drain retired textures that are safe to destroy after consumers have rebound. */
@@ -610,7 +742,9 @@ class LocalProbeCaptureScheduler<T : Any>(
 
     private fun cancelStaging() {
         stagingProbeLocalId = null
+        stagingPhase = StagingPhase.IDLE
         nextFaceIndex = 0
+        nextPrefilterMipLevel = 0
         framesSinceLastFace = 0
     }
 
@@ -626,6 +760,7 @@ class LocalProbeCaptureScheduler<T : Any>(
 
     companion object {
         const val FACE_COUNT: Int = 6
+        const val PREFILTER_MIP_LEVELS: Int = 7
         const val MAX_CACHED_STATIC_PROBES: Int = 4
     }
 }

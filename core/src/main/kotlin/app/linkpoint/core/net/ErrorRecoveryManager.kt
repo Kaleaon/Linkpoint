@@ -21,6 +21,15 @@ data class TelemetryEntry(
     val details: Map<String, String>? = null,
 )
 
+/**
+ * Pure-JVM typed failure code for [DiagnosticError], mapped exhaustively to localized Android
+ * string resources in `:app` while [DiagnosticError.debugMessage] retains raw English for logs.
+ */
+sealed interface RecoveryErrorCode {
+    data class RetriesExhausted(val maxRetries: Int) : RecoveryErrorCode
+    data class Custom(val code: String, val maxRetries: Int) : RecoveryErrorCode
+}
+
 data class DiagnosticError(
     val code: String,
     val category: String,
@@ -28,7 +37,12 @@ data class DiagnosticError(
     val attempts: Int,
     val timestamp: String = Instant.now().toString(),
     val details: Map<String, String>? = null,
-)
+    val maxRetries: Int = 3,
+    val errorCode: RecoveryErrorCode = RecoveryErrorCode.RetriesExhausted(maxRetries),
+) {
+    /** Raw English diagnostic message preserved for telemetry logs and bug reports. */
+    val debugMessage: String get() = message
+}
 
 enum class RetryTaskState {
     PENDING,
@@ -302,6 +316,8 @@ class ErrorRecoveryManager(
                 message = "Operation failed after ${task.maxRetries} retries",
                 attempts = task.attempts,
                 details = sanitizeMap(mapOf("description" to task.description)),
+                maxRetries = task.maxRetries,
+                errorCode = RecoveryErrorCode.RetriesExhausted(task.maxRetries),
             )
             _activeError.value = error
         }

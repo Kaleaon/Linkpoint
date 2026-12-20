@@ -11,7 +11,22 @@ sealed interface HudStableKey {
     data class AttachItem(val attachItemId: UUID) : HudStableKey
     data class ObjectUuid(val fullId: UUID) : HudStableKey
     data class Local(val localId: Long) : HudStableKey
+
+    val isDurable: Boolean
+        get() = this is AttachItem || this is ObjectUuid
 }
+
+/**
+ * Persisted per-HUD layout transform and manual-hide override for a durable [HudStableKey]
+ * ([HudStableKey.AttachItem] or [HudStableKey.ObjectUuid]).
+ */
+data class PersistedHudEntry(
+    val key: HudStableKey,
+    val scaleFactor: Float = 1f,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f,
+    val hidden: Boolean = false,
+)
 
 /** Identity metadata for a worn HUD root prim in the current region. */
 data class WornHudIdentity(
@@ -64,11 +79,13 @@ class MultiHudState(
     private val minScale: Float = DEFAULT_HUD_SCALE_MIN,
     private val maxScale: Float = DEFAULT_HUD_SCALE_MAX,
     private val maxOffset: Float = DEFAULT_HUD_OFFSET_MAX,
+    private val maxPersistedEntries: Int = DEFAULT_MAX_PERSISTED_ENTRIES,
 ) {
     private val lock = Any()
     private val visible = LinkedHashSet<Long>()
     private val layouts = HashMap<HudStableKey, HudLayoutTransform>()
     private val manuallyHiddenKeys = HashSet<HudStableKey>()
+    private val durableKeyLru = LinkedHashSet<HudStableKey>()
     private var lastWornKeys: Set<HudStableKey> = emptySet()
     private val localIdToKey = HashMap<Long, HudStableKey>()
     private var globalScaleFactor: Float = 1f
@@ -85,6 +102,9 @@ class MultiHudState(
     @Volatile var stateRevision: Long = 0L
         private set
 
+    @Volatile var durableStateRevision: Long = 0L
+        private set
+
     /** The HUD currently targeted for layout adjustment, or topmost visible HUD, or null. */
     val displayedHudId: Long?
         get() = activeEditHudId ?: visibleHudIds.lastOrNull()
@@ -95,6 +115,33 @@ class MultiHudState(
         is HudStableKey.Local -> to is HudStableKey.ObjectUuid || to is HudStableKey.AttachItem
         is HudStableKey.ObjectUuid -> to is HudStableKey.AttachItem
         is HudStableKey.AttachItem -> false
+    }
+
+    private fun isDefaultTransform(t: HudLayoutTransform): Boolean = kotlin.math.abs(t.scaleFactor - 1f) < PERSIST_FLOAT_EPSILON &&
+        kotlin.math.abs(t.offsetX) < PERSIST_FLOAT_EPSILON &&
+        kotlin.math.abs(t.offsetY) < PERSIST_FLOAT_EPSILON
+
+    private fun hasDurableOverrideLocked(key: HudStableKey): Boolean = key.isDurable && (key in manuallyHiddenKeys || layouts[key]?.let { !isDefaultTransform(it) } == true)
+
+    private fun syncDurableKeyLruLocked(key: HudStableKey) {
+        if (!key.isDurable) return
+        durableKeyLru.remove(key)
+        if (hasDurableOverrideLocked(key)) {
+            durableKeyLru.add(key)
+            enforceDurableLruCapLocked()
+        }
+    }
+
+    private fun enforceDurableLruCapLocked() {
+        val cap = maxPersistedEntries.coerceAtLeast(1)
+        while (durableKeyLru.size > cap) {
+            val evictCandidate = durableKeyLru.firstOrNull { it !in lastWornKeys }
+                ?: durableKeyLru.firstOrNull()
+                ?: break
+            durableKeyLru.remove(evictCandidate)
+            layouts.remove(evictCandidate)
+            manuallyHiddenKeys.remove(evictCandidate)
+        }
     }
 
     fun transformFor(id: Long): HudLayoutTransform = synchronized(lock) {
@@ -188,21 +235,42 @@ class MultiHudState(
         val nextKeyToLocalId = HashMap<HudStableKey, Long>(wornHuds.size)
         val incomingKeys = HashSet<HudStableKey>(wornHuds.size)
         val resolved = ArrayList<Pair<Long, HudStableKey>>(wornHuds.size)
+        var durableChanged = false
+        var upgradedTransformResolved = false
 
         for (hud in wornHuds) {
             val key = hud.stableKey()
             val prevKey = localIdToKey[hud.localId]
             if (prevKey != null && prevKey != key && canUpgradeKey(prevKey, key)) {
                 val prevLayout = layouts.remove(prevKey)
-                if (prevLayout != null) {
-                    layouts[key] = prevLayout
+                val prevWasHidden = manuallyHiddenKeys.remove(prevKey)
+                if (prevKey.isDurable) {
+                    durableKeyLru.remove(prevKey)
                 }
-                if (manuallyHiddenKeys.remove(prevKey)) {
+                if (prevLayout != null && !isDefaultTransform(prevLayout)) {
+                    layouts[key] = prevLayout
+                    if (key.isDurable) {
+                        durableChanged = true
+                    }
+                } else if (key in layouts) {
+                    upgradedTransformResolved = true
+                }
+                if (prevWasHidden) {
                     manuallyHiddenKeys.add(key)
+                    if (key.isDurable) {
+                        durableChanged = true
+                    }
+                }
+                if (key.isDurable) {
+                    syncDurableKeyLruLocked(key)
                 }
                 if (activeLastWornKeys.remove(prevKey)) {
                     activeLastWornKeys.add(key)
                 }
+            } else if (key.isDurable && key in durableKeyLru) {
+                // Refresh recency of actively worn durable HUDs so long-detached HUDs evict first.
+                durableKeyLru.remove(key)
+                durableKeyLru.add(key)
             }
             nextLocalIdToKey[hud.localId] = key
             nextKeyToLocalId.putIfAbsent(key, hud.localId)
@@ -243,9 +311,10 @@ class MultiHudState(
             visible.addAll(nextVisible)
         }
 
-        // Prune layouts and manual-hide memory ONLY for keys that were actively worn and are now absent.
+        // Prune ephemeral Local-key layouts and manual-hide memory on detach; retain durable
+        // AttachItem/ObjectUuid overrides across temporary outfit swaps (bounded by durableKeyLru).
         for (prevWornKey in activeLastWornKeys) {
-            if (prevWornKey !in incomingKeys) {
+            if (prevWornKey !in incomingKeys && !prevWornKey.isDurable) {
                 layouts.remove(prevWornKey)
                 manuallyHiddenKeys.remove(prevWornKey)
             }
@@ -275,8 +344,14 @@ class MultiHudState(
         localIdToKey.clear()
         localIdToKey.putAll(nextLocalIdToKey)
         lastWornKeys = incomingKeys
+        enforceDurableLruCapLocked()
+        if (durableChanged) {
+            durableStateRevision++
+        }
         if (changed) {
             visibleHudIds = visible.toList()
+            stateRevision++
+        } else if (upgradedTransformResolved) {
             stateRevision++
         }
         changed
@@ -304,18 +379,28 @@ class MultiHudState(
 
     fun setVisible(id: Long, show: Boolean): Boolean = synchronized(lock) {
         val key = keyFor(id)
+        var durableChanged = false
         val changed = if (show) {
-            manuallyHiddenKeys.remove(key)
+            if (manuallyHiddenKeys.remove(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableChanged = true
+            }
             val added = visible.add(id)
             if (activeEditHudId == null) activeEditHudId = id
             added
         } else {
-            manuallyHiddenKeys.add(key)
+            if (manuallyHiddenKeys.add(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableChanged = true
+            }
             val removed = visible.remove(id)
             if (activeEditHudId == id) {
                 activeEditHudId = visible.lastOrNull()
             }
             removed
+        }
+        if (durableChanged) {
+            durableStateRevision++
         }
         if (changed) {
             visibleHudIds = visible.toList()
@@ -328,15 +413,39 @@ class MultiHudState(
         setVisible(id, id !in visible)
     }
 
+    /**
+     * Raise an already-visible HUD [id] to the front (tail) of [visibleHudIds].
+     *
+     * Returns `true` if the visible order changed, or `false` without mutating state when [id]
+     * is not currently visible or is already front-most. Leaves [manuallyHiddenKeys] and
+     * [durableStateRevision] unchanged.
+     */
+    fun bringToFront(id: Long): Boolean = synchronized(lock) {
+        if (id !in visible || visible.lastOrNull() == id) return false
+        visible.remove(id)
+        visible.add(id)
+        visibleHudIds = visible.toList()
+        stateRevision++
+        true
+    }
+
     fun showAll(wornIds: List<Long>): Boolean = synchronized(lock) {
         var changed = false
+        var durableChanged = false
         for (id in wornIds) {
-            manuallyHiddenKeys.remove(keyFor(id))
+            val key = keyFor(id)
+            if (manuallyHiddenKeys.remove(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableChanged = true
+            }
             if (visible.add(id)) changed = true
         }
         if (activeEditHudId == null && visible.isNotEmpty()) {
             activeEditHudId = visible.lastOrNull()
             changed = true
+        }
+        if (durableChanged) {
+            durableStateRevision++
         }
         if (changed) {
             visibleHudIds = visible.toList()
@@ -398,9 +507,22 @@ class MultiHudState(
     }
 
     fun hideAll(): Boolean = synchronized(lock) {
-        manuallyHiddenKeys.addAll(lastWornKeys)
+        var durableChanged = false
+        for (key in lastWornKeys) {
+            if (manuallyHiddenKeys.add(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableChanged = true
+            }
+        }
         for (id in visible) {
-            manuallyHiddenKeys.add(keyFor(id))
+            val key = keyFor(id)
+            if (manuallyHiddenKeys.add(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableChanged = true
+            }
+        }
+        if (durableChanged) {
+            durableStateRevision++
         }
         if (visible.isEmpty() && activeEditHudId == null) return false
         visible.clear()
@@ -411,15 +533,24 @@ class MultiHudState(
     }
 
     /** Ensure [id] is visible and select it as the active HUD for Adjust mode. */
-    fun focusForEdit(id: Long) = synchronized(lock) {
-        manuallyHiddenKeys.remove(keyFor(id))
-        val added = visible.add(id)
+    fun focusForEdit(id: Long, promoteToFront: Boolean = false) = synchronized(lock) {
+        val key = keyFor(id)
+        if (manuallyHiddenKeys.remove(key) && key.isDurable) {
+            syncDurableKeyLruLocked(key)
+            durableStateRevision++
+        }
+        var orderChanged = visible.add(id)
+        if (!orderChanged && promoteToFront && visible.lastOrNull() != id) {
+            visible.remove(id)
+            visible.add(id)
+            orderChanged = true
+        }
         val activeChanged = activeEditHudId != id
         activeEditHudId = id
-        if (added) {
+        if (orderChanged) {
             visibleHudIds = visible.toList()
         }
-        if (added || activeChanged) {
+        if (orderChanged || activeChanged) {
             stateRevision++
         }
     }
@@ -427,9 +558,22 @@ class MultiHudState(
     /** Legacy single-HUD selector compatibility: `null` hides all; non-null shows and focuses [id]. */
     fun selectHud(id: Long?) = synchronized(lock) {
         if (id == null) {
-            manuallyHiddenKeys.addAll(lastWornKeys)
+            var durableChanged = false
+            for (key in lastWornKeys) {
+                if (manuallyHiddenKeys.add(key) && key.isDurable) {
+                    syncDurableKeyLruLocked(key)
+                    durableChanged = true
+                }
+            }
             for (visibleId in visible) {
-                manuallyHiddenKeys.add(keyFor(visibleId))
+                val key = keyFor(visibleId)
+                if (manuallyHiddenKeys.add(key) && key.isDurable) {
+                    syncDurableKeyLruLocked(key)
+                    durableChanged = true
+                }
+            }
+            if (durableChanged) {
+                durableStateRevision++
             }
             if (visible.isNotEmpty() || activeEditHudId != null) {
                 visible.clear()
@@ -438,7 +582,11 @@ class MultiHudState(
                 stateRevision++
             }
         } else {
-            manuallyHiddenKeys.remove(keyFor(id))
+            val key = keyFor(id)
+            if (manuallyHiddenKeys.remove(key) && key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableStateRevision++
+            }
             val added = visible.add(id)
             val activeChanged = activeEditHudId != id
             activeEditHudId = id
@@ -459,7 +607,16 @@ class MultiHudState(
         val next = (cur.scaleFactor + delta).coerceIn(minScale, maxScale)
         val changed = next != cur.scaleFactor
         if (changed) {
-            layouts[key] = cur.copy(scaleFactor = next)
+            val updated = cur.copy(scaleFactor = next)
+            if (isDefaultTransform(updated)) {
+                layouts.remove(key)
+            } else {
+                layouts[key] = updated
+            }
+            if (key.isDurable) {
+                syncDurableKeyLruLocked(key)
+                durableStateRevision++
+            }
             stateRevision++
         }
         next to changed
@@ -473,7 +630,16 @@ class MultiHudState(
             val cur = layouts[key] ?: HudLayoutTransform()
             val next = (cur.scaleFactor * ratio).coerceIn(minScale, maxScale)
             if (next != cur.scaleFactor) {
-                layouts[key] = cur.copy(scaleFactor = next)
+                val updated = cur.copy(scaleFactor = next)
+                if (isDefaultTransform(updated)) {
+                    layouts.remove(key)
+                } else {
+                    layouts[key] = updated
+                }
+                if (key.isDurable) {
+                    syncDurableKeyLruLocked(key)
+                    durableStateRevision++
+                }
                 stateRevision++
             }
         }
@@ -488,7 +654,16 @@ class MultiHudState(
             val nextX = (cur.offsetX + deltaX).coerceIn(-maxOffset, maxOffset)
             val nextY = (cur.offsetY + deltaY).coerceIn(-maxOffset, maxOffset)
             if (nextX != cur.offsetX || nextY != cur.offsetY) {
-                layouts[key] = cur.copy(offsetX = nextX, offsetY = nextY)
+                val updated = cur.copy(offsetX = nextX, offsetY = nextY)
+                if (isDefaultTransform(updated)) {
+                    layouts.remove(key)
+                } else {
+                    layouts[key] = updated
+                }
+                if (key.isDurable) {
+                    syncDurableKeyLruLocked(key)
+                    durableStateRevision++
+                }
                 stateRevision++
             }
         }
@@ -499,13 +674,143 @@ class MultiHudState(
         synchronized(lock) {
             val target = activeEditHudId ?: visible.lastOrNull() ?: return
             val key = keyFor(target)
-            val defaultTransform = HudLayoutTransform()
-            val prev = layouts[key] ?: defaultTransform
-            layouts[key] = defaultTransform
-            if (prev != defaultTransform) {
+            val prev = layouts.remove(key)
+            if (prev != null && !isDefaultTransform(prev)) {
+                if (key.isDurable) {
+                    syncDurableKeyLruLocked(key)
+                    durableStateRevision++
+                }
                 stateRevision++
             }
         }
+    }
+
+    /**
+     * Export all durable ([HudStableKey.AttachItem] and [HudStableKey.ObjectUuid]) non-default
+     * per-HUD layout overrides and manual-hide flags in deterministic LRU order (oldest -> newest).
+     * Ephemeral [HudStableKey.Local] keys are omitted.
+     */
+    fun exportPersistedEntries(): List<PersistedHudEntry> = synchronized(lock) {
+        val result = ArrayList<PersistedHudEntry>(durableKeyLru.size)
+        for (key in durableKeyLru) {
+            if (!key.isDurable) continue
+            val transform = layouts[key] ?: HudLayoutTransform()
+            val hidden = key in manuallyHiddenKeys
+            if (!hidden && isDefaultTransform(transform)) continue
+            result.add(
+                PersistedHudEntry(
+                    key = key,
+                    scaleFactor = transform.scaleFactor.coerceIn(minScale, maxScale),
+                    offsetX = transform.offsetX.coerceIn(-maxOffset, maxOffset),
+                    offsetY = transform.offsetY.coerceIn(-maxOffset, maxOffset),
+                    hidden = hidden,
+                ),
+            )
+        }
+        result
+    }
+
+    /**
+     * Hydrate durable per-HUD layout overrides and manual-hide flags loaded from `Prefs`.
+     * Replaces any prior durable overrides while preserving global HUD scale/padding settings.
+     *
+     * Returns `true` if any persisted entries were applied or active visibility changed.
+     */
+    fun hydratePersistedEntries(entries: List<PersistedHudEntry>): Boolean = synchronized(lock) {
+        var changed = layouts.keys.removeAll { it.isDurable }
+        if (manuallyHiddenKeys.removeAll { it.isDurable }) {
+            changed = true
+        }
+        if (durableKeyLru.isNotEmpty()) {
+            durableKeyLru.clear()
+            changed = true
+        }
+        for (entry in entries) {
+            if (!entry.key.isDurable) continue
+            val scale = if (entry.scaleFactor.isFinite()) {
+                entry.scaleFactor.coerceIn(minScale, maxScale)
+            } else {
+                1f
+            }
+            val offsetX = if (entry.offsetX.isFinite()) {
+                entry.offsetX.coerceIn(-maxOffset, maxOffset)
+            } else {
+                0f
+            }
+            val offsetY = if (entry.offsetY.isFinite()) {
+                entry.offsetY.coerceIn(-maxOffset, maxOffset)
+            } else {
+                0f
+            }
+            val transform = HudLayoutTransform(
+                scaleFactor = scale,
+                offsetX = offsetX,
+                offsetY = offsetY,
+            )
+            val hasCustomLayout = !isDefaultTransform(transform)
+            if (!hasCustomLayout && !entry.hidden) continue
+            if (hasCustomLayout) {
+                layouts[entry.key] = transform
+            }
+            if (entry.hidden) {
+                manuallyHiddenKeys.add(entry.key)
+            }
+            durableKeyLru.remove(entry.key)
+            durableKeyLru.add(entry.key)
+            changed = true
+        }
+        enforceDurableLruCapLocked()
+
+        // If any currently worn HUDs are already visible, immediately apply hydrated manual hides.
+        if (visible.isNotEmpty()) {
+            val iterator = visible.iterator()
+            var visibilityChanged = false
+            while (iterator.hasNext()) {
+                val id = iterator.next()
+                val key = localIdToKey[id]
+                if (key != null && key in manuallyHiddenKeys) {
+                    iterator.remove()
+                    visibilityChanged = true
+                }
+            }
+            if (visibilityChanged) {
+                if (activeEditHudId != null && activeEditHudId !in visible) {
+                    activeEditHudId = visible.lastOrNull()
+                }
+                visibleHudIds = visible.toList()
+                changed = true
+            }
+        }
+        if (changed) {
+            stateRevision++
+        }
+        changed
+    }
+
+    /**
+     * Reset transient worn tracking and in-memory per-account overrides on logout or account/grid
+     * change while leaving persisted disk entries and global HUD scale/padding settings intact.
+     */
+    fun resetForAccountChange(): Boolean = synchronized(lock) {
+        val changed = visible.isNotEmpty() ||
+            activeEditHudId != null ||
+            layouts.isNotEmpty() ||
+            manuallyHiddenKeys.isNotEmpty() ||
+            durableKeyLru.isNotEmpty() ||
+            lastWornKeys.isNotEmpty() ||
+            localIdToKey.isNotEmpty()
+        visible.clear()
+        activeEditHudId = null
+        visibleHudIds = emptyList()
+        lastWornKeys = emptySet()
+        localIdToKey.clear()
+        layouts.clear()
+        manuallyHiddenKeys.clear()
+        durableKeyLru.clear()
+        if (changed) {
+            stateRevision++
+        }
+        changed
     }
 
     /** Restore visibility and per-HUD layout transforms across an engine swap. */
@@ -576,5 +881,7 @@ class MultiHudState(
         const val DEFAULT_HUD_SCALE_MIN = 0.25f
         const val DEFAULT_HUD_SCALE_MAX = 2.5f
         const val DEFAULT_HUD_OFFSET_MAX = 1.5f
+        const val DEFAULT_MAX_PERSISTED_ENTRIES = 128
+        private const val PERSIST_FLOAT_EPSILON = 1e-4f
     }
 }

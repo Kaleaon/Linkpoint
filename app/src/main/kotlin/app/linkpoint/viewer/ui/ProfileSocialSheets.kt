@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,7 +20,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -52,12 +50,16 @@ import app.linkpoint.core.model.GroupProfile
 import app.linkpoint.core.net.Messages
 import app.linkpoint.viewer.R
 import app.linkpoint.viewer.ViewerHost
+import app.linkpoint.viewer.theme.ContainerTone
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedDialog
+import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
+import app.linkpoint.viewer.ui.components.audioSelectable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import java.util.UUID
 
@@ -173,7 +175,8 @@ internal fun RemoveFriendConfirmationDialog(
         Text(
             stringResource(
                 R.string.social_people_remove_from_your_friends_list,
-                friendName?.takeIf { it.isNotBlank() } ?: "this resident",
+                friendName?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.social_people_this_resident_fallback),
             ),
         )
     }
@@ -417,7 +420,7 @@ internal fun InviteResidentToGroupDialog(
                         val isSelected = selectedGroupId == group.id
                         Surface(
                             shape = MaterialTheme.shapes.small,
-                            color = if (isSelected) cs.primaryContainer.copy(alpha = 0.5f) else cs.surfaceContainerLow,
+                            color = if (isSelected) cs.subtleContainerTint(ContainerTone.PRIMARY) else cs.surfaceContainerLow,
                             border = BorderStroke(
                                 1.dp,
                                 if (isSelected) cs.primary else cs.outlineVariant.copy(alpha = 0.6f),
@@ -425,7 +428,7 @@ internal fun InviteResidentToGroupDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
-                                .selectable(
+                                .audioSelectable(
                                     selected = isSelected,
                                     role = Role.RadioButton,
                                     onClick = {
@@ -501,7 +504,7 @@ internal fun InviteResidentToGroupDialog(
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
-                            DropdownMenu(
+                            ThemedDropdownMenu(
                                 expanded = roleMenuExpanded,
                                 onDismissRequest = { roleMenuExpanded = false },
                             ) {

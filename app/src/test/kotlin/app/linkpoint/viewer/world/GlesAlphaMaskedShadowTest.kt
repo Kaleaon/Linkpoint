@@ -55,7 +55,7 @@ class GlesAlphaMaskedShadowTest {
 
     @Test
     fun maskedShadowProgramsAreRegisteredAndDeferred() {
-        assertEquals(15, GlesShaderProgramId.entries.size)
+        assertEquals(16, GlesShaderProgramId.entries.size)
         assertEquals("gles_shadow_depth_masked", GlesShaderProgramId.SHADOW_DEPTH_MASKED.programName)
         assertEquals("gles_shadow_rigged_masked", GlesShaderProgramId.SHADOW_RIGGED_MASKED.programName)
         assertTrue(GlesShaderProgramId.SHADOW_DEPTH_MASKED in GlesShaderLibrary.DEFERRED_PROGRAMS)
@@ -336,19 +336,26 @@ class GlesAlphaMaskedShadowTest {
             z: Float,
             radius: Float,
             isRigged: Boolean = false,
+            modelMatrix: FloatArray =
+                FloatArray(16).apply {
+                    this[0] = 1f
+                    this[5] = 1f
+                    this[10] = 1f
+                    this[15] = 1f
+                    this[12] = x
+                    this[13] = y
+                    this[14] = z
+                },
         ): GlesDrawItem<String> = GlesDrawItem(
             localId = 1L,
             mesh = "box",
-            modelMatrix = FloatArray(16),
+            modelMatrix = modelMatrix,
             textureGlId = 7,
             colorR = 1f,
             colorG = 1f,
             colorB = 1f,
             colorA = 1f,
             isRigged = isRigged,
-            worldCenterX = x,
-            worldCenterY = y,
-            worldCenterZ = z,
             worldBoundingRadius = radius,
         )
 
@@ -388,6 +395,25 @@ class GlesAlphaMaskedShadowTest {
                 lightView,
             ),
         )
+
+        // In-place modelMatrix translation updates (retainedDrawCache fast path) immediately
+        // include casters entering the 48 m shadow box and cull casters leaving it.
+        val movingItem = itemAt(128f + GLES_SUN_SHADOW_HALF_EXTENT + 10f, 128f, 25f, 1.0f)
+        assertFalse(isDrawItemInGlesSunShadowVolume(movingItem, lightView))
+        movingItem.modelMatrix[12] = 128f + 5f
+        movingItem.modelMatrix[13] = 128f - 3f
+        movingItem.modelMatrix[14] = 26f
+        assertTrue(isDrawItemInGlesSunShadowVolume(movingItem, lightView))
+        movingItem.modelMatrix[12] = 128f - GLES_SUN_SHADOW_HALF_EXTENT - 10f
+        assertFalse(isDrawItemInGlesSunShadowVolume(movingItem, lightView))
+
+        // Short modelMatrix arrays conservatively remain included so shadows are never clipped.
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(0f, 0f, 0f, 1.0f, modelMatrix = FloatArray(0)), lightView))
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(0f, 0f, 0f, 1.0f, modelMatrix = FloatArray(12)), lightView))
+
+        // Non-finite translation entries in modelMatrix conservatively remain included.
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(Float.NaN, 128f, 25f, 1.0f), lightView))
+        assertTrue(isDrawItemInGlesSunShadowVolume(itemAt(128f, Float.POSITIVE_INFINITY, 25f, 1.0f), lightView))
 
         // Unknown / default bounds conservatively remain included.
         assertTrue(isDrawItemInGlesSunShadowVolume(drawItem("unknown_bounds"), lightView))

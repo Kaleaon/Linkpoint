@@ -55,9 +55,3 @@ vec3 atmosphereColor(vec3 dir) {
     color *= 2.0;
     return clamp(color, vec3(0.0), vec3(5.0));
 }
-
-// Soft-clip linear atmospheric radiance without gamma encoding; Filament's post-processing
-// ColorGrading pipeline handles tone mapping and sRGB/Display-P3 OETF once per frame.
-vec3 toneMapSky(vec3 c) {
-    return vec3(1.0) - exp(-c * 1.2);
-}

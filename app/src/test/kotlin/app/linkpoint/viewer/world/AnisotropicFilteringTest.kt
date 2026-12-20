@@ -1,5 +1,6 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.DeviceTier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -10,10 +11,11 @@ import java.util.IdentityHashMap
 /**
  * Behavioral unit tests for preset-scaled hardware anisotropic filtering:
  * - [GraphicsPreset.anisotropyLevel] mapping across all 7 presets,
- * - [WorldRenderOptimization.resolveAnisotropyLevel] Battery Saver and thermal-tier overrides,
+ * - [WorldRenderOptimization.resolveAnisotropyLevel] Battery Saver, thermal-tier, device-tier,
+ *   conserve-mode, and GPU-overload overrides,
  * - [SamplerAnisotropyLogic] clamping, no-op gating, and active slot rebinding,
- * - [rebindTerrainDetailSlots] (`uDetail0`–`uDetail3`) and [rebindWaterNormalMapSlots]
- *   (`uNormalMap`, `uNormalMap2`) sampler rebinding.
+ * - [rebindTerrainArraySamplers] (`uDetailArray`, `uNormalArray`, `uMrArray`, `uEmissiveArray`)
+ *   and [rebindWaterNormalMapSlots] (`uNormalMap`, `uNormalMap2`) sampler rebinding.
  */
 class AnisotropicFilteringTest {
 
@@ -98,6 +100,79 @@ class AnisotropicFilteringTest {
             ),
             0.001f,
         )
+    }
+
+    @Test
+    fun `DeviceTier CONSTRAINED drops anisotropy to zero across all graphics presets`() {
+        for (preset in GraphicsPreset.entries) {
+            assertEquals(
+                "DeviceTier.CONSTRAINED must override ${preset.label} anisotropy to 0f",
+                0f,
+                WorldRenderOptimization.resolveAnisotropyLevel(
+                    preset = preset,
+                    deviceTier = DeviceTier.CONSTRAINED,
+                ),
+                0.001f,
+            )
+        }
+    }
+
+    @Test
+    fun `conserveMode and gpuOverloaded drop anisotropy to zero across all graphics presets`() {
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (preset in GraphicsPreset.entries) {
+                assertEquals(
+                    "conserveMode must override ${preset.label} on $tier to 0f",
+                    0f,
+                    WorldRenderOptimization.resolveAnisotropyLevel(
+                        preset = preset,
+                        deviceTier = tier,
+                        conserveMode = true,
+                    ),
+                    0.001f,
+                )
+                assertEquals(
+                    "gpuOverloaded must override ${preset.label} on $tier to 0f",
+                    0f,
+                    WorldRenderOptimization.resolveAnisotropyLevel(
+                        preset = preset,
+                        deviceTier = tier,
+                        gpuOverloaded = true,
+                    ),
+                    0.001f,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `STANDARD and HIGH_END preserve preset anisotropy and pre-throttle cap when normal`() {
+        for (tier in listOf(DeviceTier.STANDARD, DeviceTier.HIGH_END)) {
+            for (preset in GraphicsPreset.entries) {
+                assertEquals(
+                    "$tier must preserve ${preset.label} anisotropy during normal operation",
+                    preset.anisotropyLevel,
+                    WorldRenderOptimization.resolveAnisotropyLevel(
+                        preset = preset,
+                        deviceTier = tier,
+                        conserveMode = false,
+                        gpuOverloaded = false,
+                    ),
+                    0.001f,
+                )
+            }
+            assertEquals(
+                4f,
+                WorldRenderOptimization.resolveAnisotropyLevel(
+                    preset = GraphicsPreset.ULTRA,
+                    thermalTier = ThermalHeadroomTier.PRE_THROTTLE,
+                    deviceTier = tier,
+                    conserveMode = false,
+                    gpuOverloaded = false,
+                ),
+                0.001f,
+            )
+        }
     }
 
     @Test
@@ -191,25 +266,33 @@ class AnisotropicFilteringTest {
     }
 
     @Test
-    fun `rebindTerrainDetailSlots rebinds all four detail slots with alive textures or fallback`() {
-        val white = FakeTexture("white")
-        val grass = FakeTexture("grass", alive = true)
-        val rock = FakeTexture("rock", alive = false)
-        val sand = FakeTexture("sand", alive = true)
-        val detailTex = arrayOf<FakeTexture?>(grass, null, rock, sand)
-        val rebound = arrayOfNulls<FakeTexture>(4)
+    fun `rebindTerrainArraySamplers rebinds all four array samplers with alive textures or defaults`() {
+        val defaultDetail = FakeTexture("default_detail")
+        val defaultNormal = FakeTexture("default_normal")
+        val defaultMr = FakeTexture("default_mr")
+        val defaultEmissive = FakeTexture("default_emissive")
+        val detail = FakeTexture("detail_array", alive = true)
+        val deadNormal = FakeTexture("normal_array", alive = false)
+        val emissive = FakeTexture("emissive_array", alive = true)
+        val rebound = LinkedHashMap<String, FakeTexture>()
 
-        rebindTerrainDetailSlots(
-            detailTex = detailTex,
-            fallbackTexture = white,
+        rebindTerrainArraySamplers(
+            detailArray = detail,
+            defaultDetailArray = defaultDetail,
+            normalArray = deadNormal,
+            defaultNormalArray = defaultNormal,
+            mrArray = null,
+            defaultMrArray = defaultMr,
+            emissiveArray = emissive,
+            defaultEmissiveArray = defaultEmissive,
             isTextureAlive = { it.alive },
-            bindSlot = { slot, texture -> rebound[slot] = texture },
+            bindSampler = { paramName, texture -> rebound[paramName] = texture },
         )
 
-        assertSame(grass, rebound[0])
-        assertSame(white, rebound[1])
-        assertSame(white, rebound[2])
-        assertSame(sand, rebound[3])
+        assertSame(detail, rebound["uDetailArray"])
+        assertSame(defaultNormal, rebound["uNormalArray"])
+        assertSame(defaultMr, rebound["uMrArray"])
+        assertSame(emissive, rebound["uEmissiveArray"])
     }
 
     @Test

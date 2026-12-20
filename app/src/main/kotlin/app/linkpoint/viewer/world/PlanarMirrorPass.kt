@@ -1,7 +1,6 @@
 package app.linkpoint.viewer.world
 
 import app.linkpoint.core.scene.CameraPose
-import app.linkpoint.core.scene.FilamentCameraExposurePlan
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.PlanarMirrorMath
 import app.linkpoint.core.scene.ResolvedPlanarMirror
@@ -54,36 +53,26 @@ class PlanarMirrorPass(
     init {
         view.scene = scene
         view.camera = camera
+        // Keep the mirror capture camera fixed at Linkpoint's calibrated 1.0 exposure baseline
+        // so uMirrorMap stores scene-referred linear radiance; prim_mirror.mat applies the main
+        // camera exposure once via getExposure() when compositing postLightingColor.
         camera.setExposure(
             FilamentRenderPolicy.DEFAULT_CAMERA_APERTURE_FSTOP,
             FilamentRenderPolicy.BASELINE_CAMERA_SHUTTER_SPEED_SECONDS,
             FilamentRenderPolicy.BASELINE_CAMERA_SENSITIVITY_ISO,
         )
         // Render default world geometry, water, and non-shadow-casting effects/sky,
-        // but exclude MIRROR_LAYER so planar mirrors never reflect themselves.
+        // but exclude MIRROR_LAYER so planar mirrors never reflect themselves and
+        // SCREEN_OVERLAY_LAYER so mono screen-space god rays never stamp onto mirrors.
         view.setLayerEnabled(WaterRenderLayers.WATER_LAYER, true)
         view.setLayerEnabled(WaterRenderLayers.MIRROR_LAYER, false)
         view.setLayerEnabled(WaterRenderLayers.NON_CASTER_LAYER, true)
+        view.setLayerEnabled(WaterRenderLayers.SCREEN_OVERLAY_LAYER, false)
         view.isPostProcessingEnabled = false
         view.isShadowingEnabled = false
         view.isScreenSpaceRefractionEnabled = false
         view.antiAliasing = View.AntiAliasing.NONE
         view.dithering = View.Dithering.NONE
-    }
-
-    /**
-     * Synchronize the mirror camera's Filament exposure with the main camera so reflections
-     * composited through `prim_mirror.mat`'s `postLightingColor` match active adaptive exposure.
-     */
-    fun setExposure(aperture: Float, shutterSpeed: Float, sensitivity: Float) {
-        camera.setExposure(aperture, shutterSpeed, sensitivity)
-    }
-
-    /**
-     * Synchronize the mirror camera's exposure with the main camera's [FilamentCameraExposurePlan].
-     */
-    fun setExposure(plan: FilamentCameraExposurePlan) {
-        setExposure(plan.aperture, plan.shutterSpeed, plan.sensitivity)
     }
 
     /**
@@ -191,5 +180,29 @@ class PlanarMirrorPass(
 
     companion object {
         private const val MIN_MIRROR_NEAR: Float = 0.05f
+    }
+}
+
+/**
+ * Scopes planar mirror reflection texture binding to mono camera passes so non-mono
+ * renders (360° panorama cubemap captures and stereoscopic dual-eye previews) unbind
+ * any stale mono mirror reflection map and fall back to glossy metallic IBL instead of
+ * projecting a frozen mono frame.
+ */
+internal object PlanarMirrorPassScope {
+    inline fun renderPanoramaPass(
+        unbindPlanarMirror: () -> Unit,
+        renderPanoramaView: () -> Unit,
+    ) {
+        unbindPlanarMirror()
+        renderPanoramaView()
+    }
+
+    inline fun renderStereoPass(
+        unbindPlanarMirror: () -> Unit,
+        renderStereoEyes: () -> Unit,
+    ) {
+        unbindPlanarMirror()
+        renderStereoEyes()
     }
 }

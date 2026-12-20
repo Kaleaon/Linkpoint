@@ -1,5 +1,7 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.env.DynamicSH
+import app.linkpoint.core.scene.BeaconCategory
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.MatFileParser
 import com.google.android.filament.LightManager
@@ -40,12 +42,16 @@ class FilamentAtmosphereMaterialsTest {
     }
 
     private fun assetsMaterialsDir(): File {
-        val candidates = listOf(
+        val prop = System.getProperty("linkpoint.generated.materials.dir")
+        val candidates = listOfNotNull(
+            prop?.let { File(it) },
+            File("build/generated/assets/materials"),
+            File("app/build/generated/assets/materials"),
             File("src/main/assets/materials"),
             File("app/src/main/assets/materials"),
         )
         return candidates.firstOrNull { it.isDirectory }
-            ?: throw AssertionError("assets/materials dir not found; tried: ${candidates.joinToString()}")
+            ?: throw AssertionError("generated assets/materials dir not found; tried: ${candidates.joinToString()}")
     }
 
     private fun readCanonicalMat(name: String): String {
@@ -92,9 +98,12 @@ class FilamentAtmosphereMaterialsTest {
         assertTrue("materials/include/atmosphere.glsl must exist", atmosphereInclude.isFile)
         val atmosphereSrc = atmosphereInclude.readText()
         assertTrue(atmosphereSrc.contains("vec3 atmosphereColor(vec3 dir)"))
-        assertTrue(atmosphereSrc.contains("vec3 toneMapSky(vec3 c)"))
         assertFalse(
-            "atmosphere.glsl toneMapSky must not apply 1/2.2 gamma encoding",
+            "atmosphere.glsl must not define toneMapSky once sky.mat and clouds.mat emit linear HDR radiance",
+            atmosphereSrc.contains("toneMapSky"),
+        )
+        assertFalse(
+            "atmosphere.glsl must not apply 1/2.2 gamma encoding",
             atmosphereSrc.contains("1.0 / 2.2"),
         )
     }
@@ -116,7 +125,9 @@ class FilamentAtmosphereMaterialsTest {
             val src = readCanonicalMat(name)
             assertFalse("$name must not apply 1/2.2 gamma encoding", src.contains("1.0 / 2.2"))
         }
-        assertFalse("water.mat must not call toneMapSky", readCanonicalMat("water.mat").contains("toneMapSky("))
+        for (name in listOf("sky.mat", "clouds.mat", "water.mat")) {
+            assertFalse("$name must not call toneMapSky", readCanonicalMat(name).contains("toneMapSky("))
+        }
     }
 
     @Test
@@ -147,12 +158,12 @@ class FilamentAtmosphereMaterialsTest {
             parsed.fragmentCode.contains("if (alpha1 <= 0.001)"),
         )
         assertTrue(
-            "clouds.mat must premultiply exposed tone-mapped RGB by alpha1 for Filament transparent blending",
-            parsed.fragmentCode.contains("material.baseColor = vec4(mapped * getExposure() * alpha1, alpha1);"),
+            "clouds.mat must premultiply exposed linear HDR RGB by alpha1 for Filament transparent blending",
+            parsed.fragmentCode.contains("material.baseColor = vec4(color * getExposure() * alpha1, alpha1);"),
         )
         assertFalse(
-            "clouds.mat must not output un-premultiplied vec4(toneMapSky(color), alpha1)",
-            parsed.fragmentCode.contains("material.baseColor = vec4(toneMapSky(color), alpha1);"),
+            "clouds.mat must not call toneMapSky",
+            parsed.fragmentCode.contains("toneMapSky("),
         )
     }
 
@@ -190,17 +201,50 @@ class FilamentAtmosphereMaterialsTest {
             "water.mat must premultiply RGB by alpha for Filament transparent blending",
             water.fragmentCode.contains("material.baseColor = vec4(color * alpha, alpha);"),
         )
+        assertFalse(
+            "water.mat must retain the Filament fog shader variant so distant water blends into horizon fog",
+            water.variantFilter.any { it.equals("fog", ignoreCase = true) },
+        )
+        assertTrue(
+            "water.mat must use Filament per-view getWorldCameraPosition()",
+            "getWorldCameraPosition()" in water.fragmentCode,
+        )
+        assertFalse(
+            "water.mat must not declare or read mono uCameraPos",
+            "uCameraPos" in waterRaw,
+        )
 
-        val underwater = MatFileParser.parse(readCanonicalMat("underwater.mat"))
+        val underwaterRaw = readCanonicalMat("underwater.mat")
+        val underwater = MatFileParser.parse(underwaterRaw)
         assertEquals("underwater", underwater.name)
         assertEquals("unlit", underwater.shadingModel)
         assertEquals("transparent", underwater.blending)
         assertTrue(underwater.depthCulling)
         assertEquals(false, underwater.depthWrite)
         assertTrue(
+            "underwater.mat must strip the Filament fog variant",
+            underwater.variantFilter.any { it.equals("fog", ignoreCase = true) },
+        )
+        assertTrue(
             "underwater.mat must premultiply exposed RGB by opacity for Filament transparent blending",
             underwater.fragmentCode.contains("material.baseColor = vec4(color * getExposure() * opacity, opacity);"),
         )
+        assertTrue(
+            "underwater.mat must use Filament per-view getWorldCameraPosition()",
+            "getWorldCameraPosition()" in underwater.fragmentCode,
+        )
+        assertFalse(
+            "underwater.mat must not declare or read mono uCameraPos",
+            "uCameraPos" in underwaterRaw,
+        )
+
+        for (skyName in listOf("sky.mat", "clouds.mat", "stars.mat", "aurora_sky.mat", "god_rays.mat")) {
+            val skyMat = MatFileParser.parse(readCanonicalMat(skyName))
+            assertTrue(
+                "$skyName must keep the Filament fog variant stripped so the sky dome stays crisp",
+                skyMat.variantFilter.any { it.equals("fog", ignoreCase = true) },
+            )
+        }
     }
 
     @Test
@@ -276,6 +320,7 @@ class FilamentAtmosphereMaterialsTest {
     @Test
     fun `unlit scene shaders and planar mirror apply camera exposure while HUD overlays stay unexposed`() {
         val unlitSceneShaders = listOf(
+            "sky.mat",
             "clouds.mat",
             "underwater.mat",
             "stars.mat",
@@ -284,6 +329,7 @@ class FilamentAtmosphereMaterialsTest {
             "particle.mat",
             "particle_add.mat",
             "weather_precip.mat",
+            "beacon.mat",
         )
         val exposureInPremultipliedBaseColor = Regex("""material\.baseColor\s*=\s*vec4\([^\n]*getExposure\(\)""")
         for (name in unlitSceneShaders) {
@@ -300,13 +346,39 @@ class FilamentAtmosphereMaterialsTest {
             "material.postLightingColor = vec4(postAdd * getExposure(), 0.0);" in mirrorFragment,
         )
 
-        for (hudName in listOf("flat.mat", "beacon.mat")) {
+        for (hudName in listOf("flat.mat")) {
             val hudFragment = MatFileParser.parse(readCanonicalMat(hudName)).fragmentCode
             assertFalse(
                 "$hudName HUD/UI overlay shader must not scale output by getExposure()",
                 "getExposure()" in hudFragment,
             )
         }
+    }
+
+    @Test
+    fun `resolveBeaconColor linearizes display-sRGB RGB channels and preserves linear alpha`() {
+        val defaultCyan = LitMaterial.resolveBeaconColor(0.15f, 0.92f, 1.0f, 0.75f)
+        assertEquals(DynamicSH.srgbToLinear(0.15).toFloat(), defaultCyan[0], 1e-6f)
+        assertEquals(DynamicSH.srgbToLinear(0.92).toFloat(), defaultCyan[1], 1e-6f)
+        assertEquals(DynamicSH.srgbToLinear(1.0).toFloat(), defaultCyan[2], 1e-6f)
+        assertEquals(0.75f, defaultCyan[3], 1e-6f)
+
+        for (category in BeaconCategory.entries) {
+            val resolved = LitMaterial.resolveBeaconColor(category.r, category.g, category.b, category.a)
+            assertEquals("$category red", DynamicSH.srgbToLinear(category.r.toDouble()).toFloat(), resolved[0], 1e-6f)
+            assertEquals("$category green", DynamicSH.srgbToLinear(category.g.toDouble()).toFloat(), resolved[1], 1e-6f)
+            assertEquals("$category blue", DynamicSH.srgbToLinear(category.b.toDouble()).toFloat(), resolved[2], 1e-6f)
+            assertEquals("$category alpha", category.a, resolved[3], 1e-6f)
+        }
+
+        val clamped = LitMaterial.resolveBeaconColor(-0.5f, 1.5f, 0.5f, 1.25f)
+        assertEquals(0f, clamped[0], 1e-6f)
+        assertEquals(1f, clamped[1], 1e-6f)
+        assertEquals(DynamicSH.srgbToLinear(0.5).toFloat(), clamped[2], 1e-6f)
+        assertEquals(1f, clamped[3], 1e-6f)
+
+        val clampedAlphaLow = LitMaterial.resolveBeaconColor(0f, 0f, 0f, -0.2f)
+        assertEquals(0f, clampedAlphaLow[3], 1e-6f)
     }
 
     @Test

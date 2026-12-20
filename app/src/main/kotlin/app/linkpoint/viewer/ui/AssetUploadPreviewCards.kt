@@ -61,7 +61,9 @@ import app.linkpoint.core.model.AssetUploadQuote
 import app.linkpoint.core.scene.BvhEncodeOptions
 import app.linkpoint.core.scene.ColladaToGltfOptions
 import app.linkpoint.viewer.R
+import app.linkpoint.viewer.theme.ContainerTone
 import app.linkpoint.viewer.theme.LocalLinkpoint
+import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.SkeletonDetail
@@ -156,7 +158,11 @@ internal fun ColladaToGltfPipelineCard(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = if (isCollada) "Collada (.dae) → glTF 2.0 Pipeline" else "glTF 2.0 Mesh Pipeline",
+                        text = if (isCollada) {
+                            stringResource(R.string.commerce_upload_collada_to_gltf_pipeline)
+                        } else {
+                            stringResource(R.string.commerce_upload_gltf_mesh_pipeline)
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = cs.onSurface,
                         maxLines = 1,
@@ -173,21 +179,27 @@ internal fun ColladaToGltfPipelineCard(
             ) {
                 PipelineStepPill(
                     stepNumber = "1",
-                    label = if (isCollada) "Collada .dae" else "glTF Source",
+                    label = stringResource(
+                        if (isCollada) {
+                            R.string.commerce_mesh_pipeline_step_collada
+                        } else {
+                            R.string.commerce_mesh_pipeline_step_gltf_source
+                        },
+                    ),
                     done = rawByteSize > 0,
                     active = stage == MeshConversionStage.COLLADA_LOADED_PENDING_CONVERSION,
                     modifier = Modifier.weight(1f),
                 )
                 PipelineStepPill(
                     stepNumber = "2",
-                    label = "glTF 2.0 .glb",
+                    label = stringResource(R.string.commerce_mesh_pipeline_step_gltf_glb),
                     done = stage == MeshConversionStage.GLTF_READY || stage == MeshConversionStage.DIRECT_GLTF_READY,
                     active = stage == MeshConversionStage.CONVERTING_COLLADA_TO_GLTF,
                     modifier = Modifier.weight(1f),
                 )
                 PipelineStepPill(
                     stepNumber = "3",
-                    label = "Multi-LOD LLMesh",
+                    label = stringResource(R.string.commerce_mesh_pipeline_step_llmesh),
                     done = meshInspection?.llMeshBytes?.isNotEmpty() == true &&
                         (stage == MeshConversionStage.GLTF_READY || stage == MeshConversionStage.DIRECT_GLTF_READY),
                     active = false,
@@ -213,8 +225,8 @@ internal fun ColladaToGltfPipelineCard(
             if (isCollada && rawByteSize > 0) {
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
                 ThemedSwitchRow(
-                    title = "Convert Z-Up / X-Up → glTF Y-Up",
-                    summary = "Rotates Collada Z-Up coordinates into glTF 2.0 right-handed Y-Up space",
+                    title = stringResource(R.string.world_upload_convert_z_up_title),
+                    summary = stringResource(R.string.world_upload_convert_z_up_summary),
                     checked = options.convertToYUp,
                     onCheckedChange = { checked ->
                         onOptionsChanged(options.copy(convertToYUp = checked))
@@ -222,8 +234,8 @@ internal fun ColladaToGltfPipelineCard(
                     modifier = Modifier.testTag("collada_convert_yup_switch"),
                 )
                 ThemedSwitchRow(
-                    title = "Normalize Collada Unit Scale",
-                    summary = "Applies <asset><unit meter=\"…\"/> scaling so dimensions are in meters",
+                    title = stringResource(R.string.world_upload_normalize_unit_title),
+                    summary = stringResource(R.string.world_upload_normalize_unit_summary),
                     checked = options.applyUnitScale,
                     onCheckedChange = { checked ->
                         onOptionsChanged(options.copy(applyUnitScale = checked))
@@ -284,7 +296,7 @@ internal fun ColladaToGltfPipelineCard(
             meshInspection?.let { mesh ->
                 val conv = mesh.conversionResult
                 HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
-                ThemedSectionTitle("Converted Geometry & Payload Telemetry")
+                ThemedSectionTitle(stringResource(R.string.world_upload_section_geometry_telemetry))
 
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     if (conv != null) {
@@ -340,7 +352,7 @@ internal fun ColladaToGltfPipelineCard(
                 val diag = mesh.diagnostics
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = if (diag.isHealthy) lp.ok.copy(alpha = 0.14f) else cs.errorContainer.copy(alpha = 0.45f),
+                    color = if (diag.isHealthy) lp.ok.copy(alpha = 0.14f) else cs.subtleContainerTint(ContainerTone.ERROR),
                     border = BorderStroke(1.dp, if (diag.isHealthy) lp.ok.copy(alpha = 0.5f) else cs.error.copy(alpha = 0.6f)),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -359,9 +371,12 @@ internal fun ColladaToGltfPipelineCard(
                         )
                         Text(
                             text = if (diag.isHealthy) {
-                                "3D Pre-Flight Check: Normals, winding, and UV coordinates look healthy."
+                                stringResource(R.string.commerce_upload_preflight_healthy)
                             } else {
-                                "3D Pre-Flight Warning: ${diag.anomalies.joinToString { it.label }}"
+                                stringResource(
+                                    R.string.commerce_upload_preflight_warning,
+                                    diag.anomalies.joinToString { it.label },
+                                )
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (diag.isHealthy) cs.onSurface else cs.onErrorContainer,
@@ -379,7 +394,13 @@ internal fun ColladaToGltfPipelineCard(
                     ) {
                         Icon(Icons.Filled.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (showGltfJson) "Hide Converted glTF 2.0 JSON" else "Inspect Converted glTF 2.0 JSON")
+                        Text(
+                            if (showGltfJson) {
+                                stringResource(R.string.commerce_upload_hide_gltf_json)
+                            } else {
+                                stringResource(R.string.commerce_upload_inspect_gltf_json)
+                            },
+                        )
                     }
                     AnimatedVisibility(visible = showGltfJson) {
                         Surface(
@@ -452,7 +473,7 @@ private fun PipelineStepPill(
     }
     val bg = when {
         done -> lp.ok.copy(alpha = 0.14f)
-        active -> cs.primaryContainer.copy(alpha = 0.45f)
+        active -> cs.subtleContainerTint(ContainerTone.PRIMARY)
         else -> cs.surfaceContainerLowest
     }
     val milestoneState = when {
@@ -471,6 +492,7 @@ private fun PipelineStepPill(
             properties = AccessibleControlsDefaults.buildMilestoneSemantics(
                 label = label,
                 state = milestoneState,
+                description = stringResource(R.string.world_slider_milestone_cd, label),
             ),
         ),
         shape = MaterialTheme.shapes.small,
@@ -537,11 +559,11 @@ internal fun NonMeshAssetInspectionCard(
         ) {
             when (inspection) {
                 is AssetInspection.Image -> {
-                    ThemedSectionTitle("Image / Texture Pre-Flight")
+                    ThemedSectionTitle(stringResource(R.string.world_upload_section_image_preflight))
                     if (imagePreviewBitmap != null && !imagePreviewBitmap.isRecycled) {
                         Image(
                             bitmap = imagePreviewBitmap.asImageBitmap(),
-                            contentDescription = "Selected image preview",
+                            contentDescription = stringResource(R.string.world_upload_selected_image_preview_cd),
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -578,7 +600,7 @@ internal fun NonMeshAssetInspectionCard(
                 }
 
                 is AssetInspection.Animation -> {
-                    ThemedSectionTitle("Animation On-Device Encoder")
+                    ThemedSectionTitle(stringResource(R.string.world_upload_section_animation_encoder))
                     TelemetryStatRow("Format", inspection.formatLabel)
                     inspection.jointCount?.let { TelemetryStatRow("Skeleton Joints", "$it") }
                     inspection.frameCount?.let { TelemetryStatRow("Frames", "$it") }
@@ -613,8 +635,8 @@ internal fun NonMeshAssetInspectionCard(
                             }
                         }
                         ThemedSwitchRow(
-                            title = "Loop Animation",
-                            summary = "Repeats playback continuously from start to end",
+                            title = stringResource(R.string.world_upload_loop_animation_title),
+                            summary = stringResource(R.string.world_upload_loop_animation_summary),
                             checked = bvhOptions.loop,
                             onCheckedChange = { checked ->
                                 onBvhOptionsChanged(bvhOptions.copy(loop = checked))
@@ -622,13 +644,13 @@ internal fun NonMeshAssetInspectionCard(
                             modifier = Modifier.testTag("upload_anim_loop_switch"),
                         )
                     }
-                    inspection.warning?.let { warn ->
+                    (inspection.warningIssue?.formatLocalized() ?: inspection.warning)?.let { warn ->
                         InlineWarningBanner(warn)
                     }
                 }
 
                 is AssetInspection.Sound -> {
-                    ThemedSectionTitle("Sound On-Device Transcoder")
+                    ThemedSectionTitle(stringResource(R.string.world_upload_section_sound_transcoder))
                     TelemetryStatRow("Format", inspection.formatLabel)
                     inspection.channels?.let { ch ->
                         TelemetryStatRow(
@@ -652,13 +674,13 @@ internal fun NonMeshAssetInspectionCard(
                             "$tag${AssetUploadLogic.formatByteSize(it.size)}"
                         } ?: AssetUploadLogic.UNKNOWN_PLACEHOLDER,
                     )
-                    inspection.warning?.let { warn ->
+                    (inspection.warningIssue?.formatLocalized() ?: inspection.warning)?.let { warn ->
                         InlineWarningBanner(warn)
                     }
                 }
 
                 is AssetInspection.Material -> {
-                    ThemedSectionTitle("PBR Material Pre-Flight")
+                    ThemedSectionTitle(stringResource(R.string.world_upload_section_pbr_preflight))
                     val bc = inspection.parsed.baseColor
                     val swatchColor = Color(
                         red = bc.getOrElse(0) { 1f }.coerceIn(0f, 1f),
@@ -678,12 +700,12 @@ internal fun NonMeshAssetInspectionCard(
                                 .border(1.dp, cs.outline, CircleShape),
                         )
                         Text(
-                            text = LocaleFormatters.format(
-                                "Base Color RGBA(%.2f, %.2f, %.2f, %.2f)",
-                                bc.getOrElse(0) { 1f },
-                                bc.getOrElse(1) { 1f },
-                                bc.getOrElse(2) { 1f },
-                                bc.getOrElse(3) { 1f },
+                            text = stringResource(
+                                R.string.commerce_upload_base_color_rgba,
+                                LocaleFormatters.formatDecimal(bc.getOrElse(0) { 1f }, decimals = 2),
+                                LocaleFormatters.formatDecimal(bc.getOrElse(1) { 1f }, decimals = 2),
+                                LocaleFormatters.formatDecimal(bc.getOrElse(2) { 1f }, decimals = 2),
+                                LocaleFormatters.formatDecimal(bc.getOrElse(3) { 1f }, decimals = 2),
                             ),
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         )
@@ -697,8 +719,18 @@ internal fun NonMeshAssetInspectionCard(
                 }
 
                 is AssetInspection.Text -> {
-                    ThemedSectionTitle(if (inspection.isLslScript) "LSL Script Pre-Flight" else "Notecard Pre-Flight")
-                    TelemetryStatRow("Detected Type", if (inspection.isLslScript) "LSL Script (.lsl)" else "Notecard (.txt)")
+                    val preflightTitle = when {
+                        inspection.isSluaScript -> stringResource(R.string.commerce_upload_slua_preflight_title)
+                        inspection.isLslScript -> stringResource(R.string.commerce_upload_lsl_preflight_title)
+                        else -> stringResource(R.string.commerce_upload_notecard_preflight_title)
+                    }
+                    val detectedType = when {
+                        inspection.isSluaScript -> "SLua Script (.luau / .slua)"
+                        inspection.isLslScript -> "LSL Script (.lsl)"
+                        else -> "Notecard (.txt)"
+                    }
+                    ThemedSectionTitle(preflightTitle)
+                    TelemetryStatRow("Detected Type", detectedType)
                     TelemetryStatRow("Lines / Characters", "${inspection.lineCount} lines · ${inspection.charCount} chars")
                     TelemetryStatRow("Payload Size", AssetUploadLogic.formatByteSize(inspection.byteSize))
                     if (inspection.previewSnippet.isNotBlank()) {
@@ -759,7 +791,7 @@ internal fun UploadReceiptsCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ThemedSectionTitle("Uploaded to Inventory (${receipts.size})")
+            ThemedSectionTitle(stringResource(R.string.world_upload_section_uploaded_inventory, receipts.size))
             for (r in receipts) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -768,7 +800,19 @@ internal fun UploadReceiptsCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${r.name} (${r.kind.shortLabel}${if (r.convertedFromCollada) " · .dae→glTF" else ""})",
+                            text = if (r.convertedFromCollada) {
+                                stringResource(
+                                    R.string.commerce_upload_receipt_converted_label,
+                                    r.name,
+                                    r.kind.shortLabelLocalized(),
+                                )
+                            } else {
+                                stringResource(
+                                    R.string.commerce_upload_receipt_label,
+                                    r.name,
+                                    r.kind.shortLabelLocalized(),
+                                )
+                            },
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = cs.onSurface,
                             maxLines = 1,
@@ -787,7 +831,7 @@ internal fun UploadReceiptsCard(
                     }
                     ThemedEntityIconButton(
                         icon = Icons.Filled.ContentCopy,
-                        actionLabel = "Copy UUID",
+                        actionLabel = stringResource(R.string.commerce_upload_copy_uuid),
                         entityName = r.name,
                         onClick = { onCopyUuid(r.assetId) },
                         iconSize = 18.dp,
@@ -925,23 +969,23 @@ internal fun ServerFeeQuoteTray(
                     color = cs.onSurfaceVariant,
                 )
                 val (badgeLabel, badgeTint) = when (quoteState) {
-                    UploadQuoteState.Idle -> "Unquoted" to cs.onSurfaceVariant
+                    UploadQuoteState.Idle -> stringResource(R.string.upload_quote_badge_unquoted) to cs.onSurfaceVariant
 
-                    UploadQuoteState.Quoting -> "Quoting…" to cs.primary
+                    UploadQuoteState.Quoting -> stringResource(R.string.upload_quote_badge_quoting) to cs.primary
 
                     is UploadQuoteState.Quoted -> if (quoteState.quote.uploadPrice == 0) {
-                        "Free Upload" to lp.ok
+                        stringResource(R.string.upload_quote_badge_free) to lp.ok
                     } else {
-                        "Quoted" to lp.ok
+                        stringResource(R.string.upload_quote_badge_quoted) to lp.ok
                     }
 
-                    is UploadQuoteState.Confirming -> "Confirming…" to cs.primary
+                    is UploadQuoteState.Confirming -> stringResource(R.string.upload_quote_badge_confirming) to cs.primary
 
-                    is UploadQuoteState.Uploading -> "Uploading…" to cs.primary
+                    is UploadQuoteState.Uploading -> stringResource(R.string.upload_quote_badge_uploading) to cs.primary
 
-                    is UploadQuoteState.Expired -> "Quote Expired" to cs.error
+                    is UploadQuoteState.Expired -> stringResource(R.string.upload_quote_badge_expired) to cs.error
 
-                    is UploadQuoteState.Failed -> "Quote Failed" to cs.error
+                    is UploadQuoteState.Failed -> stringResource(R.string.upload_quote_badge_failed) to cs.error
                 }
                 Surface(
                     shape = MaterialTheme.shapes.extraSmall,
@@ -1007,7 +1051,7 @@ internal fun ServerFeeQuoteTray(
 
             if (quoteState is UploadQuoteState.Failed) {
                 Text(
-                    text = quoteState.message,
+                    text = quoteState.reason.formatLocalized(),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.error,
                     modifier = Modifier
@@ -1016,7 +1060,7 @@ internal fun ServerFeeQuoteTray(
                 )
             } else if (quoteState is UploadQuoteState.Expired) {
                 Text(
-                    text = quoteState.message,
+                    text = quoteState.reason.formatLocalized(),
                     style = MaterialTheme.typography.labelSmall,
                     color = cs.error,
                     modifier = Modifier
@@ -1027,9 +1071,12 @@ internal fun ServerFeeQuoteTray(
 
             if (shortfall > 0 || needsBalanceForPaidQuote) {
                 val shortfallMessage = if (shortfall > 0) {
-                    "Insufficient L$ balance (shortfall: ${AssetUploadLogic.formatLindenOrPlaceholder(shortfall)})"
+                    stringResource(
+                        R.string.upload_quote_insufficient_balance,
+                        AssetUploadLogic.formatLindenOrPlaceholder(shortfall),
+                    )
                 } else {
-                    "Live L$ balance unavailable — refresh before paying"
+                    stringResource(R.string.upload_quote_balance_unavailable)
                 }
                 ThemedInlineStatusBanner(
                     message = shortfallMessage,
@@ -1067,7 +1114,13 @@ internal fun ServerFeeQuoteTray(
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (quote != null) "Recalculate" else "Request Quote")
+                    Text(
+                        if (quote != null) {
+                            stringResource(R.string.commerce_upload_recalculate_quote)
+                        } else {
+                            stringResource(R.string.commerce_upload_request_quote)
+                        },
+                    )
                 }
 
                 val confirmLabel = when {

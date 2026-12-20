@@ -1,11 +1,15 @@
 package app.linkpoint.viewer.world
 
+import app.linkpoint.core.env.DynamicSH
 import app.linkpoint.core.scene.FilamentRenderPolicy
 import app.linkpoint.core.scene.Quat
+import app.linkpoint.core.scene.StudioBackdropMode
 import app.linkpoint.core.scene.Vec3
+import app.linkpoint.viewer.world.gles.resolveGlesClearColor
 import com.google.android.filament.LightManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -151,6 +155,155 @@ class FilamentRendererSafetyTest {
         )
         assertEquals(1, secondPass)
         assertTrue(retired.isEmpty())
+    }
+
+    @Test
+    fun `reclaimUnused protects retired materials held by preparedStaticCandidateCache until cleared`() {
+        val cachedMaterial = FakeMaterialInstance("static_cached#0", nativeHandle = 0xCAFE_1001L)
+        val unreferencedMaterial = FakeMaterialInstance("static_unused#1", nativeHandle = 0xCAFE_1002L)
+        val cache = PreparedStaticCandidateCache<List<FakeMaterialInstance>>()
+        val fp = StaticCandidateInputFingerprint(
+            sig = 42,
+            meshLod = "high",
+            castShadows = true,
+            targetDim = 512,
+            allowSecondaryMaps = true,
+            secondaryTargetMaxDimension = 256,
+            allowLitBlend = true,
+            allowTwoPassBlend = true,
+            pbrMaterialVersion = 1L,
+            legacyMaterialVersion = 1L,
+        )
+        cache.put(
+            localId = 1001L,
+            value = listOf(cachedMaterial),
+            fingerprint = fp,
+            referencedTextures = emptySet(),
+            hasPreviewMip = false,
+            hasUnresolvedPbrMaterial = false,
+            hasUnresolvedLegacyMaterial = false,
+        )
+
+        val activeHandles = HashSet<Long>()
+        cache.forEachValue { materials ->
+            for (mi in materials) {
+                if (mi.nativeHandle != 0L) activeHandles.add(mi.nativeHandle)
+            }
+        }
+
+        val retired = mutableListOf(cachedMaterial, unreferencedMaterial)
+        val destroyed = mutableListOf<FakeMaterialInstance>()
+        val firstReclaimed = MaterialRetirementLogic.reclaimUnused(
+            retired = retired,
+            activeNativeObjects = activeHandles,
+            nativeObjectOf = { it.nativeHandle },
+            onDestroy = {
+                it.nativeHandle = 0L
+                destroyed.add(it)
+                true
+            },
+        )
+
+        assertEquals(1, firstReclaimed)
+        assertEquals(listOf(unreferencedMaterial), destroyed)
+        assertEquals(listOf(cachedMaterial), retired)
+        assertEquals(
+            listOf(cachedMaterial),
+            cache.getIfValid(1001L, fp) { list -> list.all { it.nativeHandle != 0L } },
+        )
+
+        // Clearing the cache (e.g. geometry flush or region eviction) allows reclamation on the next pass.
+        cache.clear()
+        val activeAfterClear = HashSet<Long>()
+        cache.forEachValue { materials ->
+            for (mi in materials) {
+                if (mi.nativeHandle != 0L) activeAfterClear.add(mi.nativeHandle)
+            }
+        }
+        val secondReclaimed = MaterialRetirementLogic.reclaimUnused(
+            retired = retired,
+            activeNativeObjects = activeAfterClear,
+            nativeObjectOf = { it.nativeHandle },
+            onDestroy = {
+                it.nativeHandle = 0L
+                destroyed.add(it)
+                true
+            },
+        )
+
+        assertEquals(1, secondReclaimed)
+        assertTrue(retired.isEmpty())
+        assertEquals(listOf(unreferencedMaterial, cachedMaterial), destroyed)
+    }
+
+    @Test
+    fun `reclaimUnused protects live parcel overlay materials and skips entities without renderable instances`() {
+        val parcelMaterial = FakeMaterialInstance("parcel_overlay#0", nativeHandle = 0xFACE_0001L)
+        val unusedMaterial = FakeMaterialInstance("parcel_unused#1", nativeHandle = 0xFACE_0002L)
+        val parcelOverlayEntities = listOf(10, 20, 30)
+        // Entity 20 has no renderable instance (ri == 0) and must be skipped safely.
+        val entityToRenderableInstance = mapOf(10 to 100, 20 to 0, 30 to 300)
+        val renderablePrimitives = mapOf(
+            100 to listOf(FakeMaterialInstance("wrapper_parcel#0", nativeHandle = 0xFACE_0001L)),
+            300 to listOf(FakeMaterialInstance("wrapper_parcel#1", nativeHandle = 0xFACE_0099L)),
+        )
+
+        val activeHandles = HashSet<Long>()
+        for (ent in parcelOverlayEntities) {
+            val ri = entityToRenderableInstance[ent] ?: 0
+            if (ri != 0) {
+                val prims = renderablePrimitives[ri]
+                    ?: error("getPrimitiveCount must not be queried for entity $ent with ri=$ri")
+                for (mi in prims) {
+                    if (mi.nativeHandle != 0L) activeHandles.add(mi.nativeHandle)
+                }
+            }
+        }
+
+        val retired = mutableListOf(parcelMaterial, unusedMaterial)
+        val destroyed = mutableListOf<FakeMaterialInstance>()
+        val reclaimed = MaterialRetirementLogic.reclaimUnused(
+            retired = retired,
+            activeNativeObjects = activeHandles,
+            nativeObjectOf = { it.nativeHandle },
+            onDestroy = {
+                it.nativeHandle = 0L
+                destroyed.add(it)
+                true
+            },
+        )
+
+        assertEquals(1, reclaimed)
+        assertEquals(listOf(unusedMaterial), destroyed)
+        assertEquals(listOf(parcelMaterial), retired)
+
+        // If a cached candidate ever observes a zeroed handle, liveness validation rejects it.
+        val staleCache = PreparedStaticCandidateCache<List<FakeMaterialInstance>>()
+        val fp = StaticCandidateInputFingerprint(
+            sig = 99,
+            meshLod = null,
+            castShadows = false,
+            targetDim = 256,
+            allowSecondaryMaps = false,
+            secondaryTargetMaxDimension = 128,
+            allowLitBlend = false,
+            allowTwoPassBlend = false,
+            pbrMaterialVersion = 0L,
+            legacyMaterialVersion = 0L,
+        )
+        staleCache.put(
+            localId = 2002L,
+            value = listOf(unusedMaterial),
+            fingerprint = fp,
+            referencedTextures = emptySet(),
+            hasPreviewMip = false,
+            hasUnresolvedPbrMaterial = false,
+            hasUnresolvedLegacyMaterial = false,
+        )
+        assertNull(
+            "Stale cached material with destroyed handle must be rejected before Filament binds it",
+            staleCache.getIfValid(2002L, fp) { list -> list.all { it.nativeHandle != 0L } },
+        )
     }
 
     @Test
@@ -326,10 +479,12 @@ class FilamentRendererSafetyTest {
         )
         assertTrue(
             "refreshTextures must re-resolve resident textures via peekResident without falling back to evicted handles",
-            normalized.contains("val liveTex = effectiveId?.let { gpuTextures.peekResident(it, baseColorSpace) }") &&
-                normalized.contains("val liveNormalTex = normalId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL) }") &&
-                normalized.contains("val liveMrTex = mrId?.let { gpuTextures.peekResident(it, TextureColorSpace.LINEAR) }") &&
-                normalized.contains("val liveEmissiveTex = emissiveId?.let { gpuTextures.peekResident(it, TextureColorSpace.SRGB) }") &&
+            // Media slots re-resolve via getResidentMedia, plain slots via
+            // peekResident; neither falls back to the pre-fetch handle.
+            normalized.contains("val liveTex = if (effectiveId == null) { null } else if (isBaseMedia) { gpuTextures.getResidentMedia(effectiveId, baseColorSpace) } else { gpuTextures.peekResident(effectiveId, baseColorSpace) }") &&
+                normalized.contains("val liveNormalTex = if (normalId != null) gpuTextures.peekResident(normalId, TextureColorSpace.LINEAR, TextureUsage.TANGENT_NORMAL, allowCompactRgb565 = false) else null") &&
+                normalized.contains("val liveMrTex = if (mrId != null) gpuTextures.peekResident(mrId, TextureColorSpace.LINEAR, allowCompactRgb565 = false) else null") &&
+                normalized.contains("val liveEmissiveTex = if (emissiveId == null) { null } else if (isEmissiveMedia) { gpuTextures.getResidentMedia(emissiveId, TextureColorSpace.SRGB) } else { gpuTextures.peekResident(emissiveId, TextureColorSpace.SRGB) }") &&
                 liveCallPattern.containsMatchIn(worldSrc),
         )
     }
@@ -483,5 +638,48 @@ class FilamentRendererSafetyTest {
         val reflectionsDestroyAt = destroyBody.indexOf("reflections.destroy(engine, scene)")
         assertTrue("scene.skybox = null precedes studioSkybox destruction", detachSkyboxAt in 0 until destroyStudioAt)
         assertTrue("studioSkybox destruction precedes reflections.destroy", destroyStudioAt in 0 until reflectionsDestroyAt)
+    }
+
+    @Test
+    fun `resolveStudioBackdropLinearColor decodes sRGB channels with DynamicSH srgbToLinear for every mode`() {
+        for (mode in StudioBackdropMode.entries) {
+            val linear = resolveStudioBackdropLinearColor(mode)
+            assertEquals("linear color must have 3 RGB channels for $mode", 3, linear.size)
+            assertEquals(
+                "red channel mismatch for $mode",
+                DynamicSH.srgbToLinear(mode.clearR.coerceIn(0f, 1f).toDouble()).toFloat(),
+                linear[0],
+                1e-6f,
+            )
+            assertEquals(
+                "green channel mismatch for $mode",
+                DynamicSH.srgbToLinear(mode.clearG.coerceIn(0f, 1f).toDouble()).toFloat(),
+                linear[1],
+                1e-6f,
+            )
+            assertEquals(
+                "blue channel mismatch for $mode",
+                DynamicSH.srgbToLinear(mode.clearB.coerceIn(0f, 1f).toDouble()).toFloat(),
+                linear[2],
+                1e-6f,
+            )
+        }
+    }
+
+    @Test
+    fun `resolveStudioBackdropLinearColor matches GLES linear HDR clear color for all studio backdrops`() {
+        val zeroSky = floatArrayOf(0f, 0f, 0f)
+        for (mode in StudioBackdropMode.entries) {
+            val filamentLinear = resolveStudioBackdropLinearColor(mode)
+            val glesLinear = resolveGlesClearColor(mode, zeroSky, linearOutput = true)
+            assertEquals("red parity with GLES linear HDR for $mode", glesLinear[0], filamentLinear[0], 1e-6f)
+            assertEquals("green parity with GLES linear HDR for $mode", glesLinear[1], filamentLinear[1], 1e-6f)
+            assertEquals("blue parity with GLES linear HDR for $mode", glesLinear[2], filamentLinear[2], 1e-6f)
+        }
+
+        val softSlate = resolveStudioBackdropLinearColor(StudioBackdropMode.SOFT_SLATE)
+        assertTrue("SOFT_SLATE linear R must be darker than raw sRGB", softSlate[0] < StudioBackdropMode.SOFT_SLATE.clearR)
+        assertTrue("SOFT_SLATE linear G must be darker than raw sRGB", softSlate[1] < StudioBackdropMode.SOFT_SLATE.clearG)
+        assertTrue("SOFT_SLATE linear B must be darker than raw sRGB", softSlate[2] < StudioBackdropMode.SOFT_SLATE.clearB)
     }
 }

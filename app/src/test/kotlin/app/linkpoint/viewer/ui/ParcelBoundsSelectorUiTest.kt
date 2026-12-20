@@ -5,6 +5,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -13,8 +19,11 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
@@ -33,6 +42,7 @@ import app.linkpoint.core.model.ParcelSelectionBounds
 import app.linkpoint.core.net.Circuit
 import app.linkpoint.core.net.EndpointPolicy
 import app.linkpoint.viewer.TestLinkpointApp
+import app.linkpoint.viewer.ui.components.AsyncActionFeedback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,6 +51,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -51,7 +62,7 @@ import java.net.InetSocketAddress
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], application = TestLinkpointApp::class)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp", application = TestLinkpointApp::class)
 class ParcelBoundsSelectorUiTest {
     @get:Rule
     val composeRule = createComposeRule()
@@ -169,7 +180,7 @@ class ParcelBoundsSelectorUiTest {
                 ParcelBoundsSelectorSection(
                     host = app.host,
                     parcel = parcel,
-                    onStatus = {},
+                    onFeedback = {},
                 )
             }
         }
@@ -247,7 +258,7 @@ class ParcelBoundsSelectorUiTest {
                 ParcelBoundsSelectorSection(
                     host = app.host,
                     parcel = parcel,
-                    onStatus = {},
+                    onFeedback = {},
                     initialSelection = presetBounds,
                 )
             }
@@ -269,7 +280,7 @@ class ParcelBoundsSelectorUiTest {
                 ParcelBoundsSelectorSection(
                     host = app.host,
                     parcel = otherParcel,
-                    onStatus = {},
+                    onFeedback = {},
                     initialSelection = presetBounds,
                 )
             }
@@ -285,7 +296,7 @@ class ParcelBoundsSelectorUiTest {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val parcel = sampleParcel(owner = ownerId)
         val presetBounds = ParcelSelectionBounds(16f, 32f, 48f, 64f)
-        val statuses = mutableListOf<String>()
+        val feedbackEvents = mutableListOf<AsyncActionFeedback>()
 
         configureSession(app.host.session, ConnectionState.CONNECTED, ownerId, parcel = parcel)
         composeRule.setContent {
@@ -293,7 +304,7 @@ class ParcelBoundsSelectorUiTest {
                 ParcelBoundsSelectorSection(
                     host = app.host,
                     parcel = parcel,
-                    onStatus = { statuses.add(it) },
+                    onFeedback = { feedbackEvents.add(it) },
                     initialSelection = presetBounds,
                 )
             }
@@ -306,14 +317,24 @@ class ParcelBoundsSelectorUiTest {
         // Confirm subdivide
         val _ = composeRule.onNodeWithTag("parcel_confirm_subdivide").performClick()
         composeRule.waitForIdle()
-        assertTrue(statuses.any { it.contains("Sending subdivide request", ignoreCase = true) })
+        assertTrue(
+            feedbackEvents.any {
+                it is AsyncActionFeedback.Running &&
+                    it.label.orEmpty().contains("Sending subdivide request", ignoreCase = true)
+            },
+        )
 
         // Simulate ParcelProperties update from simulator
         bumpParcelRevision(app.host.session)
         composeRule.waitUntil(timeoutMillis = 3_000L) {
-            statuses.any { it.contains("Parcel subdivided", ignoreCase = true) }
+            feedbackEvents.any {
+                it is AsyncActionFeedback.Success && it.message.contains("Parcel subdivided", ignoreCase = true)
+            }
         }
-        assertTrue(statuses.last().contains("Parcel subdivided", ignoreCase = true))
+        val lastEvent = feedbackEvents.last()
+        assertTrue(
+            lastEvent is AsyncActionFeedback.Success && lastEvent.message.contains("Parcel subdivided", ignoreCase = true),
+        )
     }
 
     @Test
@@ -321,7 +342,7 @@ class ParcelBoundsSelectorUiTest {
         val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
         val parcel = sampleParcel(owner = ownerId)
         val presetBounds = ParcelSelectionBounds(0f, 0f, 64f, 64f)
-        val statuses = mutableListOf<String>()
+        val feedbackEvents = mutableListOf<AsyncActionFeedback>()
 
         configureSession(app.host.session, ConnectionState.CONNECTED, ownerId, parcel = parcel)
         composeRule.setContent {
@@ -329,7 +350,7 @@ class ParcelBoundsSelectorUiTest {
                 ParcelBoundsSelectorSection(
                     host = app.host,
                     parcel = parcel,
-                    onStatus = { statuses.add(it) },
+                    onFeedback = { feedbackEvents.add(it) },
                     initialSelection = presetBounds,
                 )
             }
@@ -345,11 +366,221 @@ class ParcelBoundsSelectorUiTest {
         val simError = "Unable to join parcels with different owners."
         emitSimulatorAlert(app.host.session, simError)
         composeRule.waitUntil(timeoutMillis = 3_000L) {
-            statuses.any { it == simError }
+            feedbackEvents.any { it is AsyncActionFeedback.Error && it.message == simError }
         }
-        assertEquals(simError, statuses.last())
+        assertEquals(AsyncActionFeedback.Error(simError), feedbackEvents.last())
         composeRule.waitForIdle()
         // Stale selection cleared after rejection
         val _ = composeRule.onNodeWithTag("parcel_selection_area_text").assertTextContains("—", substring = true)
+    }
+
+    @Test
+    fun buildParcelGridCanvasSemanticsPopulatesDescriptionsAndCustomActions() {
+        val triggered = mutableListOf<String>()
+        val config = SemanticsConfiguration()
+        val builder = ParcelGridAccessibility.buildParcelGridCanvasSemantics(
+            canvasDescription = "Parcel Bounds Selector (4m Grid)",
+            canvasState = "Select · 1.0× · W 16m · S 16m · E 32m · N 32m",
+            panNorthLabel = "Pan north",
+            panSouthLabel = "Pan south",
+            panEastLabel = "Pan east",
+            panWestLabel = "Pan west",
+            zoomInLabel = "Zoom In",
+            zoomOutLabel = "Zoom Out",
+            selectLabel = "Select",
+            resetLabel = "Reset",
+            onPanNorth = { triggered += "north" },
+            onPanSouth = { triggered += "south" },
+            onPanEast = { triggered += "east" },
+            onPanWest = { triggered += "west" },
+            onZoomIn = { triggered += "zoom_in" },
+            onZoomOut = { triggered += "zoom_out" },
+            onSelect = { triggered += "select" },
+            onReset = { triggered += "reset" },
+        )
+        config.builder()
+
+        assertEquals(
+            listOf("Parcel Bounds Selector (4m Grid)"),
+            config[SemanticsProperties.ContentDescription],
+        )
+        assertEquals(
+            "Select · 1.0× · W 16m · S 16m · E 32m · N 32m",
+            config[SemanticsProperties.StateDescription],
+        )
+        val actions = config[SemanticsActions.CustomActions]
+        assertEquals(
+            listOf("Pan north", "Pan south", "Pan east", "Pan west", "Zoom In", "Zoom Out", "Select", "Reset"),
+            actions.map { it.label },
+        )
+        actions.forEach { action ->
+            assertTrue("Expected custom action ${action.label} to return true", action.action())
+        }
+        assertEquals(
+            listOf("north", "south", "east", "west", "zoom_in", "zoom_out", "select", "reset"),
+            triggered,
+        )
+    }
+
+    @Test
+    fun handleParcelGridKeyEventRoutesDirectionalZoomConfirmResetAndIgnoresKeyUp() {
+        val events = mutableListOf<String>()
+        fun dispatch(key: Key, type: KeyEventType = KeyEventType.KeyDown): Boolean = ParcelGridAccessibility.handleParcelGridKeyEvent(
+            key = key,
+            type = type,
+            onMoveNorth = { events += "north" },
+            onMoveSouth = { events += "south" },
+            onMoveEast = { events += "east" },
+            onMoveWest = { events += "west" },
+            onZoomIn = { events += "zoom_in" },
+            onZoomOut = { events += "zoom_out" },
+            onConfirm = { events += "confirm" },
+            onReset = { events += "reset" },
+        )
+
+        assertTrue(dispatch(Key.DirectionUp))
+        assertTrue(dispatch(Key.DirectionDown))
+        assertTrue(dispatch(Key.DirectionRight))
+        assertTrue(dispatch(Key.DirectionLeft))
+        assertTrue(dispatch(Key.Plus))
+        assertTrue(dispatch(Key.Minus))
+        assertTrue(dispatch(Key.Enter))
+        assertTrue(dispatch(Key.Spacebar))
+        assertTrue(dispatch(Key.R))
+        assertTrue(dispatch(Key.Escape))
+
+        assertFalse(dispatch(Key.DirectionUp, KeyEventType.KeyUp))
+        assertFalse(dispatch(Key.Enter, KeyEventType.KeyUp))
+        assertFalse(dispatch(Key.A, KeyEventType.KeyDown))
+
+        assertEquals(
+            listOf("north", "south", "east", "west", "zoom_in", "zoom_out", "confirm", "confirm", "reset", "reset"),
+            events,
+        )
+    }
+
+    @Test
+    fun keyboardPanAndSelectionClampToRegionOn4mGrid() {
+        // At 1x zoom, viewport spans full 256m so center stays at 128m
+        assertEquals(128f to 128f, ParcelGridAccessibility.panCenter(128f, 128f, 32f, -32f, zoom = 1f))
+
+        // At 2x zoom, valid center range is 64..192 on 4m boundaries
+        assertEquals(192f to 64f, ParcelGridAccessibility.panCenter(184f, 72f, 32f, -32f, zoom = 2f))
+
+        // At 1.5x zoom, clamped center still lands on 4m boundaries
+        val (clampedX, clampedY) = ParcelGridAccessibility.panCenter(160f, 96f, 64f, -64f, zoom = 1.5f)
+        assertTrue(ParcelSelectionBounds.isAlignedToGrid(clampedX))
+        assertTrue(ParcelSelectionBounds.isAlignedToGrid(clampedY))
+        assertTrue(clampedX in 0f..256f && clampedY in 0f..256f)
+
+        // Initializing selection with null creates a valid 4m-snapped 16x16 box
+        val initial = ParcelGridAccessibility.nudgeOrInitSelection(null, centerX = 128f, centerY = 128f, deltaX = 4f, deltaY = 0f)
+        assertTrue(initial.isValid())
+        assertEquals(ParcelSelectionBounds(120f, 120f, 136f, 136f), initial)
+
+        // Nudging clamps to 0..256 without shrinking or going off-grid
+        val eastClamped = ParcelGridAccessibility.nudgeOrInitSelection(
+            current = ParcelSelectionBounds(240f, 0f, 256f, 16f),
+            centerX = 128f,
+            centerY = 128f,
+            deltaX = 16f,
+            deltaY = -16f,
+        )
+        assertTrue(eastClamped.isValid())
+        assertEquals(ParcelSelectionBounds(240f, 0f, 256f, 16f), eastClamped)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun parcelGridCanvasExposesSemanticsFocusabilityAndKeyboardControls() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val parcel = sampleParcel(owner = ownerId)
+        configureSession(app.host.session, ConnectionState.CONNECTED, ownerId, parcel = parcel)
+
+        composeRule.setContent {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ParcelBoundsSelectorSection(
+                    host = app.host,
+                    parcel = parcel,
+                    onFeedback = {},
+                )
+            }
+        }
+
+        val canvasNode = composeRule.onNodeWithTag("parcel_grid_canvas").performScrollTo()
+        val semantics = canvasNode.fetchSemanticsNode().config
+        assertTrue(
+            "Expected parcel_grid_canvas to be focusable",
+            semantics.contains(SemanticsProperties.Focused),
+        )
+        assertTrue(
+            "Expected non-empty contentDescription",
+            semantics[SemanticsProperties.ContentDescription].any { it.isNotBlank() },
+        )
+        assertTrue(
+            "Expected non-empty stateDescription",
+            semantics[SemanticsProperties.StateDescription].isNotBlank(),
+        )
+        val actions = semantics[SemanticsActions.CustomActions]
+        assertEquals(8, actions.size)
+
+        // Keyboard focus + arrow key initializes 4m-snapped selection, Plus zooms in, R resets
+        val _ = canvasNode.requestFocus().performKeyInput {
+            pressKey(Key.DirectionRight)
+            pressKey(Key.Plus)
+        }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("parcel_selection_bounds_text").assertTextContains("W 120m · S 120m · E 136m · N 136m", substring = true)
+        val _ = composeRule.onNodeWithTag("parcel_grid_zoom_label").assertTextContains("1.5×", substring = true)
+
+        val _ = canvasNode.performKeyInput {
+            pressKey(Key.DirectionRight)
+        }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("parcel_selection_bounds_text").assertTextContains("W 124m · S 120m · E 140m · N 136m", substring = true)
+
+        val _ = canvasNode.performKeyInput {
+            pressKey(Key.R)
+        }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("parcel_grid_zoom_label").assertTextContains("1.0×", substring = true)
+        val _ = composeRule.onNodeWithTag("parcel_selection_area_text").assertTextContains("—", substring = true)
+
+        // TalkBack custom action Select initializes selection at center
+        val selectAction = canvasNode.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+            .first { it.label == "Select" }
+        composeRule.runOnIdle {
+            assertTrue(selectAction.action())
+        }
+        composeRule.waitForIdle()
+        val _ = composeRule.onNodeWithTag("parcel_selection_bounds_text").assertTextContains("W 120m · S 120m · E 136m · N 136m", substring = true)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun keyboardConfirmWhileDisconnectedSelectsBoundsWithoutThrowing() {
+        val app = ApplicationProvider.getApplicationContext<TestLinkpointApp>()
+        val parcel = sampleParcel(owner = ownerId)
+        configureSession(app.host.session, ConnectionState.DISCONNECTED, ownerId, parcel = parcel)
+
+        composeRule.setContent {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ParcelBoundsSelectorSection(
+                    host = app.host,
+                    parcel = parcel,
+                    onFeedback = {},
+                )
+            }
+        }
+
+        val canvasNode = composeRule.onNodeWithTag("parcel_grid_canvas").performScrollTo()
+        val _ = canvasNode.requestFocus().performKeyInput {
+            pressKey(Key.Enter)
+        }
+        composeRule.waitForIdle()
+
+        val _ = composeRule.onNodeWithTag("parcel_selection_bounds_text").assertTextContains("W 120m · S 120m · E 136m · N 136m", substring = true)
+        val _ = composeRule.onNodeWithTag("parcel_subdivide_btn").assertIsNotEnabled()
+        val _ = composeRule.onNodeWithTag("parcel_join_btn").assertIsNotEnabled()
     }
 }

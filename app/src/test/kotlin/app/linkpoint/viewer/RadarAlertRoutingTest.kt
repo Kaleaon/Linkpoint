@@ -8,6 +8,7 @@ import app.linkpoint.core.model.RadarPresenceEvent
 import app.linkpoint.core.model.RadarPresenceTransition
 import app.linkpoint.core.model.RadarPresenceZone
 import app.linkpoint.core.net.UrlConnectionHttp
+import app.linkpoint.viewer.audio.UiSoundCooldownBucket
 import app.linkpoint.viewer.audio.UiSoundEffect
 import app.linkpoint.viewer.data.Prefs
 import app.linkpoint.viewer.data.PrefsKeyRegistry
@@ -43,6 +44,7 @@ class RadarAlertRoutingTest {
 
         assertEquals(UiSoundEffect.ALERT, classification.soundEffect)
         assertEquals(AlertBackgroundChannel.RADAR_ALERTS, classification.backgroundChannel)
+        assertEquals(UiSoundCooldownBucket.RADAR_ALERT, classification.cooldownBucket)
         assertEquals(avatarId, classification.senderId)
         assertTrue(classification.respectDoNotDisturb)
         assertEquals(

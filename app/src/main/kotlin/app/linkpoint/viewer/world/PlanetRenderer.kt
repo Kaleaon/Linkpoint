@@ -5,11 +5,17 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
+import android.view.Display
 import android.view.SurfaceHolder
+import android.view.SurfaceView
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.scene.FaceAppearance
 import app.linkpoint.core.scene.FilamentEngineWorkload
+import app.linkpoint.core.scene.FilamentRenderPolicy
+import app.linkpoint.core.scene.FilamentTaaQualityPlan
+import app.linkpoint.core.scene.ResolvedPbr
+import app.linkpoint.core.scene.TextureTransform
 import app.linkpoint.core.worlds.MoveInput
 import app.linkpoint.core.worlds.PlanetMesh
 import app.linkpoint.core.worlds.Quatd
@@ -17,6 +23,7 @@ import app.linkpoint.core.worlds.Vec3d
 import app.linkpoint.core.worlds.WorldSession
 import app.linkpoint.viewer.MemoryBudgetProfile
 import app.linkpoint.viewer.MemoryTrimTier
+import app.linkpoint.viewer.world.shared.SharedFramePacingCoordinator
 import app.linkpoint.viewer.world.shared.SharedSurfaceFrameRateApplier
 import com.google.android.filament.Box
 import com.google.android.filament.Camera
@@ -26,12 +33,15 @@ import com.google.android.filament.EntityManager
 import com.google.android.filament.IndexBuffer
 import com.google.android.filament.IndirectLight
 import com.google.android.filament.LightManager
+import com.google.android.filament.Material
 import com.google.android.filament.MaterialInstance
 import com.google.android.filament.RenderableManager
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.Skybox
 import com.google.android.filament.SwapChain
+import com.google.android.filament.Texture
+import com.google.android.filament.TextureSampler
 import com.google.android.filament.ToneMapper
 import com.google.android.filament.VertexBuffer
 import com.google.android.filament.View
@@ -48,6 +58,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -115,7 +127,7 @@ internal fun evaluatePlanetPreFlight(
     filamentInitError: Throwable? = FilamentRuntimeState.initError,
 ): PlanetPreFlightDecision {
     val (glesMajor, glesMinor) = RenderBackendProbe.detectDeviceGlEsVersion(context)
-    val vulkanCapability = RenderBackendProbe.detectDeviceVulkanCapability(context)
+    val vulkanCapability = RenderBackendProbe.detectDeviceVulkanCapability(context, allowEglProbe = false)
     return evaluatePlanetPreFlight(
         vulkanCapability = vulkanCapability,
         glesMajor = glesMajor,
@@ -202,6 +214,7 @@ internal object PlanetRendererConfig {
         batterySaverEnabled: Boolean = false,
         thermalTier: ThermalHeadroomTier = ThermalHeadroomTier.NORMAL,
         pictureInPictureMode: Boolean = false,
+        postProcessingSupported: Boolean = true,
     ): PlanetRenderProfile {
         val tierDefaults = DeviceTierDefaults.forTier(deviceTier)
         val resolutionProfile = WorldRenderOptimization.resolveRenderResolutionProfile(
@@ -212,6 +225,7 @@ internal object PlanetRendererConfig {
             pictureInPictureMode = pictureInPictureMode,
             thermalTier = thermalTier,
             deviceTier = deviceTier,
+            dynamicResolutionSupported = postProcessingSupported,
         )
         val reducedQuality = deviceTier == DeviceTier.CONSTRAINED || thermalTier == ThermalHeadroomTier.THROTTLED
         val capTo30Fps = deviceTier == DeviceTier.CONSTRAINED ||
@@ -223,9 +237,11 @@ internal object PlanetRendererConfig {
             terrainResolution = PlanetMeshLoader.terrainResolutionFor(deviceTier),
             seaResolution = PlanetMeshLoader.seaResolutionFor(deviceTier),
             resolutionProfile = resolutionProfile,
-            postProcessingEnabled = true,
-            antiAliasingEnabled = !reducedQuality,
-            temporalDitheringEnabled = !reducedQuality,
+            // Publish #646: Filament post-processing programs abort on software
+            // OpenGL ES renderers, so the planet view renders without them there.
+            postProcessingEnabled = postProcessingSupported,
+            antiAliasingEnabled = !reducedQuality && postProcessingSupported,
+            temporalDitheringEnabled = !reducedQuality && postProcessingSupported,
             capTo30Fps = capTo30Fps,
         )
     }
@@ -294,6 +310,7 @@ internal object PlanetRendererConfig {
         thermalTier: ThermalHeadroomTier = ThermalHeadroomTier.NORMAL,
         osPowerSaveMode: Boolean = false,
         pictureInPictureMode: Boolean = false,
+        dynamicResolutionSupported: Boolean = true,
     ): WorldRenderOptimization.RenderResolutionProfile = WorldRenderOptimization.resolveRenderResolutionProfile(
         dynamicResolutionEnabled = settings.dynamicResolutionEnabled,
         drawDistanceMeters = settings.drawDistanceMeters,
@@ -301,6 +318,7 @@ internal object PlanetRendererConfig {
         batterySaverEnabled = settings.batterySaverEnabled || osPowerSaveMode,
         pictureInPictureMode = pictureInPictureMode,
         thermalTier = thermalTier,
+        dynamicResolutionSupported = dynamicResolutionSupported,
     )
 
     /** Resolve Filament AA / post-FX options consistent with [WorldRenderer]. */
@@ -308,15 +326,43 @@ internal object PlanetRendererConfig {
         settings: PlanetRenderSettings = PlanetRenderSettings.DEFAULT,
         thermalThrottling: Boolean = false,
         osPowerSaveMode: Boolean = false,
+        postProcessingActive: Boolean = true,
+        motionVectorsSupported: Boolean = true,
+        dynamicResolutionActive: Boolean = false,
+        fsrUpscalingActive: Boolean = false,
+        deviceTier: DeviceTier = DeviceTier.STANDARD,
+        fxaaSupported: Boolean = true,
+        postProcessingSupported: Boolean = true,
     ): WorldRenderOptimization.QualityPostOptionsProfile = WorldRenderOptimization.resolveQualityPostOptions(
         antiAliasingMode = settings.antiAliasingMode,
         ssaoQuality = SsaoQuality.OFF,
         ssrEnabled = false,
         dynamicSkyIbl = false,
-        postProcessingActive = true,
+        postProcessingActive = postProcessingActive,
         batterySaverEnabled = settings.batterySaverEnabled || osPowerSaveMode,
         thermalThrottling = thermalThrottling,
+        dynamicResolutionActive = dynamicResolutionActive,
+        fsrUpscalingActive = fsrUpscalingActive,
+        deviceTier = deviceTier,
+        presetLevel = resolveQualityTier(settings).level,
+        motionVectorsSupported = motionVectorsSupported,
+        stereoActive = false,
+        fxaaSupported = fxaaSupported,
+        postProcessingSupported = postProcessingSupported,
     )
+
+    /**
+     * Resolve the effective [FilamentTaaQualityPlan] applied by [PlanetRenderer.syncViewQuality],
+     * clamping to [FilamentTaaQualityPlan.DISABLED] whenever profile-level AA is disabled.
+     */
+    fun resolveViewTaaPlan(
+        qualityPost: WorldRenderOptimization.QualityPostOptionsProfile,
+        antiAliasingEnabled: Boolean,
+    ): FilamentTaaQualityPlan = if (antiAliasingEnabled && qualityPost.taaEnabled) {
+        qualityPost.taaPlan
+    } else {
+        FilamentTaaQualityPlan.DISABLED
+    }
 
     /** Resolve color grading output and temporal dithering profile consistent with [WorldRenderer]. */
     fun resolveColorGradingOutputProfile(
@@ -408,6 +454,8 @@ class PlanetRenderer(
                 deviceTier = deviceTier,
                 memoryBudgetProfile = memoryBudgetProfile,
                 workload = FilamentEngineWorkload.PLANET,
+                isSoftwareOpenGlEs = api == FilamentBackendApi.OPENGL_ES &&
+                    !RenderBackendProbe.isPostProcessingSupportedOnOpenGlEs(context, allowEglProbe = false),
             )
         },
         onVulkanInitFailed = { t ->
@@ -417,18 +465,32 @@ class PlanetRenderer(
     private val engine: Engine = engineInitResult.engine
     val activeFilamentApi: FilamentBackendApi = engineInitResult.activeApi
     val vulkanFallbackReason: RenderFallbackReason? = engineInitResult.fallbackReason
+
+    /**
+     * False only on software OpenGL ES renderers (SwiftShader/llvmpipe/Android
+     * emulator), where Filament's post-processing programs fail to compile and
+     * abort the process (FXAA in Publish #645, `blitLow` in Publish #646).
+     * Vulkan and real GPUs keep post-processing.
+     */
+    private val postProcessingSupported: Boolean =
+        activeFilamentApi != FilamentBackendApi.OPENGL_ES ||
+            RenderBackendProbe.isPostProcessingSupportedOnOpenGlEs(context, allowEglProbe = false)
     private var renderer: Renderer? = null
     private var scene: Scene? = null
     private var view: View? = null
     private var cameraEntity = 0
     private var camera: Camera? = null
     private var sunEntity = 0
-    private var materials: Materials? = null
+    private var materials: PlanetMaterials? = null
     private var colorGrading: ColorGrading? = null
     private val displayPowerMonitor = DevicePowerDisplayMonitor(context)
     private val vsyncController = AdaptiveVSyncController()
     private val surfaceFrameRateApplier = SharedSurfaceFrameRateApplier()
+    private val performanceHintController = RenderPerformanceHintController.create(context)
     private var indirectLight: IndirectLight? = null
+
+    @Volatile
+    private var attachedSurface: SurfaceView? = null
     private val pendingSwapChainDrainRunnable: Runnable = Runnable {
         if (!destroyed) {
             swapChainCoordinator.drainPending()
@@ -463,6 +525,7 @@ class PlanetRenderer(
     private var appliedDisplayTelemetry: DisplayPowerTelemetry? = null
     private var appliedResolutionProfile: WorldRenderOptimization.RenderResolutionProfile? = null
     private var appliedQualityPostOptions: WorldRenderOptimization.QualityPostOptionsProfile? = null
+    private var appliedResolvedTaaOptions: FilamentTaaQualityPlan? = null
     private var appliedColorGradingProfile: WorldRenderOptimization.ColorGradingOutputProfile? = null
     private var activeProfile: PlanetRenderProfile = PlanetRendererConfig.resolveRenderProfile(
         deviceTier = deviceTier,
@@ -485,6 +548,7 @@ class PlanetRenderer(
     private val avatarTransform = FloatArray(16)
     private val dynResOptions = View.DynamicResolutionOptions()
     private val taaOptions = View.TemporalAntiAliasingOptions()
+    private val motionVectorsOptions = View.MotionVectorsOptions()
     private val msaaOptions = View.MultiSampleAntiAliasingOptions()
     private val meshScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var meshLoadJob: Job? = null
@@ -499,11 +563,10 @@ class PlanetRenderer(
             val camEnt = EntityManager.get().create().also { cameraEntity = it }
             val cam = engine.createCamera(camEnt).also { camera = it }
             val sunEnt = EntityManager.get().create().also { sunEntity = it }
-            materials = Materials(
+            materials = PlanetMaterials(
                 engine = engine,
                 context = context,
-                deferOptionalMaterials = true,
-                targetApi = activeFilamentApi.toMaterialTargetApi(),
+                deviceTier = deviceTier,
             )
             val cg = ColorGrading.Builder()
                 .toneMapper(ToneMapper.Linear())
@@ -516,7 +579,8 @@ class PlanetRenderer(
             v.scene = sc
             v.camera = cam
             v.colorGrading = cg
-            v.isPostProcessingEnabled = true
+            v.isPostProcessingEnabled = postProcessingSupported
+            v.isScreenSpaceRefractionEnabled = postProcessingSupported
             syncViewQuality()
             syncVSyncAndDisplayInfo()
 
@@ -580,6 +644,7 @@ class PlanetRenderer(
         val nextTier = pendingDeviceTier.consume() ?: return
         if (nextTier == deviceTier) return
         deviceTier = nextTier
+        materials?.updateDeviceTier(nextTier)
         viewQualityDirty = true
         vsyncController.resetLoadState()
         vsyncDirty = true
@@ -628,6 +693,7 @@ class PlanetRenderer(
             batterySaverEnabled = effectiveBatterySaver,
             thermalTier = powerState.thermalTier,
             pictureInPictureMode = inPip,
+            postProcessingSupported = postProcessingSupported,
         )
         activeProfile = nextProfile
         val resProfile = if (deviceTier == DeviceTier.CONSTRAINED) {
@@ -638,12 +704,21 @@ class PlanetRenderer(
                 thermalTier = powerState.thermalTier,
                 osPowerSaveMode = powerState.osPowerSaveMode,
                 pictureInPictureMode = inPip,
+                dynamicResolutionSupported = postProcessingSupported,
             )
         }
+        val motionVectorsSupported = engine.activeFeatureLevel >= Engine.FeatureLevel.FEATURE_LEVEL_1
         val qualityPost = PlanetRendererConfig.resolveQualityPostOptions(
             settings = settings,
             thermalThrottling = powerState.isThermalProtectionActive,
             osPowerSaveMode = powerState.osPowerSaveMode,
+            postProcessingActive = nextProfile.postProcessingEnabled,
+            motionVectorsSupported = motionVectorsSupported,
+            dynamicResolutionActive = resProfile.enabled,
+            fsrUpscalingActive = false,
+            deviceTier = deviceTier,
+            fxaaSupported = postProcessingSupported,
+            postProcessingSupported = postProcessingSupported,
         )
         val colorGradingProfile = PlanetRendererConfig.resolveColorGradingOutputProfile(
             settings = settings,
@@ -675,11 +750,20 @@ class PlanetRenderer(
         } else {
             View.AntiAliasing.NONE
         }
-        taaOptions.enabled = qualityPost.taaEnabled && nextProfile.antiAliasingEnabled
-        if (taaOptions.enabled) {
-            taaOptions.feedback = 0.04f
+        val resolvedTaa = PlanetRendererConfig.resolveViewTaaPlan(
+            qualityPost = qualityPost,
+            antiAliasingEnabled = nextProfile.antiAliasingEnabled,
+        )
+        if (FilamentRenderPolicy.shouldUpdateTaaOptions(appliedResolvedTaaOptions, resolvedTaa)) {
+            appliedResolvedTaaOptions = resolvedTaa
+            applyTemporalAntiAliasingOptions(view, resolvedTaa)
         }
-        view.temporalAntiAliasingOptions = taaOptions
+        motionVectorsOptions.enabled =
+            resolvedTaa.enabled &&
+            nextProfile.postProcessingEnabled &&
+            motionVectorsSupported &&
+            qualityPost.taaMotionVectorsEnabled
+        view.motionVectorsOptions = motionVectorsOptions
         val effectiveMsaa = if (nextProfile.antiAliasingEnabled) qualityPost.msaaSampleCount else 1
         msaaOptions.enabled = effectiveMsaa > 1
         msaaOptions.sampleCount = effectiveMsaa
@@ -690,6 +774,21 @@ class PlanetRenderer(
         dynResOptions.maxScale = resProfile.maxScale
         dynResOptions.quality = if (resProfile.highQualityUpscaling) View.QualityLevel.MEDIUM else View.QualityLevel.LOW
         view.dynamicResolutionOptions = dynResOptions
+    }
+
+    private fun applyTemporalAntiAliasingOptions(
+        view: View,
+        plan: FilamentTaaQualityPlan,
+    ) {
+        taaOptions.enabled = plan.enabled
+        taaOptions.feedback = plan.feedback
+        taaOptions.upscaling = plan.upscaling
+        taaOptions.preventFlickering = plan.preventFlickering
+        taaOptions.boxType = plan.boxType.toFilamentBoxType()
+        taaOptions.varianceGamma = plan.varianceGamma
+        taaOptions.depthDisocclusion = plan.depthDisocclusion
+        taaOptions.sharpness = plan.sharpness
+        view.temporalAntiAliasingOptions = taaOptions
     }
 
     private fun syncVSyncAndDisplayInfo() {
@@ -731,7 +830,15 @@ class PlanetRenderer(
                 decision.vsyncInterval,
             )
             surfaceFrameRateApplier.apply(attachedHolder?.surface, decision)
+            performanceHintController.updateTargetFps(decision.targetFps)
         }
+        val powerState = telemetry.powerState
+        val preferPowerEfficiency = SharedFramePacingCoordinator.resolvePreferPowerEfficiency(
+            effectiveBatterySaver = currentSettings.batterySaverEnabled || powerState.osPowerSaveMode,
+            powerState = powerState,
+            pictureInPictureMode = pictureInPictureMode,
+        )
+        performanceHintController.setPreferPowerEfficiency(preferPowerEfficiency)
     }
 
     /** Lit opaque PBR instance owned by [materials] (backface culling enabled via `doubleSided = false`). */
@@ -739,7 +846,6 @@ class PlanetRenderer(
         val mats = checkNotNull(materials) { "PlanetRenderer materials not initialized" }
         return mats.faceLit(
             app = FaceAppearance(FaceAppearance.NULL_ID, floatArrayOf(r, g, b, a), 1f, 1f, 0f),
-            texture = null,
             pbr = LitMaterial.LEGACY_PRIM_PBR,
         )
     }
@@ -762,8 +868,7 @@ class PlanetRenderer(
             data.putFloat(positions[v * 3 + 1])
             data.putFloat(positions[v * 3 + 2])
             Geometry.packNormalToTangentQuatShort4(normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2], data)
-            data.putFloat(uvs[v * 2])
-            data.putFloat(uvs[v * 2 + 1])
+            Geometry.putUvFloat2(data, uvs[v * 2], uvs[v * 2 + 1])
         }
         data.flip()
         val vb = VertexBuffer.Builder().bufferCount(1).vertexCount(vertexCount)
@@ -837,11 +942,34 @@ class PlanetRenderer(
         return upload(pos, nrm, uv, idx, litInstance(0.95f, 0.55f, 0.15f), 2f)
     }
 
+    override fun attachSurface(surfaceView: SurfaceView) {
+        if (destroyed) return
+        val previous = attachedSurface
+        if (previous != null && previous !== surfaceView) {
+            previous.holder.removeCallback(this)
+            if (attachedHolder === previous.holder) {
+                attachedHolder = null
+            }
+        }
+        attachedSurface = surfaceView
+        displayPowerMonitor.updateDisplay(surfaceView.display)
+        vsyncDirty = true
+        surfaceView.holder.addCallback(this)
+    }
+
+    override fun updateDisplay(display: Display?) {
+        if (destroyed) return
+        displayPowerMonitor.updateDisplay(display)
+        if (display != null) {
+            vsyncDirty = true
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (destroyed || !holder.surface.isValid) return
         attachedHolder = holder
         started = true
-        displayPowerMonitor.start()
+        displayPowerMonitor.start(attachedSurface?.display)
         swapChainCoordinator.onSurfaceCreated {
             engine.createSwapChain(holder.surface)
         }
@@ -859,6 +987,9 @@ class PlanetRenderer(
         this.height = height.coerceAtLeast(1)
         view.viewport = Viewport(0, 0, this.width, this.height)
         camera?.setProjection(60.0, this.width.toDouble() / this.height.toDouble(), 0.1, 2000.0, Camera.Fov.VERTICAL)
+        displayPowerMonitor.updateDisplay(attachedSurface?.display)
+        vsyncDirty = true
+        syncVSyncAndDisplayInfo()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -898,6 +1029,7 @@ class PlanetRenderer(
         ) {
             return
         }
+        val workStartNs = System.nanoTime()
         val dt = if (lastFrameNs == 0L) 0.0 else (frameTimeNs - lastFrameNs) / 1e9
         lastFrameNs = frameTimeNs
         val _ = session.tick(input(), dt)
@@ -921,6 +1053,14 @@ class PlanetRenderer(
             lastRenderedFrameNanos = frameTimeNs
             renderer.render(view)
             renderer.endFrame()
+            val workNanos = (System.nanoTime() - workStartNs).coerceAtLeast(1L)
+            performanceHintController.reportActualWorkDuration(
+                totalDurationNanos = workNanos,
+                cpuDurationNanos = workNanos,
+                gpuDurationNanos = 0L,
+                workPeriodStartTimestampNanos = workStartNs,
+                targetFps = currentVSyncDecision.targetFps,
+            )
         }
     }
 
@@ -933,10 +1073,13 @@ class PlanetRenderer(
         meshLoadJob = null
         meshScope.cancel()
         displayPowerMonitor.stop()
+        performanceHintController.close()
         surfaceFrameRateApplier.reset()
         Choreographer.getInstance().removeFrameCallback(this)
         attachedHolder?.removeCallback(this)
         attachedHolder = null
+        attachedSurface?.holder?.removeCallback(this)
+        attachedSurface = null
         val _ = engine.flushAndWait(SwapChainLifecycleCoordinator.DEFAULT_SURFACE_DESTROY_FLUSH_TIMEOUT_NS)
         val sc = scene
         entities.forEach { e ->
@@ -1102,5 +1245,187 @@ internal object PlanetMeshLoader {
                 onReady(meshes)
             }
         }
+    }
+}
+
+/**
+ * Minimal 2-shader material loader for [PlanetRenderer] that loads only `prim_lit` and `flat`
+ * and bounds its lit [MaterialInstance] cache using [Materials.cacheCapsFor] for [deviceTier].
+ */
+internal class PlanetMaterials(
+    private val engine: Engine,
+    private val context: Context,
+    deviceTier: DeviceTier = DeviceTier.STANDARD,
+) {
+    private var activeDeviceTier: DeviceTier = deviceTier
+    private var destroyed: Boolean = false
+
+    private fun load(name: String): Material {
+        val startNs = System.nanoTime()
+        val bytes = context.assets.open("materials/$name.filamat").use { it.readBytes() }
+        return MobileMaterialCompiler.buildMaterialFromBytes(engine, bytes).also {
+            MobileMaterialCompiler.recordAssetLoad(name, bytes.size, (System.nanoTime() - startNs) / 1_000_000L)
+        }
+    }
+
+    val primLit: Material = load(MATERIAL_PRIM_LIT)
+    val flat: Material = load(MATERIAL_FLAT)
+
+    private val white: Texture = Texture.Builder().width(1).height(1).levels(1).sampler(Texture.Sampler.SAMPLER_2D)
+        .format(Texture.InternalFormat.RGBA8).build(engine).also {
+            val px = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).put(byteArrayOf(-1, -1, -1, -1)).also { b -> b.flip() }
+            it.uploadImage(engine, 0, px, Texture.Format.RGBA, Texture.Type.UBYTE)
+        }
+
+    private val sampler = TextureSampler(
+        TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR,
+        TextureSampler.MagFilter.LINEAR,
+        TextureSampler.WrapMode.REPEAT,
+    )
+
+    private val shadowMapSampler = TextureSampler(
+        TextureSampler.MinFilter.NEAREST,
+        TextureSampler.MagFilter.NEAREST,
+        TextureSampler.WrapMode.CLAMP_TO_EDGE,
+    )
+
+    private val shadowParamCaps: ProjectorShadowBindingLogic.ShadowParamCaps by lazy {
+        ProjectorShadowBindingLogic.ShadowParamCaps.resolve { name -> primLit.hasParameter(name) }
+    }
+
+    private val retiredInstances: MutableSet<MaterialInstance> = Collections.newSetFromMap(IdentityHashMap())
+
+    private val litInstances = BoundedMaterialCache<LitMaterialKey, MaterialInstance>(
+        maxEntries = litCacheCapFor(activeDeviceTier),
+    ) { _, mi ->
+        val _ = retiredInstances.add(mi)
+    }
+
+    fun faceLit(
+        app: FaceAppearance,
+        pbr: ResolvedPbr = LitMaterial.LEGACY_PRIM_PBR,
+    ): MaterialInstance {
+        val identityKhr = TextureTransform()
+        val key = LitMaterialKey.ofOpaque(
+            app = app,
+            textureNative = 0L,
+            resolved = pbr,
+            khrBase = identityKhr,
+            normalNative = 0L,
+            khrNormal = identityKhr,
+            mrNative = 0L,
+            khrMr = identityKhr,
+            emissiveNative = 0L,
+            khrEmissive = identityKhr,
+            emissiveMask = false,
+            legacyNormalUv = false,
+            normalMapIsRg8 = false,
+            baseTextureRequiresShaderSrgbDecode = false,
+            emissiveTextureRequiresShaderSrgbDecode = false,
+            isolationKey = 0L,
+            occlusionNative = 0L,
+            khrOcclusion = identityKhr,
+        )
+        return litInstances.getOrPut(key) {
+            primLit.createInstance().also { mi ->
+                val uColor = LitMaterial.resolveLitColor(app, pbr)
+                val uEmissive = LitMaterial.resolveLitEmissive(pbr)
+                mi.setParameter("uColor", uColor[0], uColor[1], uColor[2], uColor[3])
+                mi.setParameter("uRoughness", pbr.roughness)
+                mi.setParameter("uMetallic", pbr.metallic)
+                mi.setParameter("uEmissive", uEmissive[0], uEmissive[1], uEmissive[2])
+                mi.setParameter("uEmissiveMask", 0f)
+                mi.setParameter("uUseTexture", 0f)
+                mi.setParameter("uUvXform", app.repeatU, app.repeatV, app.offsetU, app.offsetV)
+                mi.setParameter("uRotation", app.rotation)
+                mi.setParameter("uKhrXform", identityKhr.offsetU, identityKhr.offsetV, identityKhr.scaleU, identityKhr.scaleV)
+                mi.setParameter("uKhrRotation", identityKhr.rotation)
+                mi.setParameter("uTexture", white, sampler)
+                mi.setParameter("uUseNormalMap", 0f)
+                mi.setParameter("uNormalScale", pbr.normalScale)
+                mi.setParameter("uLegacyNormalUv", 0f)
+                mi.setParameter("uKhrNormalXform", identityKhr.offsetU, identityKhr.offsetV, identityKhr.scaleU, identityKhr.scaleV)
+                mi.setParameter("uKhrNormalRotation", identityKhr.rotation)
+                mi.setParameter("uNormalMap", white, sampler)
+                mi.setParameter("uUseMetallicRoughnessMap", 0f)
+                mi.setParameter("uUseOcclusionMap", 0f)
+                mi.setParameter("uOcclusionStrength", pbr.occlusionStrength)
+                mi.setParameter("uLegacySpecularMode", 0f)
+                mi.setParameter("uSpecColor", 1f, 1f, 1f)
+                mi.setParameter("uSpecExp", 0f)
+                mi.setParameter("uEnvIntensity", 0f)
+                mi.setParameter("uKhrMrXform", identityKhr.offsetU, identityKhr.offsetV, identityKhr.scaleU, identityKhr.scaleV)
+                mi.setParameter("uKhrMrRotation", identityKhr.rotation)
+                mi.setParameter("uMetallicRoughnessMap", white, sampler)
+                mi.setParameter("uKhrOcclusionXform", identityKhr.offsetU, identityKhr.offsetV, identityKhr.scaleU, identityKhr.scaleV)
+                mi.setParameter("uKhrOcclusionRotation", identityKhr.rotation)
+                mi.setParameter("uOcclusionMap", white, sampler)
+                mi.setParameter("uUseEmissiveMap", 0f)
+                mi.setParameter("uKhrEmissiveXform", identityKhr.offsetU, identityKhr.offsetV, identityKhr.scaleU, identityKhr.scaleV)
+                mi.setParameter("uKhrEmissiveRotation", identityKhr.rotation)
+                mi.setParameter("uEmissiveMap", white, sampler)
+                mi.setParameter("uUseProjector", 0f)
+                ProjectorShadowBindingLogic.applyShadowParams(
+                    shadowTexture = null,
+                    fallbackTexture = white,
+                    lightSpaceMatrix = null,
+                    caps = shadowParamCaps,
+                    delta = ProjectorShadowBindingLogic.ShadowUpdateDelta.INITIALIZE,
+                    setFloat = { name, value -> mi.setParameter(name, value) },
+                    setMat4 = { name, matrix -> mi.setParameter(name, MaterialInstance.FloatElement.MAT4, matrix, 0, 1) },
+                    setTexture = { name, tex -> mi.setParameter(name, tex, shadowMapSampler) },
+                )
+                mi.setParameter("uProjMap", white, sampler)
+                mi.setDoubleSided(pbr.doubleSided)
+                mi.setParameter("uGlow", app.glow)
+            }
+        }
+    }
+
+    fun updateDeviceTier(tier: DeviceTier) {
+        if (destroyed || tier == activeDeviceTier) return
+        activeDeviceTier = tier
+        litInstances.resize(litCacheCapFor(tier))
+    }
+
+    fun trimCaches(aggressive: Boolean) {
+        if (destroyed) return
+        if (aggressive) {
+            litInstances.evictAll()
+        } else {
+            litInstances.evictOldestTo(litInstances.maxEntries / 2)
+        }
+    }
+
+    fun destroy() {
+        if (destroyed) return
+        destroyed = true
+        val allInstances = Collections.newSetFromMap(IdentityHashMap<MaterialInstance, Boolean>())
+        allInstances.addAll(litInstances.values)
+        allInstances.addAll(retiredInstances)
+        for (mi in allInstances) {
+            if (mi.nativeObject != 0L) {
+                engine.destroyMaterialInstance(mi)
+            }
+        }
+        litInstances.clear()
+        retiredInstances.clear()
+        engine.destroyTexture(white)
+        engine.destroyMaterial(primLit)
+        engine.destroyMaterial(flat)
+    }
+
+    companion object {
+        const val MATERIAL_PRIM_LIT: String = "prim_lit"
+        const val MATERIAL_FLAT: String = "flat"
+
+        /** Exact 2 shaders loaded by [PlanetMaterials] (instead of all 18 world materials). */
+        val REQUIRED_MATERIAL_NAMES: List<String> = listOf(
+            MATERIAL_PRIM_LIT,
+            MATERIAL_FLAT,
+        )
+
+        /** Tier-bounded lit [MaterialInstance] cache ceiling for [PlanetMaterials]. */
+        fun litCacheCapFor(deviceTier: DeviceTier): Int = Materials.cacheCapsFor(deviceTier).maxLit
     }
 }

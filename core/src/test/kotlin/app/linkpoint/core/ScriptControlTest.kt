@@ -631,4 +631,47 @@ class ScriptControlTest {
             sc.cancel()
         }
     }
+
+    @Test
+    fun preservedScriptControlsAfterRegionCrossingCanStillBeReleasedManually() = runBlocking {
+        FakeSim("West", 1000, 1001).use { west ->
+            FakeSim("East", 1001, 1001).use { east ->
+                val sc = scope()
+                val s = ViewerSession(noHttp, sc, endpointPolicy = EndpointPolicy.ALLOW_LOCAL, arrivalGraceMs = 0L)
+                try {
+                    s.connect(login(west))
+                    val mask = AgentControl.AT_POS or AgentControl.AT_NEG
+                    west.inject(
+                        Outgoing(
+                            Msg.ScriptControlChange,
+                            controlChangeBody(Triple(true, mask, false)),
+                            true,
+                        ),
+                    )
+                    val _ = s.scriptControls.awaitStateValue(what = "scriptControls captured") {
+                        it.takeIf { st -> st.capturedMask == mask }
+                    }
+
+                    // Seamless crossing keeps script controls active.
+                    s.enterSimulator(
+                        ip = "127.0.0.1",
+                        port = east.socket.localPort,
+                        seedCapability = "",
+                        clearFlight = false,
+                        isRegionCrossing = true,
+                        startCapabilities = false,
+                    )
+                    assertEquals(mask, s.scriptControls.value.capturedMask)
+
+                    // Manual escape hatch releases controls on the destination simulator.
+                    s.releaseScriptControls()
+                    assertEquals(ScriptControlState.NONE, s.scriptControls.value)
+                    val _ = east.awaitPacket(Msg.ForceScriptControlRelease)
+                } finally {
+                    s.logout()
+                    sc.cancel()
+                }
+            }
+        }
+    }
 }

@@ -1,9 +1,11 @@
 package app.linkpoint.core
 
 import app.linkpoint.core.inventory.AisOperations
+import app.linkpoint.core.inventory.InventoryFetchException
 import app.linkpoint.core.inventory.InventoryRepository
 import app.linkpoint.core.inventory.UdpInventoryDataSource
 import app.linkpoint.core.llsd.Llsd
+import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginResult
 import app.linkpoint.core.model.AppearanceSyncState
 import app.linkpoint.core.model.InventoryFolder
@@ -12,6 +14,8 @@ import app.linkpoint.core.model.InventoryState
 import app.linkpoint.core.model.ViewerNotice
 import app.linkpoint.core.model.WearableType
 import app.linkpoint.core.model.WornWearable
+import app.linkpoint.core.net.BasicNetworkMonitor
+import app.linkpoint.core.net.ErrorRecoveryManager
 import app.linkpoint.core.net.Http
 import app.linkpoint.core.net.HttpResponse
 import app.linkpoint.core.net.Messages
@@ -1703,6 +1707,7 @@ class CofCoordinatorAndAttachmentTrackerTest {
             override suspend fun deleteItem(itemId: String): Boolean = true
             override suspend fun postInventory(folderId: String, jsonPayload: String): String = error("unused")
             override suspend fun createLink(folderId: String, targetId: String, assetType: Int, invType: Int, name: String, description: String): String = ""
+            override suspend fun createLinks(folderId: String, links: List<app.linkpoint.core.inventory.AisLinkRequest>): List<String?> = links.map { "" }
         }
         val repo = InventoryRepository(emptyIdAis, UdpInventoryDataSource())
         val invFlow = MutableStateFlow(InventoryState(items = mapOf(cofId to emptyList()), loaded = setOf(cofId)))
@@ -3090,6 +3095,204 @@ class CofCoordinatorAndAttachmentTrackerTest {
                     it[WearableType.JACKET]?.singleOrNull()?.itemId == jacketId
                 }
                 assertNull(session.wornWearables.value[WearableType.SHIRT])
+            } finally {
+                session.logout()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun ensureCofLoadedSkipsOuterRetryOnNonRetryableInventoryFetchExceptionAndPreservesCause(): Unit = runBlocking {
+        val cofId = UUID.randomUUID()
+        val rootId = UUID.randomUUID()
+        val targetItemId = UUID.randomUUID()
+        val invFlow = MutableStateFlow(
+            InventoryState(
+                rootId = rootId,
+                folders = mapOf(
+                    rootId to InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                    cofId to InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 1),
+                ),
+            ),
+        )
+        // 1. Non-retryable InventoryFetchException (HTTP 403) must skip outer retry and preserve cause.
+        val nonRetryableAttempts = AtomicInteger(0)
+        val nonRetryableFailures = CopyOnWriteArrayList<Pair<String, Throwable?>>()
+        val nonRetryableError = InventoryFetchException(
+            message = "FetchInventoryDescendents2 failed with HTTP 403",
+            statusCode = 403,
+            retryable = false,
+        )
+        val nonRetryableCoordinator = CofSyncCoordinator(
+            currentCofId = { cofId },
+            inventoryFlow = invFlow,
+            fetchFolder = {
+                val _ = nonRetryableAttempts.incrementAndGet()
+                throw nonRetryableError
+            },
+            repositoryProvider = { throw UnsupportedOperationException("not used") },
+            onSyncFailure = { msg, cause -> nonRetryableFailures += msg to cause },
+            canFetchCof = { true },
+            cofLoadRetryDelayMs = 0L,
+        )
+        val nonRetryableResult = nonRetryableCoordinator.syncAddItems(
+            listOf(
+                InventoryItem(
+                    id = targetItemId,
+                    parentId = rootId,
+                    name = "Test Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                ),
+            ),
+        )
+        assertFalse(nonRetryableResult)
+        assertEquals("Non-retryable InventoryFetchException must skip outer COF retry", 1, nonRetryableAttempts.get())
+        assertEquals(1, nonRetryableFailures.size)
+        assertTrue(nonRetryableFailures.single().second === nonRetryableError)
+
+        // 2. Retryable InventoryFetchException (HTTP 503) retries up to DEFAULT_MAX_COF_LOAD_ATTEMPTS and preserves cause.
+        val retryableAttempts = AtomicInteger(0)
+        val retryableFailures = CopyOnWriteArrayList<Pair<String, Throwable?>>()
+        val retryableError = InventoryFetchException(
+            message = "FetchInventoryDescendents2 failed with HTTP 503",
+            statusCode = 503,
+            retryable = true,
+        )
+        val retryableCoordinator = CofSyncCoordinator(
+            currentCofId = { cofId },
+            inventoryFlow = invFlow,
+            fetchFolder = {
+                val _ = retryableAttempts.incrementAndGet()
+                throw retryableError
+            },
+            repositoryProvider = { throw UnsupportedOperationException("not used") },
+            onSyncFailure = { msg, cause -> retryableFailures += msg to cause },
+            canFetchCof = { true },
+            cofLoadRetryDelayMs = 0L,
+        )
+        val retryableResult = retryableCoordinator.syncAddItems(
+            listOf(
+                InventoryItem(
+                    id = targetItemId,
+                    parentId = rootId,
+                    name = "Test Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = UUID.randomUUID(),
+                ),
+            ),
+        )
+        assertFalse(retryableResult)
+        assertEquals(CofSyncCoordinator.DEFAULT_MAX_COF_LOAD_ATTEMPTS, retryableAttempts.get())
+        assertEquals(1, retryableFailures.size)
+        assertTrue(retryableFailures.single().second === retryableError)
+    }
+
+    @Test
+    fun secondLifeCofSyncFailsWithoutUdpFallbackAndLogsHttpTelemetry(): Unit = runBlocking {
+        val rootId = UUID.fromString("00000000-0000-4000-8000-000000000001")
+        val cofId = UUID.fromString("00000000-0000-4000-8000-000000000046")
+        val myOutfitsId = UUID.fromString("00000000-0000-4000-8000-000000000048")
+        val outfitFolderId = UUID.fromString("00000000-0000-4000-8000-000000000099")
+        val shirtId = UUID.fromString("11111111-0000-4000-8000-000000000701")
+        val shirtAssetId = UUID.fromString("22222222-0000-4000-8000-000000000701")
+        val httpAttempts = AtomicInteger(0)
+
+        FakeSim().use { sim ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val monitor = BasicNetworkMonitor(initialOnline = true)
+            val recovery = ErrorRecoveryManager(monitor, scope)
+            val http = object : Http {
+                override suspend fun get(url: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int) = HttpResponse(404, ByteArray(0))
+                override suspend fun post(url: String, body: ByteArray, contentType: String, headers: Map<String, String>, timeoutMs: Int, maxResponseBytes: Int): HttpResponse = when (url) {
+                    "http://sim.test/seed" -> HttpResponse(
+                        200,
+                        Llsd.toXml(mapOf("FetchInventoryDescendents2" to "http://sim.test/inv")).toByteArray(),
+                    )
+
+                    "http://sim.test/inv" -> {
+                        val _ = httpAttempts.incrementAndGet()
+                        HttpResponse(403, "Forbidden".toByteArray())
+                    }
+
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+            val session = createTestViewerSession(
+                http = http,
+                scope = scope,
+                errorRecoveryManager = recovery,
+            )
+            session.inventoryHttpFetchRetryBaseDelayMs = 0L
+            try {
+                val login = LoginResult(
+                    agentId = sim.agent.toString(),
+                    sessionId = UUID.randomUUID().toString(),
+                    secureSessionId = "",
+                    circuitCode = 42,
+                    simIp = "127.0.0.1",
+                    simPort = sim.socket.localPort,
+                    seedCapability = "http://sim.test/seed",
+                    firstName = "Ava",
+                    lastName = "Tester",
+                    regionX = 256000,
+                    regionY = 256000,
+                    message = "",
+                    buddies = emptyList(),
+                    inventoryRootId = rootId.toString(),
+                    mfaHash = null,
+                    raw = emptyMap(),
+                    inventorySkeleton = listOf(
+                        InventoryFolder(rootId, null, "My Inventory", 8, 1),
+                        InventoryFolder(cofId, rootId, "Current Outfit", ViewerSession.FT_CURRENT_OUTFIT, 1),
+                        InventoryFolder(myOutfitsId, rootId, "My Outfits", 48, 1),
+                        InventoryFolder(outfitFolderId, myOutfitsId, "New Outfit", -1, 1),
+                    ),
+                )
+                session.connect(login, grid = Grid.AGNI)
+                val _ = session.capabilities.awaitState(what = "FetchInventoryDescendents2 cap") { "FetchInventoryDescendents2" in it }
+
+                // Seed initial wearables and an unloaded COF, then wear a shirt to trigger COF load.
+                sim.inject(
+                    simAgentWearablesUpdate(
+                        agentId = sim.agent,
+                        sessionId = UUID.randomUUID(),
+                        serialNum = 1L,
+                        wearables = listOf(
+                            WornWearable(
+                                itemId = UUID.fromString("44444444-0000-4000-8000-000000000001"),
+                                assetId = UUID.fromString("55555555-0000-4000-8000-000000000001"),
+                                wearableType = WearableType.SHAPE,
+                            ),
+                        ),
+                    ),
+                )
+                val _ = session.wornWearables.awaitState(what = "initial shape wearable") { WearableType.SHAPE in it }
+                val shirt = InventoryItem(
+                    id = shirtId,
+                    parentId = outfitFolderId,
+                    name = "SL Shirt",
+                    assetType = 5,
+                    invType = 18,
+                    description = "",
+                    assetId = shirtAssetId,
+                    flags = WearableType.SHIRT.code,
+                )
+                seedFolderItems(session, outfitFolderId, listOf(shirt), markLoaded = true)
+                markFolderUnloaded(session, cofId)
+
+                session.wearItem(shirt)
+                val telemetry = recovery.telemetryLogs.awaitStateValue(timeoutMs = 3_000L, what = "COF_SYNC_FAILED telemetry") { entries ->
+                    entries.firstOrNull { it.code == "COF_SYNC_FAILED" }
+                }
+                assertTrue("Expected HTTP 403 in COF_SYNC_FAILED telemetry, got: ${telemetry.message}", "HTTP 403" in telemetry.message)
+                assertEquals("Non-retryable 403 must not trigger HTTP or outer COF retries", 1, httpAttempts.get())
+                assertEquals(0, sim.packets.count { it.first == Msg.FetchInventoryDescendents })
             } finally {
                 session.logout()
                 scope.cancel()

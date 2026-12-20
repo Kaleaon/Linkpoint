@@ -23,6 +23,7 @@ import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.theme.LocalLinkpointLook
 
 internal const val SAFE_LIST_SLOT_LEADING = "safe_list_leading"
 internal const val SAFE_LIST_SLOT_CONTENT = "safe_list_content"
@@ -171,9 +172,9 @@ fun SafeListItem(
     bottomContent: (@Composable () -> Unit)? = null,
     containerColor: Color = Color.Transparent,
     contentColor: Color = MaterialTheme.colorScheme.onSurface,
-    horizontalPadding: Dp = 16.dp,
-    verticalPadding: Dp = 10.dp,
-    itemSpacing: Dp = 12.dp,
+    horizontalPadding: Dp = LocalLinkpointLook.current.densityTokens.controlHorizontalPadding,
+    verticalPadding: Dp = LocalLinkpointLook.current.densityTokens.rowVerticalPadding,
+    itemSpacing: Dp = LocalLinkpointLook.current.densityTokens.listSpacing,
     minHeight: Dp = 56.dp,
 ) {
     val measurePolicy = remember(horizontalPadding, verticalPadding, itemSpacing, minHeight) {

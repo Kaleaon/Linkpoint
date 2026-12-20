@@ -16,6 +16,7 @@ data class ParsedMatParameter(
 data class ParsedMatFile(
     val name: String,
     val shadingModel: String = "lit",
+    val reflections: String = "default",
     val blending: String = "opaque",
     val transparency: String = "default",
     val vertexDomain: String = "object",
@@ -148,6 +149,7 @@ object MatFileParser {
         return ParsedMatFile(
             name = scalars["name"] ?: "unnamed",
             shadingModel = scalars["shadingModel"] ?: "lit",
+            reflections = scalars["reflections"] ?: "default",
             blending = scalars["blending"] ?: "opaque",
             transparency = scalars["transparency"] ?: "default",
             vertexDomain = scalars["vertexDomain"] ?: "object",

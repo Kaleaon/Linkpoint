@@ -1,6 +1,7 @@
 package app.linkpoint.viewer.ui
 
 import app.linkpoint.core.ViewerSession
+import app.linkpoint.core.awaitState
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
 import app.linkpoint.core.login.LoginRequest
@@ -14,7 +15,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -461,15 +461,14 @@ class InteractiveMapSearchTeleportTest {
                 )
                 assertTrue(dispatched)
 
-                val deadline = System.currentTimeMillis() + 5_000L
-                while (
-                    System.currentTimeMillis() < deadline &&
-                    session.chat.value.none {
+                val _ = session.chat.awaitState(
+                    timeoutMs = 5_000L,
+                    what = "system teleport-failure notice",
+                ) { chat ->
+                    chat.any {
                         it.kind == ChatKind.SYSTEM &&
                             it.text.contains("Teleport to \"NonExistentRegion\" failed:")
                     }
-                ) {
-                    delay(25)
                 }
 
                 assertTrue(

@@ -27,6 +27,7 @@ class EnvSample(
      */
     val skyNext: Sky = sky,
     val skyBlend: Double = 0.0,
+    computeSh: (Sky, SkyState) -> FloatArray = DynamicSH::computeSH,
 ) {
     /** Direction towards the light that lights surfaces (sun by day, moon at night). */
     val lightDirection get() = state.lightDirection
@@ -51,10 +52,14 @@ class EnvSample(
      * Pre-scaled irradiance SH (FloatArray(27), Filament IndirectLight order) derived from the
      * resolved sky by [DynamicSH] — the dynamic-sky splice of Lumiya P3 session 31. Follows
      * the day cycle; the app side rebuilds its IndirectLight from this when it changes.
-     * Computed once per sample (~40k flops); the reflections cubemap and skybox are
-     * regenerated from the same sky by [DynamicCubemap] (step 3 of the splice).
+     * Computed lazily on first read (~40k flops) and cached per sample; callers that never read
+     * SH irradiance (e.g., OpenGL ES or low-end Filament presets with `dynamicSkyIbl = false`)
+     * pay zero SH quadrature cost. The reflections cubemap and skybox are regenerated from the
+     * same sky by [DynamicCubemap] (step 3 of the splice).
      */
-    val shIrradiance: FloatArray = DynamicSH.computeSH(sky, state)
+    val shIrradiance: FloatArray by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        computeSh(sky, state)
+    }
 }
 
 /**

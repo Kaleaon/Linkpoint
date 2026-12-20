@@ -192,11 +192,9 @@ private fun AsyncFailureCard(
             .then(if (cardTag != null) Modifier.testTag(cardTag) else Modifier),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(look.densityTokens.listSpacing),
         ) {
             Icon(
                 imageVector = if (isTimeout) Icons.Filled.Schedule else Icons.Filled.ErrorOutline,
@@ -257,6 +255,7 @@ fun LinkpointInlineStatusBanner(
                     .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
                 layout = LinkpointLoadingLayout.Inline,
                 label = feedback.label ?: stringResource(R.string.loading_state_default),
+                boundedAnimation = true,
             )
         }
 
@@ -291,11 +290,9 @@ fun LinkpointInlineStatusBanner(
                     .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(look.densityTokens.listSpacing),
                 ) {
                     Icon(
                         imageVector = if (isError) Icons.Filled.ErrorOutline else Icons.Filled.CheckCircle,

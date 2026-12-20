@@ -3,15 +3,25 @@ package app.linkpoint.viewer.data
 import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.annotation.StringRes
 import androidx.core.content.edit
 import app.linkpoint.core.DeviceTier
 import app.linkpoint.core.DeviceTierDefaults
 import app.linkpoint.core.cache.AssetCacheManager
 import app.linkpoint.core.cache.CacheBucket
 import app.linkpoint.core.cache.GridCacheKey
+import app.linkpoint.core.chat.AutoReplaceImportResult
+import app.linkpoint.core.chat.AutoReplaceList
+import app.linkpoint.core.chat.AutoReplaceLlsdCodec
+import app.linkpoint.core.chat.DefaultAutoReplaceLists
+import app.linkpoint.core.diagnostics.MouselookSelfVisibility
 import app.linkpoint.core.login.AccountKey
 import app.linkpoint.core.login.Grid
 import app.linkpoint.core.login.LoginClient
+import app.linkpoint.core.net.EndpointPolicy
+import app.linkpoint.core.parcel.BanLineMode
+import app.linkpoint.core.scene.BuildCoordinateFrame
+import app.linkpoint.core.scene.BuildGridSettings
 import app.linkpoint.core.tools.Contact
 import app.linkpoint.core.tools.ContactSetState
 import app.linkpoint.core.tools.ContactSets
@@ -21,10 +31,14 @@ import app.linkpoint.core.tools.RlvaOwnerVerificationMode
 import app.linkpoint.viewer.KeywordAlertConfig
 import app.linkpoint.viewer.KeywordHighlightStyle
 import app.linkpoint.viewer.LinkpointApp
+import app.linkpoint.viewer.LocalizedContextProvider
+import app.linkpoint.viewer.R
+import app.linkpoint.viewer.diagnostics.AutoBugReporter
 import app.linkpoint.viewer.security.BiometricGatePolicy
 import app.linkpoint.viewer.theme.DeviceHardwareTier
 import app.linkpoint.viewer.theme.UiEffectsPolicy
 import app.linkpoint.viewer.world.AntiAliasingMode
+import app.linkpoint.viewer.world.PersistedHudEntry
 import app.linkpoint.viewer.world.SsaoQuality
 import java.util.Locale
 import java.util.UUID
@@ -40,6 +54,8 @@ class Prefs(
     },
     defaultKeepWorldSceneInBackground: Boolean = deviceTierDefaults.keepWorldSceneInBackground,
     internal val secrets: SecretStore = SecretStore(sp),
+    internal val localeSp: SharedPreferences = sp,
+    private val defaultContext: Context? = null,
 ) {
     @Volatile
     var deviceTierDefaults: DeviceTierDefaults = deviceTierDefaults
@@ -77,10 +93,12 @@ class Prefs(
         defaultKeepWorldSceneInBackground: Boolean =
             deviceTierDefaults.keepWorldSceneInBackground && resolveDefaultKeepWorldSceneInBackground(context),
     ) : this(
-        sp = context.getSharedPreferences("linkpoint", Context.MODE_PRIVATE),
+        sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
         deviceTierDefaults = deviceTierDefaults,
         hardwareTier = hardwareTier,
         defaultKeepWorldSceneInBackground = defaultKeepWorldSceneInBackground,
+        localeSp = context.getSharedPreferences(LOCALE_PREFS_NAME, Context.MODE_PRIVATE),
+        defaultContext = context.applicationContext ?: context,
     )
 
     private val defaultUiEffectsEnabled: Boolean
@@ -105,6 +123,14 @@ class Prefs(
         get() = sp.getString("layout", "polished") ?: "polished"
         set(v) = sp.edit { putString("layout", v) }
 
+    var inventoryLayoutMode: String
+        get() = sp.getString(KEY_INVENTORY_LAYOUT_MODE, "list") ?: "list"
+        set(v) = sp.edit { putString(KEY_INVENTORY_LAYOUT_MODE, v) }
+
+    var inventoryRecentsStripCollapsed: Boolean
+        get() = sp.getBoolean(KEY_INVENTORY_RECENTS_STRIP_COLLAPSED, false)
+        set(v) = sp.edit { putBoolean(KEY_INVENTORY_RECENTS_STRIP_COLLAPSED, v) }
+
     /** Persisted version 1 custom theme JSON, or empty string when using a built-in palette directly. */
     var customThemeJson: String
         get() = sp.getString(KEY_CUSTOM_THEME_JSON, "") ?: ""
@@ -112,12 +138,22 @@ class Prefs(
             if (v.isBlank()) remove(KEY_CUSTOM_THEME_JSON) else putString(KEY_CUSTOM_THEME_JSON, v)
         }
 
-    /** Persisted BCP-47 language tag, or empty string for System default. */
+    /**
+     * Persisted BCP-47 language tag, or empty string for System default.
+     * Stored in the dedicated non-sensitive [LOCALE_PREFS_NAME] SharedPreferences file so
+     * Android Auto Backup and Device Transfer can restore language choice without backing up
+     * [PREFS_NAME].
+     */
     var appLanguageTag: String
-        get() = sp.getString(KEY_APP_LANGUAGE_TAG, "") ?: ""
-        set(v) = sp.edit {
-            putString(KEY_APP_LANGUAGE_TAG, v)
-            remove(KEY_APP_LOCALE_TAGS)
+        get() = readAndMigrateLocaleTag(localeSp, sp)
+        set(v) {
+            localeSp.edit { putString(KEY_APP_LANGUAGE_TAG, v) }
+            sp.edit {
+                if (localeSp !== sp) {
+                    remove(KEY_APP_LANGUAGE_TAG)
+                }
+                remove(KEY_APP_LOCALE_TAGS)
+            }
         }
 
     /** Read-only legacy BCP-47 language tags key kept only for one-time migration and backup fallback. */
@@ -146,6 +182,11 @@ class Prefs(
     var largeTypeEnabled: Boolean
         get() = sp.getBoolean("large_type_enabled", false)
         set(v) = sp.edit { putBoolean("large_type_enabled", v) }
+
+    /** Master gestures toggle; when disabled, chat triggers and explicit playback are muted while active gestures remain preserved. */
+    var gesturesEnabled: Boolean
+        get() = sp.getBoolean(KEY_GESTURES_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_GESTURES_ENABLED, v) }
     var gridKey: String
         get() {
             val stored = sp.getString("grid", "agni") ?: "agni"
@@ -332,6 +373,38 @@ class Prefs(
     var headTrackedSpatialAudio: Boolean
         get() = sp.getBoolean("head_tracked_spatial_audio", true)
         set(v) = sp.edit { putBoolean("head_tracked_spatial_audio", v) }
+    var soundRadarMode: app.linkpoint.viewer.audio.SoundRadarMode
+        get() = app.linkpoint.viewer.audio.SoundRadarMode.fromKey(
+            sp.getString("sound_radar_mode", app.linkpoint.viewer.audio.SoundRadarMode.AUTO_WHEN_MUTED.key),
+        )
+        set(v) = sp.edit { putString("sound_radar_mode", v.key) }
+    var spokenReadoutEnabled: Boolean
+        get() = sp.getBoolean("spoken_readout_enabled", false)
+        set(v) = sp.edit { putBoolean("spoken_readout_enabled", v) }
+    var spokenReadoutVolume: Float
+        get() = sp.getFloat("spoken_readout_volume", 0.85f).coerceIn(0f, 1f)
+        set(v) = sp.edit { putFloat("spoken_readout_volume", v.coerceIn(0f, 1f)) }
+    var spokenReadoutRate: Float
+        get() = sp.getFloat("spoken_readout_rate", 1.0f).coerceIn(0.5f, 2.0f)
+        set(v) = sp.edit { putFloat("spoken_readout_rate", v.coerceIn(0.5f, 2.0f)) }
+    var spokenReadoutHeadsetOnly: Boolean
+        get() = sp.getBoolean("spoken_readout_headset_only", true)
+        set(v) = sp.edit { putBoolean("spoken_readout_headset_only", v) }
+    var spokenReadoutLocalChat: Boolean
+        get() = sp.getBoolean("spoken_readout_local_chat", true)
+        set(v) = sp.edit { putBoolean("spoken_readout_local_chat", v) }
+    var spokenReadoutPrivateIm: Boolean
+        get() = sp.getBoolean("spoken_readout_private_im", true)
+        set(v) = sp.edit { putBoolean("spoken_readout_private_im", v) }
+    var spokenReadoutGroupChat: Boolean
+        get() = sp.getBoolean("spoken_readout_group_chat", false)
+        set(v) = sp.edit { putBoolean("spoken_readout_group_chat", v) }
+    var spokenReadoutRadarAlerts: Boolean
+        get() = sp.getBoolean("spoken_readout_radar_alerts", true)
+        set(v) = sp.edit { putBoolean("spoken_readout_radar_alerts", v) }
+    var spokenReadoutScriptDialogs: Boolean
+        get() = sp.getBoolean("spoken_readout_script_dialogs", true)
+        set(v) = sp.edit { putBoolean("spoken_readout_script_dialogs", v) }
     var voicePttEnabled: Boolean
         get() = sp.getBoolean("voice_ptt_enabled", false)
         set(v) = sp.edit { putBoolean("voice_ptt_enabled", v) }
@@ -350,6 +423,30 @@ class Prefs(
     var chatBarCommandLineEnabled: Boolean
         get() = sp.getBoolean("chat_bar_command_line_enabled", true)
         set(v) = sp.edit { putBoolean("chat_bar_command_line_enabled", v) }
+    var chatAutoReplaceEnabled: Boolean
+        get() = sp.getBoolean(KEY_CHAT_AUTO_REPLACE_ENABLED, false)
+        set(v) = sp.edit { putBoolean(KEY_CHAT_AUTO_REPLACE_ENABLED, v) }
+    var chatAutoReplaceListsXml: String?
+        get() = sp.getString(KEY_CHAT_AUTO_REPLACE_LISTS_XML, null)
+        set(v) = sp.edit {
+            if (v == null) {
+                remove(KEY_CHAT_AUTO_REPLACE_LISTS_XML)
+            } else {
+                putString(KEY_CHAT_AUTO_REPLACE_LISTS_XML, v)
+            }
+        }
+
+    fun loadChatAutoReplaceLists(): List<AutoReplaceList> {
+        val raw = chatAutoReplaceListsXml ?: return DefaultAutoReplaceLists.defaults()
+        return when (val parsed = AutoReplaceLlsdCodec.importFromXml(raw)) {
+            is AutoReplaceImportResult.Success -> parsed.lists
+            is AutoReplaceImportResult.Failure -> DefaultAutoReplaceLists.defaults()
+        }
+    }
+
+    fun saveChatAutoReplaceLists(lists: List<AutoReplaceList>) {
+        chatAutoReplaceListsXml = AutoReplaceLlsdCodec.exportToXml(lists)
+    }
     var customMusicUrl: String
         get() = sp.getString("custom_music_url", "") ?: ""
         set(v) = sp.edit { putString("custom_music_url", v.trim()) }
@@ -436,10 +533,38 @@ class Prefs(
         get() = sp.getBoolean("show_avatar_nameplates", true)
         set(v) = sp.edit { putBoolean("show_avatar_nameplates", v) }
 
+    /** Render 3D and minimap parcel property boundary lines (`ParcelOverlay` west/south flags). */
+    var showPropertyLines: Boolean
+        get() = sp.getBoolean("show_property_lines", false)
+        set(v) = sp.edit { putBoolean("show_property_lines", v) }
+
+    /** Tint 3D terrain and minimap parcels by land ownership category. */
+    var showLandOwners: Boolean
+        get() = sp.getBoolean("show_land_owners", false)
+        set(v) = sp.edit { putBoolean("show_land_owners", v) }
+
+    /** Visibility mode for 40m 3D parcel ban-line fences (`hide`, `collision`, `proximity`). */
+    var banLineMode: BanLineMode
+        get() = BanLineMode.byKey(sp.getString("ban_line_mode", BanLineMode.HIDE.key))
+        set(v) = sp.edit { putString("ban_line_mode", v.key) }
+
     /** Persisted manual toggle for the unified Privacy Shield (recording auto-activation is never persisted). */
     var privacyShieldManualEnabled: Boolean
         get() = sp.getBoolean(KEY_PRIVACY_SHIELD_MANUAL_ENABLED, false)
         set(v) = sp.edit { putBoolean(KEY_PRIVACY_SHIELD_MANUAL_ENABLED, v) }
+
+    /** Privacy toggle controlling Android AppSearch indexing of landmarks, friends, and outfits. */
+    var systemSearchIndexingEnabled: Boolean
+        get() = sp.getBoolean(KEY_SYSTEM_SEARCH_INDEXING_ENABLED, deviceTierDefaults.systemSearchIndexingEnabled)
+        set(v) = sp.edit { putBoolean(KEY_SYSTEM_SEARCH_INDEXING_ENABLED, v) }
+
+    /**
+     * Privacy toggle controlling whether allowlisted non-secret viewer settings are staged for
+     * Android Auto Backup and Device-to-Device Transfer. Manual SAF export/restore is unaffected.
+     */
+    var autoBackupSettingsEnabled: Boolean
+        get() = sp.getBoolean(KEY_AUTO_BACKUP_SETTINGS_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_AUTO_BACKUP_SETTINGS_ENABLED, v) }
 
     var antiAliasingMode: AntiAliasingMode
         get() = AntiAliasingMode.byKey(sp.getString("anti_aliasing_mode", deviceTierDefaults.antiAliasingModeKey))
@@ -575,11 +700,16 @@ class Prefs(
         private const val LOCAL_GRID_ACCESS_CODE = "local_grid_access_code"
         internal const val MCP_BEARER_TOKEN = "mcp_bearer_token"
         internal const val MCP_RELAY_TOKEN = "mcp_relay_token"
+        internal const val EXTERNAL_ROUTINE_TRIGGER_TOKEN = "external_routine_trigger_token"
         const val KEY_KEEP_WIFI_ON = "keep_wifi_on"
+        const val KEY_ANDROID_HANDOFF_ENABLED = "android_handoff_enabled"
+        const val KEY_LOCAL_HANDOFF_RELEASE_ENABLED = "local_handoff_release_enabled"
         const val KEY_CELLULAR_DATA_SAVER_MODE = "cellular_data_saver_mode"
         const val KEY_CELLULAR_DATA_SAVER_PRESET = "cellular_data_saver_preset"
         const val KEY_CELLULAR_DATA_BUDGET_MB = "cellular_data_budget_mb"
         const val KEY_VOICE_HANDHELD_SPEAKER_DEFAULT = "voice_handheld_speaker_default"
+        const val KEY_CHAT_AUTO_REPLACE_ENABLED = "chat_auto_replace_enabled"
+        const val KEY_CHAT_AUTO_REPLACE_LISTS_XML = "chat_auto_replace_lists_xml"
         const val KEY_GRAPHICS_AUTO_TIER_APPLIED = "graphics_auto_tier_applied_v1"
         const val KEY_ACCOUNT_MATURITY_RATING = "account_maturity_rating"
         const val KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX = "account_maturity_rating_v2_"
@@ -589,6 +719,7 @@ class Prefs(
         const val KEY_WORLD_MAP_SHOW_GENERAL_EVENTS = "world_map_show_general_events"
         const val KEY_WORLD_MAP_SHOW_MODERATE_EVENTS = "world_map_show_moderate_events"
         const val KEY_WORLD_MAP_SHOW_ADULT_EVENTS = "world_map_show_adult_events"
+        const val KEY_WORLD_MAP_SHOW_PHOTO_MEMORIES = "world_map_show_photo_memories"
         internal const val KEY_CONTACTS_LEGACY = "contacts"
         const val KEY_CONTACTS_V2_PREFIX = "contacts_v2_"
         internal const val KEY_RLVA_TRUSTED_OWNERS_LEGACY = "rlva_trusted_owners"
@@ -597,28 +728,50 @@ class Prefs(
         const val KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX = "lovense_trusted_owners_v2_"
         internal const val KEY_CHAT_TRANSLATION_AUTO_THREADS_LEGACY = "chat_translation_auto_threads"
         const val KEY_CHAT_TRANSLATION_AUTO_THREADS_V2_PREFIX = "chat_translation_auto_threads_v2_"
+        const val KEY_CHAT_AI_DIGEST_ENABLED = "chat_ai_digest_enabled"
+        const val KEY_CHAT_AI_SMART_REPLY_ENABLED = "chat_ai_smart_reply_enabled"
+        const val KEY_CHAT_AI_SMART_REPLY_AUTO_SEND = "chat_ai_smart_reply_auto_send"
+        const val KEY_CHAT_AI_DIGEST_UNREAD_THRESHOLD = "chat_ai_digest_unread_threshold"
+        const val KEY_CHAT_AI_WIFI_ONLY = "chat_ai_wifi_only"
+        const val KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX = "chat_ai_optout_threads_v1_"
+        const val KEY_MULTI_HUD_STATE_PREFIX = "multi_hud_state_"
         const val KEY_GROUP_CHAT_MUTE_RULES_PREFIX = "group_chat_mute_rules_v1_"
+        const val PREFS_NAME = "linkpoint"
+        const val LOCALE_PREFS_NAME = "locale_prefs"
         const val KEY_APP_LANGUAGE_TAG = "app_language_tag"
         const val KEY_CUSTOM_THEME_JSON = "custom_theme_v1"
+        const val KEY_INVENTORY_LAYOUT_MODE = "inventory_layout_mode"
+        const val KEY_INVENTORY_RECENTS_STRIP_COLLAPSED = "inventory_recents_strip_collapsed"
         const val KEY_APP_LOCALE_TAGS = "app_locale_tags"
         const val KEY_APP_LOCALE_MIGRATED_TO_PLATFORM = "app_locale_migrated_to_platform"
         const val KEY_BIOMETRIC_PAYMENT_CONFIRM = "biometric_payment_confirm_enabled"
         const val KEY_BIOMETRIC_PAYMENT_THRESHOLD = "biometric_payment_threshold_linden"
         const val KEY_PRIVACY_SHIELD_MANUAL_ENABLED = "privacy_shield_manual_enabled"
+        const val KEY_SYSTEM_SEARCH_INDEXING_ENABLED = "system_search_indexing_enabled"
+        const val KEY_AUTO_BACKUP_SETTINGS_ENABLED = "auto_backup_settings_enabled"
+        const val KEY_GESTURES_ENABLED = "gestures_enabled"
         const val KEY_BIOMETRIC_SAVED_ACCOUNT_UNLOCK = "biometric_saved_account_unlock_enabled"
         const val KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX = "linden_spend_guardrails_v1_"
-        const val KEY_AUTOMATION_CUSTOM_ROUTINES = "automation_custom_routines_v1"
-        const val KEY_AUTOMATION_RULES = "automation_rules_v1"
+        internal const val KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY = "automation_custom_routines_v1"
+        const val KEY_AUTOMATION_CUSTOM_ROUTINES = KEY_AUTOMATION_CUSTOM_ROUTINES_LEGACY
+        const val KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX = "automation_custom_routines_v2_"
+        internal const val KEY_AUTOMATION_RULES_LEGACY = "automation_rules_v1"
+        const val KEY_AUTOMATION_RULES = KEY_AUTOMATION_RULES_LEGACY
+        const val KEY_AUTOMATION_RULES_V2_PREFIX = "automation_rules_v2_"
         internal const val KEY_NOTIFY_IM_GROUP_LEGACY = "notify_im_group"
         internal const val KEY_NOTIFY_IM_GROUP_MIGRATED = "notify_im_group_migrated"
         internal const val KEY_NOTIFY_RADAR_IMPORTANCE_MIGRATED = "notify_radar_importance_migrated"
+        internal const val KEY_SERVER_DM_HISTORY_SYNC_ENABLED = "server_dm_history_sync_enabled"
         internal const val KEY_NOTIFY_PRIVATE_IM = "notify_private_im"
         internal const val KEY_NOTIFY_GROUP_CHAT = "notify_group_chat"
         internal const val KEY_NOTIFY_LOCAL_CHAT = "notify_local_chat"
+        internal const val KEY_SCRIPT_DEBUG_MIRROR_LOCAL_CHAT = "script_debug_mirror_local_chat"
+        internal const val KEY_SCRIPT_DEBUG_CLEAR_ON_CLOSE = "script_debug_clear_on_close"
         internal const val KEY_NOTIFY_INVENTORY_OFFERS = "notify_inventory_offers"
         internal const val KEY_NOTIFY_WORLD_ALERTS = "notify_world_alerts"
         internal const val KEY_NOTIFY_RADAR_ALERTS = "notify_radar_alerts"
         internal const val KEY_NOTIFY_MCP_APPROVALS = "notify_mcp_approvals"
+        internal const val KEY_NOTIFY_EVENT_REMINDERS = "notify_event_reminders"
         internal const val KEY_NOTIFY_INCOMING_VOICE_CALLS = "notify_incoming_voice_calls"
         internal const val KEY_NOTIFY_MISSED_VOICE_CALLS = "notify_missed_voice_calls"
         internal const val KEY_NOTIFY_APP_UPDATES = "notify_app_updates"
@@ -647,10 +800,23 @@ class Prefs(
         internal const val KEY_KEYWORD_ALERTS_HIGHLIGHT_STYLE = "keyword_alerts_highlight_style"
         internal const val KEY_CACHED_GPU_RENDERER = "cached_gpu_renderer"
         internal const val KEY_CACHED_GPU_RENDERER_FINGERPRINT = "cached_gpu_renderer_fingerprint"
+        internal const val KEY_VULKAN_AUTO_FALLBACK_FINGERPRINT = "vulkan_auto_fallback_fingerprint"
         internal const val KEY_RENDER_ATTEMPT_MARKER = "render_attempt_in_progress"
+        internal const val KEY_RENDER_CRASH_RECOVERY_NOTICE = "render_crash_recovery_notice"
         internal const val KEY_OUTFIT_PINNED_PREFIX = "outfit_pinned_v1_"
         const val KEY_CONTACT_SETS_V1_PREFIX = "contact_sets_v1_"
+        const val KEY_RECENT_PEOPLE_V1_PREFIX = "recent_people_v1_"
         internal const val KEY_OUTFIT_METADATA_PREFIX = "outfit_metadata_v1_"
+        const val KEY_FAVORITES_ORDER_V1_PREFIX = "favorites_order_v1_"
+        const val KEY_BUG_UPLOAD_ENDPOINT = "bug_upload_endpoint"
+        const val KEY_BUILD_GRID_FRAME = "build_grid_frame"
+        const val KEY_BUILD_GRID_SNAP_ENABLED = "build_grid_snap_enabled"
+        const val KEY_BUILD_GRID_UNIT_METERS = "build_grid_unit_meters"
+        const val KEY_BUILD_GRID_SNAP_SUB_UNITS = "build_grid_snap_sub_units"
+        const val KEY_BUILD_GRID_ROTATION_STEP_DEG = "build_grid_rotation_step_deg"
+        const val KEY_BUILD_GRID_DECIMAL_PRECISION = "build_grid_decimal_precision"
+        const val KEY_BUILD_STRETCH_BOTH_SIDES = "build_stretch_both_sides"
+        const val KEY_BUILD_STRETCH_TEXTURES = "build_stretch_textures"
 
         /** Tri-state notification tone sentinel representing an explicitly silent channel. */
         const val NOTIFICATION_TONE_SILENT = "silent"
@@ -668,7 +834,7 @@ class Prefs(
         ): Boolean = !isLowRamDevice && (totalMemBytes <= 0L || totalMemBytes >= KEEP_WORLD_IN_BACKGROUND_MIN_RAM_BYTES)
 
         fun resolveDefaultKeepWorldSceneInBackground(context: Context): Boolean {
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+            val am = context.getSystemService(ActivityManager::class.java) ?: return true
             val memInfo = ActivityManager.MemoryInfo()
             am.getMemoryInfo(memInfo)
             return resolveDefaultKeepWorldSceneInBackground(
@@ -693,14 +859,69 @@ class Prefs(
             }
         }
 
-        fun readAppLanguageTag(context: Context): String {
-            val sp = context.getSharedPreferences("linkpoint", Context.MODE_PRIVATE)
-            val canonical = sp.getString(KEY_APP_LANGUAGE_TAG, "").orEmpty()
-            if (canonical.isNotBlank()) {
-                return app.linkpoint.viewer.locale.AppLocaleController.normalizeStoredTag(canonical)
+        internal fun readAndMigrateLocaleTag(
+            localeSp: SharedPreferences,
+            legacySp: SharedPreferences,
+        ): String {
+            if (localeSp.contains(KEY_APP_LANGUAGE_TAG)) {
+                return localeSp.getString(KEY_APP_LANGUAGE_TAG, "") ?: ""
             }
-            val legacy = sp.getString(KEY_APP_LOCALE_TAGS, "").orEmpty()
-            return app.linkpoint.viewer.locale.AppLocaleController.normalizeStoredTag(legacy)
+            if (localeSp === legacySp) {
+                return ""
+            }
+            val legacyCanonical = legacySp.getString(KEY_APP_LANGUAGE_TAG, "").orEmpty()
+            val legacyRaw = legacyCanonical.ifBlank {
+                legacySp.getString(KEY_APP_LOCALE_TAGS, "").orEmpty()
+            }
+            if (legacyRaw.isNotBlank()) {
+                val migrated = app.linkpoint.viewer.locale.AppLocaleController.normalizeStoredTag(legacyRaw)
+                localeSp.edit { putString(KEY_APP_LANGUAGE_TAG, migrated) }
+                legacySp.edit {
+                    remove(KEY_APP_LANGUAGE_TAG)
+                    remove(KEY_APP_LOCALE_TAGS)
+                }
+                return migrated
+            }
+            return ""
+        }
+
+        fun readAppLanguageTag(context: Context): String {
+            val localeSp = context.getSharedPreferences(LOCALE_PREFS_NAME, Context.MODE_PRIVATE)
+            val legacySp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val tag = readAndMigrateLocaleTag(localeSp, legacySp)
+            return app.linkpoint.viewer.locale.AppLocaleController.normalizeStoredTag(tag)
+        }
+
+        fun countAffectedSavedAccountsForCustomGrid(
+            grid: Grid,
+            customGrids: List<Grid>,
+            savedAccounts: List<SavedAccountProfile>,
+        ): Int {
+            val cleanKey = grid.key.trim().lowercase(Locale.ROOT)
+            if (cleanKey.isEmpty()) return 0
+            val gridScope = GridCacheKey.fromGrid(grid)
+            val remainingCustomGrids = customGrids.filterNot { it.key.trim().lowercase(Locale.ROOT) == cleanKey }
+            val gridScopeInUse = remainingCustomGrids.any { GridCacheKey.fromGrid(it) == gridScope } ||
+                Grid.ALL.any { GridCacheKey.fromGrid(it) == gridScope }
+            return savedAccounts.count { profile ->
+                val profileGrid = profile.gridKey.trim().lowercase(Locale.ROOT)
+                if (gridScopeInUse) {
+                    profileGrid == cleanKey && cleanKey != gridScope
+                } else {
+                    val profileCanonical = when {
+                        profileGrid.isEmpty() || profileGrid == GridCacheKey.DEFAULT -> GridCacheKey.DEFAULT
+
+                        else -> customGrids.firstOrNull { it.key.trim().lowercase(Locale.ROOT) == profileGrid }
+                            ?.let { GridCacheKey.fromGrid(it) }
+                            ?: if (customGrids.any { GridCacheKey.fromGrid(it) == profileGrid }) {
+                                profileGrid
+                            } else {
+                                GridCacheKey.fromIdentity(profileGrid)
+                            }
+                    }
+                    profileGrid == cleanKey || profileCanonical == gridScope
+                }
+            }
         }
     }
 
@@ -709,7 +930,14 @@ class Prefs(
 
     fun addCustomGrid(grid: Grid): List<Grid> {
         val normalizedUrl = runCatching { LoginClient.normalizeLoginUri(grid.loginUrl) }.getOrDefault(grid.loginUrl)
-        val updated = loadCustomGrids().filterNot { it.key == grid.key || it.loginUrl == normalizedUrl } + grid
+        val normalizedGrid = if (normalizedUrl != grid.loginUrl) grid.copy(loginUrl = normalizedUrl) else grid
+        val incomingKey = normalizedGrid.key.trim().lowercase(Locale.US)
+        val incomingScope = GridCacheKey.fromGrid(normalizedGrid)
+        val updated = loadCustomGrids().filterNot {
+            it.key.trim().lowercase(Locale.US) == incomingKey ||
+                (normalizedUrl.isNotEmpty() && it.loginUrl == normalizedUrl) ||
+                GridCacheKey.fromGrid(it) == incomingScope
+        } + normalizedGrid
         saveCustomGrids(updated)
         return loadCustomGrids()
     }
@@ -722,23 +950,45 @@ class Prefs(
         val removed = existing.firstOrNull { it.key.trim().lowercase(Locale.US) == cleanKey }
         val updated = existing.filterNot { it.key.trim().lowercase(Locale.US) == cleanKey }
         val gridScope = if (removed != null) GridCacheKey.fromGrid(removed) else GridCacheKey.fromIdentity(cleanKey)
+        val gridScopeInUse = updated.any { GridCacheKey.fromGrid(it) == gridScope } ||
+            Grid.ALL.any { GridCacheKey.fromGrid(it) == gridScope }
         val scopes = buildSet {
-            add(gridScope)
-            add(GridCacheKey.fromIdentity(cleanKey))
-            add(ChatLogStore.sanitizeKey(cleanKey))
+            if (!gridScopeInUse) {
+                add(gridScope)
+            }
+            val keyScope = GridCacheKey.fromIdentity(cleanKey)
+            if (!gridScopeInUse || keyScope != gridScope) {
+                add(keyScope)
+            }
+            val legacyKeyScope = ChatLogStore.sanitizeKey(cleanKey)
+            if (!gridScopeInUse || legacyKeyScope != gridScope) {
+                add(legacyKeyScope)
+            }
         }
         val mfaPrefixes = buildSet {
-            add(AccountKey.mfaCustomPrefix(cleanKey))
-            add(AccountKey.mfaCustomPrefix(gridScope))
+            if (!gridScopeInUse || cleanKey != gridScope) {
+                add(AccountKey.mfaCustomPrefix(cleanKey))
+            }
+            if (!gridScopeInUse) {
+                add(AccountKey.mfaCustomPrefix(gridScope))
+            }
         }
         val pwdPrefixes = buildSet {
-            add(AccountKey.passwordCustomPrefix(cleanKey))
-            add(AccountKey.passwordCustomPrefix(gridScope))
+            if (!gridScopeInUse || cleanKey != gridScope) {
+                add(AccountKey.passwordCustomPrefix(cleanKey))
+            }
+            if (!gridScopeInUse) {
+                add(AccountKey.passwordCustomPrefix(gridScope))
+            }
         }
         val tosExactKeys = buildSet {
-            add("tos_accepted_$cleanKey")
-            add("tos_accepted_$gridScope")
-            if (rawTrimmed.isNotEmpty()) add("tos_accepted_$rawTrimmed")
+            if (!gridScopeInUse || cleanKey != gridScope) {
+                add("tos_accepted_$cleanKey")
+                if (rawTrimmed.isNotEmpty()) add("tos_accepted_$rawTrimmed")
+            }
+            if (!gridScopeInUse) {
+                add("tos_accepted_$gridScope")
+            }
         }
         val matchingKeys = sp.all.keys.filter { storedKey ->
             mfaPrefixes.any { storedKey.startsWith(it) } ||
@@ -749,11 +999,14 @@ class Prefs(
                 matchesFixedSuffixScopedKey(storedKey, "notifications_", scopes) ||
                 matchesFixedSuffixScopedKey(storedKey, "cached_favorites_", scopes) ||
                 matchesFixedSuffixScopedKey(storedKey, "avatar_hover_z_", scopes) ||
+                matchesFixedSuffixScopedKey(storedKey, KEY_MULTI_HUD_STATE_PREFIX, scopes) ||
                 matchesAccountScopedKey(storedKey, "ao_profile_", scopes) ||
                 matchesAccountScopedKey(storedKey, "asset_blacklist_v1_", scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_OUTFIT_PINNED_PREFIX, scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_CONTACT_SETS_V1_PREFIX, scopes) ||
+                matchesAccountScopedKey(storedKey, KEY_RECENT_PEOPLE_V1_PREFIX, scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_OUTFIT_METADATA_PREFIX, scopes) ||
+                matchesAccountScopedKey(storedKey, KEY_FAVORITES_ORDER_V1_PREFIX, scopes) ||
                 matchesAccountScopedKey(storedKey, KEY_LINDEN_SPEND_GUARDRAILS_V1_PREFIX, scopes) ||
                 scopes.any { scope ->
                     storedKey == "recent_teleports_$scope" ||
@@ -762,17 +1015,24 @@ class Prefs(
                         storedKey == "${KEY_RLVA_TRUSTED_OWNERS_V2_PREFIX}$scope" ||
                         storedKey == "${KEY_LOVENSE_TRUSTED_OWNERS_V2_PREFIX}$scope" ||
                         storedKey == "${KEY_CHAT_TRANSLATION_AUTO_THREADS_V2_PREFIX}$scope" ||
+                        storedKey == "${KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$scope" ||
                         storedKey == "${KEY_GROUP_CHAT_MUTE_RULES_PREFIX}$scope" ||
-                        storedKey == "${KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX}$scope"
+                        storedKey == "${KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX}$scope" ||
+                        storedKey == "${KEY_AUTOMATION_CUSTOM_ROUTINES_V2_PREFIX}$scope" ||
+                        storedKey == "${KEY_AUTOMATION_RULES_V2_PREFIX}$scope"
                 }
         }
         val currentSavedAccounts = loadSavedAccounts()
         val filteredSavedAccounts = currentSavedAccounts.filterNot { profile ->
             val profileGrid = profile.gridKey.trim().lowercase(Locale.US)
-            profileGrid == cleanKey || canonicalGridCacheKey(profileGrid, existing) == gridScope
+            if (gridScopeInUse) {
+                profileGrid == cleanKey && cleanKey != gridScope
+            } else {
+                profileGrid == cleanKey || canonicalGridCacheKey(profileGrid, existing) == gridScope
+            }
         }
         val savedAccountsChanged = filteredSavedAccounts.size != currentSavedAccounts.size
-        val resetGrid = gridKey.trim().lowercase(Locale.US) == cleanKey
+        val resetGrid = gridKey.trim().lowercase(Locale.US) == cleanKey && (!gridScopeInUse || cleanKey != gridScope)
         sp.edit {
             putString("custom_grids", Grid.encodeCustomList(updated))
             if (savedAccountsChanged) {
@@ -785,7 +1045,7 @@ class Prefs(
                 putString("grid", Grid.AGNI.key)
             }
         }
-        if (resetGrid || activeGridCacheKey == gridScope) {
+        if (resetGrid || (!gridScopeInUse && activeGridCacheKey == gridScope)) {
             activeGridCacheKey = GridCacheKey.fromGrid(Grid.AGNI)
         }
         return updated
@@ -1063,6 +1323,7 @@ class Prefs(
             putBoolean("predictive_texture_preloading", s.predictiveTexturePreloading)
             putBoolean("aurora_god_rays_enabled", s.auroraGodRaysEnabled)
             putBoolean("aurora_sky_enabled", s.auroraSkyEnabled)
+            putBoolean("pbr_materials_enabled", s.pbrMaterialsEnabled)
         }
     }
 
@@ -1085,6 +1346,15 @@ class Prefs(
     fun saveCameraBookmarks(bookmarks: List<app.linkpoint.core.scene.CameraBookmark>) {
         sp.edit {
             putString("camera_bookmarks_v1", CameraBookmarkCodec.encode(bookmarks))
+        }
+    }
+
+    /** Saved Phototools multi-keyframe camera rails (versioned JSON, bounded to 20 entries). */
+    fun loadCameraRails(): List<app.linkpoint.core.scene.CameraRail> = app.linkpoint.core.scene.CameraRailCodec.decode(sp.getString("camera_rails_v1", null))
+
+    fun saveCameraRails(rails: List<app.linkpoint.core.scene.CameraRail>) {
+        sp.edit {
+            putString("camera_rails_v1", app.linkpoint.core.scene.CameraRailCodec.encode(rails))
         }
     }
 
@@ -1145,6 +1415,11 @@ class Prefs(
         get() = sp.getBoolean("handheld_gyro_enabled", false)
         set(v) = sp.edit { putBoolean("handheld_gyro_enabled", v) }
 
+    /** Expand camera zoom range up to 496m and bypass simulator constraint planes while keeping RLVa limits (default off). */
+    var disableCameraConstraints: Boolean
+        get() = sp.getBoolean("disable_camera_constraints", false)
+        set(v) = sp.edit { putBoolean("disable_camera_constraints", v) }
+
     /** Serialized editable keyboard & game controller InputConfig. */
     var inputConfigRaw: String?
         get() = sp.getString("input_config_v1", null)
@@ -1170,12 +1445,12 @@ class Prefs(
      * when unset, while permitting explicit user overrides or clearing to disable upload.
      */
     var bugUploadEndpoint: String
-        get() = if (!sp.contains("bug_upload_endpoint")) {
+        get() = if (!sp.contains(KEY_BUG_UPLOAD_ENDPOINT)) {
             app.linkpoint.viewer.BuildConfig.BUG_REPORT_ENDPOINT
         } else {
-            sp.getString("bug_upload_endpoint", "") ?: ""
+            sp.getString(KEY_BUG_UPLOAD_ENDPOINT, "") ?: ""
         }
-        set(v) = sp.edit { putString("bug_upload_endpoint", v) }
+        set(v) = sp.edit { putString(KEY_BUG_UPLOAD_ENDPOINT, v) }
 
     /** Tag of a GitHub release the user chose to skip ("" = none). A newer release has a different tag and still pops up. */
     var updateSkippedTag: String
@@ -1247,10 +1522,36 @@ class Prefs(
         get() = sp.getBoolean("show_render_stats", false)
         set(v) = sp.edit { putBoolean("show_render_stats", v) }
 
-    /** Hide own avatar and worn body attachments when camera is in Mouselook mode. */
+    /** Unified in-world Lag Meter pill and expandable Statistics HUD toggled from World Tools. */
+    var showLagMeter: Boolean
+        get() = sp.getBoolean("show_lag_meter", false)
+        set(v) = sp.edit { putBoolean("show_lag_meter", v) }
+
+    /** Controls self avatar and attachment visibility when camera is in Mouselook mode. */
+    var mouselookSelfVisibility: MouselookSelfVisibility
+        get() {
+            val raw = sp.getString("mouselook_self_visibility", null)
+            if (raw != null) return MouselookSelfVisibility.fromKey(raw)
+            if (sp.contains("hide_self_in_mouselook")) {
+                return if (sp.getBoolean("hide_self_in_mouselook", true)) {
+                    MouselookSelfVisibility.HIDE_ALL
+                } else {
+                    MouselookSelfVisibility.SHOW_ALL
+                }
+            }
+            return MouselookSelfVisibility.HIDE_ALL
+        }
+        set(v) = sp.edit {
+            putString("mouselook_self_visibility", v.storageKey)
+            putBoolean("hide_self_in_mouselook", v != MouselookSelfVisibility.SHOW_ALL)
+        }
+
+    /** Legacy boolean accessor kept for backward compatibility; prefer [mouselookSelfVisibility]. */
     var hideSelfInMouselook: Boolean
-        get() = sp.getBoolean("hide_self_in_mouselook", true)
-        set(v) = sp.edit { putBoolean("hide_self_in_mouselook", v) }
+        get() = mouselookSelfVisibility != MouselookSelfVisibility.SHOW_ALL
+        set(v) {
+            mouselookSelfVisibility = if (v) MouselookSelfVisibility.HIDE_ALL else MouselookSelfVisibility.SHOW_ALL
+        }
 
     /**
      * ID of the latest unacknowledged fatal/native crash report awaiting user review on LoginScreen.
@@ -1340,9 +1641,9 @@ class Prefs(
 
     /**
      * Purges ephemeral per-grid session caches (`mute_raw_*`, `mute_crc_*`, `last_mute_crc`,
-     * `notifications_*`, `cached_favorites_*`, `recent_teleports_*`) for [gridCacheKey] only
-     * (covering both canonical and legacy key variants) while preserving shared app preferences,
-     * credentials, ToS flags, and user-authored settings.
+     * `notifications_*`, `cached_favorites_*`, `outfit_metadata_v1_*`, `recent_teleports_*`) for
+     * [gridCacheKey] only (covering both canonical and legacy key variants) while preserving
+     * shared app preferences, credentials, ToS flags, and user-authored settings.
      */
     fun clearGridSessionCaches(gridCacheKey: String) {
         val customGrids = loadCustomGrids()
@@ -1370,6 +1671,7 @@ class Prefs(
                 matchesFixedSuffixScopedKey(storedKey, "mute_crc_", scopes) ||
                 matchesFixedSuffixScopedKey(storedKey, "notifications_", scopes) ||
                 matchesFixedSuffixScopedKey(storedKey, "cached_favorites_", scopes) ||
+                matchesAccountScopedKey(storedKey, KEY_OUTFIT_METADATA_PREFIX, scopes) ||
                 scopes.any { scope ->
                     storedKey == "recent_teleports_$scope" ||
                         storedKey == "${KEY_ACCOUNT_MATURITY_RATING_V2_PREFIX}$scope"
@@ -1412,8 +1714,9 @@ class Prefs(
 
     /**
      * Purges ephemeral session caches (`mute_raw_*`, `mute_crc_*`, `last_mute_crc`,
-     * `notifications_*`, `cached_favorites_*`, `recent_teleports_*`) across ALL grids while
-     * preserving shared app preferences, credentials, ToS flags, and user-authored settings.
+     * `notifications_*`, `cached_favorites_*`, `outfit_metadata_v1_*`, `recent_teleports_*`)
+     * across ALL grids while preserving shared app preferences, credentials, ToS flags, and
+     * user-authored settings.
      */
     fun clearAllGridSessionCaches() {
         val keysToRemove = sp.all.keys.filter { storedKey ->
@@ -1424,6 +1727,7 @@ class Prefs(
                 storedKey.startsWith("mute_crc_") ||
                 storedKey.startsWith("notifications_") ||
                 storedKey.startsWith("cached_favorites_") ||
+                storedKey.startsWith(KEY_OUTFIT_METADATA_PREFIX) ||
                 storedKey.startsWith("recent_teleports_")
         }
         if (keysToRemove.isEmpty()) return
@@ -1534,6 +1838,16 @@ class Prefs(
         get() = sp.getBoolean(KEY_NOTIFY_LOCAL_CHAT, false)
         set(v) = sp.edit { putBoolean(KEY_NOTIFY_LOCAL_CHAT, v) }
 
+    /** Duplicate incoming `CHAT_TYPE_DEBUG_MSG` (`chatType == 6`) script errors into local chat as well as the Script Debug console. */
+    var scriptDebugMirrorToLocalChat: Boolean
+        get() = sp.getBoolean(KEY_SCRIPT_DEBUG_MIRROR_LOCAL_CHAT, false)
+        set(v) = sp.edit { putBoolean(KEY_SCRIPT_DEBUG_MIRROR_LOCAL_CHAT, v) }
+
+    /** Clear stored script debug entries automatically when closing the Script Debug console sheet. */
+    var scriptDebugClearOnClose: Boolean
+        get() = sp.getBoolean(KEY_SCRIPT_DEBUG_CLEAR_ON_CLOSE, false)
+        set(v) = sp.edit { putBoolean(KEY_SCRIPT_DEBUG_CLEAR_ON_CLOSE, v) }
+
     /** Post notifications for incoming inventory offers while backgrounded. */
     var notifyInventoryOffers: Boolean
         get() = sp.getBoolean(KEY_NOTIFY_INVENTORY_OFFERS, true)
@@ -1553,6 +1867,11 @@ class Prefs(
     var notifyMcpApprovals: Boolean
         get() = sp.getBoolean(KEY_NOTIFY_MCP_APPROVALS, true)
         set(v) = sp.edit { putBoolean(KEY_NOTIFY_MCP_APPROVALS, v) }
+
+    /** Play foreground chimes and post background notifications for scheduled event reminders. */
+    var notifyEventReminders: Boolean
+        get() = sp.getBoolean(KEY_NOTIFY_EVENT_REMINDERS, true)
+        set(v) = sp.edit { putBoolean(KEY_NOTIFY_EVENT_REMINDERS, v) }
 
     /** Emit radar presence alerts when avatars enter or leave 20m Say chat range. */
     var radarAlertChatRange: Boolean
@@ -1608,6 +1927,11 @@ class Prefs(
     var microphonePermissionRequested: Boolean
         get() = sp.getBoolean("microphone_permission_requested", false)
         set(v) = sp.edit { putBoolean("microphone_permission_requested", v) }
+
+    /** Whether Android CAMERA runtime permission has already been requested once. */
+    var cameraPermissionRequested: Boolean
+        get() = sp.getBoolean("camera_permission_requested", false)
+        set(v) = sp.edit { putBoolean("camera_permission_requested", v) }
 
     /**
      * Tri-state notification tone selection for [channelId]:
@@ -1810,6 +2134,19 @@ class Prefs(
         get() = sp.getBoolean(KEY_KEEP_WIFI_ON, true)
         set(v) = sp.edit { putBoolean(KEY_KEEP_WIFI_ON, v) }
 
+    /** Android 17 Handoff (Continue On) support for transferring session navigation to nearby devices. */
+    var androidHandoffEnabled: Boolean
+        get() = sp.getBoolean(KEY_ANDROID_HANDOFF_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_ANDROID_HANDOFF_ENABLED, v) }
+
+    /**
+     * Opt-in local-network session release over NsdManager/mDNS during Android 17 Handoff.
+     * Defaults to false until the user explicitly opts in.
+     */
+    var localHandoffReleaseEnabled: Boolean
+        get() = sp.getBoolean(KEY_LOCAL_HANDOFF_RELEASE_ENABLED, false)
+        set(v) = sp.edit { putBoolean(KEY_LOCAL_HANDOFF_RELEASE_ENABLED, v) }
+
     /** World Map overlay: show people dots (nearby avatars & remote AGENT_LOCATIONS, default on). */
     var worldMapShowPeople: Boolean
         get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_PEOPLE, true)
@@ -1840,6 +2177,11 @@ class Prefs(
         get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_ADULT_EVENTS, false)
         set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_ADULT_EVENTS, v) }
 
+    /** World Map overlay: show Photo Memories pins from the local snapshot journal (default on). */
+    var worldMapShowPhotoMemories: Boolean
+        get() = sp.getBoolean(KEY_WORLD_MAP_SHOW_PHOTO_MEMORIES, true)
+        set(v) = sp.edit { putBoolean(KEY_WORLD_MAP_SHOW_PHOTO_MEMORIES, v) }
+
     /** Keep the 3D Filament scene parked in memory when switching to Chat, Map, or other tabs. */
     var keepWorldSceneInBackground: Boolean
         get() = sp.getBoolean("keep_world_scene_in_background", effectiveDefaultKeepWorldSceneInBackground)
@@ -1859,7 +2201,10 @@ class Prefs(
     var renderEngineBackendKey: String
         get() = sp.getString("render_engine_backend", app.linkpoint.viewer.world.RenderEngineBackend.DEFAULT.key)
             ?: app.linkpoint.viewer.world.RenderEngineBackend.DEFAULT.key
-        set(v) = sp.edit {
+
+        // Synchronous commit so explicit renderer selections survive an immediate device reboot.
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) = sp.edit(commit = true) {
             putString("render_engine_backend", app.linkpoint.viewer.world.RenderEngineBackend.byKey(v).key)
         }
 
@@ -1867,9 +2212,17 @@ class Prefs(
     var filamentGraphicsApiKey: String
         get() = sp.getString("filament_graphics_api", app.linkpoint.viewer.world.FilamentGraphicsApi.DEFAULT.key)
             ?: app.linkpoint.viewer.world.FilamentGraphicsApi.DEFAULT.key
-        set(v) = sp.edit {
+
+        // Synchronous commit so explicit graphics API selections (e.g. Vulkan) survive an immediate device reboot.
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) = sp.edit(commit = true) {
             putString("filament_graphics_api", app.linkpoint.viewer.world.FilamentGraphicsApi.byKey(v).key)
         }
+
+    /** Enable glTF 2.0 PBR materials and PBR terrain layers (tier default: off on CONSTRAINED, on otherwise; auto-disabled on Filament Vulkan < 1.2). */
+    var pbrMaterialsEnabled: Boolean
+        get() = sp.getBoolean("pbr_materials_enabled", deviceTierDefaults.pbrMaterialsEnabled)
+        set(v) = sp.edit { putBoolean("pbr_materials_enabled", v) }
 
     /**
      * Crash-recovery marker for an in-flight Filament engine attempt, encoded by
@@ -1888,6 +2241,25 @@ class Prefs(
             if (v.isEmpty()) remove(KEY_RENDER_ATTEMPT_MARKER) else putString(KEY_RENDER_ATTEMPT_MARKER, v)
         }
 
+    /**
+     * Persisted notice recording that crash-recovery auto-reverted a Filament attempt to
+     * OpenGL ES (encoded via `RenderBackendProbe.encodeCrashRecoveryNotice`). Survives
+     * subsequent app restarts and device reboots until the user explicitly dismisses the
+     * notice, selects a renderer/API, or retries Filament/Vulkan in Graphics Settings.
+     */
+    var renderCrashRecoveryNotice: String
+        get() = sp.getString(KEY_RENDER_CRASH_RECOVERY_NOTICE, "") ?: ""
+
+        // Synchronous commit so the crash-recovery explanation survives immediate restarts/reboots.
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) = sp.edit(commit = true) {
+            if (v.isEmpty()) {
+                remove(KEY_RENDER_CRASH_RECOVERY_NOTICE)
+            } else {
+                putString(KEY_RENDER_CRASH_RECOVERY_NOTICE, v)
+            }
+        }
+
     /** Cached EGL `GL_RENDERER` string probed on this device, invalidated when `Build.FINGERPRINT` changes. */
     var cachedGpuRenderer: String
         get() = sp.getString(KEY_CACHED_GPU_RENDERER, "") ?: ""
@@ -1897,6 +2269,26 @@ class Prefs(
     var cachedGpuRendererFingerprint: String
         get() = sp.getString(KEY_CACHED_GPU_RENDERER_FINGERPRINT, "") ?: ""
         set(v) = sp.edit { putString(KEY_CACHED_GPU_RENDERER_FINGERPRINT, v) }
+
+    /**
+     * `Build.FINGERPRINT` recorded when a previous process exited with a native Filament Vulkan
+     * crash (for example, Filament 1.82.0's `CommandBufferAgeCounter` panic after a Vulkan queue
+     * submit failure). While this matches the current `Build.FINGERPRINT`, `FilamentGraphicsApi.AUTO`
+     * falls back to Filament OpenGL ES instead of crash-looping; an Android OS/driver update
+     * automatically clears the latch.
+     */
+    var vulkanAutoFallbackFingerprint: String
+        get() = sp.getString(KEY_VULKAN_AUTO_FALLBACK_FINGERPRINT, "") ?: ""
+
+        // Synchronous commit so the fallback latch survives immediate restarts.
+        @android.annotation.SuppressLint("ApplySharedPref")
+        set(v) = sp.edit(commit = true) {
+            if (v.isEmpty()) {
+                remove(KEY_VULKAN_AUTO_FALLBACK_FINGERPRINT)
+            } else {
+                putString(KEY_VULKAN_AUTO_FALLBACK_FINGERPRINT, v)
+            }
+        }
 
     /** Sun/moon radial god rays shader pass toggle. */
     var auroraGodRaysEnabled: Boolean
@@ -1932,6 +2324,13 @@ class Prefs(
     var auroraProgressiveAvatarStreaming: Boolean
         get() = sp.getBoolean("aurora_progressive_avatar_streaming", true)
         set(v) = sp.edit { putBoolean("aurora_progressive_avatar_streaming", v) }
+
+    /** Stylized loading silhouette & feet-up reveal presentation mode for streaming avatars. */
+    var auroraAvatarLoadingSilhouetteMode: app.linkpoint.core.env.AvatarLoadingSilhouetteMode
+        get() = app.linkpoint.core.env.AvatarLoadingSilhouetteMode.fromPrefKey(
+            sp.getString("aurora_avatar_loading_silhouette_mode", null),
+        )
+        set(v) = sp.edit { putString("aurora_avatar_loading_silhouette_mode", v.prefKey) }
 
     /** Saved quick hover-height offset in meters (`-2.00..+2.00`) per avatar UUID, scoped per grid. */
     fun avatarHoverHeight(avatarId: UUID, gridScope: String = activeGridCacheKey): Float {
@@ -2003,10 +2402,53 @@ class Prefs(
             }
         }
 
+    /**
+     * Saved per-HUD scale, pan offset, and manual-hide overrides per avatar UUID, scoped per grid.
+     * Encoded as a versioned LRU-bounded JSON payload via [MultiHudStateCodec].
+     */
+    fun loadMultiHudState(
+        avatarId: UUID,
+        gridScope: String = activeGridCacheKey,
+    ): List<PersistedHudEntry> {
+        val scope = resolveGridScope(gridScope)
+        val key = multiHudStateKey(avatarId, scope)
+        return MultiHudStateCodec.decode(sp.getString(key, null))
+    }
+
+    fun saveMultiHudState(
+        avatarId: UUID,
+        entries: List<PersistedHudEntry>,
+        gridScope: String = activeGridCacheKey,
+    ) {
+        val scope = resolveGridScope(gridScope)
+        val key = multiHudStateKey(avatarId, scope)
+        sp.edit {
+            putString(key, MultiHudStateCodec.encode(entries))
+        }
+    }
+
+    fun clearMultiHudState(
+        avatarId: UUID,
+        gridScope: String = activeGridCacheKey,
+    ) {
+        val scope = resolveGridScope(gridScope)
+        val key = multiHudStateKey(avatarId, scope)
+        sp.edit {
+            remove(key)
+        }
+    }
+
+    private fun multiHudStateKey(avatarId: UUID, resolvedGridScope: String): String = "${KEY_MULTI_HUD_STATE_PREFIX}${resolvedGridScope}_$avatarId"
+
     /** Persist incoming/outgoing local chat, IMs, and group messages to app-private chat logs. */
     var chatLogsEnabled: Boolean
         get() = sp.getBoolean("chat_logs_enabled", true)
         set(v) = sp.edit { putBoolean("chat_logs_enabled", v) }
+
+    /** Merge recent Second Life server-side 1-to-1 direct messages into session memory (independent of [chatLogsEnabled]). */
+    var serverDmHistorySyncEnabled: Boolean
+        get() = sp.getBoolean(KEY_SERVER_DM_HISTORY_SYNC_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_SERVER_DM_HISTORY_SYNC_ENABLED, v) }
 
     /** Target BCP-47 language code for on-device chat translation (defaults to device locale or "en"). */
     var chatTranslationTargetLanguage: String
@@ -2127,6 +2569,70 @@ class Prefs(
         get() = sp.getBoolean("chat_translation_wifi_only", true)
         set(v) = sp.edit { putBoolean("chat_translation_wifi_only", v) }
 
+    /** Enable on-device catch-up digests for unread IM/Group bursts and retained post-disconnect threads. */
+    var chatAiDigestEnabled: Boolean
+        get() = sp.getBoolean(KEY_CHAT_AI_DIGEST_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_CHAT_AI_DIGEST_ENABLED, v) }
+
+    /** Enable contextual on-device smart-reply chips in Composer and notification direct reply. */
+    var chatAiSmartReplyEnabled: Boolean
+        get() = sp.getBoolean(KEY_CHAT_AI_SMART_REPLY_ENABLED, true)
+        set(v) = sp.edit { putBoolean(KEY_CHAT_AI_SMART_REPLY_ENABLED, v) }
+
+    /** When true, tapping a smart-reply chip sends immediately; when false, populates the draft. */
+    var chatAiSmartReplyAutoSend: Boolean
+        get() = sp.getBoolean(KEY_CHAT_AI_SMART_REPLY_AUTO_SEND, false)
+        set(v) = sp.edit { putBoolean(KEY_CHAT_AI_SMART_REPLY_AUTO_SEND, v) }
+
+    /** Minimum unread messages in an IM or group thread before showing a catch-up digest card. */
+    var chatAiDigestUnreadThreshold: Int
+        get() = sp.getInt(
+            KEY_CHAT_AI_DIGEST_UNREAD_THRESHOLD,
+            app.linkpoint.core.chat.UnreadSliceCapture.DEFAULT_UNREAD_THRESHOLD,
+        ).coerceIn(
+            app.linkpoint.core.chat.UnreadSliceCapture.MIN_UNREAD_THRESHOLD,
+            app.linkpoint.core.chat.UnreadSliceCapture.MAX_UNREAD_THRESHOLD,
+        )
+        set(v) {
+            val clamped = v.coerceIn(
+                app.linkpoint.core.chat.UnreadSliceCapture.MIN_UNREAD_THRESHOLD,
+                app.linkpoint.core.chat.UnreadSliceCapture.MAX_UNREAD_THRESHOLD,
+            )
+            sp.edit { putInt(KEY_CHAT_AI_DIGEST_UNREAD_THRESHOLD, clamped) }
+        }
+
+    /** Require an unmetered Wi-Fi connection before requesting optional on-device AICore model downloads. */
+    var chatAiWifiOnly: Boolean
+        get() = sp.getBoolean(KEY_CHAT_AI_WIFI_ONLY, true)
+        set(v) = sp.edit { putBoolean(KEY_CHAT_AI_WIFI_ONLY, v) }
+
+    /** Thread keys (e.g. `im_<uuid>`, `group_<uuid>`) where the user opted out of on-device AI assistance, scoped per grid. */
+    var chatAiOptOutThreadIds: Set<String>
+        get() = loadChatAiOptOutThreadIds()
+        set(v) = saveChatAiOptOutThreadIds(v)
+
+    fun loadChatAiOptOutThreadIds(gridScope: String = activeGridCacheKey): Set<String> {
+        val scope = resolveGridScope(gridScope)
+        val canonicalKey = "${KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$scope"
+        return decodeChatTranslationAutoThreadIds(sp.getString(canonicalKey, ""))
+    }
+
+    fun saveChatAiOptOutThreadIds(
+        ids: Set<String>,
+        gridScope: String = activeGridCacheKey,
+    ) {
+        val scope = resolveGridScope(gridScope)
+        val canonicalKey = "${KEY_CHAT_AI_OPTOUT_THREADS_V1_PREFIX}$scope"
+        val serialized = encodeChatTranslationAutoThreadIds(ids)
+        sp.edit {
+            if (serialized.isEmpty()) {
+                remove(canonicalKey)
+            } else {
+                putString(canonicalKey, serialized)
+            }
+        }
+    }
+
     /** Resident display name presentation format (`display_only`, `display_and_username`, `legacy_only`). */
     var displayNameFormat: app.linkpoint.core.model.DisplayNameFormat
         get() = app.linkpoint.core.model.DisplayNameFormat.fromKey(
@@ -2134,22 +2640,85 @@ class Prefs(
         )
         set(v) = sp.edit { putString("display_name_format", v.key) }
 
+    private fun localizedDefaultString(
+        @StringRes resId: Int,
+        fallback: String,
+        contextOverride: Context? = null,
+    ): String {
+        val ctx = contextOverride ?: defaultContext ?: return fallback
+        return runCatching { LocalizedContextProvider.wrap(ctx).getString(resId) }.getOrDefault(fallback)
+    }
+
+    private fun readPresenceMessage(
+        key: String,
+        @StringRes defaultResId: Int,
+        fallback: String,
+        contextOverride: Context? = null,
+    ): String {
+        val stored = sp.getString(key, null)
+        if (!stored.isNullOrBlank()) return stored
+        return localizedDefaultString(defaultResId, fallback, contextOverride)
+    }
+
+    private fun writePresenceMessage(
+        key: String,
+        value: String,
+        @StringRes defaultResId: Int,
+        fallback: String,
+    ) {
+        val trimmed = value.take(500)
+        val localizedDefault = localizedDefaultString(defaultResId, fallback)
+        sp.edit {
+            if (trimmed.isBlank() || (!sp.contains(key) && trimmed == localizedDefault)) {
+                remove(key)
+            } else {
+                putString(key, trimmed)
+            }
+        }
+    }
+
     /** Custom Away IM auto-response text. */
     var awayMessage: String
-        get() = sp.getString("presence_away_message", app.linkpoint.core.tools.PresenceConfig.DEFAULT_AWAY_MESSAGE)
-            ?: app.linkpoint.core.tools.PresenceConfig.DEFAULT_AWAY_MESSAGE
-        set(v) = sp.edit { putString("presence_away_message", v.take(500)) }
+        get() = readPresenceMessage(
+            key = "presence_away_message",
+            defaultResId = R.string.social_presence_default_away_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AWAY_MESSAGE,
+        )
+        set(v) = writePresenceMessage(
+            key = "presence_away_message",
+            value = v,
+            defaultResId = R.string.social_presence_default_away_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AWAY_MESSAGE,
+        )
 
     /** Custom Busy (Do Not Disturb) IM auto-response text. */
     var busyMessage: String
-        get() = sp.getString("presence_busy_message", app.linkpoint.core.tools.PresenceConfig.DEFAULT_BUSY_MESSAGE)
-            ?: app.linkpoint.core.tools.PresenceConfig.DEFAULT_BUSY_MESSAGE
-        set(v) = sp.edit { putString("presence_busy_message", v.take(500)) }
+        get() = readPresenceMessage(
+            key = "presence_busy_message",
+            defaultResId = R.string.social_presence_default_busy_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_BUSY_MESSAGE,
+        )
+        set(v) = writePresenceMessage(
+            key = "presence_busy_message",
+            value = v,
+            defaultResId = R.string.social_presence_default_busy_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_BUSY_MESSAGE,
+        )
 
     /** Automatically decline teleport offers while in Busy mode. */
     var busyAutoDeclineTp: Boolean
         get() = sp.getBoolean("presence_busy_auto_decline_tp", true)
         set(v) = sp.edit { putBoolean("presence_busy_auto_decline_tp", v) }
+
+    /** Automatically accept live incoming teleport lures from friends. */
+    var autoAcceptFriendTp: Boolean
+        get() = sp.getBoolean("presence_auto_accept_friend_tp", false)
+        set(v) = sp.edit { putBoolean("presence_auto_accept_friend_tp", v) }
+
+    /** Exempt friends from Busy auto-decline of incoming teleport lures. */
+    var busyExemptFriendsFromTpDecline: Boolean
+        get() = sp.getBoolean("presence_busy_exempt_friends_tp_decline", false)
+        set(v) = sp.edit { putBoolean("presence_busy_exempt_friends_tp_decline", v) }
 
     /** Automatically decline live inventory offers while in Busy mode. */
     var busyAutoDeclineInventory: Boolean
@@ -2181,11 +2750,17 @@ class Prefs(
 
     /** Custom standalone IM auto-response text. */
     var autoResponseMessage: String
-        get() = sp.getString(
-            "presence_auto_response_message",
-            app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MESSAGE,
-        ) ?: app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MESSAGE
-        set(v) = sp.edit { putString("presence_auto_response_message", v.take(500)) }
+        get() = readPresenceMessage(
+            key = "presence_auto_response_message",
+            defaultResId = R.string.social_presence_default_auto_response_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MESSAGE,
+        )
+        set(v) = writePresenceMessage(
+            key = "presence_auto_response_message",
+            value = v,
+            defaultResId = R.string.social_presence_default_auto_response_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MESSAGE,
+        )
 
     /** Send IM auto-responses to non-friends while Online. */
     var autoResponseNonFriendsEnabled: Boolean
@@ -2194,11 +2769,17 @@ class Prefs(
 
     /** Custom non-friend IM auto-response text. */
     var autoResponseNonFriendsMessage: String
-        get() = sp.getString(
-            "presence_auto_response_non_friends_message",
-            app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_NON_FRIENDS_MESSAGE,
-        ) ?: app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_NON_FRIENDS_MESSAGE
-        set(v) = sp.edit { putString("presence_auto_response_non_friends_message", v.take(500)) }
+        get() = readPresenceMessage(
+            key = "presence_auto_response_non_friends_message",
+            defaultResId = R.string.social_presence_default_auto_response_non_friends_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_NON_FRIENDS_MESSAGE,
+        )
+        set(v) = writePresenceMessage(
+            key = "presence_auto_response_non_friends_message",
+            value = v,
+            defaultResId = R.string.social_presence_default_auto_response_non_friends_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_NON_FRIENDS_MESSAGE,
+        )
 
     /** Send IM auto-responses to muted residents while keeping their messages suppressed. */
     var autoResponseMutedEnabled: Boolean
@@ -2207,11 +2788,57 @@ class Prefs(
 
     /** Custom muted resident IM auto-response text. */
     var autoResponseMutedMessage: String
-        get() = sp.getString(
-            "presence_auto_response_muted_message",
-            app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MUTED_MESSAGE,
-        ) ?: app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MUTED_MESSAGE
-        set(v) = sp.edit { putString("presence_auto_response_muted_message", v.take(500)) }
+        get() = readPresenceMessage(
+            key = "presence_auto_response_muted_message",
+            defaultResId = R.string.social_presence_default_auto_response_muted_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MUTED_MESSAGE,
+        )
+        set(v) = writePresenceMessage(
+            key = "presence_auto_response_muted_message",
+            value = v,
+            defaultResId = R.string.social_presence_default_auto_response_muted_message,
+            fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MUTED_MESSAGE,
+        )
+
+    /** Resolves [awayMessage] using [context] for localized default fallback when uncustomized. */
+    fun awayMessage(context: Context): String = readPresenceMessage(
+        key = "presence_away_message",
+        defaultResId = R.string.social_presence_default_away_message,
+        fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AWAY_MESSAGE,
+        contextOverride = context,
+    )
+
+    /** Resolves [busyMessage] using [context] for localized default fallback when uncustomized. */
+    fun busyMessage(context: Context): String = readPresenceMessage(
+        key = "presence_busy_message",
+        defaultResId = R.string.social_presence_default_busy_message,
+        fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_BUSY_MESSAGE,
+        contextOverride = context,
+    )
+
+    /** Resolves [autoResponseMessage] using [context] for localized default fallback when uncustomized. */
+    fun autoResponseMessage(context: Context): String = readPresenceMessage(
+        key = "presence_auto_response_message",
+        defaultResId = R.string.social_presence_default_auto_response_message,
+        fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MESSAGE,
+        contextOverride = context,
+    )
+
+    /** Resolves [autoResponseNonFriendsMessage] using [context] for localized default fallback when uncustomized. */
+    fun autoResponseNonFriendsMessage(context: Context): String = readPresenceMessage(
+        key = "presence_auto_response_non_friends_message",
+        defaultResId = R.string.social_presence_default_auto_response_non_friends_message,
+        fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_NON_FRIENDS_MESSAGE,
+        contextOverride = context,
+    )
+
+    /** Resolves [autoResponseMutedMessage] using [context] for localized default fallback when uncustomized. */
+    fun autoResponseMutedMessage(context: Context): String = readPresenceMessage(
+        key = "presence_auto_response_muted_message",
+        defaultResId = R.string.social_presence_default_auto_response_muted_message,
+        fallback = app.linkpoint.core.tools.PresenceConfig.DEFAULT_AUTO_RESPONSE_MUTED_MESSAGE,
+        contextOverride = context,
+    )
 
     /** Per-account client-side Animation Overrider (AO) sets & toggle. */
     fun loadAoProfile(
@@ -2310,6 +2937,10 @@ class Prefs(
         val contactSetsKey = contactSetsStorageKey(gridKey, residentName)
         val outfitMetadataKey = outfitMetadataStorageKey(gridKey, residentName)
         val spendGuardrailsKey = lindenSpendGuardrailsStorageKey(gridKey, residentName)
+        val aoProfileKey = aoProfileStorageKey(gridKey, residentName)
+        val legacyAoProfileKey = legacyAoProfileStorageKey(gridKey, residentName)
+        val assetBlacklistKey = assetBlacklistStorageKey(gridKey, residentName)
+        val legacyAssetBlacklistKey = legacyAssetBlacklistStorageKey(gridKey, residentName)
         sp.edit {
             putString("saved_account_profiles", SavedAccountCodec.encode(updated))
             if (favKey != null) {
@@ -2330,8 +2961,50 @@ class Prefs(
             if (spendGuardrailsKey != null) {
                 remove(spendGuardrailsKey)
             }
+            if (aoProfileKey != null) {
+                remove(aoProfileKey)
+            }
+            if (legacyAoProfileKey != null && legacyAoProfileKey != aoProfileKey) {
+                remove(legacyAoProfileKey)
+            }
+            if (assetBlacklistKey != null) {
+                remove(assetBlacklistKey)
+            }
+            if (legacyAssetBlacklistKey != null && legacyAssetBlacklistKey != assetBlacklistKey) {
+                remove(legacyAssetBlacklistKey)
+            }
         }
         return updated
+    }
+
+    private fun aoProfileStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        val scope = canonicalAccountScope(cleanGrid, cleanName)
+        return "ao_profile_${ChatLogStore.sanitizeKey(scope)}"
+    }
+
+    private fun legacyAoProfileStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        return "ao_profile_${ChatLogStore.sanitizeKey("${cleanGrid}_$cleanName")}"
+    }
+
+    private fun assetBlacklistStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        val scope = canonicalAccountScope(cleanGrid, cleanName)
+        return "asset_blacklist_v1_${ChatLogStore.sanitizeKey(scope)}"
+    }
+
+    private fun legacyAssetBlacklistStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        return "asset_blacklist_v1_${ChatLogStore.sanitizeKey("${cleanGrid}_$cleanName")}"
     }
 
     private fun lindenSpendGuardrailsStorageKey(gridKey: String, residentName: String): String? {
@@ -2431,6 +3104,37 @@ class Prefs(
         sp.edit { remove("$KEY_CONTACT_SETS_V1_PREFIX$safeScope") }
     }
 
+    /** Per-account bounded snapshot of recently encountered residents (capped at 200 entries). */
+    fun loadRecentPeople(accountScope: String): List<app.linkpoint.core.RecentPerson> {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return emptyList()
+        return app.linkpoint.core.RecentPeopleCodec.decode(
+            sp.getString("$KEY_RECENT_PEOPLE_V1_PREFIX$safeScope", null),
+        )
+    }
+
+    fun saveRecentPeople(
+        accountScope: String,
+        entries: List<app.linkpoint.core.RecentPerson>,
+    ) {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return
+        val key = "$KEY_RECENT_PEOPLE_V1_PREFIX$safeScope"
+        sp.edit {
+            if (entries.isEmpty()) {
+                remove(key)
+            } else {
+                putString(key, app.linkpoint.core.RecentPeopleCodec.encode(entries))
+            }
+        }
+    }
+
+    fun clearRecentPeople(accountScope: String) {
+        val safeScope = ChatLogStore.sanitizeKey(accountScope)
+        if (safeScope.isEmpty()) return
+        sp.edit { remove("$KEY_RECENT_PEOPLE_V1_PREFIX$safeScope") }
+    }
+
     /** Per-account cached outfit metadata index for offline lookbook browsing. */
     fun loadCachedOutfitMetadata(accountScope: String): List<CachedOutfitMetadata> {
         val safeScope = ChatLogStore.sanitizeKey(accountScope)
@@ -2527,10 +3231,66 @@ class Prefs(
         }
     }
 
+    private fun favoriteLandmarkOrderStorageKey(gridKey: String, residentName: String): String? {
+        val cleanGrid = gridKey.trim().lowercase(Locale.US)
+        val cleanName = residentName.trim()
+        if (cleanGrid.isEmpty() || cleanName.isEmpty()) return null
+        val scope = canonicalAccountScope(cleanGrid, cleanName)
+        return "$KEY_FAVORITES_ORDER_V1_PREFIX$scope"
+    }
+
+    /** Load custom Favorites item UUID sequence scoped to avatar and grid. */
+    fun loadFavoriteLandmarkOrder(gridKey: String, residentName: String): List<java.util.UUID> {
+        val key = favoriteLandmarkOrderStorageKey(gridKey, residentName) ?: return emptyList()
+        val raw = sp.getString(key, null)?.trim() ?: return emptyList()
+        if (raw.isEmpty()) return emptyList()
+        val result = ArrayList<java.util.UUID>()
+        val seen = HashSet<java.util.UUID>()
+        for (token in raw.split(',')) {
+            val trimmed = token.trim()
+            if (trimmed.isEmpty()) continue
+            val uuid = runCatching { java.util.UUID.fromString(trimmed) }.getOrNull() ?: continue
+            if (seen.add(uuid)) {
+                result += uuid
+            }
+        }
+        return result
+    }
+
+    /** Persist custom Favorites item UUID sequence scoped to avatar and grid. */
+    fun saveFavoriteLandmarkOrder(
+        gridKey: String,
+        residentName: String,
+        order: List<java.util.UUID>,
+    ) {
+        val key = favoriteLandmarkOrderStorageKey(gridKey, residentName) ?: return
+        val distinct = order.distinct()
+        sp.edit {
+            if (distinct.isEmpty()) {
+                remove(key)
+            } else {
+                putString(key, distinct.joinToString(",") { it.toString() })
+            }
+        }
+    }
+
     // ---- Local MCP Server & Phase 1 Studio Preferences (delegated to PrefsMcpStudio.kt) ----
     var mcpEnabled: Boolean
         get() = readMcpEnabled()
         set(v) = writeMcpEnabled(v)
+
+    var mcpAppFunctionsEnabled: Boolean
+        get() = readMcpAppFunctionsEnabled()
+        set(v) = writeMcpAppFunctionsEnabled(v)
+
+    var externalRoutineIntentEnabled: Boolean
+        get() = readExternalRoutineIntentEnabled()
+        set(v) = writeExternalRoutineIntentEnabled(v)
+
+    val externalRoutineTriggerToken: String
+        get() = readOrGenerateExternalRoutineTriggerToken()
+
+    fun rotateExternalRoutineTriggerToken(): String = rotateExternalRoutineTriggerTokenInternal()
 
     var mcpLanEnabled: Boolean
         get() = readMcpLanEnabled()
@@ -2575,17 +3335,37 @@ class Prefs(
 
     fun saveMcpToolPermissions(perms: Map<String, String>) = writeMcpToolPermissions(perms)
 
-    fun loadCustomRoutines(): List<app.linkpoint.core.mcp.QuickRoutine> = app.linkpoint.core.mcp.AutomationStorageCodec.decodeCustomRoutines(readAutomationCustomRoutinesJson())
+    fun loadCustomRoutines(gridScope: String = activeGridCacheKey): List<app.linkpoint.core.mcp.QuickRoutine> = app.linkpoint.core.mcp.AutomationStorageCodec.decodeCustomRoutines(readAutomationCustomRoutinesJson(gridScope))
 
-    fun saveCustomRoutines(routines: List<app.linkpoint.core.mcp.QuickRoutine>) = writeAutomationCustomRoutinesJson(
-        app.linkpoint.core.mcp.AutomationStorageCodec.encodeCustomRoutines(routines),
+    fun saveCustomRoutines(
+        routines: List<app.linkpoint.core.mcp.QuickRoutine>,
+        gridScope: String = activeGridCacheKey,
+    ) = writeAutomationCustomRoutinesJson(
+        encoded = app.linkpoint.core.mcp.AutomationStorageCodec.encodeCustomRoutines(routines),
+        gridScope = gridScope,
     )
 
-    fun loadAutomationRules(): List<app.linkpoint.core.mcp.AutomationRule>? = app.linkpoint.core.mcp.AutomationStorageCodec.decodeRules(readAutomationRulesJson())
+    fun loadAutomationRules(gridScope: String = activeGridCacheKey): List<app.linkpoint.core.mcp.AutomationRule>? {
+        val scope = resolveGridScope(gridScope)
+        val decoded = app.linkpoint.core.mcp.AutomationStorageCodec.decodeRules(readAutomationRulesJson(scope)) ?: return null
+        return decoded.map { rule ->
+            if (rule.gridScope.isBlank()) rule.copy(gridScope = scope) else rule
+        }
+    }
 
-    fun saveAutomationRules(rules: List<app.linkpoint.core.mcp.AutomationRule>) = writeAutomationRulesJson(
-        app.linkpoint.core.mcp.AutomationStorageCodec.encodeRules(rules),
-    )
+    fun saveAutomationRules(
+        rules: List<app.linkpoint.core.mcp.AutomationRule>,
+        gridScope: String = activeGridCacheKey,
+    ) {
+        val scope = resolveGridScope(gridScope)
+        val scopedRules = rules.map { rule ->
+            if (rule.gridScope.isBlank()) rule.copy(gridScope = scope) else rule
+        }
+        writeAutomationRulesJson(
+            encoded = app.linkpoint.core.mcp.AutomationStorageCodec.encodeRules(scopedRules),
+            gridScope = scope,
+        )
+    }
 
     var weatherPresetKey: String
         get() = sp.getString("weather_preset_key", app.linkpoint.core.env.WeatherPreset.CLEAR.name)
@@ -2720,6 +3500,10 @@ class Prefs(
             val typed = TypedPrefValue.fromRaw(rawValue, resolved.valueType) ?: continue
             result[resolved.category]?.set(key, typed)
         }
+        if (localeSp !== sp && SettingsCategory.APPEARANCE_UI in categories && localeSp.contains(KEY_APP_LANGUAGE_TAG)) {
+            val tag = localeSp.getString(KEY_APP_LANGUAGE_TAG, "") ?: ""
+            result[SettingsCategory.APPEARANCE_UI]?.set(KEY_APP_LANGUAGE_TAG, TypedPrefValue.StringVal(tag))
+        }
         return result
     }
 
@@ -2748,6 +3532,8 @@ class Prefs(
     fun importSettingsBackup(
         document: SettingsBackupDocument,
         selectedCategories: Set<SettingsCategory>,
+        syncActiveGridCacheKey: Boolean = true,
+        commit: Boolean = false,
     ): SettingsImportResult {
         val validatedEntries = LinkedHashMap<String, TypedPrefValue>()
         val appliedCategories = LinkedHashSet<SettingsCategory>()
@@ -2763,6 +3549,15 @@ class Prefs(
                 }
                 require(typed.type == resolved.valueType) {
                     "Refusing to import key '$key' with mismatched type '${typed.type.wireName}'"
+                }
+                if (key == KEY_BUG_UPLOAD_ENDPOINT) {
+                    val rawEndpoint = (typed as TypedPrefValue.StringVal).value.trim()
+                    require(
+                        rawEndpoint.isEmpty() ||
+                            AutoBugReporter.isValidEndpoint(rawEndpoint, EndpointPolicy.PUBLIC_ONLY),
+                    ) {
+                        "Refusing to import disallowed bug_upload_endpoint under public-only policy"
+                    }
                 }
                 validatedEntries[key] = typed
             }
@@ -2790,19 +3585,45 @@ class Prefs(
             }
             clearLegacyLocaleKey = true
         }
-        if (validatedEntries.isNotEmpty() || clearLegacyLocaleKey) {
-            sp.edit {
+        // Map legacy hide_self_in_mouselook backup entries when mouselook_self_visibility is absent
+        // so restoring an older backup updates the canonical enum key cleanly.
+        val legacyMouselookEntry = validatedEntries["hide_self_in_mouselook"] as? TypedPrefValue.BooleanVal
+        if (legacyMouselookEntry != null && "mouselook_self_visibility" !in validatedEntries) {
+            val mappedMode = if (legacyMouselookEntry.value) {
+                MouselookSelfVisibility.HIDE_ALL
+            } else {
+                MouselookSelfVisibility.SHOW_ALL
+            }
+            validatedEntries["mouselook_self_visibility"] = TypedPrefValue.StringVal(mappedMode.storageKey)
+        }
+        val appliedEntryCount = validatedEntries.size
+        val importedLocaleEntry = if (localeSp !== sp) {
+            validatedEntries.remove(KEY_APP_LANGUAGE_TAG) as? TypedPrefValue.StringVal
+        } else {
+            null
+        }
+        if (importedLocaleEntry != null) {
+            localeSp.edit(commit = commit) { putString(KEY_APP_LANGUAGE_TAG, importedLocaleEntry.value) }
+        }
+        if (validatedEntries.isNotEmpty() || clearLegacyLocaleKey || importedLocaleEntry != null) {
+            sp.edit(commit = commit) {
                 for ((key, typed) in validatedEntries) {
                     writeTypedPref(key, typed)
+                }
+                if (importedLocaleEntry != null) {
+                    remove(KEY_APP_LANGUAGE_TAG)
                 }
                 if (clearLegacyLocaleKey) {
                     remove(KEY_APP_LOCALE_TAGS)
                 }
             }
         }
+        if (syncActiveGridCacheKey && SettingsCategory.GRIDS_NAVIGATION in appliedCategories) {
+            activeGridCacheKey = canonicalGridCacheKey(gridKey)
+        }
         return SettingsImportResult(
             appliedCategories = appliedCategories,
-            appliedEntryCount = validatedEntries.size,
+            appliedEntryCount = appliedEntryCount,
             rollbackSnapshot = rollback,
         )
     }
@@ -2816,6 +3637,7 @@ class Prefs(
      */
     fun resetSettingsCategories(
         categories: Set<SettingsCategory>,
+        syncActiveGridCacheKey: Boolean = true,
     ): SettingsRollbackSnapshot {
         val rollback = SettingsRollbackSnapshot(
             categories = categories.toSet(),
@@ -2840,6 +3662,12 @@ class Prefs(
                 }
             }
         }
+        if (localeSp !== sp && SettingsCategory.APPEARANCE_UI in categories) {
+            localeSp.edit { remove(KEY_APP_LANGUAGE_TAG) }
+        }
+        if (syncActiveGridCacheKey && SettingsCategory.GRIDS_NAVIGATION in categories) {
+            activeGridCacheKey = canonicalGridCacheKey(gridKey)
+        }
         return rollback
     }
 
@@ -2848,7 +3676,10 @@ class Prefs(
      * added to [SettingsRollbackSnapshot.categories] since the snapshot was taken and writing
      * back every previously stored key-value pair. Excluded keys are never touched.
      */
-    fun restoreSettingsRollback(snapshot: SettingsRollbackSnapshot) {
+    fun restoreSettingsRollback(
+        snapshot: SettingsRollbackSnapshot,
+        syncActiveGridCacheKey: Boolean = true,
+    ) {
         val keysToRemove = LinkedHashSet<String>()
         for (cat in snapshot.categories) {
             keysToRemove.addAll(PrefsKeyRegistry.exactKeysFor(cat))
@@ -2868,12 +3699,27 @@ class Prefs(
             for ((cat, entries) in snapshot.previousValues) {
                 if (cat !in snapshot.categories) continue
                 for ((key, typed) in entries) {
+                    if (localeSp !== sp && key == KEY_APP_LANGUAGE_TAG) continue
                     val resolved = PrefsKeyRegistry.resolve(key) ?: continue
                     if (resolved.category == cat && resolved.valueType == typed.type) {
                         writeTypedPref(key, typed)
                     }
                 }
             }
+        }
+        if (localeSp !== sp && SettingsCategory.APPEARANCE_UI in snapshot.categories) {
+            val previousLocale = snapshot.previousValues[SettingsCategory.APPEARANCE_UI]
+                ?.get(KEY_APP_LANGUAGE_TAG) as? TypedPrefValue.StringVal
+            localeSp.edit {
+                if (previousLocale != null) {
+                    putString(KEY_APP_LANGUAGE_TAG, previousLocale.value)
+                } else {
+                    remove(KEY_APP_LANGUAGE_TAG)
+                }
+            }
+        }
+        if (syncActiveGridCacheKey && SettingsCategory.GRIDS_NAVIGATION in snapshot.categories) {
+            activeGridCacheKey = canonicalGridCacheKey(gridKey)
         }
     }
 
@@ -2884,6 +3730,31 @@ class Prefs(
             is TypedPrefValue.IntVal -> putInt(key, typed.value)
             is TypedPrefValue.LongVal -> putLong(key, typed.value)
             is TypedPrefValue.FloatVal -> putFloat(key, typed.value)
+        }
+    }
+
+    fun loadBuildGridSettings(): BuildGridSettings = BuildGridSettings(
+        frame = BuildCoordinateFrame.fromKey(sp.getString(KEY_BUILD_GRID_FRAME, BuildCoordinateFrame.WORLD.name)),
+        snapEnabled = sp.getBoolean(KEY_BUILD_GRID_SNAP_ENABLED, false),
+        gridUnitMeters = sp.getFloat(KEY_BUILD_GRID_UNIT_METERS, BuildGridSettings.DEFAULT_GRID_UNIT_METERS),
+        snapToSubUnits = sp.getBoolean(KEY_BUILD_GRID_SNAP_SUB_UNITS, false),
+        rotationStepDegrees = sp.getFloat(KEY_BUILD_GRID_ROTATION_STEP_DEG, BuildGridSettings.DEFAULT_ROTATION_STEP_DEGREES),
+        decimalPrecision = sp.getInt(KEY_BUILD_GRID_DECIMAL_PRECISION, BuildGridSettings.DEFAULT_DECIMAL_PRECISION),
+        stretchBothSides = sp.getBoolean(KEY_BUILD_STRETCH_BOTH_SIDES, true),
+        stretchTextures = sp.getBoolean(KEY_BUILD_STRETCH_TEXTURES, false),
+    ).sanitized()
+
+    fun saveBuildGridSettings(settings: BuildGridSettings) {
+        val clean = settings.sanitized()
+        sp.edit {
+            putString(KEY_BUILD_GRID_FRAME, clean.frame.name)
+            putBoolean(KEY_BUILD_GRID_SNAP_ENABLED, clean.snapEnabled)
+            putFloat(KEY_BUILD_GRID_UNIT_METERS, clean.gridUnitMeters)
+            putBoolean(KEY_BUILD_GRID_SNAP_SUB_UNITS, clean.snapToSubUnits)
+            putFloat(KEY_BUILD_GRID_ROTATION_STEP_DEG, clean.rotationStepDegrees)
+            putInt(KEY_BUILD_GRID_DECIMAL_PRECISION, clean.decimalPrecision)
+            putBoolean(KEY_BUILD_STRETCH_BOTH_SIDES, clean.stretchBothSides)
+            putBoolean(KEY_BUILD_STRETCH_TEXTURES, clean.stretchTextures)
         }
     }
 
