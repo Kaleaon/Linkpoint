@@ -156,6 +156,7 @@ import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenu
 import app.linkpoint.viewer.ui.components.ThemedDropdownMenuItem
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
@@ -164,6 +165,7 @@ import app.linkpoint.viewer.ui.components.ThemedStatusBadge
 import app.linkpoint.viewer.ui.components.ThemedSwitchRow
 import app.linkpoint.viewer.ui.components.ThemedTextField
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.ThemedVerticalDivider
 import app.linkpoint.viewer.ui.components.TransitionPoliteAnnouncer
 import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.audioCombinedClickable
@@ -1125,7 +1127,7 @@ fun FriendsScreen(host: ViewerHost) {
                         host.requestAppNavigation(tab = "MORE", moreScreen = "GRID_SEARCH")
                     },
                 )
-                HorizontalDivider(color = cs.outlineVariant)
+                ThemedHorizontalDivider()
                 PendingFriendRequestsBanner(
                     pendingOffers = pendingFriendOffers,
                     isConnected = isConnected,
@@ -1304,7 +1306,7 @@ fun FriendsScreen(host: ViewerHost) {
             Row(Modifier.fillMaxSize()) {
                 friendListColumn(Modifier.weight(1f).fillMaxHeight())
                 selectedFriend?.let { activeFriend ->
-                    VerticalDivider(color = cs.outlineVariant)
+                    ThemedVerticalDivider()
                     Box(
                         modifier = Modifier
                             .width(340.dp)
@@ -1543,7 +1545,7 @@ private fun PendingFriendRequestsBanner(
             )
             pendingOffers.forEachIndexed { index, offer ->
                 if (index > 0) {
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                 }
                 val senderName = offer.fromName.ifBlank { residentFallback }
                 val acceptCd = AccessibleControlsDefaults.formatEntityActionLabel(
@@ -2086,8 +2088,7 @@ private fun FriendDetailSheetContent(
                 }
             }
 
-            HorizontalDivider(
-                color = cs.outlineVariant,
+            ThemedHorizontalDivider(
                 modifier = Modifier.testTag("friend_detail_moderation_divider"),
             )
 
@@ -2165,7 +2166,7 @@ private fun FriendDetailSheetContent(
                 }
             }
 
-            HorizontalDivider(color = cs.outlineVariant)
+            ThemedHorizontalDivider()
             FriendPermissionsSection(
                 friend = friend,
                 enabled = isConnected,
@@ -2725,7 +2726,7 @@ internal fun RadarScreenContent(
                 Row(Modifier.fillMaxSize()) {
                     val plotSize = minOf(availH, availW * 0.45f)
                     radarPlot(Modifier.size(plotSize).align(Alignment.CenterVertically))
-                    VerticalDivider(color = cs.outlineVariant)
+                    ThemedVerticalDivider()
                     nearbyList(Modifier.weight(1f).fillMaxHeight(), false)
                 }
             } else {
@@ -5434,7 +5435,7 @@ private fun RadarPresenceAlertsBottomSheet(
                         onCheckedChange = onChatRangeChange,
                         modifier = Modifier.testTag("radar_alert_chat_range_switch"),
                     )
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.radar_alert_draw_distance_title),
                         summary = stringResource(R.string.radar_alert_draw_distance_desc),
@@ -5442,7 +5443,7 @@ private fun RadarPresenceAlertsBottomSheet(
                         onCheckedChange = onDrawDistanceChange,
                         modifier = Modifier.testTag("radar_alert_draw_distance_switch"),
                     )
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.radar_alert_region_title),
                         summary = stringResource(R.string.radar_alert_region_desc),
@@ -5469,21 +5470,21 @@ private fun RadarPresenceAlertsBottomSheet(
                         onCheckedChange = onLocalChatChange,
                         modifier = Modifier.testTag("radar_alert_local_chat_switch"),
                     )
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.radar_alert_toast_title),
                         checked = toastEnabled,
                         onCheckedChange = onToastChange,
                         modifier = Modifier.testTag("radar_alert_toast_switch"),
                     )
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.radar_alert_sound_title),
                         checked = soundEnabled,
                         onCheckedChange = onSoundChange,
                         modifier = Modifier.testTag("radar_alert_sound_switch"),
                     )
-                    HorizontalDivider(color = cs.outlineVariant)
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.radar_alert_background_title),
                         summary = stringResource(R.string.radar_alert_background_desc),

@@ -1622,6 +1622,7 @@
     <string name="world_eep_editor_confirm_parcel_title">Faire une demande pour Parcelle?</string>
     <string name="world_eep_editor_confirm_region_body">Remplacer l\'environnement EEP de la région «%1$s»? Tous les résidents de cette région verront immédiatement ce changement.</string>
     <string name="world_eep_editor_confirm_region_title">Faire une demande pour la Région?</string>
+    <string name="world_eep_editor_default_asset_name">Environnement Linkpoint</string>
     <string name="world_eep_editor_eep_environment_studio">Studio Environnement EEP</string>
     <string name="world_eep_editor_fixed_sky_water">Ciel fixe + eau</string>
     <string name="world_eep_editor_peek_collapse">Réduire EEP Editor pour inspecter la scène 3D</string>

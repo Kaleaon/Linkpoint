@@ -1622,6 +1622,7 @@
     <string name="world_eep_editor_confirm_parcel_title">¿Aplicar a Parcel?</string>
     <string name="world_eep_editor_confirm_region_body">Sobreescribir el entorno EEP para la región \"%1$s\"? Todos los residentes en esta región verán inmediatamente este cambio.</string>
     <string name="world_eep_editor_confirm_region_title">¿Aplicar a la Región?</string>
+    <string name="world_eep_editor_default_asset_name">Entorno de Linkpoint</string>
     <string name="world_eep_editor_eep_environment_studio">Estudio de entorno EEP</string>
     <string name="world_eep_editor_fixed_sky_water">Cielo fijo + Agua</string>
     <string name="world_eep_editor_peek_collapse">Collapse EEP Editor para inspeccionar escena 3D</string>

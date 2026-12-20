@@ -45,6 +45,8 @@ import app.linkpoint.viewer.theme.LocalLinkpointLayout
 import app.linkpoint.viewer.theme.opaqueContainerColors
 import app.linkpoint.viewer.theme.subtleContainerTint
 import app.linkpoint.viewer.ui.components.LocaleFormatters
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
+import app.linkpoint.viewer.ui.components.ThemedVerticalDivider
 import app.linkpoint.viewer.ui.components.themedLiquidGlass
 import java.util.Locale
 
@@ -155,7 +157,7 @@ internal fun PipBoyConsoleShell(
                         color = cs.primary,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                     )
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.7f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.7f))
                     val activeTabColors = cs.opaqueContainerColors(ContainerTone.PRIMARY)
                     NavDestination.ALL_ITEMS.forEach { dest ->
                         val active = state.isDestinationActive(dest)
@@ -201,7 +203,7 @@ internal fun PipBoyConsoleShell(
                         }
                     }
                 }
-                VerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
+                ThemedVerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
             }
 
             ShellScaffoldFrame(
@@ -215,7 +217,7 @@ internal fun PipBoyConsoleShell(
                         modifier = Modifier.background(cs.surface),
                     ) {
                         // Top phosphor bezel hairline + status row
-                        HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary)
+                        ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary)
                         ShellHeaderRow(
                             state = state,
                             titleText = "[ ${state.title} ]",
@@ -297,7 +299,7 @@ internal fun PipBoyConsoleShell(
                                 }
                             }
                         } else {
-                            HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.7f))
+                            ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.7f))
                         }
                     }
                 },
@@ -310,7 +312,7 @@ internal fun PipBoyConsoleShell(
                         shadowElevation = chromeElevation,
                         modifier = Modifier.testTag("shell_pipboy_telemetry_bar"),
                     ) {
-                        HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.8f))
+                        ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.8f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -495,7 +497,7 @@ internal fun StargateCommandShell(
                     letterSpacing = 2.sp,
                     color = cs.primary,
                 )
-                HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
+                ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
                 val activeTabColors = cs.opaqueContainerColors(ContainerTone.PRIMARY)
                 NavDestination.ALL_ITEMS.forEach { dest ->
                     val active = state.isDestinationActive(dest)
@@ -540,7 +542,7 @@ internal fun StargateCommandShell(
                     }
                 }
             }
-            VerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.45f))
+            ThemedVerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.45f))
         }
 
         ShellScaffoldFrame(
@@ -588,7 +590,7 @@ internal fun StargateCommandShell(
                         titleLetterSpacing = 1.4.sp,
                         modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 6.dp),
                     )
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
                 }
             },
             bottomBar = {
@@ -600,7 +602,7 @@ internal fun StargateCommandShell(
                     shadowElevation = chromeElevation,
                     modifier = Modifier.testTag("shell_stargate_dock"),
                 ) {
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.5f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.5f))
                     AdaptiveCompactNavBar(
                         items = NavDestination.COMPACT_ITEMS,
                         selectedItem = state.selectedDestination.compactSelection(),
@@ -1022,7 +1024,7 @@ internal fun M3ExpressiveShell(
                 }
             }
             if (chromeBorder != null) {
-                VerticalDivider(thickness = chromeRuleWidth, color = cs.outlineVariant.copy(alpha = 0.5f))
+                ThemedVerticalDivider(thickness = chromeRuleWidth)
             }
         }
 

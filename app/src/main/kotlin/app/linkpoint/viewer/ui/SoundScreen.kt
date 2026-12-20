@@ -51,7 +51,6 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -133,6 +132,7 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedDialog
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedInlineStatusBanner
@@ -411,7 +411,7 @@ fun SoundScreen(host: ViewerHost) {
                         spatialStatus = spatialStatus,
                         host = host,
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    ThemedHorizontalDivider()
                     SoundExplorerSection(
                         entries = soundHistory,
                         activeChannelCount = playing,
@@ -506,7 +506,7 @@ fun SoundScreen(host: ViewerHost) {
                         unit = SliderValueUnit.PERCENT,
                         sliderModifier = Modifier.testTag("sound_ui_slider"),
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    ThemedHorizontalDivider()
                     ThemedSectionTitle(stringResource(R.string.sound_ui_categories_section))
                     ThemedSwitchRow(
                         title = stringResource(R.string.sound_ui_category_chat_title),
@@ -545,9 +545,7 @@ fun SoundScreen(host: ViewerHost) {
                         onCheckedChange = { on -> host.setAudio { it.withCategoryEnabled(UiSoundCategory.CAMERA_AND_UI, on) } },
                         modifier = Modifier.testTag("sound_category_camera_ui"),
                     )
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                    )
+                    ThemedHorizontalDivider()
                     ThemedSwitchRow(
                         title = stringResource(R.string.sound_ui_interaction_cues_title),
                         summary = stringResource(R.string.sound_ui_interaction_cues_summary),
@@ -564,7 +562,7 @@ fun SoundScreen(host: ViewerHost) {
                         onCheckedChange = { on -> host.setAudio { it.copy(uiPackAudioThemeEnabled = on) } },
                         modifier = Modifier.testTag("sound_ui_pack_theme_switch"),
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    ThemedHorizontalDivider()
                     ThemedSectionTitle(stringResource(R.string.sound_ui_preview_section))
                     val silentToneLabel = stringResource(R.string.sound_notif_tone_silent)
                     val chatToneSilent = Prefs.isSilentNotificationTone(
@@ -1051,7 +1049,7 @@ private fun ParcelMusicStreamPanel(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         val isInvalidUrl =
             customUrlDraft.isNotBlank() && !StreamUrlResolver.isPlayableHttpUrl(customUrlDraft)
         val customStreamError =
@@ -1118,14 +1116,14 @@ private fun ParcelMusicStreamPanel(
                 }
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         StreamBookmarksSection(
             bookmarks = bookmarks,
             onPlay = { bookmark -> val _ = host.parcelAudio.playBookmark(bookmark.id) },
             onRename = onRequestBookmarkRename,
             onDelete = { bookmark -> val _ = host.parcelAudio.removeBookmark(bookmark.id) },
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         RecentTracksSection(
             tracks = recentTracks,
             onCopy = { entry -> copyTrackTitle(ctx, entry.title) },
@@ -2054,7 +2052,7 @@ internal fun NotificationAlertsAndTonesPanel(host: ViewerHost) {
     ) {
         categories.forEachIndexed { index, spec ->
             if (index > 0) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ThemedHorizontalDivider()
             }
             val storedUri = toneUris[spec.channel]
             NotificationToneChannelRow(
@@ -2079,7 +2077,7 @@ internal fun NotificationAlertsAndTonesPanel(host: ViewerHost) {
                 onOpenChannelSettings = { openChannelSettings(spec.channel) },
             )
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         NotificationToneChannelRow(
             channelId = Prefs.INCOMING_VOICE_CALL_TONE_CHANNEL_ID,
             title = stringResource(R.string.sound_notif_channel_voice_incoming_call_title),
@@ -2101,7 +2099,7 @@ internal fun NotificationAlertsAndTonesPanel(host: ViewerHost) {
             onPreviewTone = ::previewIncomingVoiceCallRingtone,
             onOpenChannelSettings = ::openIncomingVoiceCallChannelSettings,
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         NotificationToneChannelRow(
             channelId = Prefs.MISSED_VOICE_CALL_TONE_CHANNEL_ID,
             title = stringResource(R.string.sound_notif_channel_voice_missed_call_title),
@@ -2123,7 +2121,7 @@ internal fun NotificationAlertsAndTonesPanel(host: ViewerHost) {
             onPreviewTone = ::previewMissedVoiceCallTone,
             onOpenChannelSettings = ::openMissedVoiceCallChannelSettings,
         )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        ThemedHorizontalDivider()
         NotificationToneChannelRow(
             channelId = Prefs.APP_UPDATES_TONE_CHANNEL_ID,
             title = stringResource(R.string.sound_notif_channel_app_updates_title),

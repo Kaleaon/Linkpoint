@@ -21,12 +21,10 @@ import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -65,7 +63,9 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.AccessibleControlsDefaults
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedToolPanel
+import app.linkpoint.viewer.ui.components.ThemedVerticalDivider
 import app.linkpoint.viewer.ui.components.audioClickable
 import app.linkpoint.viewer.ui.components.linkpointPoliteStatus
 import kotlinx.coroutines.CancellationException
@@ -212,9 +212,8 @@ fun AvatarHealthSheet(
                         .weight(1f)
                         .testTag("avatar_health_active_anims_count"),
                 )
-                VerticalDivider(
+                ThemedVerticalDivider(
                     modifier = Modifier.fillMaxHeight(),
-                    color = cs.outlineVariant.copy(alpha = 0.4f),
                 )
                 AvatarHealthDiagnosticCell(
                     count = snapshot.animatingObjectCount,
@@ -226,9 +225,8 @@ fun AvatarHealthSheet(
                         .weight(1f)
                         .testTag("avatar_health_animating_objects_count"),
                 )
-                VerticalDivider(
+                ThemedVerticalDivider(
                     modifier = Modifier.fillMaxHeight(),
-                    color = cs.outlineVariant.copy(alpha = 0.4f),
                 )
                 AvatarHealthDiagnosticCell(
                     count = snapshot.capturedControlCount,
@@ -252,7 +250,7 @@ fun AvatarHealthSheet(
                 onClick = onOpenAnimationExplorer,
                 modifier = Modifier.testTag("avatar_health_open_animation_explorer"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.PauseCircle,
                 title = stringResource(R.string.world_avatar_health_stop_anims_title),
@@ -260,7 +258,7 @@ fun AvatarHealthSheet(
                 onClick = { setRecoveryStatus(host.stopAvatarAnimationsForRecovery().formatLocalized(context)) },
                 modifier = Modifier.testTag("avatar_health_stop_anims"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.LockReset,
                 title = stringResource(R.string.world_avatar_health_stop_revoke_title),
@@ -268,7 +266,7 @@ fun AvatarHealthSheet(
                 onClick = { setRecoveryStatus(host.stopAnimationsAndRevokeForRecovery().formatLocalized(context)) },
                 modifier = Modifier.testTag("avatar_health_stop_and_revoke"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.AccessibilityNew,
                 title = stringResource(R.string.world_avatar_health_reset_skeleton_title),
@@ -279,7 +277,7 @@ fun AvatarHealthSheet(
                 },
                 modifier = Modifier.testTag("avatar_health_reset_skeleton"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.Sync,
                 title = stringResource(R.string.world_avatar_health_refresh_attachments_title),
@@ -287,7 +285,7 @@ fun AvatarHealthSheet(
                 onClick = { setRecoveryStatus(host.refreshAttachmentsForRecovery().formatLocalized(context)) },
                 modifier = Modifier.testTag("avatar_health_refresh_attachments"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.AutoFixHigh,
                 title = stringResource(R.string.world_avatar_health_force_appearance_title),
@@ -295,7 +293,7 @@ fun AvatarHealthSheet(
                 onClick = { setRecoveryStatus(host.forceAppearanceUpdateForRecovery().formatLocalized(context)) },
                 modifier = Modifier.testTag("avatar_health_force_appearance"),
             )
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+            ThemedHorizontalDivider()
             AvatarHealthActionRow(
                 icon = Icons.Filled.Security,
                 title = stringResource(R.string.world_avatar_health_experiences_title),
@@ -379,7 +377,7 @@ fun AvatarHealthSheet(
                         val detachLabel = stringResource(R.string.world_avatar_health_complexity_detach)
                         for ((idx, entry) in visibleEntries.withIndex()) {
                             if (idx > 0) {
-                                HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+                                ThemedHorizontalDivider()
                             }
                             val resolvedName = resolveComplexityAttachmentName(
                                 entry = entry,
@@ -598,7 +596,7 @@ fun AvatarHealthSheet(
                         } else {
                             for ((idx, entry) in report.attachments.withIndex()) {
                                 if (idx > 0) {
-                                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.25f))
+                                    ThemedHorizontalDivider()
                                 }
                                 Row(
                                     modifier = Modifier

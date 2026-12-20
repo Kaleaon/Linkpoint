@@ -1784,6 +1784,7 @@
     <string name="world_eep_editor_confirm_parcel_title">هل تقدم طلبًا إلى (بارسيل)؟</string>
     <string name="world_eep_editor_confirm_region_body">أشرف على بيئة EEP لمنطقة \"%1$s\"؟ جميع المقيمين في هذه المنطقة سيرون هذا التغيير على الفور.</string>
     <string name="world_eep_editor_confirm_region_title">تطبيق على المنطقة؟</string>
+    <string name="world_eep_editor_default_asset_name">بيئة Linkpoint</string>
     <string name="world_eep_editor_eep_environment_studio">استوديو بيئة EEP</string>
     <string name="world_eep_editor_fixed_sky_water">سماء ثابتة + ماء</string>
     <string name="world_eep_editor_peek_collapse">طي محرر EEP لمعاينة المشهد ثلاثي الأبعاد</string>

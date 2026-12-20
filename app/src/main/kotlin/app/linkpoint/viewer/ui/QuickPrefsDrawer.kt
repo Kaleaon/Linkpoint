@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -45,6 +44,7 @@ import app.linkpoint.viewer.theme.LocalLinkpointLook
 import app.linkpoint.viewer.ui.components.SliderValueUnit
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
 import app.linkpoint.viewer.ui.components.ThemedSectionTitle
@@ -136,7 +136,7 @@ fun QuickPrefsDrawer(
             // Curated on-device Quick Routines strip
             QuickRoutinesSection(host = host)
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Unified Privacy Shield one-tap toggle
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_privacy_section))
@@ -153,7 +153,7 @@ fun QuickPrefsDrawer(
                 modifier = Modifier.testTag("quick_prefs_privacy_shield"),
             )
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Global HUD Overlays Scaling & Viewport Edge Padding
             ThemedSectionTitle(stringResource(R.string.hud_layout_section_title))
@@ -168,7 +168,7 @@ fun QuickPrefsDrawer(
                 tagPrefix = "quick_prefs_hud_layout",
             )
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Presence quick bar
             ThemedSectionTitle(stringResource(R.string.automation_step_presence))
@@ -196,7 +196,7 @@ fun QuickPrefsDrawer(
                     .testTag("quick_prefs_presence_auto_response"),
             )
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Camera Motion (Handheld Gyroscope Look + Recenter)
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_camera_motion_section))
@@ -247,7 +247,7 @@ fun QuickPrefsDrawer(
                 modifier = constraintsRowModifier.testTag("quick_prefs_disable_camera_constraints"),
             )
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Audio & Chimes quick mute controls
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_audio_section))
@@ -309,7 +309,7 @@ fun QuickPrefsDrawer(
                 }
             }
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Thumbstick Placement (Left / Right / Auto-Hide)
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_thumbstick_section))
@@ -375,7 +375,7 @@ fun QuickPrefsDrawer(
                 }
             }
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // EEP Sky Quick Presets
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_sky_lighting))
@@ -429,7 +429,7 @@ fun QuickPrefsDrawer(
                 )
             }
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             // Graphics & Performance Sliders
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_graphics_perf))
@@ -480,7 +480,7 @@ fun QuickPrefsDrawer(
                 }
             }
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_labels_section))
             val labelsHiddenByPrivacyShield = privacyShield.isActive
@@ -509,7 +509,7 @@ fun QuickPrefsDrawer(
                 modifier = Modifier.testTag("quick_prefs_avatar_nameplates"),
             )
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             ThemedSectionTitle(stringResource(R.string.world_quick_prefs_parcel_section))
             ThemedSwitchRow(
@@ -549,7 +549,7 @@ fun QuickPrefsDrawer(
                 }
             }
 
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
 
             ThemedSectionTitle(stringResource(R.string.world_beacons_highlights_section))
             ThemedSwitchRow(

@@ -15,10 +15,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +31,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
+import app.linkpoint.viewer.ui.components.ThemedVerticalDivider
 import app.linkpoint.viewer.ui.components.bevel3DFrame
 import app.linkpoint.viewer.ui.components.sheetTopShapeFor
 
@@ -118,10 +118,10 @@ internal fun SwissGridShell(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.outlineVariant.copy(alpha = 0.55f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth)
                 }
             }
-            VerticalDivider(thickness = chromeRuleWidth, color = cs.outlineVariant)
+            ThemedVerticalDivider(thickness = chromeRuleWidth)
         }
         ShellScaffoldFrame(
             state = state,
@@ -139,7 +139,7 @@ internal fun SwissGridShell(
                         titleColor = cs.onSurface,
                         titleFontWeight = FontWeight.SemiBold,
                     )
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.outlineVariant)
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth)
                 }
             },
             bottomBar = {
@@ -149,7 +149,7 @@ internal fun SwissGridShell(
                     border = chromeBorder,
                     modifier = Modifier.testTag("shell_swiss_bar"),
                 ) {
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.outlineVariant)
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth)
                     AdaptiveCompactNavBar(
                         items = NavDestination.COMPACT_ITEMS,
                         selectedItem = state.selectedDestination.compactSelection(),
@@ -289,7 +289,7 @@ internal fun BrutalistShell(
                     }
                 }
             }
-            VerticalDivider(thickness = chromeRuleWidth, color = cs.outline)
+            ThemedVerticalDivider(thickness = chromeRuleWidth, color = cs.outline)
         }
 
         ShellScaffoldFrame(
@@ -310,7 +310,7 @@ internal fun BrutalistShell(
                         titleColor = cs.onSurface,
                         titleFontWeight = FontWeight.Bold,
                     )
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.outline)
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.outline)
                 }
             },
             bottomBar = {
@@ -643,7 +643,7 @@ internal fun CyberpunkShell(
                     }
                 }
             }
-            VerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
+            ThemedVerticalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.55f))
         }
         ShellScaffoldFrame(
             state = state,
@@ -664,7 +664,7 @@ internal fun CyberpunkShell(
                         titleFontWeight = FontWeight.Bold,
                         subtitleColor = cs.secondary,
                     )
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
                 }
             },
             bottomBar = {
@@ -674,7 +674,7 @@ internal fun CyberpunkShell(
                     border = chromeBorder,
                     modifier = Modifier.testTag("shell_cyberpunk_bar"),
                 ) {
-                    HorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
+                    ThemedHorizontalDivider(thickness = chromeRuleWidth, color = cs.primary.copy(alpha = 0.65f))
                     AdaptiveCompactNavBar(
                         items = NavDestination.COMPACT_ITEMS,
                         selectedItem = state.selectedDestination.compactSelection(),

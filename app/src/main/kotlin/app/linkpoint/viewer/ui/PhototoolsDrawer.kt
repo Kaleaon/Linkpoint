@@ -44,7 +44,6 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WbSunny
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -108,6 +107,7 @@ import app.linkpoint.viewer.ui.components.ThemedButtonVariant
 import app.linkpoint.viewer.ui.components.ThemedChip
 import app.linkpoint.viewer.ui.components.ThemedEntityIconButton
 import app.linkpoint.viewer.ui.components.ThemedFlowActionRow
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedHudChip
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedLabeledSlider
@@ -542,7 +542,7 @@ fun PhototoolsDrawer(
                 .testTag("phototools_pinned_capture_bar"),
             verticalArrangement = Arrangement.spacedBy(LocalLinkpointLook.current.densityTokens.listSpacing),
         ) {
-            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+            ThemedHorizontalDivider()
             if (captureMode != PhototoolsCaptureMode.VIDEO) {
                 PhototoolsFreezeFrameAndHideHudRow(
                     freezeFrameEnabled = freezeFrameEnabled,
@@ -939,7 +939,7 @@ private fun PhototoolsEnvironmentTabContent(
         )
     }
 
-    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+    ThemedHorizontalDivider()
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1129,7 +1129,7 @@ private fun PhototoolsEnvironmentTabContent(
         }
     }
 
-    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+    ThemedHorizontalDivider()
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1391,7 +1391,7 @@ private fun PhototoolsLookTabContent(
         }
         PhototoolsLensVignetteControls(cinematicLook, offscreenPostEnabled, host::updateCinematicLook)
     }
-    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+    ThemedHorizontalDivider()
     Text(
         text = stringResource(R.string.world_phototools_saved_looks),
         style = MaterialTheme.typography.labelMedium,
@@ -1455,7 +1455,7 @@ private fun PhototoolsLookTabContent(
             )
         }
     }
-    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+    ThemedHorizontalDivider()
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1621,7 +1621,7 @@ private fun PhototoolsLookTabContent(
             )
         }
     }
-    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+    ThemedHorizontalDivider()
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -2357,7 +2357,7 @@ private fun PhototoolsCameraRailSection(
             .testTag("phototools_camera_rail_section"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+        ThemedHorizontalDivider()
         ThemedSectionTitle(stringResource(R.string.phototools_camera_rail_section))
         Text(
             text = if (selectedKeyframes.isEmpty()) {

@@ -285,7 +285,8 @@ fun EepEditorDialog(
     var working by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    var assetName by remember { mutableStateOf("Linkpoint Environment") }
+    val defaultAssetName = stringResource(R.string.world_eep_editor_default_asset_name)
+    var assetName by remember { mutableStateOf(defaultAssetName) }
     var saveTargetIndex by remember { mutableIntStateOf(0) } // 0 = Day Cycle, 1 = Sky, 2 = Water
     var pendingGridApply by remember { mutableStateOf<GridApplyScope?>(null) }
     var showMyEnvironments by remember { mutableStateOf(false) }
@@ -600,11 +601,15 @@ fun EepEditorDialog(
                             .testTag("eep_asset_name_input"),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("Day Cycle", "Sky", "Water").forEachIndexed { idx, label ->
+                        listOf(
+                            R.string.enum_eep_tab_day_cycle,
+                            R.string.enum_eep_tab_sky,
+                            R.string.enum_eep_tab_water,
+                        ).forEachIndexed { idx, labelRes ->
                             ThemedChip(
                                 selected = saveTargetIndex == idx,
                                 onClick = { saveTargetIndex = idx },
-                                label = { Text(label) },
+                                label = { Text(stringResource(labelRes)) },
                             )
                         }
                     }
@@ -643,7 +648,7 @@ fun EepEditorDialog(
                                         }
                                     }
                                     val xml = EnvironmentSerializer.toSettingsAssetXml(map)
-                                    val result = host.session.saveSettingsAsset(assetName.ifBlank { "Linkpoint EEP" }, xml)
+                                    val result = host.session.saveSettingsAsset(assetName.ifBlank { defaultAssetName }, xml)
                                     statusText = eepContext.getString(R.string.world_eep_status_saved, result.assetId.toString())
                                 } catch (e: kotlinx.coroutines.CancellationException) {
                                     throw e

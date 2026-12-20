@@ -1676,6 +1676,7 @@
     <string name="world_eep_editor_confirm_parcel_title">Применить к участку?</string>
     <string name="world_eep_editor_confirm_region_body">Перезаписать окружение EEP для региона «%1$s»? Все жители в этом регионе сразу увидят изменения.</string>
     <string name="world_eep_editor_confirm_region_title">Применить к региону?</string>
+    <string name="world_eep_editor_default_asset_name">Окружение Linkpoint</string>
     <string name="world_eep_editor_eep_environment_studio">Студия окружения EEP</string>
     <string name="world_eep_editor_fixed_sky_water">Фиксированное небо + вода</string>
     <string name="world_eep_editor_peek_collapse">Свернуть редактор EEP для осмотра 3D-сцены</string>

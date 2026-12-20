@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -65,6 +67,7 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextFieldColors
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -1062,6 +1065,172 @@ fun ThemedCheckbox(
     }
 }
 
+/**
+ * Visual rule style for [ThemedHorizontalDivider] and [ThemedVerticalDivider].
+ *
+ * - [SINGLE]: Standard structural separator using the active pack's resolved `controlBorderWidth`
+ *   (`1.dp` or `1.5.dp`) and WCAG-verified `headerDividerColor`.
+ * - [DOUBLE_EDITORIAL]: Dual-rule editorial separator pairing a primary heavy rule with a
+ *   secondary hairline rule (`0.5.dp`) separated by a `2.dp` gap, matching editorial headers.
+ * - [SUBTLE]: Hairline-weight subtle divider preserving WCAG AA chrome contrast (`>= 3.0:1`)
+ *   while stepping thickness down proportionally to the active pack's border weight.
+ */
+enum class ThemedDividerStyle {
+    SINGLE,
+    DOUBLE_EDITORIAL,
+    SUBTLE,
+}
+
+@Immutable
+internal data class ResolvedThemedDividerStyle(
+    val color: Color,
+    val thickness: Dp,
+    val secondaryColor: Color,
+    val secondaryThickness: Dp,
+    val doubleRuleGap: Dp = 2.dp,
+)
+
+internal fun resolveThemedDividerStyle(
+    look: ResolvedLook,
+    style: ThemedDividerStyle = ThemedDividerStyle.SINGLE,
+    surfaceColor: Color = look.cardSurface,
+): ResolvedThemedDividerStyle {
+    val bgRef = when {
+        surfaceColor == Color.Transparent -> null
+        surfaceColor.alpha < 1f -> ColorContrast.blend(look.panelSurface.copy(alpha = 1f), surfaceColor, surfaceColor.alpha)
+        else -> surfaceColor
+    }
+    val verifiedColor = if (bgRef != null) {
+        ColorContrast.ensureMinContrast(
+            look.headerDividerColor,
+            bgRef,
+            ColorContrast.WCAG_AA_CHROME,
+        )
+    } else {
+        look.headerDividerColor
+    }
+    val baseThickness = look.controlBorderWidth
+    return when (style) {
+        ThemedDividerStyle.SINGLE -> ResolvedThemedDividerStyle(
+            color = verifiedColor,
+            thickness = baseThickness,
+            secondaryColor = verifiedColor,
+            secondaryThickness = baseThickness,
+        )
+
+        ThemedDividerStyle.DOUBLE_EDITORIAL -> {
+            val primaryColor = if (bgRef != null) {
+                ColorContrast.ensureMinContrast(
+                    look.cardContentColor,
+                    bgRef,
+                    ColorContrast.WCAG_AA_CHROME,
+                )
+            } else {
+                look.cardContentColor
+            }
+            ResolvedThemedDividerStyle(
+                color = primaryColor,
+                thickness = (baseThickness * 1.5f).coerceAtLeast(1.5.dp),
+                secondaryColor = verifiedColor,
+                secondaryThickness = 0.5.dp,
+                doubleRuleGap = 2.dp,
+            )
+        }
+
+        ThemedDividerStyle.SUBTLE -> {
+            val subtleThickness = (baseThickness * 0.5f).coerceAtLeast(0.5.dp)
+            ResolvedThemedDividerStyle(
+                color = verifiedColor,
+                thickness = subtleThickness,
+                secondaryColor = verifiedColor,
+                secondaryThickness = subtleThickness,
+            )
+        }
+    }
+}
+
+/**
+ * Pack-tokenized horizontal divider driven by [LocalLinkpointLook] for border thickness
+ * (`controlBorderWidth`, `1.dp` or `1.5.dp`) and WCAG-verified `headerDividerColor`,
+ * supporting [ThemedDividerStyle.SINGLE], [ThemedDividerStyle.DOUBLE_EDITORIAL], and
+ * [ThemedDividerStyle.SUBTLE] variants.
+ */
+@Composable
+fun ThemedHorizontalDivider(
+    modifier: Modifier = Modifier,
+    thickness: Dp = Dp.Unspecified,
+    color: Color = Color.Unspecified,
+    style: ThemedDividerStyle = ThemedDividerStyle.SINGLE,
+) {
+    val resolvedStyle = resolveThemedDividerStyle(LocalLinkpointLook.current, style = style)
+    val effectiveThickness = if (thickness != Dp.Unspecified) thickness else resolvedStyle.thickness
+    val effectiveColor = if (color != Color.Unspecified) color else resolvedStyle.color
+    when (style) {
+        ThemedDividerStyle.DOUBLE_EDITORIAL -> {
+            Column(modifier = modifier) {
+                HorizontalDivider(
+                    thickness = effectiveThickness,
+                    color = effectiveColor,
+                )
+                Spacer(Modifier.height(resolvedStyle.doubleRuleGap))
+                HorizontalDivider(
+                    thickness = resolvedStyle.secondaryThickness,
+                    color = resolvedStyle.secondaryColor,
+                )
+            }
+        }
+
+        ThemedDividerStyle.SINGLE,
+        ThemedDividerStyle.SUBTLE,
+        -> HorizontalDivider(
+            modifier = modifier,
+            thickness = effectiveThickness,
+            color = effectiveColor,
+        )
+    }
+}
+
+/**
+ * Pack-tokenized vertical divider driven by [LocalLinkpointLook] for border thickness
+ * (`controlBorderWidth`, `1.dp` or `1.5.dp`) and WCAG-verified `headerDividerColor`,
+ * supporting [ThemedDividerStyle.SINGLE], [ThemedDividerStyle.DOUBLE_EDITORIAL], and
+ * [ThemedDividerStyle.SUBTLE] variants.
+ */
+@Composable
+fun ThemedVerticalDivider(
+    modifier: Modifier = Modifier,
+    thickness: Dp = Dp.Unspecified,
+    color: Color = Color.Unspecified,
+    style: ThemedDividerStyle = ThemedDividerStyle.SINGLE,
+) {
+    val resolvedStyle = resolveThemedDividerStyle(LocalLinkpointLook.current, style = style)
+    val effectiveThickness = if (thickness != Dp.Unspecified) thickness else resolvedStyle.thickness
+    val effectiveColor = if (color != Color.Unspecified) color else resolvedStyle.color
+    when (style) {
+        ThemedDividerStyle.DOUBLE_EDITORIAL -> {
+            Row(modifier = modifier) {
+                VerticalDivider(
+                    thickness = effectiveThickness,
+                    color = effectiveColor,
+                )
+                Spacer(Modifier.width(resolvedStyle.doubleRuleGap))
+                VerticalDivider(
+                    thickness = resolvedStyle.secondaryThickness,
+                    color = resolvedStyle.secondaryColor,
+                )
+            }
+        }
+
+        ThemedDividerStyle.SINGLE,
+        ThemedDividerStyle.SUBTLE,
+        -> VerticalDivider(
+            modifier = modifier,
+            thickness = effectiveThickness,
+            color = effectiveColor,
+        )
+    }
+}
+
 @Immutable
 internal data class ThemedTabRowStyle(
     val containerColor: Color,
@@ -1084,17 +1253,17 @@ internal fun resolveThemedTabRowStyle(look: ResolvedLook): ThemedTabRowStyle {
         containerColor,
         ColorContrast.WCAG_AA_TEXT,
     )
-    val dividerColor = ColorContrast.ensureMinContrast(
-        look.headerDividerColor,
-        containerColor,
-        ColorContrast.WCAG_AA_CHROME,
+    val dividerStyle = resolveThemedDividerStyle(
+        look = look,
+        style = ThemedDividerStyle.SINGLE,
+        surfaceColor = containerColor,
     )
     return ThemedTabRowStyle(
         containerColor = containerColor,
         contentColor = contentColor,
         unselectedContentColor = unselectedContentColor,
-        dividerColor = dividerColor,
-        dividerThickness = look.controlBorderWidth,
+        dividerColor = dividerStyle.color,
+        dividerThickness = dividerStyle.thickness,
         indicatorShape = look.navIndicatorShape,
     )
 }
@@ -1134,7 +1303,7 @@ fun ThemedTabRow(
                 )
             },
             divider = {
-                HorizontalDivider(
+                ThemedHorizontalDivider(
                     thickness = tabRowStyle.dividerThickness,
                     color = dividerColor,
                 )
@@ -1156,7 +1325,7 @@ fun ThemedTabRow(
                 )
             },
             divider = {
-                HorizontalDivider(
+                ThemedHorizontalDivider(
                     thickness = tabRowStyle.dividerThickness,
                     color = dividerColor,
                 )

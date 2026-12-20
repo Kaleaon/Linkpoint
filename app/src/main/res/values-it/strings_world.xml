@@ -1622,6 +1622,7 @@
     <string name="world_eep_editor_confirm_parcel_title">Applicare al lotto?</string>
     <string name="world_eep_editor_confirm_region_body">Sovrascrivere l\'ambiente EEP della regione \"%1$s\"? Tutti i residenti in questa regione vedranno subito la modifica.</string>
     <string name="world_eep_editor_confirm_region_title">Applicare alla regione?</string>
+    <string name="world_eep_editor_default_asset_name">Ambiente Linkpoint</string>
     <string name="world_eep_editor_eep_environment_studio">Studio ambiente EEP</string>
     <string name="world_eep_editor_fixed_sky_water">Cielo fisso + Acqua</string>
     <string name="world_eep_editor_peek_collapse">Comprimi editor EEP per ispezionare la scena 3D</string>
