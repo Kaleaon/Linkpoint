@@ -16,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -49,6 +48,7 @@ import app.linkpoint.viewer.ui.components.LocaleFormatters
 import app.linkpoint.viewer.ui.components.StateBlockKind
 import app.linkpoint.viewer.ui.components.ThemedButton
 import app.linkpoint.viewer.ui.components.ThemedButtonVariant
+import app.linkpoint.viewer.ui.components.ThemedHorizontalDivider
 import app.linkpoint.viewer.ui.components.ThemedIconButton
 import app.linkpoint.viewer.ui.components.ThemedSegmentedSubViewBar
 import app.linkpoint.viewer.ui.components.ThemedTextField
@@ -391,7 +391,7 @@ private fun GroupParcelsCard(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     parcelsState.parcels.forEachIndexed { index, parcel ->
                         if (index > 0) {
-                            HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+                            ThemedHorizontalDivider()
                         }
                         Row(
                             modifier = Modifier
@@ -628,28 +628,28 @@ private fun GroupAccountingPlanningView(
             valueColor = cs.onSurface,
             testTag = "group_accounting_balance",
         )
-        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+        ThemedHorizontalDivider()
         AccountingKeyValueRow(
             label = stringResource(R.string.group_land_accounting_land_dir_fees),
             value = feesText,
             valueColor = cs.onSurface,
             testTag = "group_accounting_fees",
         )
-        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+        ThemedHorizontalDivider()
         AccountingKeyValueRow(
             label = stringResource(R.string.group_land_accounting_total_credits),
             value = creditsText,
             valueColor = cs.primary,
             testTag = "group_accounting_credits",
         )
-        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+        ThemedHorizontalDivider()
         AccountingKeyValueRow(
             label = stringResource(R.string.group_land_accounting_total_debits),
             value = debitsText,
             valueColor = cs.onSurface,
             testTag = "group_accounting_debits",
         )
-        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+        ThemedHorizontalDivider()
         AccountingKeyValueRow(
             label = stringResource(R.string.group_land_accounting_projected_stipend),
             value = stipendText,
@@ -704,7 +704,7 @@ private fun GroupAccountingDetailsView(
             Column(modifier = Modifier.fillMaxWidth().testTag("group_accounting_details_list")) {
                 details.items.forEachIndexed { index, entry ->
                     if (index > 0) {
-                        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+                        ThemedHorizontalDivider()
                     }
                     AccountingKeyValueRow(
                         label = entry.description.ifBlank { "—" },
@@ -763,7 +763,7 @@ private fun GroupAccountingSalesView(
             Column(modifier = Modifier.fillMaxWidth().testTag("group_accounting_sales_list")) {
                 transactions.items.forEachIndexed { index, tx ->
                     if (index > 0) {
-                        HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+                        ThemedHorizontalDivider()
                     }
                     Row(
                         modifier = Modifier

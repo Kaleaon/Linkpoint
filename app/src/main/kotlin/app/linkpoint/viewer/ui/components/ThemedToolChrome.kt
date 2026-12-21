@@ -38,7 +38,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -410,6 +409,14 @@ internal fun panelChromeStyle(
     }
     val bodyPad = pack.spacingUnit.coerceIn(8.dp, 16.dp)
     val bodyGap = resolved.look.gap.coerceIn(6.dp, 14.dp)
+    val resolvedDivider = resolveThemedDividerStyle(
+        look = resolved,
+        style = when (divider) {
+            PanelDividerStyle.DOUBLE_EDITORIAL -> ThemedDividerStyle.DOUBLE_EDITORIAL
+            else -> ThemedDividerStyle.SINGLE
+        },
+        surfaceColor = containerColor,
+    )
 
     return PanelChromeStyle(
         shape = shape,
@@ -454,8 +461,8 @@ internal fun panelChromeStyle(
         subtitleSingleLine = pack.navChrome == NavChrome.WIN95_CLASSIC || pack.navChrome == NavChrome.MAC_AQUA,
         subtitleBelowPadding = PaddingValues(horizontal = bodyPad, vertical = 4.dp),
         divider = divider,
-        dividerThickness = if (look.card == CardStyle.CHAMFER) 1.25.dp else 1.dp,
-        dividerColor = resolved.headerDividerColor.copy(alpha = 0.55f),
+        dividerThickness = if (look.card == CardStyle.CHAMFER) 1.25.dp else resolvedDivider.thickness,
+        dividerColor = resolvedDivider.color,
         closeStyle = closeStyle,
         closeIconTint = closeIconTint,
         closeIconSize = closeIconSize,
@@ -777,20 +784,17 @@ internal fun PanelLeadingDecoration(
 
 @Composable
 internal fun PanelDividerRule(style: PanelChromeStyle) {
-    val cs = MaterialTheme.colorScheme
     when (style.divider) {
         PanelDividerStyle.NONE -> Unit
 
-        PanelDividerStyle.SINGLE -> HorizontalDivider(
+        PanelDividerStyle.SINGLE -> ThemedHorizontalDivider(
             thickness = style.dividerThickness,
             color = style.dividerColor,
         )
 
-        PanelDividerStyle.DOUBLE_EDITORIAL -> {
-            HorizontalDivider(thickness = 1.5.dp, color = cs.onSurface.copy(alpha = 0.7f))
-            Spacer(Modifier.height(2.dp))
-            HorizontalDivider(thickness = 0.5.dp, color = cs.outlineVariant)
-        }
+        PanelDividerStyle.DOUBLE_EDITORIAL -> ThemedHorizontalDivider(
+            style = ThemedDividerStyle.DOUBLE_EDITORIAL,
+        )
     }
 }
 
@@ -1816,7 +1820,7 @@ fun ThemedSectionTitle(
         }
         if (hasDivider) {
             Spacer(Modifier.height(4.dp))
-            HorizontalDivider(color = cs.outlineVariant)
+            ThemedHorizontalDivider()
         }
     }
 }

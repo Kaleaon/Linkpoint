@@ -1567,6 +1567,7 @@
     <string name="world_eep_editor_confirm_parcel_title">Apply to Parcel?</string>
     <string name="world_eep_editor_confirm_region_body">Overwrite the EEP environment for region \"%1$s\"? All residents in this region will immediately see this change.</string>
     <string name="world_eep_editor_confirm_region_title">Apply to Region?</string>
+    <string name="world_eep_editor_default_asset_name">Linkpoint Environment</string>
     <string name="world_eep_editor_eep_environment_studio">EEP Environment Studio</string>
     <string name="world_eep_editor_fixed_sky_water">Fixed Sky + Water</string>
     <string name="world_eep_editor_peek_collapse">Collapse EEP Editor to inspect 3D scene</string>

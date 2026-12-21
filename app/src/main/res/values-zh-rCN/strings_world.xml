@@ -1514,6 +1514,7 @@
     <string name="world_eep_editor_confirm_parcel_title">申请Parcel?</string>
     <string name="world_eep_editor_confirm_region_body">覆盖“%1$s”地区的 EEP 环境 ? 这个地区的所有居民都会立即看到这个变化 。</string>
     <string name="world_eep_editor_confirm_region_title">申请到地区?</string>
+    <string name="world_eep_editor_default_asset_name">Linkpoint 环境</string>
     <string name="world_eep_editor_eep_environment_studio">EEP 环境工作室</string>
     <string name="world_eep_editor_fixed_sky_water">固定天+水</string>
     <string name="world_eep_editor_peek_collapse">折叠 EEP 编辑器以检查 三维场景</string>

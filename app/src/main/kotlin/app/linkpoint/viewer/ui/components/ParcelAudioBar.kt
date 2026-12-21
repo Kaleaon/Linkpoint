@@ -21,7 +21,6 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -582,7 +581,7 @@ fun ParcelAudioBarContent(
                 }
             }
 
-            HorizontalDivider(thickness = ruleWidth, color = cs.outlineVariant)
+            ThemedHorizontalDivider(thickness = ruleWidth)
         }
     }
 }
