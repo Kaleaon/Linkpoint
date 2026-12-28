@@ -1,5 +1,0 @@
-[package]
-name = "linkpoint-assets"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
