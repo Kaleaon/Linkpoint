@@ -1,0 +1,79 @@
+name: Sensitive Path Gate
+
+# Dedicated fail-closed Sensitive Path Gate workflow.
+#
+# - Triggers on pull_request, pull_request_review (submitted / dismissed), and
+#   merge_group with its own concurrency group separate from ci.yml so review
+#   events re-evaluate sensitive-path approvals in seconds without re-running or
+#   canceling full Android build, lint, or test jobs.
+# - Uses the GitHub Pull Requests API (--use-pr-files-api) to resolve changed
+#   files on pull_request and pull_request_review events (falling back to
+#   HEAD^1..HEAD on pull_request and failing closed if diff resolution fails).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: sensitive-path-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sensitive-path-gate:
+    name: Sensitive Path Gate
+    if: (github.event_name != 'pull_request' && github.event_name != 'pull_request_review') || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Detect sensitive paths
+        id: changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "merge_group" ] && [ -n "${MERGE_GROUP_BASE_SHA}" ] && [ "${MERGE_GROUP_BASE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            if ! git cat-file -e "${MERGE_GROUP_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${MERGE_GROUP_BASE_SHA}" || true
+            fi
+          fi
+          python3 tools/ci/detect_ci_changes.py \
+            --event "${GITHUB_EVENT_NAME}" \
+            --use-pr-files-api \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pr-number "${PR_NUMBER}" \
+            --api-url "${GITHUB_API_URL}" \
+            --merge-group-base-sha "${MERGE_GROUP_BASE_SHA}"
+
+      - name: Pass non-sensitive pull request
+        if: steps.changes.outputs.sensitive == 'false'
+        run: echo "No sensitive paths modified (automerge_eligible=${{ steps.changes.outputs.automerge_eligible }}); Sensitive Path Gate passed."
+
+      - name: Pass post-review merge queue or non-PR event
+        if: steps.changes.outputs.sensitive != 'false' && github.event_name != 'pull_request' && github.event_name != 'pull_request_review'
+        run: echo "Sensitive Path Gate passed on ${{ github.event_name }} after branch ruleset review enforcement (categories=${{ steps.changes.outputs.sensitive_categories }})."
+
+      - name: Verify sensitive pull request review approval
+        if: steps.changes.outputs.sensitive != 'false' && (github.event_name == 'pull_request' || github.event_name == 'pull_request_review')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          SENSITIVE: ${{ steps.changes.outputs.sensitive }}
+          SENSITIVE_CATEGORIES: ${{ steps.changes.outputs.sensitive_categories }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 tools/ci/detect_ci_changes.py --check-gate --event "${{ github.event_name }}"
