@@ -1,3 +1,7 @@
+# Roborazzi diffs
+*_actual.png
+*_compare.png
+
 # --- Imported from android-kotlin/.gitignore (all entries retained) ---
 .gradle/
 local.properties
