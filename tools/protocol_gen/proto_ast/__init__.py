@@ -1,3 +1,0 @@
-"""
-AST models package.
-"""
