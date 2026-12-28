@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="enable_app_functions_service">false</bool>
+
+    <color name="ic_launcher_background">#0A1112</color>
+    <color name="window_background">#F4F7F6</color>
+    <color name="splash_background">#F4F7F6</color>
+
+    <style name="Theme.Linkpoint" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+
+    <!-- Starting theme: shows the Linkpoint mark's static frame (the spec's
+         splash export form) on a DayNight-aware splash background until the
+         Compose UI takes over. The API 31+ splash attributes live in
+         values-v31/themes.xml; MainActivity switches to Theme.Linkpoint in
+         onCreate. -->
+    <style name="Theme.Linkpoint.Splash" parent="Theme.Linkpoint">
+        <item name="android:windowBackground">@color/splash_background</item>
+    </style>
+</resources>

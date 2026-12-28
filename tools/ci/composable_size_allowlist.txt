@@ -1,0 +1,45 @@
+# Allowlist of legacy @Composable functions exceeding the 600-line ceiling.
+# Do NOT add new entries or increase ceilings here; decompose oversized
+# @Composable functions into focused sub-composables and remove entries once
+# they drop to <= 600 lines.
+#
+# Format: <repo-relative-path>:<function-name> <max_lines>
+app/src/main/kotlin/app/linkpoint/viewer/ui/AppearancePicker.kt:AppearanceBottomSheet 690
+app/src/main/kotlin/app/linkpoint/viewer/ui/AreaSearchPanel.kt:AreaSearchPanel 1231
+app/src/main/kotlin/app/linkpoint/viewer/ui/BomLayerManagerTab.kt:BomLayerManagerTab 626
+app/src/main/kotlin/app/linkpoint/viewer/ui/BugReportUi.kt:DiagnosticsAndBugReportsContent 943
+app/src/main/kotlin/app/linkpoint/viewer/ui/BuildStudioFeaturesTab.kt:BuildStudioFeaturesTab 774
+app/src/main/kotlin/app/linkpoint/viewer/ui/BuildStudioSheet.kt:BuildStudioContentsTab 730
+app/src/main/kotlin/app/linkpoint/viewer/ui/BuildStudioSheet.kt:BuildStudioPbrSection 743
+app/src/main/kotlin/app/linkpoint/viewer/ui/BuildStudioSheet.kt:BuildStudioSheet 1289
+app/src/main/kotlin/app/linkpoint/viewer/ui/ChatScreen.kt:GroupsChat 1040
+app/src/main/kotlin/app/linkpoint/viewer/ui/ChatScreen.kt:Messages 1123
+app/src/main/kotlin/app/linkpoint/viewer/ui/ControlsSettingsScreen.kt:ControlsSettingsScreen 616
+app/src/main/kotlin/app/linkpoint/viewer/ui/DestinationScreens.kt:OfflineGridScreen 670
+app/src/main/kotlin/app/linkpoint/viewer/ui/EstateAdminTabs.kt:EstateAdminTabs 756
+app/src/main/kotlin/app/linkpoint/viewer/ui/GraphicsSettingsSection.kt:GraphicsSettingsPanel 1128
+app/src/main/kotlin/app/linkpoint/viewer/ui/InfoScreens.kt:InventoryActionBottomSheet 994
+app/src/main/kotlin/app/linkpoint/viewer/ui/LindenPaymentModal.kt:LindenPaymentModal 855
+app/src/main/kotlin/app/linkpoint/viewer/ui/LslScriptEditorDialog.kt:LslScriptEditorDialogContent 1190
+app/src/main/kotlin/app/linkpoint/viewer/ui/McpControlCenterScreen.kt:McpControlCenterScreen 1020
+app/src/main/kotlin/app/linkpoint/viewer/ui/MeshUploadDialog.kt:AssetUploadScreen 1306
+app/src/main/kotlin/app/linkpoint/viewer/ui/MoreScreens.kt:MoreScreen 691
+app/src/main/kotlin/app/linkpoint/viewer/ui/NotificationCenterUi.kt:NotificationCard 680
+app/src/main/kotlin/app/linkpoint/viewer/ui/ObjectBuySheet.kt:ObjectBuySheet 641
+app/src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt:AppearanceEditorTab 1329
+app/src/main/kotlin/app/linkpoint/viewer/ui/OutfitsAppearanceScreen.kt:OutfitsAndWornTab 1075
+app/src/main/kotlin/app/linkpoint/viewer/ui/ParcelAdminScreen.kt:ParcelBoundsSelectorSection 784
+app/src/main/kotlin/app/linkpoint/viewer/ui/PlacesDrawer.kt:PlacesDrawer 922
+app/src/main/kotlin/app/linkpoint/viewer/ui/PlanetScreen.kt:PlanetScreen 713
+app/src/main/kotlin/app/linkpoint/viewer/ui/Root.kt:HeaderActionIcons 633
+app/src/main/kotlin/app/linkpoint/viewer/ui/Root.kt:Main 696
+app/src/main/kotlin/app/linkpoint/viewer/ui/RoutinesAndRulesScreen.kt:RoutineBuilderSheet 717
+app/src/main/kotlin/app/linkpoint/viewer/ui/SettingsScreen.kt:SettingsScreen 1323
+app/src/main/kotlin/app/linkpoint/viewer/ui/SharedMediaSheet.kt:SharedMediaSheet 1005
+app/src/main/kotlin/app/linkpoint/viewer/ui/SnapshotPreviewSheet.kt:SnapshotPreviewSheet 844
+app/src/main/kotlin/app/linkpoint/viewer/ui/SoundScreen.kt:SoundScreen 843
+app/src/main/kotlin/app/linkpoint/viewer/ui/WorldActionSheet.kt:WorldActionSheet 1275
+app/src/main/kotlin/app/linkpoint/viewer/ui/WorldAoDrawer.kt:WorldAoDrawer 752
+app/src/main/kotlin/app/linkpoint/viewer/ui/WorldChatBar.kt:WorldChatBar 955
+app/src/main/kotlin/app/linkpoint/viewer/ui/WorldMinimapOverlay.kt:WorldMinimapOverlay 960
+app/src/main/kotlin/app/linkpoint/viewer/ui/components/AccessibleControls.kt:ThemedLabeledSlider 619
