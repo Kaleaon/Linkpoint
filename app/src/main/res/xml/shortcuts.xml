@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="static_teleport_home"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_home"
+        android:shortcutShortLabel="@string/shortcut_teleport_home_short"
+        android:shortcutLongLabel="@string/shortcut_teleport_home_long">
+        <intent
+            android:action="app.linkpoint.viewer.action.SHORTCUT_TELEPORT_HOME"
+            android:targetPackage="app.linkpoint.viewer"
+            android:targetClass="app.linkpoint.viewer.LauncherShortcutActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="static_upload_texture"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_upload"
+        android:shortcutShortLabel="@string/shortcut_upload_texture_short"
+        android:shortcutLongLabel="@string/shortcut_upload_texture_long">
+        <intent
+            android:action="app.linkpoint.viewer.action.SHORTCUT_UPLOAD_TEXTURE"
+            android:targetPackage="app.linkpoint.viewer"
+            android:targetClass="app.linkpoint.viewer.LauncherShortcutActivity" />
+    </shortcut>
+
+    <share-target android:targetClass="app.linkpoint.viewer.MainActivity">
+        <data android:mimeType="text/plain" />
+        <category android:name="android.shortcut.conversation" />
+    </share-target>
+</shortcuts>
