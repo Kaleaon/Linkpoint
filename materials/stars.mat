@@ -1,0 +1,106 @@
+// Star field on the sky dome: a port of class1/deferred/starsV.glsl +
+// starsF.glsl (official viewer cf58687, indra/newview/app_settings/shaders/
+// class1/deferred/starsF.glsl; design §6, stars — W-1, session 211). Line
+// numbers in the comments below are 1-indexed lines of those raw files.
+//
+// The viewer draws 1000 stars as camera-facing billboard quads on a sphere of
+// radius 15000 (llvowlsky.cpp initStars / updateStarGeometry), in a separate
+// pass after the heavenly bodies and before the clouds, with additive blending
+// (BT_ADD_WITH_ALPHA). The quads are built once by EnvironmentRenderer from
+// the core StarField (deterministic seed; the viewer uses unseeded ll_frand).
+// The dome follows the camera and is pinned to the far plane, so any radius
+// works — the unit-sphere directions are what the vertex shader receives.
+//
+// The bloom texture is bound by EnvironmentRenderer.bindStarBloom (fetch +
+// bind, session 211); until the first fetch lands — or while star_alpha is
+// below 0.001 — the renderable is not in the scene at all, matching the
+// viewer drawing nothing with a null texture (design §6, stars).
+material {
+    name : stars,
+    shadingModel : unlit,
+    blending : add,
+    culling : none,
+    depthWrite : false,
+    depthCulling : true,
+    vertexDomain : world,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
+    variables : [
+        starScreenPos
+    ],
+    parameters : [
+        { type : float,  name : uCustomAlpha },
+        { type : float,  name : uStarTime },
+        { type : float,  name : uStarAngle },
+        { type : float,  name : uBlendFactor },
+        { type : float,  name : uUseTexture, default : 1.0 },
+        { type : sampler2d, name : uBloom },
+        { type : sampler2d, name : uBloomNext }
+    ],
+    requires : [ color, uv0 ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        // starsV.glsl:50-51 — screenpos drives twinkle() in the fragment shader.
+        // The viewer's positions are world-scale (~15000); the trunk dome is a
+        // unit sphere, so the factor restores the viewer's fract() magnitude —
+        // without it the twinkle would sweep smoothly instead of flickering.
+        float t = mod(materialParams.uStarTime, 1.25);
+        material.starScreenPos = vec4(getPosition().xy * 15000.0 * vec2(t, t), 0.0, 0.0);
+        // No starUv / starColor varyings: matc 1.53.4 has no getUV0() in the
+        // vertex stage, and the fragment shader reads getUV0() / getColor()
+        // directly (as particle.mat does). Only screenpos — which needs the
+        // vertex position and the time — rides a varying.
+        // Slow rotation about Z (lldrawpoolwlsky.cpp:267):
+        // rotatef(gFrameTimeSeconds*0.01f, 0, 0, 1). The angle arrives as
+        // uStarAngle = timeSeconds * 0.01; the rotation is applied to the
+        // output position only — screenpos above uses the unrotated position,
+        // as in starsV.glsl (the viewer's rotation lives in the modelview
+        // matrix, which the shader never sees).
+        float c = cos(materialParams.uStarAngle);
+        float s = sin(materialParams.uStarAngle);
+        vec3 p = getPosition().xyz;
+        p.xy = mat2(c, s, -s, c) * p.xy;
+        // Camera-centered world-space dome at 1050m (< CAMERA_FAR = 1100m, inside sky dome 1060m)
+        // so Filament's native projection and reversed-Z depth buffer occlude stars cleanly.
+        material.worldPosition = vec4(getWorldCameraPosition() + p * 1050.0, 1.0);
+    }
+}
+
+fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        // starsF.glsl:52-55 — mix the two bloom textures by blend_factor
+        // (the C++ only ever sets 0.0, so this is the current texture),
+        // then decode sRGB and multiply by the linearised per-star vertex colour.
+        vec4 colA = texture(materialParams_uBloom, getUV0());
+        vec4 colB = texture(materialParams_uBloomNext, getUV0());
+        vec4 col = mix(colA, colB, materialParams.uBlendFactor);
+        if (materialParams.uUseTexture > 1.5) {
+            col.rgb = srgbToLinear(col.rgb);
+        }
+        col.rgb *= srgbToLinear(getColor().rgb);
+        // starsF.glsl:57-60 — the alpha ramp and the twinkle. custom_alpha is
+        // star_brightness / 500, set by the renderer (renderStarsDeferred:230);
+        // there is no uniform named star_alpha in the viewer shaders.
+        float factor = smoothstep(0.0, 0.9, materialParams.uCustomAlpha);
+        col.a = clamp((col.a * factor) * 32.0, 0.0, 1.0);
+        float d = fract(variable_starScreenPos.x + variable_starScreenPos.y);
+        col.a *= abs(d);
+        if (col.a <= 0.001) {
+            discard;
+        }
+        // Filament's `add` blending is ONE/ONE, so premultiply by alpha to
+        // reproduce the viewer's BT_ADD_WITH_ALPHA (src.rgb * src.a + dst).
+        // NO toneMapSky: the star term is a small additive term over the
+        // already tone-mapped sky, and gamma-lifting it would brighten faint
+        // stars far past the viewer (design §6, stars).
+        material.baseColor = vec4(col.rgb * getExposure() * col.a, col.a);
+    }
+}
