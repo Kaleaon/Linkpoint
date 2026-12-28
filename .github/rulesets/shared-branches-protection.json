@@ -1,0 +1,23 @@
+{
+  "name": "Protect shared branches",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/stitch/*",
+        "refs/heads/fix/*",
+        "refs/heads/feature/*",
+        "refs/heads/release/*",
+        "refs/heads/dependabot/*"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "non_fast_forward"
+    }
+  ]
+}

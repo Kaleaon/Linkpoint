@@ -1,0 +1,58 @@
+// Second Life prim, mesh, and GPU-skinned avatar faces, LIT MASKED
+// (Filament metallic-roughness). Default vertexDomain : object; variantFilter
+// strips only unused stereo variants so GPU skinning and VSM/PCSS remain enabled.
+// Supports per-instance maskThreshold, TE uGlow emissive additive (so
+// glowing AlphaMode.MASK faces stay lit instead of falling back to
+// prim_blend), spot-light projector, analytic amblit, and underwater fog.
+material {
+    name : prim_lit_mask,
+    shadingModel : lit,
+    reflections : screenspace,
+    blending : masked,
+    maskThreshold : 0.5,
+    doubleSided : false,
+    postLightingBlending : transparent,
+    specularAntiAliasing : true,
+    specularAmbientOcclusion : bentNormals,
+    multiBounceAmbientOcclusion : true,
+    variantFilter : [ stereo ],
+    parameters : [
+//!include pbr_water_fog_params.glsl
+//!include pbr_lit_params.glsl
+    ],
+    requires : [ uv0, tangents ]
+}
+
+fragment {
+//!include pbr_lit_helpers.glsl
+//!include pbr_water_fog_helpers.glsl
+
+    void material(inout MaterialInputs material) {
+//!include pbr_lit_base_sample.glsl
+        material.baseColor = vec4(c.rgb, c.a);
+//!include pbr_lit_channels.glsl
+        emissive += c.rgb * materialParams.uGlow;
+        if (materialParams.uEmissiveMask > 0.5) {
+            emissive += c.rgb * tex.a;
+        }
+        material.emissive = vec4(emissive, 1.0);
+//!include pbr_lit_normal_and_post.glsl
+        // Water fog (design §6, underwater bullet; session 247, E-4):
+        // getWaterFogViewNoClip + applyWaterFogViewLinear (waterFogF.glsl:40-73,
+        // :103-110), ported to world space and applied through Filament's
+        // postLightingBlending : transparent (`post.rgb + lit.rgb * (1 - post.a)`).
+        // Above water, alpha 0.0 yields `lit + postAdd`; underwater, alpha
+        // `clamp(1.0 - D, 0.0, 1.0)` yields `(lit + postAdd) * D + fogAdd`.
+        vec3 fragPos = getWorldPosition();
+        float exposure = getExposure();
+        if (fragPos.z > materialParams.uWaterHeight) {
+            material.postLightingColor = vec4(postAdd * exposure, 0.0);
+        } else {
+//!include pbr_water_fog.glsl
+            material.postLightingColor = vec4(
+                (postAdd * D + srgbToLinear(materialParams.uWaterFogColor) * L) * exposure,
+                clamp(1.0 - D, 0.0, 1.0)
+            );
+        }
+    }
+}

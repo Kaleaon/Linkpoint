@@ -1,0 +1,76 @@
+# ART Baseline Profile for Linkpoint Android (release & benchmark builds).
+# Installed automatically by androidx.profileinstaller:1.4.1 and compiled by AGP profgen.
+# Regenerate on device/emulator via:
+#   ./gradlew :macrobenchmark:connectedBenchmarkAndroidTest \
+#     -Pandroid.testInstrumentationRunnerArguments.class=app.linkpoint.macrobenchmark.BaselineProfileGenerator
+
+# Application & Activity startup
+HSPLapp/linkpoint/viewer/LinkpointApp;->**(**)**
+HSPLapp/linkpoint/viewer/MainActivity;->**(**)**
+HSPLapp/linkpoint/viewer/ViewerHost;->**(**)**
+HSPLapp/linkpoint/viewer/ViewerHost$**;->**(**)**
+HSPLapp/linkpoint/viewer/LocalGridService;->**(**)**
+HSPLapp/linkpoint/viewer/LocalGridRuntime;->**(**)**
+HSPLapp/linkpoint/viewer/data/Prefs;->**(**)**
+HSPLapp/linkpoint/viewer/theme/**;->**(**)**
+HSPLapp/linkpoint/viewer/locale/**;->**(**)**
+Lapp/linkpoint/viewer/LinkpointApp;
+Lapp/linkpoint/viewer/MainActivity;
+Lapp/linkpoint/viewer/ViewerHost;
+Lapp/linkpoint/viewer/LocalGridService;
+Lapp/linkpoint/viewer/data/Prefs;
+
+# Core Compose startup, login screen, and world viewport UI
+HSPLapp/linkpoint/viewer/ui/RootKt;->**(**)**
+HSPLapp/linkpoint/viewer/ui/LoginScreenKt;->**(**)**
+HSPLapp/linkpoint/viewer/ui/LoginScreenLogicKt;->**(**)**
+HSPLapp/linkpoint/viewer/ui/WorldScreenKt;->**(**)**
+HSPLapp/linkpoint/viewer/ui/WorldHudCoordinator;->**(**)**
+HSPLapp/linkpoint/viewer/ui/WorldTouchCockpitKt;->**(**)**
+HSPLapp/linkpoint/viewer/ui/WorldPerformanceOverlayKt;->**(**)**
+Lapp/linkpoint/viewer/ui/RootKt;
+Lapp/linkpoint/viewer/ui/LoginScreenKt;
+Lapp/linkpoint/viewer/ui/WorldScreenKt;
+Lapp/linkpoint/viewer/ui/WorldHudCoordinator;
+
+# 3D rendering engines (Filament & OpenGL ES) and shared resource caches
+HSPLapp/linkpoint/viewer/world/WorldRenderEngine;->**(**)**
+HSPLapp/linkpoint/viewer/world/RenderEngineBackend;->**(**)**
+HSPLapp/linkpoint/viewer/world/WorldRenderer;->**(**)**
+HSPLapp/linkpoint/viewer/world/WorldSurfaceView;->**(**)**
+HSPLapp/linkpoint/viewer/world/BoundedRenderCaches;->**(**)**
+HSPLapp/linkpoint/viewer/world/GeometryKt;->**(**)**
+HSPLapp/linkpoint/viewer/world/AvatarRenderer;->**(**)**
+HSPLapp/linkpoint/viewer/world/EnvironmentRenderer;->**(**)**
+HSPLapp/linkpoint/viewer/world/gles/GlesWorldRenderer;->**(**)**
+HSPLapp/linkpoint/viewer/world/gles/GlesContextManager;->**(**)**
+HSPLapp/linkpoint/viewer/world/gles/GlesGeometryCache;->**(**)**
+HSPLapp/linkpoint/viewer/world/gles/GlesShaderLibrary;->**(**)**
+HSPLapp/linkpoint/viewer/world/shared/**;->**(**)**
+Lapp/linkpoint/viewer/world/WorldRenderer;
+Lapp/linkpoint/viewer/world/WorldSurfaceView;
+Lapp/linkpoint/viewer/world/gles/GlesWorldRenderer;
+Lapp/linkpoint/viewer/world/shared/SharedRenderResourcePool;
+
+# Core protocol, scene graph, and local grid runtime
+HSPLapp/linkpoint/core/ViewerSession;->**(**)**
+HSPLapp/linkpoint/core/login/**;->**(**)**
+HSPLapp/linkpoint/core/net/PacketCodec;->**(**)**
+HSPLapp/linkpoint/core/net/WireReader;->**(**)**
+HSPLapp/linkpoint/core/net/WireWriter;->**(**)**
+HSPLapp/linkpoint/core/scene/**;->**(**)**
+HSPLapp/linkpoint/core/sim/LocalGridServer;->**(**)**
+Lapp/linkpoint/core/ViewerSession;
+Lapp/linkpoint/core/net/PacketCodec;
+Lapp/linkpoint/core/sim/LocalGridServer;
+
+# Filament runtime hot classes
+Lcom/google/android/filament/Engine;
+Lcom/google/android/filament/Renderer;
+Lcom/google/android/filament/Scene;
+Lcom/google/android/filament/View;
+Lcom/google/android/filament/Camera;
+Lcom/google/android/filament/SwapChain;
+Lcom/google/android/filament/TransformManager;
+Lcom/google/android/filament/RenderableManager;
+Lcom/google/android/filament/MaterialInstance;
