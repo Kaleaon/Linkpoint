@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared" path="shared/" />
+    <cache-path name="updates" path="updates/" />
+    <files-path name="bug_reports" path="bug_reports/" />
+</paths>
