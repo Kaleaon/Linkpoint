@@ -1,0 +1,58 @@
+// Particle billboards: per-vertex colour (RGBA) times an optional texture. Vertex positions are
+// already in world space, so the entity uses an identity transform.
+material {
+    name : particle_add,
+    shadingModel : unlit,
+    blending : add,
+    culling : none,
+    depthWrite : false,
+    variantFilter : [ shadowReceiver, skinning, vsm, stereo, motionVectors ],
+    parameters : [
+        { type : float,     name : uUseTexture },
+        { type : sampler2d, name : uTexture },
+        { type : sampler2d, name : uSceneDepthMap },
+        { type : float,     name : uUseSceneDepth,    default : 0.0 },
+        { type : float,     name : uDepthNear,        default : 0.1 },
+        { type : float,     name : uDepthFar,         default : 1100.0 },
+        { type : float,     name : uSoftFadeDistance, default : 0.5 }
+    ],
+    requires : [ color, uv0 ]
+}
+
+fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    // Linearize a Filament reversed-Z depth buffer sample into positive view-space distance (meters).
+    highp float linearizeSceneDepth(highp float depth) {
+        const highp float preventDiv0 = 1.0 / 16777216.0;
+        highp mat4 p = getViewFromClipMatrix();
+        highp float viewZ = (depth * p[2].z + p[3].z) / max(depth * p[2].w + p[3].w, preventDiv0);
+        return clamp(-viewZ, materialParams.uDepthNear, materialParams.uDepthFar);
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 tex = texture(materialParams_uTexture, getUV0());
+        if (materialParams.uUseTexture > 1.5) {
+            tex.rgb = srgbToLinear(tex.rgb);
+        }
+        vec4 base = materialParams.uUseTexture > 0.5 ? tex : vec4(1.0);
+        // Vertex COLOR is packed as unnormalized HALF4 linear HDR RGB + alpha on the CPU.
+        vec4 vcol = getColor();
+        vec4 c = base * vcol;
+        if (materialParams.uUseSceneDepth > 0.5) {
+            highp vec3 viewportCoord = getNormalizedViewportCoord();
+            vec2 depthUv = uvToRenderTargetUV(clamp(viewportCoord.xy, vec2(0.002), vec2(0.998)));
+            highp float sceneDepth = texture(materialParams_uSceneDepthMap, depthUv).r;
+            highp float sceneViewZ = linearizeSceneDepth(sceneDepth);
+            highp float fragViewZ = linearizeSceneDepth(viewportCoord.z);
+            float fadeDist = max(materialParams.uSoftFadeDistance, 0.05);
+            c.a *= smoothstep(0.0, fadeDist, max(sceneViewZ - fragViewZ, 0.0));
+        }
+        material.baseColor = vec4(c.rgb * getExposure() * c.a, c.a);
+    }
+}
