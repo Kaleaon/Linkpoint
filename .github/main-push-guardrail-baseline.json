@@ -1,0 +1,4 @@
+{
+  "baseline_sha": "db7c103a8efc75c726c01459195f58a3b213254b",
+  "reason": "Audited baseline acknowledging historical direct pushes on main between 4e9eea6911b3b18eca7e8d38204838f66a8d652b and db7c103a8efc75c726c01459195f58a3b213254b, including 45b9759b371f2c523300906373c713f51d565141 (Persist unsaved notecard drafts per account) and db7c103a8efc75c726c01459195f58a3b213254b (Add session inventory clipboard policy), so provenance enforcement resumes on all subsequent commits."
+}
