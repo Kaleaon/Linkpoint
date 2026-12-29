@@ -1,0 +1,91 @@
+// Second Life prim and mesh faces, UNLIT MASKED. Unlit shading in linear scene-referred space
+// (with optional sRGB OETF via uOutputLinear = 0.0 for the post-processing-off HUD view) and
+// per-instance alpha cutout via maskThreshold with depth writes enabled for fullbright world
+// masks and masked HUD attachments.
+// The face colour and optional texture come from the object's TextureEntry.
+material {
+    name : prim_mask,
+    shadingModel : unlit,
+    blending : masked,
+    maskThreshold : 0.5,
+    doubleSided : false,
+    variantFilter : [ shadowReceiver, vsm, stereo ],
+    variables : [
+        worldNrm
+    ],
+    parameters : [
+        { type : float4, name : uColor },
+        { type : float4, name : uBaseColorFactor, default : [1.0, 1.0, 1.0, 1.0] },
+        { type : float3, name : uLightDir },
+        { type : float3, name : uLightColor },
+        { type : float3, name : uAmbientColor },
+        { type : float,  name : uGlow },
+        { type : float,  name : uUseTexture },
+        { type : float,  name : uFullbright },
+        { type : float4, name : uUvXform },
+        { type : float,  name : uRotation },
+        { type : float4, name : uKhrXform, default : [0.0, 0.0, 1.0, 1.0] },
+        { type : float,  name : uKhrRotation, default : 0.0 },
+        { type : float,  name : uOutputLinear, default : 1.0 },
+        { type : sampler2d, name : uTexture },
+        { type : float3, name : uEmissive, default : [0.0, 0.0, 0.0] },
+        { type : float,  name : uUseEmissiveMap, default : 0.0 },
+        { type : float4, name : uKhrEmissiveXform, default : [0.0, 0.0, 1.0, 1.0] },
+        { type : float,  name : uKhrEmissiveRotation, default : 0.0 },
+        { type : sampler2d, name : uEmissiveMap }
+    ],
+    requires : [ uv0, tangents ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.worldNrm = vec4(normalize(material.worldNormal), 0.0);
+    }
+}
+
+fragment {
+//!include pbr_lit_helpers.glsl
+
+    vec3 srgbToLinear(vec3 c) {
+        vec3 low = c / vec3(12.92);
+        vec3 high = pow((c + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(c, vec3(0.04045)));
+    }
+
+    vec3 linearToSrgb(vec3 c) {
+        vec3 clamped = max(c, vec3(0.0));
+        vec3 low = clamped * vec3(12.92);
+        vec3 high = vec3(1.055) * pow(clamped, vec3(1.0 / 2.4)) - vec3(0.055);
+        return mix(high, low, lessThanEqual(clamped, vec3(0.0031308)));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        // Texture-entry transform followed by glTF KHR_texture_transform (matching pbr_lit_base_sample.glsl).
+        vec2 uv = teUv(getUV0(), materialParams.uUvXform.xy, materialParams.uUvXform.zw, materialParams.uRotation);
+        vec2 baseUv = khrUv(uv, materialParams.uKhrXform, materialParams.uKhrRotation);
+        vec4 tex = texture(materialParams_uTexture, baseUv);
+        if (materialParams.uUseTexture > 1.5) {
+            tex.rgb = srgbToLinear(tex.rgb);
+        }
+        vec4 base = materialParams.uUseTexture > 0.5 ? tex : vec4(1.0);
+        vec4 c = base * vec4(srgbToLinear(materialParams.uColor.rgb), materialParams.uColor.a);
+        c *= materialParams.uBaseColorFactor;
+        vec3 n = normalize(variable_worldNrm.xyz);
+        float diff = max(dot(n, normalize(materialParams.uLightDir)), 0.0);
+        vec3 light = min(materialParams.uAmbientColor + diff * materialParams.uLightColor, vec3(1.0));
+        light = mix(light, vec3(1.0), materialParams.uFullbright);
+        vec3 emissive = materialParams.uEmissive;
+        if (materialParams.uUseEmissiveMap > 0.5) {
+            vec2 euv = khrUv(uv, materialParams.uKhrEmissiveXform, materialParams.uKhrEmissiveRotation);
+            vec3 emissiveTex = texture(materialParams_uEmissiveMap, euv).rgb;
+            if (materialParams.uUseEmissiveMap > 1.5) {
+                emissiveTex = srgbToLinear(emissiveTex);
+            }
+            emissive *= emissiveTex;
+        }
+        vec3 finalColor = c.rgb * light + c.rgb * materialParams.uGlow + emissive;
+        vec3 outColor = materialParams.uOutputLinear > 0.5 ? finalColor * getExposure() : linearToSrgb(finalColor);
+        material.baseColor = vec4(outColor, c.a);
+    }
+}
