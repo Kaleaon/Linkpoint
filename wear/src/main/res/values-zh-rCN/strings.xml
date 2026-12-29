@@ -1,0 +1,94 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">离开</string>
+    <string name="wear_action_back">返回</string>
+    <string name="wear_action_busy">忙碌</string>
+    <string name="wear_action_cancel">取消</string>
+    <string name="wear_action_confirm_tp">传送</string>
+    <string name="wear_action_mute">静音麦克风</string>
+    <string name="wear_action_online">在线</string>
+    <string name="wear_action_shutter">快门</string>
+    <string name="wear_action_stop_routine">停止例程</string>
+    <string name="wear_action_sync">同步手机</string>
+    <string name="wear_action_teleport_home">传送回家</string>
+    <string name="wear_action_unmute">取消静音</string>
+    <string name="wear_camera_capturing">正在拍摄…</string>
+    <string name="wear_camera_countdown">%1$d秒后拍摄…</string>
+    <string name="wear_camera_error_viewport">请先在手机上打开 3D 视图</string>
+    <string name="wear_camera_ready_hint">拍摄手机上当前的 3D 视图</string>
+    <string name="wear_camera_saved">已保存：%1$s</string>
+    <string name="wear_camera_take_snapshot">拍摄快照</string>
+    <string name="wear_camera_timer_3s">3秒倒计时</string>
+    <string name="wear_camera_title">相机快门</string>
+    <string name="wear_command_error_failed">指令发送失败</string>
+    <string name="wear_command_error_no_phone">未连接手机</string>
+    <string name="wear_command_sending">正在发送…</string>
+    <string name="wear_command_sent">已发送至手机</string>
+    <string name="wear_command_tap_to_retry">点击重试</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="other">%1$d 位好友在线</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="other">%1$d 位好友在线</item>
+    </plurals>
+    <string name="wear_complication_friends_title">好友</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="other">%1$d 条未读私聊</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="other">%1$d 条未读私聊</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d 私聊</string>
+    <string name="wear_complication_im_title">私聊</string>
+    <string name="wear_complication_label">Linkpoint 状态</string>
+    <string name="wear_complication_offline_cd">Linkpoint 离线</string>
+    <string name="wear_complication_offline_long">Linkpoint 离线</string>
+    <string name="wear_complication_offline_short">离线</string>
+    <plurals name="wear_friends_count">
+        <item quantity="other">%1$d 位好友</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">语音输入不可用</string>
+    <string name="wear_im_empty">暂无未读 IM</string>
+    <string name="wear_im_quick_reply_brb">马上回来</string>
+    <string name="wear_im_quick_reply_busy">现在不方便回复</string>
+    <string name="wear_im_quick_reply_omw">正在路上</string>
+    <string name="wear_im_quick_reply_thanks">谢谢！</string>
+    <string name="wear_im_reply_dictate">语音回复</string>
+    <string name="wear_im_reply_prompt">回复 %1$s</string>
+    <string name="wear_im_title">未读 IM</string>
+    <string name="wear_nav_camera">相机</string>
+    <string name="wear_nav_im_reply">IM</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="other">%1$d 条未读</item>
+    </plurals>
+    <string name="wear_nav_radar">雷达</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="other">附近 %1$d 人</item>
+    </plurals>
+    <string name="wear_nav_routines">例程</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="other">%1$d 个可用</item>
+    </plurals>
+    <string name="wear_presence_away">离开</string>
+    <string name="wear_presence_busy">忙碌</string>
+    <string name="wear_presence_offline">离线</string>
+    <string name="wear_presence_online">在线</string>
+    <string name="wear_radar_distance_m">%1$d 米</string>
+    <string name="wear_radar_empty">附近没有化身</string>
+    <string name="wear_radar_title">附近雷达</string>
+    <string name="wear_routines_cancelled">已取消</string>
+    <string name="wear_routines_completed">已完成</string>
+    <string name="wear_routines_empty">暂无同步例程</string>
+    <string name="wear_routines_failed">例程失败</string>
+    <string name="wear_routines_running">运行中 %1$d/%2$d</string>
+    <string name="wear_routines_title">快捷例程</string>
+    <string name="wear_status_disconnected_hint">请在手机上连接以控制会话</string>
+    <string name="wear_teleport_confirm_body">离开当前区域并传送回家？</string>
+    <string name="wear_teleport_confirm_title">传送回家？</string>
+    <string name="wear_tile_description">查看 Second Life 状态，并切换语音静音或离开状态。</string>
+    <string name="wear_tile_label">Linkpoint 在线状态</string>
+    <string name="wear_unread_im_count">%1$d 私聊</string>
+    <string name="wear_voice_live">麦克风已开</string>
+    <string name="wear_voice_muted">已静音</string>
+    <string name="wear_voice_off">语音已关</string>
+</resources>

@@ -1,0 +1,99 @@
+name: Set up Android GMD API 34 ATD system image
+description: >-
+  Prepares user-owned Android SDK system-images directories and installs
+  system-images;android-34;aosp_atd;x86_64 via sdkmanager on every run,
+  then verifies package.xml and source.properties. The image is deliberately
+  NOT cached: restoring it from actions/cache left AGP's managed-device
+  setup task dying with MissingValueException (Publish #588-#591), while a
+  fresh sdkmanager install (cache miss, Publish #586) works.
+
+outputs:
+  dir:
+    description: 'Path to the Android SDK root directory (ANDROID_HOME)'
+    value: ${{ steps.locate-android-gmd.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare Android GMD system image directories
+      id: locate-android-gmd
+      shell: bash
+      run: |
+        set -euo pipefail
+        SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+        IMAGE_SUBPATH="system-images/android-34/aosp_atd/x86_64"
+        IMAGE_DIR="$SDK_DIR/$IMAGE_SUBPATH"
+        if command -v sudo >/dev/null 2>&1; then
+          sudo mkdir -p \
+            "$SDK_DIR/system-images/android-34/aosp_atd" \
+            "$SDK_DIR/licenses" 2>/dev/null || true
+          sudo chown "$(id -u):$(id -g)" \
+            "$SDK_DIR/system-images" \
+            "$SDK_DIR/system-images/android-34" \
+            "$SDK_DIR/system-images/android-34/aosp_atd" 2>/dev/null || true
+          if [ -L "$IMAGE_DIR" ]; then
+            sudo rm -f "$IMAGE_DIR" 2>/dev/null || true
+          elif [ -e "$IMAGE_DIR" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$IMAGE_DIR" 2>/dev/null || true
+          fi
+          sudo chown -R "$(id -u):$(id -g)" \
+            "$SDK_DIR/licenses" 2>/dev/null || true
+        else
+          mkdir -p \
+            "$SDK_DIR/system-images/android-34/aosp_atd" \
+            "$SDK_DIR/licenses"
+          if [ -L "$IMAGE_DIR" ]; then
+            rm -f "$IMAGE_DIR"
+          fi
+        fi
+        echo "dir=$SDK_DIR" >> "$GITHUB_OUTPUT"
+        echo "image_dir=$IMAGE_DIR" >> "$GITHUB_OUTPUT"
+
+    - name: Install Android API 34 ATD x86_64 system image
+      shell: bash
+      env:
+        SDK_DIR: ${{ steps.locate-android-gmd.outputs.dir }}
+        IMAGE_DIR: ${{ steps.locate-android-gmd.outputs.image_dir }}
+      run: |
+        set -euo pipefail
+        SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -1)
+        echo "sdkmanager: $SDKMANAGER"
+        test -n "$SDKMANAGER"
+        yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+        if [ -L "$IMAGE_DIR" ]; then
+          rm -f "$IMAGE_DIR"
+        fi
+        cleanup_gmd_paths() {
+          if command -v sudo >/dev/null 2>&1; then
+            sudo rm -rf "$@" 2>/dev/null || rm -rf "$@" 2>/dev/null || true
+          else
+            rm -rf "$@" 2>/dev/null || true
+          fi
+        }
+        # Always install fresh via sdkmanager. A cache-restored image made
+        # :app:pixel6Api34AtdSetup fail with MissingValueException on every
+        # Publish from #588 on; the sdkmanager-installed image works (#586).
+        gmd_installed=false
+        for attempt in 1 2 3; do
+          cleanup_gmd_paths "$IMAGE_DIR" "$SDK_DIR/.temp"
+          if "$SDKMANAGER" "system-images;android-34;aosp_atd;x86_64" \
+            && [ -d "$IMAGE_DIR" ] \
+            && [ ! -L "$IMAGE_DIR" ] \
+            && [ -f "$IMAGE_DIR/package.xml" ] \
+            && [ -f "$IMAGE_DIR/source.properties" ]; then
+            gmd_installed=true
+            break
+          fi
+          echo "sdkmanager attempt $attempt failed for system-images;android-34;aosp_atd;x86_64." >&2
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 5))
+          fi
+        done
+        if [ "$gmd_installed" != "true" ]; then
+          echo "Failed to install Android API 34 ATD x86_64 system image after 3 attempts." >&2
+          exit 1
+        fi
+        test -d "$IMAGE_DIR"
+        test ! -L "$IMAGE_DIR"
+        test -f "$IMAGE_DIR/package.xml"
+        test -f "$IMAGE_DIR/source.properties"
