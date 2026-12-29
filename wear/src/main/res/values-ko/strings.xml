@@ -1,0 +1,94 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">자리 비움</string>
+    <string name="wear_action_back">뒤로</string>
+    <string name="wear_action_busy">다른 용무 중</string>
+    <string name="wear_action_cancel">취소</string>
+    <string name="wear_action_confirm_tp">텔레포트</string>
+    <string name="wear_action_mute">마이크 음소거</string>
+    <string name="wear_action_online">온라인</string>
+    <string name="wear_action_shutter">셔터</string>
+    <string name="wear_action_stop_routine">루틴 중지</string>
+    <string name="wear_action_sync">휴대전화 동기화</string>
+    <string name="wear_action_teleport_home">홈으로 텔레포트</string>
+    <string name="wear_action_unmute">음소거 해제</string>
+    <string name="wear_camera_capturing">촬영 중…</string>
+    <string name="wear_camera_countdown">%1$d초 후 촬영…</string>
+    <string name="wear_camera_error_viewport">먼저 휴대폰에서 3D 뷰를 여세요</string>
+    <string name="wear_camera_ready_hint">휴대폰의 활성 3D 뷰를 촬영합니다</string>
+    <string name="wear_camera_saved">저장됨: %1$s</string>
+    <string name="wear_camera_take_snapshot">스냅샷 찍기</string>
+    <string name="wear_camera_timer_3s">3초 타이머</string>
+    <string name="wear_camera_title">카메라 셔터</string>
+    <string name="wear_command_error_failed">명령 실패</string>
+    <string name="wear_command_error_no_phone">연결된 휴대전화 없음</string>
+    <string name="wear_command_sending">전송 중…</string>
+    <string name="wear_command_sent">휴대전화로 전송됨</string>
+    <string name="wear_command_tap_to_retry">탭하여 다시 시도</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="other">온라인 친구 %1$d명</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="other">온라인 친구 %1$d명</item>
+    </plurals>
+    <string name="wear_complication_friends_title">친구</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="other">읽지 않은 IM %1$d개</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="other">읽지 않은 IM %1$d개</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d IM</string>
+    <string name="wear_complication_im_title">IM</string>
+    <string name="wear_complication_label">Linkpoint 상태</string>
+    <string name="wear_complication_offline_cd">Linkpoint 오프라인</string>
+    <string name="wear_complication_offline_long">Linkpoint 오프라인</string>
+    <string name="wear_complication_offline_short">오프</string>
+    <plurals name="wear_friends_count">
+        <item quantity="other">친구 %1$d명</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">음성 입력을 사용할 수 없음</string>
+    <string name="wear_im_empty">읽지 않은 IM 없음</string>
+    <string name="wear_im_quick_reply_brb">금방 돌아올게요</string>
+    <string name="wear_im_quick_reply_busy">지금 대화할 수 없어요</string>
+    <string name="wear_im_quick_reply_omw">가는 중이에요</string>
+    <string name="wear_im_quick_reply_thanks">감사합니다!</string>
+    <string name="wear_im_reply_dictate">음성으로 답장</string>
+    <string name="wear_im_reply_prompt">%1$s에게 답장</string>
+    <string name="wear_im_title">읽지 않은 IM</string>
+    <string name="wear_nav_camera">카메라</string>
+    <string name="wear_nav_im_reply">IM</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="other">미읽음 %1$d</item>
+    </plurals>
+    <string name="wear_nav_radar">레이더</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="other">주변 %1$d명</item>
+    </plurals>
+    <string name="wear_nav_routines">루틴</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="other">%1$d개 사용 가능</item>
+    </plurals>
+    <string name="wear_presence_away">자리 비움</string>
+    <string name="wear_presence_busy">다른 용무 중</string>
+    <string name="wear_presence_offline">오프라인</string>
+    <string name="wear_presence_online">온라인</string>
+    <string name="wear_radar_distance_m">%1$d m</string>
+    <string name="wear_radar_empty">주변 아바타 없음</string>
+    <string name="wear_radar_title">주변 레이더</string>
+    <string name="wear_routines_cancelled">취소됨</string>
+    <string name="wear_routines_completed">완료됨</string>
+    <string name="wear_routines_empty">동기화된 루틴 없음</string>
+    <string name="wear_routines_failed">루틴 실패</string>
+    <string name="wear_routines_running">실행 중 %1$d/%2$d</string>
+    <string name="wear_routines_title">빠른 루틴</string>
+    <string name="wear_status_disconnected_hint">세션을 제어하려면 휴대전화에서 연결하세요</string>
+    <string name="wear_teleport_confirm_body">현재 지역을 떠나 홈으로 텔레포트할까요?</string>
+    <string name="wear_teleport_confirm_title">홈으로 텔레포트할까요?</string>
+    <string name="wear_tile_description">Second Life 상태를 확인하고 음성 음소거 또는 자리 비움을 전환합니다.</string>
+    <string name="wear_tile_label">Linkpoint 현재 상태</string>
+    <string name="wear_unread_im_count">%1$d IM</string>
+    <string name="wear_voice_live">마이크 켜짐</string>
+    <string name="wear_voice_muted">음소거됨</string>
+    <string name="wear_voice_off">음성 꺼짐</string>
+</resources>
