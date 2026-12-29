@@ -1,0 +1,131 @@
+// World-space GPU precipitation volume shader (Aurora-inspired Rain, Snow & Sleet).
+//
+// Each quad carries:
+//   - POSITION.xyz = local wrapped seed position in [-0.5, +0.5]^3 inside the camera volume
+//   - UV0.xy       = quad corner in [-0.5, +0.5]^2
+//   - UV1.xy       = per-drop random phase seed (x = phase 0..1, y = size/speed variance 0..1)
+//
+// Using vertexDomain : world with depthCulling : true and depthWrite : false guarantees
+// real parallax, automatic depth occlusion behind buildings/terrain/avatars, and clean
+// premultiplied transparent blending on both OpenGL ES and Vulkan.
+material {
+    name : weather_precip,
+    shadingModel : unlit,
+    blending : transparent,
+    vertexDomain : world,
+    depthCulling : true,
+    depthWrite : false,
+    doubleSided : true,
+    flipUV : false,
+    variantFilter : [ shadowReceiver, skinning, vsm, stereo, motionVectors ],
+    requires : [ uv0, uv1 ],
+    parameters : [
+        { type : float3, name : uCameraPos },
+        { type : float3, name : uVolumeSize },
+        { type : float,  name : uTime },
+        { type : float,  name : uDensity },
+        { type : float,  name : uKind },
+        { type : float,  name : uFallSpeed },
+        { type : float2, name : uWindDrift },
+        { type : float2, name : uDropSize },
+        { type : float,  name : uSwayAmp },
+        { type : float3, name : uTint },
+        { type : float,  name : uLightningBoost }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec3 seedPos = getPosition().xyz;
+        vec2 corner = material.uv0;
+        vec2 seed = material.uv1;
+
+        // Hide excess drops cleanly when intensity is below 1.0 by collapsing them behind volume.
+        float dropActive = step(seed.x, clamp(materialParams.uDensity, 0.0, 1.0));
+
+        vec3 vol = max(materialParams.uVolumeSize, vec3(4.0));
+        float speedVar = 0.80 + 0.40 * seed.y;
+        float t = materialParams.uTime;
+
+        // World-space continuous drift & Z-up gravity wrap around camera volume.
+        vec3 baseWorld = seedPos * vol;
+        baseWorld.x += materialParams.uWindDrift.x * t * speedVar;
+        baseWorld.y += materialParams.uWindDrift.y * t * speedVar;
+        baseWorld.z -= materialParams.uFallSpeed * t * speedVar;
+
+        // Wrap smoothly relative to camera position so precipitation fills the moving view frustum.
+        vec3 rel = mod(baseWorld - materialParams.uCameraPos + vol * 0.5, vol) - vol * 0.5;
+
+        // Gentle horizontal snow flutter.
+        float swayPhase = t * (1.8 + seed.y * 1.4) + seed.x * 6.283185;
+        rel.x += sin(swayPhase) * materialParams.uSwayAmp;
+        rel.y += cos(swayPhase * 0.83) * materialParams.uSwayAmp;
+
+        vec3 dropWorld = materialParams.uCameraPos + rel;
+
+        // Camera-facing horizontal axis + wind-slanted vertical streak axis (Z-up).
+        vec3 toCam = materialParams.uCameraPos - dropWorld;
+        float dist = length(toCam);
+        vec3 horizDir = vec3(-toCam.y, toCam.x, 0.0);
+        float hLen = length(horizDir);
+        vec3 rightAxis = (hLen > 1e-4) ? (horizDir / hLen) : vec3(1.0, 0.0, 0.0);
+
+        vec3 fallVec = vec3(
+            -materialParams.uWindDrift.x * 0.16,
+            -materialParams.uWindDrift.y * 0.16,
+            max(materialParams.uFallSpeed, 1.5)
+        );
+        vec3 upAxis = normalize(fallVec);
+
+        float sizeScale = (0.75 + 0.55 * seed.y) * dropActive;
+        // Softly collapse drops inside 0.75m of the lens so they never blind the camera.
+        float nearKeep = smoothstep(0.65, 1.45, dist);
+        vec3 offset = rightAxis * (corner.x * materialParams.uDropSize.x * sizeScale)
+                    + upAxis * (corner.y * materialParams.uDropSize.y * sizeScale);
+        material.worldPosition.xyz = dropWorld + offset * nearKeep;
+        material.worldPosition.w = 1.0;
+    }
+}
+
+fragment {
+    vec3 srgbToLinear(vec3 c) {
+        vec3 safeC = max(c, vec3(0.0));
+        vec3 low = safeC / vec3(12.92);
+        vec3 high = pow((safeC + vec3(0.055)) / vec3(1.055), vec3(2.4));
+        return mix(high, low, lessThanEqual(safeC, vec3(0.04045)));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 c = getUV0() * 2.0; // [-1, 1] across the quad
+        vec2 seed = getUV1();
+        float dropActive = step(seed.x, clamp(materialParams.uDensity, 0.0, 1.0));
+
+        float alpha = 0.0;
+        if (materialParams.uKind < 1.5) {
+            // Crisp rain streak: tapered horizontal core + soft top/bottom fade.
+            float core = 1.0 - smoothstep(0.15, 0.95, abs(c.x));
+            float tail = 1.0 - smoothstep(0.25, 1.0, abs(c.y));
+            alpha = core * tail * 0.42;
+        } else if (materialParams.uKind < 2.5) {
+            // Soft circular bokeh snowflake with bright center.
+            float r = length(c);
+            alpha = (1.0 - smoothstep(0.15, 0.95, r)) * 0.76;
+        } else {
+            // Sleet / mist droplets.
+            float r = length(vec2(c.x * 1.25, c.y * 0.85));
+            alpha = (1.0 - smoothstep(0.15, 0.95, r)) * 0.52;
+        }
+
+        float dist = length(getWorldPosition() - materialParams.uCameraPos);
+        float nearFade = smoothstep(0.85, 2.1, dist);
+        float farFade = 1.0 - smoothstep(10.0, 16.5, dist);
+        float finalAlpha = clamp(alpha * dropActive * nearFade * farFade * (0.45 + 0.55 * materialParams.uDensity), 0.0, 0.85);
+        if (finalAlpha < 0.004) discard;
+
+        vec3 baseTint = srgbToLinear(materialParams.uTint);
+        vec3 litTint = baseTint * (1.0 + materialParams.uLightningBoost * 0.65);
+        // Premultiplied alpha for Filament transparent blending.
+        material.baseColor = vec4(litTint * getExposure() * finalAlpha, finalAlpha);
+    }
+}
