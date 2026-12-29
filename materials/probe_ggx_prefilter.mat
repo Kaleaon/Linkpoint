@@ -1,0 +1,123 @@
+// Lightweight GPU GGX roughness prefilter for local reflection probe cubemaps.
+// Renders one cubemap face and mip level per pass onto a device-space fullscreen triangle,
+// sampling a box-mipped source cubemap with filtered GGX importance sampling matching
+// DynamicCubemap's perceptual-roughness mapping (roughness = level / maxMip, alpha = roughness^2).
+// When uRoughness <= 0.001 (mip 0), performs a direct single-tap copy from mip 0.
+material {
+    name : probe_ggx_prefilter,
+    shadingModel : unlit,
+    blending : opaque,
+    culling : none,
+    depthWrite : false,
+    depthCulling : false,
+    vertexDomain : device,
+    variantFilter : [ shadowReceiver, skinning, fog, vsm, stereo, motionVectors ],
+    variables : [
+        ndc
+    ],
+    parameters : [
+        { type : samplerCubemap, name : uSourceCubemap },
+        { type : float, name : uRoughness },
+        { type : float, name : uFaceIndex },
+        { type : float, name : uSourceResolution },
+        { type : float, name : uMaxMipLevel },
+        { type : float, name : uSampleCount },
+        { type : float, name : uMipLevel }
+    ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        material.ndc = vec4(getPosition().xy, 0.0, 0.0);
+    }
+}
+
+fragment {
+    const float GGX_PI = 3.14159265359;
+
+    // Van der Corput base-2 radical inverse (GLES 3.0 compatible, no bitfieldReverse required).
+    float radicalInverseVdC(uint bits) {
+        bits = (bits << 16u) | (bits >> 16u);
+        bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+        bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+        bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+        bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+        return float(bits) * 2.3283064365386963e-10;
+    }
+
+    // Maps face index (0..5: +X, -X, +Y, -Y, +Z, -Z) and NDC (sc, tc in [-1, 1]) to a unit
+    // direction matching LocalProbeCapturePass.applyFaceLookAt and DynamicCubemap.faceDirectionInto.
+    vec3 cubemapFaceDirection(int face, float sc, float tc) {
+        if (face == 0) return normalize(vec3(1.0, -tc, -sc));
+        if (face == 1) return normalize(vec3(-1.0, -tc, sc));
+        if (face == 2) return normalize(vec3(sc, 1.0, tc));
+        if (face == 3) return normalize(vec3(sc, -1.0, -tc));
+        if (face == 4) return normalize(vec3(sc, -tc, 1.0));
+        return normalize(vec3(-sc, -tc, -1.0));
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+
+        int face = int(materialParams.uFaceIndex + 0.5);
+        vec3 N = cubemapFaceDirection(face, variable_ndc.x, variable_ndc.y);
+        float perceptualRoughness = clamp(materialParams.uRoughness, 0.0, 1.0);
+
+        if (perceptualRoughness <= 0.001) {
+            vec3 direct = textureLod(materialParams_uSourceCubemap, N, 0.0).rgb;
+            material.baseColor = vec4(direct, 1.0);
+            return;
+        }
+
+        // Orthonormal tangent basis around N (matching DynamicCubemap.buildTangentBasisTable).
+        vec3 tangent;
+        if (abs(N.z) < 0.999) {
+            tangent = normalize(vec3(-N.y, N.x, 0.0));
+        } else {
+            tangent = normalize(vec3(0.0, -N.z, N.y));
+        }
+        vec3 bitangent = cross(N, tangent);
+
+        float a = perceptualRoughness * perceptualRoughness;
+        float a2 = a * a;
+        float res = max(materialParams.uSourceResolution, 1.0);
+        float omegaP = (4.0 * GGX_PI) / (6.0 * res * res);
+        float maxMip = max(materialParams.uMaxMipLevel, 0.0);
+        int sampleCount = clamp(int(materialParams.uSampleCount + 0.5), 1, 64);
+        float invSampleCount = 1.0 / float(sampleCount);
+
+        vec3 prefiltered = vec3(0.0);
+        float totalWeight = 0.0;
+
+        for (int i = 0; i < 64; ++i) {
+            if (i >= sampleCount) break;
+
+            float u1 = (float(i) + 0.5) * invSampleCount;
+            float u2 = radicalInverseVdC(uint(i));
+            float phi = 2.0 * GGX_PI * u1;
+            float cosTheta = sqrt(clamp((1.0 - u2) / (1.0 + (a2 - 1.0) * u2), 0.0, 1.0));
+            float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+
+            // For V = N, NdotH = cosTheta and NdotL = 2 * cosTheta^2 - 1.
+            float nDotL = 2.0 * cosTheta * cosTheta - 1.0;
+            if (nDotL <= 0.0) continue;
+
+            vec3 H = tangent * (cos(phi) * sinTheta) + bitangent * (sin(phi) * sinTheta) + N * cosTheta;
+            vec3 L = normalize(2.0 * cosTheta * H - N);
+
+            float dDenom = cosTheta * cosTheta * (a2 - 1.0) + 1.0;
+            float ndf = a2 / max(GGX_PI * dDenom * dDenom, 1e-12);
+            float pdf = max(ndf * 0.25, 1e-12);
+            float omegaS = 1.0 / (float(sampleCount) * pdf);
+            float mipLod = clamp(0.5 * log2(omegaS / omegaP), 0.0, maxMip);
+
+            prefiltered += textureLod(materialParams_uSourceCubemap, L, mipLod).rgb * nDotL;
+            totalWeight += nDotL;
+        }
+
+        vec3 result = totalWeight > 0.0
+            ? (prefiltered / totalWeight)
+            : textureLod(materialParams_uSourceCubemap, N, materialParams.uMipLevel).rgb;
+        material.baseColor = vec4(result, 1.0);
+    }
+}
