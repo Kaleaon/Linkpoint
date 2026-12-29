@@ -1,0 +1,30 @@
+name: Set up Filament matc
+description: >-
+  Resolves the pinned Filament version from gradle/libs.versions.toml and
+  tools/ci/filament_matc.sha256, caches and verifies the Linux matc toolchain
+  via tools/ci/setup_filament_matc.sh, and exports MATC to GITHUB_ENV for
+  Gradle build-time material compilation.
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Filament matc version and checksum
+      id: filament-matc
+      shell: bash
+      run: ./tools/ci/setup_filament_matc.sh --resolve
+
+    - name: Cache Filament matc toolchain
+      id: cache-filament-matc
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.filament-matc.outputs.dir }}
+        key: ${{ steps.filament-matc.outputs.cache_key }}
+
+    - name: Download and verify Filament matc
+      if: steps.cache-filament-matc.outputs.cache-hit != 'true'
+      shell: bash
+      run: ./tools/ci/setup_filament_matc.sh
+
+    - name: Export MATC to GITHUB_ENV
+      shell: bash
+      run: echo "MATC=${{ steps.filament-matc.outputs.dir }}/filament/bin/matc" >> "$GITHUB_ENV"
