@@ -1,0 +1,10 @@
+# Downward-only ratchet baseline for legacy wall-clock polling loops,
+# legacy standalone Thread.sleep() calls, and legacy tight System.nanoTime()
+# benchmark assertions in default unit tests.
+# Do NOT add new files or increase ceilings here; migrate polling loops and
+# standalone sleeps to EventDrivenTestHarness (TestSignal, awaitState, awaitIdle),
+# CountDownLatch, or kotlinx-coroutines-test runTest virtual time, or move
+# wall-clock microbenchmarks to the benchmarkTest source set, then lower or
+# remove the corresponding entry so debt only shrinks.
+#
+# Format: <repo-relative-path> <max_violations>
