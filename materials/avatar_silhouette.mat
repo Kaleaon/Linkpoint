@@ -1,0 +1,92 @@
+// Avatar loading Fresnel silhouette & feet-up reveal sweep material.
+// Unlit transparent shader with depthWrite : false and GPU skinning enabled
+// (variantFilter strips unused shadowReceiver, vsm, and stereo variants).
+// Renders a glowing 3D Fresnel rim outline while avatar assets download, then
+// sweeps cleanly upward from feet to head via uRevealHeight without Z-fighting.
+// When uLightweightMode > 0.5 (Battery Saver, CONSERVE tier, or Simple Silhouette),
+// falls back to a lightweight flat translucent tint without Fresnel or clip sweep.
+material {
+    name : avatar_silhouette,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    doubleSided : false,
+    variantFilter : [ shadowReceiver, vsm, stereo ],
+    variables : [
+        worldNrm
+    ],
+    parameters : [
+        { type : float4, name : uSilhouetteColor, default : [0.083535, 0.570482, 1.0, 0.90] }, // Linear-space RGB + linear alpha
+        { type : float4, name : uFillColor, default : [0.010023, 0.046964, 0.119280, 0.22] }, // Linear-space RGB + linear alpha
+        { type : float,  name : uFresnelPower, default : 2.6 },
+        { type : float,  name : uRimIntensity, default : 1.45 },
+        { type : float,  name : uRevealHeight, default : -1000000.0 },
+        { type : float,  name : uRevealEdgeWidth, default : 0.14 },
+        { type : float,  name : uNormalOffset, default : 0.0 },
+        { type : float,  name : uLightweightMode, default : 0.0 },
+        { type : float,  name : uPulsePhase, default : 0.0 }
+    ],
+    requires : [ uv0, tangents ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec3 n = material.worldNormal;
+        float nLen = length(n);
+        vec3 unitN = nLen > 1e-5 ? (n / nLen) : vec3(0.0, 0.0, 1.0);
+        material.worldNrm = vec4(unitN, 0.0);
+        if (materialParams.uNormalOffset > 0.0) {
+            material.worldPosition.xyz += unitN * materialParams.uNormalOffset;
+        }
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+
+        vec3 worldPos = getWorldPosition();
+        bool lightweight = materialParams.uLightweightMode > 0.5;
+
+        if (lightweight) {
+            vec3 flatRgb = mix(materialParams.uFillColor.rgb, materialParams.uSilhouetteColor.rgb, 0.35);
+            float flatAlpha = clamp(materialParams.uFillColor.a + 0.14, 0.18, 0.55);
+            material.baseColor = vec4(flatRgb * getExposure() * flatAlpha, flatAlpha);
+            return;
+        }
+
+        // Feet-up reveal wipe: discard silhouette fragments below the rising sweep height.
+        float distAboveSweep = worldPos.z - materialParams.uRevealHeight;
+        if (distAboveSweep < 0.0) {
+            discard;
+        }
+
+        vec3 n = variable_worldNrm.xyz;
+        float nLen = length(n);
+        vec3 unitN = nLen > 1e-5 ? (n / nLen) : vec3(0.0, 0.0, 1.0);
+        vec3 toCam = getWorldCameraPosition() - worldPos;
+        float camLen = length(toCam);
+        vec3 viewDir = camLen > 1e-5 ? (toCam / camLen) : vec3(0.0, 0.0, 1.0);
+
+        float ndv = clamp(abs(dot(unitN, viewDir)), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndv, max(materialParams.uFresnelPower, 0.5));
+        float pulse = 0.90 + 0.10 * sin(materialParams.uPulsePhase);
+        float rim = clamp(fresnel * materialParams.uRimIntensity * pulse, 0.0, 1.8);
+
+        float edgeWidth = max(materialParams.uRevealEdgeWidth, 0.02);
+        float scanBand = 0.0;
+        if (materialParams.uRevealHeight > -100000.0) {
+            scanBand = (1.0 - smoothstep(0.0, edgeWidth, distAboveSweep)) * 1.35;
+        }
+
+        vec3 fillRgb = materialParams.uFillColor.rgb;
+        vec3 rimRgb = materialParams.uSilhouetteColor.rgb;
+        vec3 scanRgb = mix(rimRgb, vec3(1.0, 1.0, 1.0), 0.55);
+
+        float alpha = clamp(materialParams.uFillColor.a + rim * materialParams.uSilhouetteColor.a * 0.72 + scanBand * 0.65, 0.0, 0.96);
+        vec3 rgb = fillRgb + rimRgb * rim + scanRgb * scanBand;
+
+        // Scale by camera exposure and premultiply RGB by alpha for Filament transparent blending.
+        material.baseColor = vec4(rgb * getExposure() * alpha, alpha);
+    }
+}
