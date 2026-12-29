@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Strict allowlist for Android Auto Backup (API 29-30):
+  Because <include> is present, Android backs up ONLY locale_prefs.xml and the temporary
+  LinkpointBackupAgent staged JSON file (auto_backup_settings.json), excluding root, database,
+  external, and all other sharedpref files (including linkpoint.xml).
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="locale_prefs.xml" />
+    <include domain="file" path="auto_backup_settings.json" />
+</full-backup-content>
