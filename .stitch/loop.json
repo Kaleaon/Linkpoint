@@ -1,0 +1,82 @@
+{
+  "schemaVersion": "1.0",
+  "loopUrl": "https://stitch.google.com/loop/",
+  "project": {
+    "name": "Linkpoint Viewer for Android",
+    "repository": "Kaleaon/Linkpoint-Android",
+    "designRepository": "Kaleaon/linkpoint-design",
+    "platform": "android-kotlin-compose-filament",
+    "versionName": "2.0.0",
+    "versionCode": 1,
+    "minSdk": 26,
+    "targetSdk": 35,
+    "filamentVersion": "1.81.0"
+  },
+  "designSystem": {
+    "authority": "Ktheme + LayoutPacks (Geometry orthogonal to Colour)",
+    "palettesPath": "app/src/main/kotlin/app/linkpoint/viewer/theme/Palettes.kt",
+    "layoutPacksPath": "app/src/main/kotlin/app/linkpoint/viewer/theme/LayoutPacks.kt",
+    "themeBuilderPath": "app/src/main/kotlin/app/linkpoint/viewer/theme/Theme.kt",
+    "contrastGuardPath": "app/src/main/kotlin/app/linkpoint/viewer/theme/ColorContrast.kt",
+    "paletteCount": 30,
+    "layoutPackCount": 8,
+    "matrixCombinations": 240,
+    "wcagTextMinRatio": 4.5,
+    "wcagChromeMinRatio": 3.0,
+    "minTouchTargetDp": 48
+  },
+  "verificationGates": [
+    "./gradlew :core:test --stacktrace",
+    "./gradlew :app:testDebugUnitTest --stacktrace",
+    "./gradlew :app:assembleRelease --stacktrace"
+  ],
+  "loops": [
+    {
+      "id": "crash_and_stability",
+      "title": "Crash & Stability Loop",
+      "targetMetric": "Zero unreviewed fatal/native crashes and 100% sanitized automatic bug reports",
+      "sources": [
+        "core/src/main/kotlin/app/linkpoint/core/diagnostics/BugReportModels.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/diagnostics/AutoBugReporter.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/ui/BugReportUi.kt"
+      ]
+    },
+    {
+      "id": "mesh_and_renderer_integrity",
+      "title": "3D Mesh & Shader Integrity Loop",
+      "targetMetric": "Zero reversed normals, inverted UVs, negative bind-shape determinants, or mobile .filamat compile errors",
+      "sources": [
+        "core/src/main/kotlin/app/linkpoint/core/diagnostics/MeshAssetDiagnostics.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/world/MobileMaterialCompiler.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/world/FilamentWorldView.kt"
+      ]
+    },
+    {
+      "id": "accessibility_wcag",
+      "title": "Accessibility & WCAG 2.1 AA Loop",
+      "targetMetric": "All 240 Ktheme palette x layout pack combinations pass >= 4.5:1 text and >= 3.0:1 chrome contrast with 48dp touch targets",
+      "sources": [
+        "app/src/main/kotlin/app/linkpoint/viewer/theme/Theme.kt",
+        "app/src/test/kotlin/app/linkpoint/viewer/theme/ThemeAndLayoutTest.kt"
+      ]
+    },
+    {
+      "id": "design_system_sync",
+      "title": "Ktheme & Layout Pack Sync Loop",
+      "targetMetric": "Orthogonal Ktheme token parity with Kaleaon/linkpoint-design and Stitch UI exports",
+      "sources": [
+        "app/src/main/kotlin/app/linkpoint/viewer/theme/Palettes.kt",
+        "app/src/main/kotlin/app/linkpoint/viewer/theme/LayoutPacks.kt"
+      ]
+    },
+    {
+      "id": "security_and_tpv",
+      "title": "Security & TPV Compliance Loop",
+      "targetMetric": "Android Keystore AES-GCM secret storage, credential/IP redaction, and verified HTTPS/SLurl validation",
+      "sources": [
+        "app/src/main/kotlin/app/linkpoint/viewer/data/SecretStore.kt",
+        "core/src/main/kotlin/app/linkpoint/core/diagnostics/BugReportModels.kt"
+      ]
+    }
+  ]
+}
