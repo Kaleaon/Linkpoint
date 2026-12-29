@@ -1,0 +1,104 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="wear_action_away">Away</string>
+    <string name="wear_action_back">Back</string>
+    <string name="wear_action_busy">Busy</string>
+    <string name="wear_action_cancel">Cancel</string>
+    <string name="wear_action_confirm_tp">Teleport</string>
+    <string name="wear_action_mute">Mute mic</string>
+    <string name="wear_action_online">Online</string>
+    <string name="wear_action_shutter">Shutter</string>
+    <string name="wear_action_stop_routine">Stop routine</string>
+    <string name="wear_action_sync">Sync phone</string>
+    <string name="wear_action_teleport_home">Teleport Home</string>
+    <string name="wear_action_unmute">Unmute mic</string>
+    <string name="wear_app_name" translatable="false">Linkpoint</string>
+    <string name="wear_camera_capturing">Capturing…</string>
+    <string name="wear_camera_countdown">Capturing in %1$d…</string>
+    <string name="wear_camera_error_viewport">Open the 3D view on your phone first</string>
+    <string name="wear_camera_ready_hint">Captures the active 3D view on your phone</string>
+    <string name="wear_camera_saved">Saved: %1$s</string>
+    <string name="wear_camera_take_snapshot">Take Snapshot</string>
+    <string name="wear_camera_timer_3s">3s Timer</string>
+    <string name="wear_camera_title">Camera Shutter</string>
+    <string name="wear_command_error_failed">Command failed</string>
+    <string name="wear_command_error_no_phone">No phone connected</string>
+    <string name="wear_command_sending">Sending…</string>
+    <string name="wear_command_sent">Sent to phone</string>
+    <string name="wear_command_tap_to_retry">Tap to retry</string>
+    <plurals name="wear_complication_friends_cd">
+        <item quantity="one">%1$d friend online</item>
+        <item quantity="other">%1$d friends online</item>
+    </plurals>
+    <plurals name="wear_complication_friends_long">
+        <item quantity="one">%1$d friend online</item>
+        <item quantity="other">%1$d friends online</item>
+    </plurals>
+    <string name="wear_complication_friends_title">Friends</string>
+    <plurals name="wear_complication_im_cd">
+        <item quantity="one">%1$d unread IM</item>
+        <item quantity="other">%1$d unread IMs</item>
+    </plurals>
+    <plurals name="wear_complication_im_long">
+        <item quantity="one">%1$d unread IM</item>
+        <item quantity="other">%1$d unread IMs</item>
+    </plurals>
+    <string name="wear_complication_im_short">%1$d IM</string>
+    <string name="wear_complication_im_title">IMs</string>
+    <string name="wear_complication_label">Linkpoint Status</string>
+    <string name="wear_complication_offline_cd">Linkpoint offline</string>
+    <string name="wear_complication_offline_long">Linkpoint offline</string>
+    <string name="wear_complication_offline_short">Off</string>
+    <plurals name="wear_friends_count">
+        <item quantity="one">%1$d friend</item>
+        <item quantity="other">%1$d friends</item>
+    </plurals>
+    <string name="wear_im_dictate_unavailable">Voice input unavailable</string>
+    <string name="wear_im_empty">No unread IMs</string>
+    <string name="wear_im_quick_reply_brb">Be right back</string>
+    <string name="wear_im_quick_reply_busy">Can\'t talk now</string>
+    <string name="wear_im_quick_reply_omw">On my way</string>
+    <string name="wear_im_quick_reply_thanks">Thanks!</string>
+    <string name="wear_im_reply_dictate">Dictate reply</string>
+    <string name="wear_im_reply_prompt">Reply to %1$s</string>
+    <string name="wear_im_title">Unread IMs</string>
+    <string name="wear_nav_camera">Camera</string>
+    <string name="wear_nav_im_reply">IMs</string>
+    <plurals name="wear_nav_im_unread_summary">
+        <item quantity="one">%1$d unread</item>
+        <item quantity="other">%1$d unread</item>
+    </plurals>
+    <string name="wear_nav_radar">Radar</string>
+    <plurals name="wear_nav_radar_count_summary">
+        <item quantity="one">%1$d nearby</item>
+        <item quantity="other">%1$d nearby</item>
+    </plurals>
+    <string name="wear_nav_routines">Routines</string>
+    <plurals name="wear_nav_routines_count_summary">
+        <item quantity="one">%1$d available</item>
+        <item quantity="other">%1$d available</item>
+    </plurals>
+    <string name="wear_presence_away">Away</string>
+    <string name="wear_presence_busy">Busy</string>
+    <string name="wear_presence_offline">Offline</string>
+    <string name="wear_presence_online">Online</string>
+    <string name="wear_radar_distance_m">%1$d m</string>
+    <string name="wear_radar_empty">No avatars nearby</string>
+    <string name="wear_radar_title">Nearby Radar</string>
+    <string name="wear_region_unknown" translatable="false">—</string>
+    <string name="wear_routines_cancelled">Cancelled</string>
+    <string name="wear_routines_completed">Completed</string>
+    <string name="wear_routines_empty">No routines synced</string>
+    <string name="wear_routines_failed">Routine failed</string>
+    <string name="wear_routines_running">Running %1$d/%2$d</string>
+    <string name="wear_routines_title">Quick Routines</string>
+    <string name="wear_status_disconnected_hint">Connect on phone to control session</string>
+    <string name="wear_teleport_confirm_body">Leave current region and teleport home?</string>
+    <string name="wear_teleport_confirm_title">Teleport Home?</string>
+    <string name="wear_tile_description">Monitor Second Life status and toggle voice mute or Away.</string>
+    <string name="wear_tile_label">Linkpoint Presence</string>
+    <string name="wear_unread_im_count">%1$d IM</string>
+    <string name="wear_voice_live">Mic live</string>
+    <string name="wear_voice_muted">Muted</string>
+    <string name="wear_voice_off">Voice off</string>
+</resources>
