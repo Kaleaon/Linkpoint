@@ -450,7 +450,6 @@ else:
     def test_verify_effective_fails_when_pull_request_review_flag_disabled(self) -> None:
         for flag in (
             "dismiss_stale_reviews_on_push",
-            "require_code_owner_review",
             "required_review_thread_resolution",
         ):
             with self.subTest(flag=flag):
@@ -468,7 +467,7 @@ else:
         mutations = {
             "required_approving_review_count": base_pr["parameters"]["required_approving_review_count"] + 1,
             "dismiss_stale_reviews_on_push": False,
-            "require_code_owner_review": False,
+            "require_code_owner_review": True,
             "require_last_push_approval": not base_pr["parameters"]["require_last_push_approval"],
             "required_review_thread_resolution": False,
         }
@@ -492,7 +491,6 @@ else:
         self.assertEqual(result.returncode, 1)
         for flag in (
             "dismiss_stale_reviews_on_push",
-            "require_code_owner_review",
             "required_review_thread_resolution",
         ):
             self.assertIn(f"pull_request.{flag} must be true", result.stderr)

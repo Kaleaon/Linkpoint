@@ -63,7 +63,7 @@ Live ruleset updates are never applied automatically on `push` to `main` or on a
    - Add an environment-scoped secret `RULESET_ADMIN_TOKEN` containing a fine-grained personal access token scoped to `Kaleaon/Linkpoint-Android` with Repository permissions **Administration: Read and write** and **Environments: Read and write** (never expose this token to pull request workflows or automatic push triggers).
    - Add a repository secret `RULESET_AUDIT_TOKEN` containing a separate fine-grained personal access token scoped to `Kaleaon/Linkpoint-Android` with Repository permission **Administration: Read-only** (plus **Environments: Read-only** if the repository is private) so `.github/workflows/ruleset-drift-check.yml` executes full `--verify` checks instead of skipping admin verification.
 2. **Two-phase rollout procedure (safe enablement while CI stabilizes):**
-   - Pull requests modifying `.github/rulesets/*.json` require `@Kaleaon` approval via `.github/CODEOWNERS` and `Sensitive Path Gate`. Never add entries to `bypass_actors` in any declarative ruleset file.
+   - Code-owner review is not required (removed Dec 31, 2026); `.github/CODEOWNERS` is kept for ownership information only. Never add entries to `bypass_actors` in any declarative ruleset file.
    - **Phase 1 (`phase: phase1`) — immediate direct-push & deletion protection:**
      - Open **Actions → Ruleset Sync → Run workflow** on `main` with `dry_run: true` and `phase: phase1` to preview payloads without modifying live settings.
      - Re-run with `dry_run: false` and `phase: phase1`, then approve the pending `ruleset-admin` deployment as `@Kaleaon`.

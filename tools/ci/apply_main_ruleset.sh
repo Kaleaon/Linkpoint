@@ -233,7 +233,7 @@ verify_live_ruleset() {
                         errors << "pull_request.#{key}=#{params[key].inspect} (expected #{exp_params[key].inspect})"
                     end
                 end
-                %w[dismiss_stale_reviews_on_push require_code_owner_review required_review_thread_resolution].each do |req_true|
+                %w[dismiss_stale_reviews_on_push required_review_thread_resolution].each do |req_true|
                     unless params[req_true] == true
                         errors << "pull_request.#{req_true} must be true, got #{params[req_true].inspect}"
                     end
